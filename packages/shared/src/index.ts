@@ -35,6 +35,7 @@ export type ApiErrorCode =
   | 'internal_error'
   | 'invalid_invite_code'
   | 'invalid_registration_link'
+  | 'registration_link_not_stored'
   | 'service_unavailable'
   | 'share_pending'
   | 'share_invitation_pending';

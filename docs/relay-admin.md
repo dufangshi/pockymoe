@@ -31,10 +31,26 @@ Relay account. It authorizes registration even when public sign-ups are closed
 and skips the shared invite code and administrator approval. Available Google
 and GitHub providers can be used, with password setup required after OAuth.
 
-The list shows unused, used, revoked and expired links, and the registered
-username for a used link. An unused link can be revoked. The list does not
-return the link secret, so copy it when you create it. Revoking a link leaves
-any account registered with it intact.
+**Create registration link** opens a window with the new link, its expiry and
+**Copy link** at the bottom. The list is laid out like the users list: search by
+link ID prefix or by the account that used the link, filter by status (active,
+used, revoked, expired; each with its count), sort by status, created, expires
+or used by, and page through 25 links at a time; on a phone the rows become a
+list with a sort menu. An active link's ⋯ menu has **Copy link…**, which opens
+the same window with the link read again from the relay, and **Revoke link…**,
+which asks first. Used, revoked and expired links have no menu. Revoking a link
+leaves any account registered with it intact.
+
+To show an active link again, the relay keeps its token encrypted (AES-256-GCM
+with a key derived from the session secret, bound to the link ID) next to the
+hash it checks registrations with. Only the admin route
+`POST …/registration-links/{id}/reveal` decrypts it, and each reveal is written
+to the admin actions (`registration.link_revealed`). The stored token is wiped
+when the link is used or revoked, on the first read after it expires, and by the
+hourly retention run. Links created before this change have only the hash: an
+active one shows a "cannot be copied again" mark and offers Revoke only. A
+relay that starts with a different session secret can no longer open stored
+tokens; those links keep working but cannot be copied again.
 
 Removing the shared invite code in Settings persists across Relay restarts,
 including when the deployment supplies a default code from the environment.
@@ -355,6 +371,9 @@ device carry `deviceId`, `name` (and `deviceName`), `ownerUserId`,
 | `DELETE /relay/admin/users/{id}/sessions` | End all sessions of a non-admin user |
 | `GET /relay/admin/registrations?status=pending\|reviewed` | Requests with `summary`; the review history sorts by `reviewed`, `requested`, `user`, `result` |
 | `POST /relay/admin/registrations/{id}/approve` · `/reject` | Approve (creates the user) · reject (keeps the request, deletes its encrypted vault) |
+| `GET` · `POST /relay/admin/registration-links` | Links (`q`: ID prefix or the username that used it; `status`: `available`, `used`, `revoked`, `expired`; `sort`: `status`, `created`, `expires`, `usedBy`; `page`, `pageSize`) with `counts` per status; each row has `createdAt`, `expiresAt`, `revokedAt` (epoch ms), `username`, `status` and `copyable` (active with a stored token) and never the token · create: `201 { id, token, expiresAt }` |
+| `POST /relay/admin/registration-links/{id}/reveal` | `{ id, token }` of an active link (audited); `403 invalid_registration_link` once used, revoked or expired; `409 registration_link_not_stored` for a link without a stored token |
+| `DELETE /relay/admin/registration-links/{id}` | Revoke an active link and wipe its stored token |
 | `GET /relay/admin/devices` · `GET /relay/admin/devices/{id}` | Devices (`filter`: `online`, `offline`, `unstable`, `unprotected`, `outdated`; `owner` (user ID); `state`: `online`, `connected`, `offline`, `unstable`; `protection`: `protected`, `unprotected`; `version`: `outdated`, `current`, `unknown` or `v:<version>`; `seen…` (a connected device is seen now), `created…`; `sort`: `name`, `owner`, `state`, `protection`, `version`, `threads`, `ports`, `created`, `lastSeen`, `reconnects`, `traffic`) with `version`, `outdated`, `lastSeenAt` (online: the tunnel's last frame of any kind; offline: when its last tunnel ended), `clockSkewMs` (online and over a minute off; [device clocks](auth-and-connectivity-modes.md#device-clocks)), `reconnects1h`, `unstable`, `traffic7d`, and `versions` (each reported version with its device count); search also matches the owner's email · details with `connections` and `traffic` over `range` `24h` (hours), `7d` or `30d` (days) |
 | `POST /relay/admin/devices/{id}/disconnect` | Drop the device's tunnel and browser sockets |
 | `GET /relay/admin/shares` | Shares and grants (`filter`: `device`, `workspace`, `thread`, `expiring` within 7 days, `unused`; `scope`; `owner` and `recipient` (user IDs); `access`: `control`, `read`, `filesWrite`, `filesRead`, `createThreads`; `expiry`: `expiring`, `set`, `none`; `seen…` (last use), `created…`; `sort`: `scope`, `owner`, `recipient`, `device`, `access`, `lastUsed`, `expires`, `created`) with `summary` and `usage` over the window (7 days by default), rows with `ownerEmail` and `targetEmail` |

@@ -102,6 +102,10 @@ impl OAuthFixture {
                 "/relay/admin/registration-links/{id}",
                 delete(registration_link::revoke),
             )
+            .route(
+                "/relay/admin/registration-links/{id}/reveal",
+                post(registration_link::reveal),
+            )
             .route("/relay/auth/session", get(session))
             .merge(auth_api::routes())
             .route(
@@ -1184,4 +1188,273 @@ async fn registration_links_bypass_signup_gates_once_and_record_the_registered_u
     ).unwrap();
     assert_eq!(role, "user");
     assert!(oauth_only);
+}
+
+#[tokio::test]
+async fn registration_links_can_be_copied_again_while_active_and_drop_the_token_after() {
+    let f = OAuthFixture::new(
+        "registration-link-reveal",
+        &[("registrationEnabled", "false")],
+    )
+    .await;
+    let endpoint = format!("{}/relay/admin/registration-links", f.base);
+    let admin = f.admin_token().await;
+    let regular = {
+        let conn = f.state.store.conn.lock().await;
+        conn.execute("INSERT INTO relay_users(id,email,username,role,enabled,created_at,password_salt,password_hash) VALUES ('member','member@example.test','member','user',1,'now','salt','hash')", []).unwrap();
+        let token = create_session(&conn, &f.state.store.session_secret, "member").unwrap();
+        account::mark_session(&conn, &token, account::FULL).unwrap();
+        token
+    };
+    let create = || async {
+        let response = f
+            .client
+            .post(&endpoint)
+            .header("origin", &f.base)
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json::<Value>().await.unwrap()
+    };
+    let reveal = |id: String, bearer: Option<String>| {
+        let request = f
+            .client
+            .post(format!("{endpoint}/{id}/reveal"))
+            .header("origin", &f.base);
+        let request = match bearer {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        };
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            (
+                status,
+                response.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let list = |query: &'static str| {
+        let request = f
+            .client
+            .get(format!("{endpoint}{query}"))
+            .bearer_auth(&admin);
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.json::<Value>().await.unwrap()
+        }
+    };
+    let stored = |id: String| {
+        let state = f.state.clone();
+        async move {
+            let conn = state.store.conn.lock().await;
+            conn.query_row(
+                "SELECT encrypted_token FROM relay_registration_links WHERE id=?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+        }
+    };
+
+    // Created: the token is stored encrypted, never in plain text, and an
+    // admin (only an admin) can read it again; each reveal is audited.
+    let first = create().await;
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let first_token = first["token"].as_str().unwrap().to_string();
+    assert!(first["expiresAt"].as_i64().unwrap() > 0);
+    let sealed = stored(first_id.clone()).await.expect("token stored");
+    assert!(!sealed.contains(&first_token));
+    let (status, body) = reveal(first_id.clone(), Some(admin.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["token"], first_token.as_str());
+    assert_eq!(
+        reveal(first_id.clone(), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let denied = reveal(first_id.clone(), Some(regular.clone())).await;
+    // A regular account is refused (by the account gate or the admin check).
+    assert!(
+        matches!(denied.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        "{}",
+        denied.1
+    );
+    assert!(denied.1.get("token").is_none());
+    {
+        let response = f
+            .client
+            .get(&endpoint)
+            .bearer_auth(&regular)
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+    }
+    {
+        let conn = f.state.store.conn.lock().await;
+        let reveals: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM relay_admin_actions WHERE action='registration.link_revealed' AND target_id=?1",
+                [&first_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reveals, 1);
+    }
+    let all = list("").await;
+    assert_eq!(all["items"][0]["copyable"], true);
+    assert!(all["items"][0].get("token").is_none());
+
+    // Used: the registration consumes the link and wipes its token.
+    let (status, body, cookie) = f.post_start(json!({"registrationLink": first_token})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        f.callback(body["url"].as_str().unwrap(), &cookie.unwrap(), "invited")
+            .await,
+        SIGNED_IN
+    );
+    assert_eq!(stored(first_id.clone()).await, None);
+    let (status, body) = reveal(first_id.clone(), Some(admin.clone())).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("invalid_registration_link"))
+    );
+
+    // Revoked: the token goes with it.
+    let revoked_id = create().await["id"].as_str().unwrap().to_string();
+    let response = f
+        .client
+        .delete(format!("{endpoint}/{revoked_id}"))
+        .header("origin", &f.base)
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(stored(revoked_id.clone()).await, None);
+    assert_eq!(
+        reveal(revoked_id.clone(), Some(admin.clone())).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Expired: the next read wipes it, and the hourly maintenance does too.
+    let expired_id = create().await["id"].as_str().unwrap().to_string();
+    let swept_id = create().await["id"].as_str().unwrap().to_string();
+    {
+        let conn = f.state.store.conn.lock().await;
+        conn.execute(
+            "UPDATE relay_registration_links SET expires_at=unixepoch()-1 WHERE id IN (?1,?2)",
+            [&expired_id, &swept_id],
+        )
+        .unwrap();
+        crate::metrics::prune(&conn).unwrap();
+    }
+    assert_eq!(stored(swept_id.clone()).await, None);
+    assert_eq!(
+        reveal(expired_id.clone(), Some(admin.clone())).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(stored(expired_id.clone()).await, None);
+
+    // Created before tokens were stored: still active, but cannot be copied again.
+    {
+        let conn = f.state.store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO relay_registration_links (id, token_hash, created_at, expires_at)
+             VALUES ('legacy-link', 'legacy-hash', unixepoch()-60, unixepoch()+3600)",
+            [],
+        )
+        .unwrap();
+    }
+    let (status, body) = reveal("legacy-link".into(), Some(admin.clone())).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::CONFLICT, Some("registration_link_not_stored"))
+    );
+    assert_eq!(
+        reveal("missing".into(), Some(admin.clone())).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let active_id = create().await["id"].as_str().unwrap().to_string();
+
+    // The list: counts, status filter, search, sort and pages.
+    let all = list("").await;
+    assert_eq!(all["total"], 6);
+    assert_eq!(
+        all["counts"],
+        json!({"all": 6, "available": 2, "used": 1, "revoked": 1, "expired": 2})
+    );
+    assert_eq!(all["items"][0]["id"], active_id.as_str());
+    let legacy = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "legacy-link")
+        .unwrap();
+    assert_eq!(
+        (legacy["status"].as_str(), legacy["copyable"].as_bool()),
+        (Some("available"), Some(false))
+    );
+    let available = list("?status=available").await;
+    assert_eq!(available["total"], 2);
+    assert!(available["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["status"] == "available"));
+    assert_eq!(list("?status=all").await["total"], 6);
+    let used = list("?q=INVIT").await;
+    assert_eq!(
+        (
+            used["total"].as_i64(),
+            used["items"][0]["username"].as_str()
+        ),
+        (Some(1), Some("invited"))
+    );
+    let leaked = format!("?q={}", &revoked_id[..8]);
+    let by_id = f
+        .client
+        .get(format!("{endpoint}{leaked}"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(by_id["items"][0]["id"], revoked_id.as_str());
+    assert_eq!(list("?q=%25").await["total"], 0);
+    assert_eq!(
+        list("?sort=usedBy&dir=asc").await["items"][0]["username"],
+        "invited"
+    );
+    let by_status = list("?sort=status&dir=asc").await;
+    assert_eq!(by_status["items"][0]["status"], "available");
+    assert_eq!(by_status["items"][5]["status"], "expired");
+    let oldest = list("?sort=created&dir=asc").await;
+    assert_eq!(oldest["items"][0]["id"], "legacy-link");
+    let second = list("?pageSize=4&page=2").await;
+    assert_eq!(
+        (
+            second["total"].as_i64(),
+            second["page"].as_i64(),
+            second["pageSize"].as_i64()
+        ),
+        (Some(6), Some(2), Some(4))
+    );
+    assert_eq!(second["items"].as_array().unwrap().len(), 2);
+    let bad = f
+        .client
+        .get(format!("{endpoint}?status=nope"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 }

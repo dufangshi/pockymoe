@@ -1,6 +1,7 @@
 // Words for the codes the relay returns (events, scopes, visit kinds, admin
 // actions, checks). Unknown codes show as they are rather than failing.
 import { translate } from '@pockymoe/thread-ui/i18n';
+import { registrationLinkText } from '../../lib/registrationLinkI18n';
 import type { AdminRange, AdminShareScope } from './types';
 
 export function eventLabel(event: string) {
@@ -82,6 +83,9 @@ export function actionLabel(action: string) {
   switch (action) {
     case 'registration.approved': return translate('admin.actionRegistrationApproved');
     case 'registration.rejected': return translate('admin.actionRegistrationRejected');
+    case 'registration.link_created': return registrationLinkText('actionCreated');
+    case 'registration.link_revealed': return registrationLinkText('actionRevealed');
+    case 'registration.link_revoked': return registrationLinkText('actionRevoked');
     case 'settings.registration': return translate('admin.actionRegistrationSettings');
     case 'settings.retention': return translate('admin.actionRetentionSettings');
     case 'user.enabled': return translate('admin.actionUserEnabled');

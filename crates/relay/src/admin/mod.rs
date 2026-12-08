@@ -87,6 +87,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             delete(registration_link::revoke),
         )
         .route(
+            "/relay/admin/registration-links/{id}/reveal",
+            post(registration_link::reveal),
+        )
+        .route(
             "/relay/admin/registrations/{request_id}/approve",
             post(approve_registration),
         )

@@ -52,17 +52,30 @@ function admin<T>(path: string, init?: RequestInit) {
 
 const id = encodeURIComponent;
 
+export type RegistrationLinkStatus = 'available' | 'used' | 'expired' | 'revoked';
+
 export type RegistrationLink = {
   id: string;
+  /** Epoch milliseconds. */
   createdAt: number;
   expiresAt: number;
+  revokedAt: number | null;
+  /** The account the link registered. */
   username: string | null;
-  status: 'available' | 'used' | 'expired' | 'revoked';
+  status: RegistrationLinkStatus;
+  /** Active and stored: the admin can copy it again. False for an active link created before links were stored. */
+  copyable: boolean;
+};
+
+export type RegistrationLinks = Paged<RegistrationLink> & {
+  counts: Record<RegistrationLinkStatus | 'all', number>;
 };
 
 export const adminApi = {
-  registrationLinks: () => admin<{ items: RegistrationLink[] }>('registration-links'),
-  createRegistrationLink: () => admin<{ token: string; id: string }>('registration-links', { method: 'POST' }),
+  registrationLinks: (params: ListParams) => admin<RegistrationLinks>(`registration-links${query(params)}`),
+  createRegistrationLink: () => admin<{ token: string; id: string; expiresAt: number }>('registration-links', { method: 'POST' }),
+  /** The token of an active link, to copy it again (audited on the relay). */
+  revealRegistrationLink: (linkId: string) => admin<{ token: string; id: string }>(`registration-links/${id(linkId)}/reveal`, { method: 'POST' }),
   revokeRegistrationLink: (linkId: string) => admin<void>(`registration-links/${id(linkId)}`, { method: 'DELETE' }),
   overview: (window: WindowParams) => admin<AdminOverview>(`overview${query(window)}`),
   attention: () => admin<AdminAttention>('attention'),
