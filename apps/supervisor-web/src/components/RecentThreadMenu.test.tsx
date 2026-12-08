@@ -96,6 +96,19 @@ it('is a menu, and from an editor tab it closes the tab or its neighbours apart 
   expect(closeOthers).toHaveBeenCalledTimes(1);
   expect(close).not.toHaveBeenCalled();
 });
+it('from an open conversation\'s row, its ⋯ takes it off the open list, apart from Delete', async () => {
+  const close = vi.fn();
+  render(<HostCapabilitiesProvider scope="local"><RecentThreadMenu thread={thread} currentKey={thread.key} onFavorite={vi.fn()} onRenamed={vi.fn()} onRemoved={vi.fn()} onNavigate={vi.fn()}
+    row={{ close }} /></HostCapabilitiesProvider>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Actions for reply 1' }));
+  const menu = await screen.findByRole('menu', { name: 'Thread actions: reply 1' });
+  await screen.findByRole('menuitem', { name: 'Delete thread' });
+  const labels = Array.from(menu.querySelectorAll('[role=menuitem], [role=separator]')).map(item => item.getAttribute('role') === 'separator' ? '—' : item.textContent);
+  expect(labels.slice(-4)).toEqual(['—', 'Remove from open threads', '—', 'Delete thread']);
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from open threads' }));
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('menu')).toBeNull();
+});
 it.each([
   ['/threads/next-tab', '/threads/next-tab'],
   [null, null],

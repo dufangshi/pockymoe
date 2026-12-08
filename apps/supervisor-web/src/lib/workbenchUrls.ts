@@ -21,7 +21,7 @@ export function workbenchUrls(options: MatterWorkbenchOptions): MatterWorkbenchO
     } : {}),
     ...(options.renderThreadMenu ? {
       // The context (a right-click's place) passes through untouched.
-      renderThreadMenu: (thread, context) => options.renderThreadMenu!({ ...thread, href: appPathname(thread.href) }, context),
+      renderThreadMenu: (thread, context, row) => options.renderThreadMenu!({ ...thread, href: appPathname(thread.href) }, context, row),
     } : {}),
   };
 }

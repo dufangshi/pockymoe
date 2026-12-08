@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, ExternalLink, MoreHorizontal, Pencil, Share2, Star, Trash2, TriangleAlert, X } from 'lucide-react';
 import type { ThreadDetailDto } from '@pockymoe/shared';
-import { copyText, useMenuKeyboard, type ThreadMenuContext, type WorkbenchThread } from '@pockymoe/thread-ui';
+import { copyText, useMenuKeyboard, type ThreadMenuContext, type ThreadRowActions, type WorkbenchThread } from '@pockymoe/thread-ui';
 import { fetchRelayAccess, isInvisibleThreadError, relayModeActive, request } from '../lib/api';
 import { RenameDialog } from './RenameDialog';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -13,10 +13,13 @@ import { ThreadShareDialog } from './ThreadShareDialog';
 import { threadsHref } from '../lib/relayRoutes';
 
 /** A thread's menu. With `context` it opens where the thread was right-clicked
-    (a tab or a row), has no ⋯ button of its own, and reports when it is done. */
-export function RecentThreadMenu({ thread, onFavorite, onRenamed, onRemoved, onNavigate, currentKey, hrefAfterRemoving, context }: {
+    (a tab or a row), has no ⋯ button of its own, and reports when it is done.
+    `row` adds its row's own items: an open conversation in a phone's drawer is
+    taken off that list here (the row has no ✕). */
+export function RecentThreadMenu({ thread, onFavorite, onRenamed, onRemoved, onNavigate, currentKey, hrefAfterRemoving, context, row }: {
   thread: WorkbenchThread;
   context?: ThreadMenuContext | undefined;
+  row?: ThreadRowActions | undefined;
   onFavorite: (key: string) => Promise<void>;
   onRenamed: (key: string, title: string) => Promise<void>;
   onRemoved: (key: string) => Promise<void>;
@@ -147,8 +150,13 @@ export function RecentThreadMenu({ thread, onFavorite, onRenamed, onRemoved, onN
         {context.tab.closeOthers && <button role="menuitem" onClick={() => { setPosition(null); context.tab!.closeOthers!(); }}><span className="recent-thread-menu-spacer" aria-hidden="true" />{translate("workbench.closeOtherTabs")}</button>}
         {context.tab.closeRight && <button role="menuitem" onClick={() => { setPosition(null); context.tab!.closeRight!(); }}><span className="recent-thread-menu-spacer" aria-hidden="true" />{translate("workbench.closeTabsToTheRight")}</button>}
       </>}
+      {/* From an open conversation's row: take it off the open list, as ✕ on a tab does. */}
+      {row?.close && <>
+        <div role="separator" className="recent-thread-menu-separator" />
+        <button role="menuitem" onClick={() => { setPosition(null); row.close!(); }}><X data-icon="close" size={15} />{translate("workbench.removeFromOpenThreads")}</button>
+      </>}
       {owner && <>
-        {context?.tab && <div role="separator" className="recent-thread-menu-separator" />}
+        {(context?.tab || row?.close) && <div role="separator" className="recent-thread-menu-separator" />}
         <button role="menuitem" className="recent-thread-delete" onClick={() => { setNotice(''); setPosition(null); setDeleting(true); }}><Trash2 data-icon="delete" size={15} />{translate("workbench.deleteThread")}</button>
       </>}
       {notice && <p role="status">{notice}</p>}
