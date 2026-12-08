@@ -94,6 +94,14 @@ impl OAuthFixture {
         }
         let app = Router::new()
             .merge(mobile_auth::routes())
+            .route(
+                "/relay/admin/registration-links",
+                get(registration_link::list).post(registration_link::create),
+            )
+            .route(
+                "/relay/admin/registration-links/{id}",
+                delete(registration_link::revoke),
+            )
             .route("/relay/auth/session", get(session))
             .merge(auth_api::routes())
             .route(
@@ -1071,4 +1079,109 @@ async fn mobile_consent_is_required_browser_bound_single_use_and_cancellable() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn registration_links_bypass_signup_gates_once_and_record_the_registered_user() {
+    let f = OAuthFixture::new(
+        "registration-links",
+        &[
+            ("registrationPassword", INVITE),
+            ("registrationEnabled", "false"),
+            ("registrationApprovalRequired", "true"),
+        ],
+    )
+    .await;
+    let endpoint = format!("{}/relay/admin/registration-links", f.base);
+    let admin = f.admin_token().await;
+    assert_eq!(
+        f.client
+            .post(&endpoint)
+            .header("origin", &f.base)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let generated = f
+        .client
+        .post(&endpoint)
+        .header("origin", &f.base)
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(generated.status(), StatusCode::CREATED);
+    let first: Value = generated.json().await.unwrap();
+    let token = first["token"].as_str().unwrap();
+    let start = || f.post_start(json!({"registrationLink": token}));
+    let (status, body, cookie) = start().await;
+    let (second_status, second, second_cookie) = start().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second_status, StatusCode::OK);
+    assert_eq!(
+        f.callback(body["url"].as_str().unwrap(), &cookie.unwrap(), "invited")
+            .await,
+        SIGNED_IN
+    );
+    let replay = f
+        .callback(
+            second["url"].as_str().unwrap(),
+            &second_cookie.unwrap(),
+            "replay",
+        )
+        .await;
+    assert_eq!(refusal(&replay), refused("invalid_registration_link"));
+    let list: Value = f
+        .client
+        .get(&endpoint)
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["items"][0]["status"], "used");
+    assert_eq!(list["items"][0]["username"], "invited");
+    assert!(list["items"][0].get("token").is_none());
+
+    let unused: Value = f
+        .client
+        .post(&endpoint)
+        .header("origin", &f.base)
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (status, body, cookie) = f
+        .post_start(json!({"registrationLink":unused["token"]}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        f.client
+            .delete(format!("{endpoint}/{}", unused["id"].as_str().unwrap()))
+            .header("origin", &f.base)
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let revoked = f
+        .callback(body["url"].as_str().unwrap(), &cookie.unwrap(), "revoked")
+        .await;
+    assert_eq!(refusal(&revoked), refused("invalid_registration_link"));
+    let conn = f.state.store.conn.lock().await;
+    let (role, oauth_only): (String, bool) = conn.query_row(
+        "SELECT role, oauth_only FROM relay_users u JOIN relay_account_auth a ON a.user_id=u.id WHERE username='invited'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(role, "user");
+    assert!(oauth_only);
 }

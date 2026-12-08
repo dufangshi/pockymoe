@@ -79,6 +79,14 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         )
         .route("/relay/admin/registrations", get(users::registrations))
         .route(
+            "/relay/admin/registration-links",
+            get(registration_link::list).post(registration_link::create),
+        )
+        .route(
+            "/relay/admin/registration-links/{id}",
+            delete(registration_link::revoke),
+        )
+        .route(
             "/relay/admin/registrations/{request_id}/approve",
             post(approve_registration),
         )
@@ -498,13 +506,14 @@ pub(crate) async fn update_registration_settings(
     if let Some(password) = body.get("registrationPassword") {
         match password {
             Value::Null => {
-                let _ = conn.execute(
-                    "DELETE FROM relay_settings WHERE key='registrationPassword'",
-                    [],
-                );
+                if set_relay_setting(&conn, "registrationPassword", "").is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
             }
             Value::String(password) if password.trim().len() >= 8 => {
-                let _ = set_relay_setting(&conn, "registrationPassword", password.trim());
+                if set_relay_setting(&conn, "registrationPassword", password.trim()).is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
             }
             _ => {
                 return (

@@ -25,6 +25,7 @@ import {
   resetRelayAdminUserPassword,
   setRelayUserEnabled,
 } from '../../lib/api';
+import { RegistrationLinks, registrationLinksLabel } from './RegistrationLinks';
 import { adminApi } from './adminApi';
 import { BarList, ChartCard } from './charts';
 import { formatCount, formatDate, formatDateTime, formatDuration, formatRelative } from './format';
@@ -60,11 +61,11 @@ import {
 const PAGE_SIZE = 25;
 const FILTER_KEYS = ['role', 'status', 'key', 'factor', 'method', 'seen', 'created'] as const;
 type FilterKey = (typeof FILTER_KEYS)[number];
-type UsersTab = 'users' | 'registrations' | 'methods';
+type UsersTab = 'users' | 'registrations' | 'links' | 'methods';
 
 export function UsersPage(props: AdminPageProps) {
   useI18n();
-  const tab: UsersTab = props.sub === 'registrations' || props.sub === 'methods' ? props.sub : 'users';
+  const tab: UsersTab = props.sub === 'registrations' || props.sub === 'links' || props.sub === 'methods' ? props.sub : 'users';
   return (
     <div className="admin-page">
       <SubTabs
@@ -81,12 +82,13 @@ export function UsersPage(props: AdminPageProps) {
               ? { count: props.attention.pendingRegistrations, attention: translate('admin.pendingRegistrationsShort') }
               : {}),
           },
+          { key: 'links', label: registrationLinksLabel(), icon: <UserPlus aria-hidden className="h-4 w-4" /> },
           { key: 'methods', label: translate('admin.loginMethods'), icon: <Fingerprint aria-hidden className="h-4 w-4" /> },
         ]}
         value={tab}
       />
       <div aria-labelledby={`admin-users-tab-${tab}`} className="admin-tabpanel" id="admin-users-panel" role="tabpanel">
-        {tab === 'users' ? <UserList {...props} /> : tab === 'registrations' ? <Registrations {...props} /> : <Methods {...props} />}
+        {tab === 'users' ? <UserList {...props} /> : tab === 'registrations' ? <Registrations {...props} /> : tab === 'links' ? <RegistrationLinks {...props} /> : <Methods {...props} />}
       </div>
     </div>
   );

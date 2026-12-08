@@ -177,3 +177,13 @@ it('tells the owner of a waiting account why the password sign-in did not finish
   fireEvent.click(screen.getByRole('button', { name: translate('auth.signIn') }));
   expect(await screen.findByText('This account is disabled. Contact the relay administrator.')).toHaveAttribute('role', 'status');
 });
+
+it('opens a registration link directly and forwards it to OAuth without asking for the shared code', async () => {
+  state.session.mockResolvedValue({ authenticated: false, registrationEnabled: false, registrationSettings: { ...settings, enabled: false } });
+  state.start.mockResolvedValue('https://accounts.example/authorize?state=invite');
+  renderPortal('/relay-portal#register=one-use-test-link');
+  expect(await screen.findByLabelText(translate('auth.username'))).toBeVisible();
+  expect(screen.queryByLabelText(translate('auth.registrationCode'))).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: translate('auth.continueWithGitHub') }));
+  await waitFor(() => expect(state.start).toHaveBeenCalledWith('github', undefined, 'one-use-test-link'));
+});

@@ -7,12 +7,12 @@ import { providerLabel, type OAuthProviderName } from '../lib/signInOutcome';
 
 /** System-browser cookies never cross into the WebView. Redeem the one-use
  * return with a proof kept here, so intercepting a deep link grants no session. */
-export async function openOAuth(provider: OAuthProviderName, inviteCode?: string) {
+export async function openOAuth(provider: OAuthProviderName, inviteCode?: string, registrationLink?: string) {
   const label = providerLabel(provider);
   await initializeMobileConnection();
   const host = connectedMobileHost();
   if (!host) {
-    window.location.assign(inviteCode === undefined ? relayUrl(`relay/auth/oauth/${provider}/start`) : await startOAuthSignUp(provider, inviteCode));
+    window.location.assign(inviteCode === undefined && !registrationLink ? relayUrl(`relay/auth/oauth/${provider}/start`) : await (registrationLink ? startOAuthSignUp(provider, undefined, registrationLink) : startOAuthSignUp(provider, inviteCode)));
     return;
   }
   const auth = host.auth;
@@ -21,7 +21,7 @@ export async function openOAuth(provider: OAuthProviderName, inviteCode?: string
   const proof = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(proof));
   const proofHash = btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
-  const prepared = await request<{ path: string; callbackUrl: string }>('relay/auth/mobile/prepare', { method: 'POST', body: JSON.stringify({ provider, proofHash, inviteCode }) }, { auth: 'none' });
+  const prepared = await request<{ path: string; callbackUrl: string }>('relay/auth/mobile/prepare', { method: 'POST', body: JSON.stringify({ provider, proofHash, inviteCode, registrationLink }) }, { auth: 'none' });
   const start = new URL(relayUrl(prepared.path), location.origin);
   const id = start.searchParams.get('mobileId');
   const expectedStart = new URL(relayUrl(`relay/auth/oauth/${provider}/start`), location.origin);

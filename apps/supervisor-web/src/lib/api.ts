@@ -794,11 +794,11 @@ export async function relayAdminLogin(input: {
  * the code with the pending sign-in and checks it when the provider returns;
  * the browser then goes to the provider's page.
  */
-export async function startOAuthSignUp(provider: 'google' | 'github', inviteCode: string) {
+export async function startOAuthSignUp(provider: 'google' | 'github', inviteCode?: string, registrationLink?: string) {
   enableRelayMode();
   const result = await request<{ url: string }>(
     `relay/auth/oauth/${provider}/start`,
-    { method: 'POST', body: JSON.stringify({ inviteCode }) },
+    { method: 'POST', body: JSON.stringify({ inviteCode, registrationLink }) },
     { auth: 'none' },
   );
   return result.url;

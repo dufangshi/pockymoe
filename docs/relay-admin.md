@@ -23,6 +23,22 @@ it can add an authenticator or passkey under **Settings › Admin account**).
   browser's color mode says, whatever theme pack the browser chose; leaving the
   console brings the pack back ([theme packs](theme-packs.md)).
 
+## Registration links
+
+Open **Users › Registration links** to create a link and copy it to the person
+you want to invite. Each link expires after 24 hours and creates one regular
+Relay account. It authorizes registration even when public sign-ups are closed
+and skips the shared invite code and administrator approval. Available Google
+and GitHub providers can be used, with password setup required after OAuth.
+
+The list shows unused, used, revoked and expired links, and the registered
+username for a used link. An unused link can be revoked. The list does not
+return the link secret, so copy it when you create it. Revoking a link leaves
+any account registered with it intact.
+
+Removing the shared invite code in Settings persists across Relay restarts,
+including when the deployment supplies a default code from the environment.
+
 ## Layout
 
 The console is a sidebar of sections on desktop and a bottom tab bar on phones

@@ -95,7 +95,7 @@ export async function finishAccountLogin(userId: string, user?: { username?: str
   } finally { attempt.wrapKey.fill(0); if (pending === attempt) { pending = undefined; if (pendingExpiry) clearTimeout(pendingExpiry); pendingExpiry = undefined; } }
 }
 export type PreparedRegistration = Awaited<ReturnType<typeof createVault>>;
-export async function registerAccount(input: { email: string; username: string; registrationPassword?: string }, prepared: PreparedRegistration) {
+export async function registerAccount(input: { email: string; username: string; registrationPassword?: string; registrationLink?: string }, prepared: PreparedRegistration) {
   const result = await accountRequest<RelayRegisterResultDto>('relay/auth/register', 'POST', { ...input,
     userId: prepared.vault.userId, vault: prepared.vault, authKey: prepared.authKey, recoveryAuthKey: prepared.recoveryAuthKey });
   for (const identifier of [input.email, input.username]) await accountStore(loginCacheKey(identifier), prepared.vault.userId);

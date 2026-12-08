@@ -1,6 +1,6 @@
 import { devicesHref } from '../lib/devicesRoute';
 import { openOAuth } from '../mobile/auth';
-import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
@@ -30,6 +30,10 @@ function errorMessage(caught: unknown, fallback = translate('auth.unableToAuthen
   if (caught instanceof AccountTrustError && caught.code === 'unauthorized') return translate('auth.invalid_credentials');
   const refusal = caught instanceof AccountTrustError ? accountRefusal(caught.code) : null;
   if (refusal) return refusal.text;
+  if ((caught instanceof ApiError && caught.payload.code === 'invalid_registration_link')
+    || (caught instanceof AccountTrustError && caught.code === 'invalid_registration_link')) {
+    return getLocale().startsWith('zh') ? '此注册链接已失效或已被使用。' : 'This registration link has expired or already been used.';
+  }
   if (caught instanceof ApiError && caught.payload.code === 'invalid_invite_code') return translate('auth.invalid_invite_code');
   if (caught instanceof ApiError) return caught.payload.message;
   return caught instanceof Error ? caught.message : fallback;
@@ -79,6 +83,7 @@ export function RelayPortalPage() {
   useI18n();
   const navigate = useNavigate();
   const location = useLocation();
+  const registrationLink = new URLSearchParams(location.hash.slice(1)).get('register') ?? undefined;
   const returnTo = useMemo(() => resolveReturnTo(location.search, location.state), [location.search, location.state]);
   const [session, setSession] = useState<RelaySessionDto | null>(null);
   const [loading, setLoading] = useState(true);
@@ -190,6 +195,9 @@ export function RelayPortalPage() {
         onAuthenticated={handleAuthenticated}
         onRegistered={(code, pending) => setFinished({ kind: 'recovery-code', code, pending })}
         onRetry={error ? load : undefined}
+        key={registrationLink ?? 'portal'}
+        registrationLink={registrationLink}
+        onLeaveRegistrationLink={() => navigate({ pathname: location.pathname, search: location.search }, { replace: true })}
         registrationEnabled={session?.registrationEnabled ?? false}
         settings={session?.registrationSettings}
       />
@@ -199,20 +207,22 @@ export function RelayPortalPage() {
 
 type View = 'signin' | 'register' | 'reset';
 
-function SignInPanel({ registrationEnabled, settings, initialError, initialNotice, oauthRegister, onAuthenticated, onRegistered, onRetry }: {
+function SignInPanel({ registrationEnabled, settings, initialError, initialNotice, oauthRegister, registrationLink, onLeaveRegistrationLink, onAuthenticated, onRegistered, onRetry }: {
   registrationEnabled: boolean;
   settings: RelaySessionDto['registrationSettings'];
   initialError: string | null;
   initialNotice: SignInNotice | null;
   /** Back from Google/GitHub with no account and an invite code to enter. */
   oauthRegister: OAuthReturn | undefined;
+  registrationLink: string | undefined;
+  onLeaveRegistrationLink: () => void;
   onAuthenticated: (password?: string) => Promise<void>;
   onRegistered: (recoveryCode: string, pendingApproval: boolean) => void;
   onRetry: (() => Promise<void>) | undefined;
 }) {
   useI18n();
   const navigate = useNavigate();
-  const [view, setView] = useState<View>(oauthRegister ? 'register' : 'signin');
+  const [view, setView] = useState<View>(oauthRegister || registrationLink ? 'register' : 'signin');
   const [pendingOAuth, setPendingOAuth] = useState(oauthRegister ?? null);
   const [challenge, setChallenge] = usePendingLogin();
   const [identifier, setIdentifier] = useState('');
@@ -280,7 +290,8 @@ function SignInPanel({ registrationEnabled, settings, initialError, initialNotic
   if (view === 'register') {
     return (
       <RegisterCard
-        onBack={() => go('signin')}
+        onBack={() => { if (registrationLink) onLeaveRegistrationLink(); else go('signin'); }}
+        registrationLink={registrationLink}
         onRegistered={onRegistered}
         oauth={pendingOAuth}
         onOtherWay={() => setPendingOAuth(null)}
@@ -336,12 +347,13 @@ function SignInPanel({ registrationEnabled, settings, initialError, initialNotic
   );
 }
 
-function RegisterCard({ settings, onBack, onRegistered, oauth: pending, onOtherWay }: {
+function RegisterCard({ settings, onBack, onRegistered, oauth: pending, onOtherWay, registrationLink }: {
   settings: RelaySessionDto['registrationSettings'];
   onBack: () => void;
   onRegistered: (recoveryCode: string, pendingApproval: boolean) => void;
   /** A Google/GitHub identity with no account yet: finish it with the invite code. */
   oauth: OAuthReturn | null;
+  registrationLink: string | undefined;
   onOtherWay: () => void;
 }) {
   useI18n();
@@ -350,19 +362,20 @@ function RegisterCard({ settings, onBack, onRegistered, oauth: pending, onOtherW
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const [oauthBusy, setOAuthBusy] = useState<OAuthProviderName | null>(null);
   const [codeError, setCodeError] = useState<string | null>(null);
-  const codeRequired = settings?.registrationPasswordConfigured ?? Boolean(settings?.registrationPassword);
+  const codeRequired = !registrationLink && (settings?.registrationPasswordConfigured ?? Boolean(settings?.registrationPassword));
 
   /** Google or GitHub sign-up with the invite code: the relay keeps the code
       with the pending sign-in and checks it when the provider returns. */
   async function startOAuth(provider: OAuthProviderName) {
-    setCodeError(null);
+    setCodeError(null); setError(null);
     if (codeRequired && !code.trim()) { setCodeError(translate('auth.ui.inviteCodeFirst')); return; }
     setOAuthBusy(provider);
     try {
-      await openOAuth(provider, code.trim());
+      await openOAuth(provider, registrationLink ? undefined : code.trim(), registrationLink);
       setOAuthBusy(null);
     } catch (caught) {
-      setCodeError(errorMessage(caught));
+      if (codeRequired) setCodeError(errorMessage(caught));
+      else setError(errorMessage(caught));
       setOAuthBusy(null);
     }
   }
@@ -377,7 +390,7 @@ function RegisterCard({ settings, onBack, onRegistered, oauth: pending, onOtherW
       // The vault is stored with the account, so the recovery code is valid once shown.
       const prepared = await createVault(crypto.randomUUID(), password);
       const trimmed = code.trim();
-      const result = await registerAccount({ email, username, ...(trimmed ? { registrationPassword: trimmed } : {}) }, prepared);
+      const result = await registerAccount({ email, username, ...(registrationLink ? { registrationLink } : trimmed ? { registrationPassword: trimmed } : {}) }, prepared);
       if (!result.pendingApproval) { await openVault(prepared.vault, password); await registerBrowser(undefined, 'registration'); }
       onRegistered(prepared.recoveryCode, Boolean(result.pendingApproval));
     } catch (caught) { setError(errorMessage(caught)); }
@@ -422,13 +435,13 @@ function RegisterCard({ settings, onBack, onRegistered, oauth: pending, onOtherW
     >
       {/* Every way to create an account needs the code, so it comes first. */}
       {codeRequired ? codeField : null}
-      {oauth ? <><OAuthButtons busy={oauthBusy} github={settings?.githubAuthEnabled} google={settings?.googleAuthEnabled} onStart={codeRequired ? (provider) => void startOAuth(provider) : undefined} /><AuthDivider /></> : null}
+      {oauth ? <><OAuthButtons busy={oauthBusy} github={settings?.githubAuthEnabled} google={settings?.googleAuthEnabled} onStart={codeRequired || registrationLink ? (provider) => void startOAuth(provider) : undefined} /><AuthDivider /></> : null}
       <form className="space-y-4" onSubmit={submit}>
         <AuthField autoComplete="email" autoFocus={!codeRequired} disabled={busy} inputMode="email" label={translate('auth.email')} name="email" onChange={setEmail} type="email" value={email} />
         <AuthField autoComplete="username" disabled={busy} label={translate('auth.username')} minLength={3} name="username" onChange={setUsername} spellCheck={false} value={username} />
         <AuthField autoComplete="new-password" disabled={busy} hint={translate('auth.ui.passwordRule')} label={translate('auth.password')} minLength={12} name="password" onChange={setPassword} type="password" value={password} />
         <AuthField autoComplete="new-password" disabled={busy} label={translate('auth.ui.confirmPassword')} name="confirm" onChange={setConfirm} type="password" value={confirm} />
-        {!codeRequired ? <AuthField autoComplete="one-time-code" disabled={busy} label={translate('auth.ui.registrationCodeOptional')} name="registrationCode" onChange={setCode} required={false} value={code} /> : null}
+        {!registrationLink && !codeRequired ? <AuthField autoComplete="one-time-code" disabled={busy} label={translate('auth.ui.registrationCodeOptional')} name="registrationCode" onChange={setCode} required={false} value={code} /> : null}
         <AuthSubmit busy={busy} error={error}>{translate('auth.createAccount')}</AuthSubmit>
       </form>
     </AuthCard>
