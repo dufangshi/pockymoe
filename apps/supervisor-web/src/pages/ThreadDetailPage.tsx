@@ -26,6 +26,7 @@ import { SideChatOpeningPane } from '../components/SideChatOpeningPane';
 import { sideChatParent, useSideChat } from './useSideChat';
 import { useQuickAsk } from './useQuickAsk';
 import { QuickAskPanel } from '../components/QuickAskPanel';
+import { QuickAskChip, quickAskStatus } from '../components/QuickAskChip';
 import { WorkbenchCollaboration } from '../components/WorkbenchCollaboration';
 import { FileAskBar } from '../components/FileAskBar';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -65,7 +66,7 @@ import { PortMappingsControl } from '../components/PortMappingsControl';
 import { VsCodeOpenLink } from '../components/VsCodeOpenLink';
 import { startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { Download, Link2, MonitorSmartphone, Network, Puzzle, Users } from 'lucide-react';
+import { Download, Link2, MessageCircleQuestion, MonitorSmartphone, Network, Puzzle, Users } from 'lucide-react';
 
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import {
@@ -1198,13 +1199,17 @@ export function ThreadDetailPage() {
   });
   // Quick ask (docs/quick-ask.md): only where the thread's harness offers it,
   // for the device's owner, in the thread itself (not a side chat or host view).
-  const quickAskOffered = Boolean(backendCapabilities?.controls.quickAsk) && relayThreadIsOwner && !hostScope && !detail?.thread.sideOfThreadId;
+  // A Supervisor that keeps no conversations (before 0.14.33) offers none here.
+  const quickAskOffered = Boolean(backendCapabilities?.controls.quickAsk && backendCapabilities.controls.quickAskConversations) && relayThreadIsOwner && !hostScope && !detail?.thread.sideOfThreadId;
   const quickAsk = useQuickAsk({
     threadId: id,
     detail: detail && detail.thread.id === id ? detail : null,
     deviceId: relayRouteDeviceId,
     enabled: quickAskOffered,
   });
+  const quickAskRef = useRef(quickAsk);
+  quickAskRef.current = quickAsk;
+  const quickAskMark = quickAskStatus(quickAsk.summary);
   const quickAskColumn = useCallback(() => Array.from(document.querySelectorAll<HTMLElement>('.thread-timeline-surface')).find(node => !node.closest('[data-testid="reference-pane"]') && node.getClientRects().length > 0) ?? null, []);
   const referenceIsSide = Boolean(sideChatParent(referenceDevice, referenceId) ?? (referenceController.detail?.thread.id === referenceId ? referenceController.detail?.thread.sideOfThreadId : null));
   const gitQuoteScope = useRef<QuoteScope | null>(null);
@@ -2397,6 +2402,11 @@ export function ThreadDetailPage() {
         }
         return;
       }
+      // The owner's asides beside the thread (docs/quick-ask.md), not the thread's own.
+      if (event.type === 'thread.quickAsk.updated' || event.type === 'thread.quickAsk.delta') {
+        quickAskRef.current.onEvent(event);
+        return;
+      }
       if (CAPABILITY_EVENT_TYPES.has(event.type) && !isPendingSteerUpdate(event)) {
         capabilityRefreshRef.current.request();
       }
@@ -2856,6 +2866,7 @@ export function ThreadDetailPage() {
           refreshThreadDetailSilently();
           threadListRef.current.refresh(0);
           capabilityRefreshRef.current.request(0);
+          quickAskRef.current.refresh();
         } else if (known) {
           // The first summary is current unless a running turn's events
           // slipped in before the socket subscribed.
@@ -4421,6 +4432,10 @@ export function ThreadDetailPage() {
             }
           : {}),
         onToggleFollow: () => setScrollRequestKey((current) => current + 1),
+        // A phone reaches the asides from the thread tools instead (the dock stays clear).
+        ...(quickAskOffered && !phoneWidth && !quickAsk.open && quickAsk.summary.count > 0
+          ? { navSlot: <QuickAskChip summary={quickAsk.summary} onOpen={() => quickAsk.begin()} /> }
+          : {}),
         canJumpToPreviousTurn,
         onJumpToPreviousTurn: () =>
           setPreviousTurnScrollRequestKey((current) => current + 1),
@@ -4766,7 +4781,7 @@ export function ThreadDetailPage() {
         inspector: threadInspector.inspector,
         storageFailed: workbenchPresentation.storageFailed,
       }, subscriptionUsage, subscriptionUsageModel, statusActions: detail ? <><ThreadSubagentsControl key={`subagents-${detail.thread.id}`} detail={detail} /><UnscopedOnly><ThreadWatchesControl key={`watches-${detail.thread.id}`} thread={detail.thread} />{relayThreadIsOwner && <ThreadSourceLinksControl key={`source-links-${relayRouteDeviceId}:${detail.thread.id}`} threadId={detail.thread.id} deviceId={relayRouteDeviceId} refreshKey={detail.thread.updatedAt} />}</UnscopedOnly><ThreadPluginsControl key={`plugins-${detail.thread.id}`} readOnly={!relayThreadCanControl} {...(relayThreadIsOwner ? {} : { hiddenPluginIds: [TERMINAL_PLUGIN_ID] })} />{relayThreadIsOwner && !hostScope && !detail.thread.sideOfThreadId && <SideChatsControl key={`side-chats-${relayRouteDeviceId ?? 'local'}:${detail.thread.id}`} count={detail.thread.sideChatCount ?? 0} activeId={referenceShown && referenceIsSide ? referenceId : null} load={sideChat.load} onAsk={() => sideChat.ask()} onOpen={thread => { selectSplitThread({ deviceId: null, workspaceId: thread.workspaceId, threadId: thread.id, title: thread.title }); sideChat.bringForward(); }} onDelete={async thread => { await sideChat.remove(thread); setDetail(current => current && current.thread.id === id ? { ...current, thread: { ...current.thread, sideChatCount: Math.max(0, (current.thread.sideChatCount ?? 1) - 1) } } : current); }} />}<WorkbenchThreadPicker deviceId={relayRouteDeviceId} workspaceId={detail.workspace.id} threadId={detail.thread.id} threads={threads} navigationThreads={[...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads]} reference={referenceId ? {deviceId: referenceDevice === 'local' ? null : referenceDevice, threadId:referenceId} : null} splitActive={referenceShown} onSelect={selectSplitThread} onRestore={() => changePresentation({mode:'thread'})} onClose={() => changePresentation({mode:'focus'})} onCollaboration={() => changePresentation({mode:'collaboration'})} /></> : null, renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={workbenchNavigation.currentKey} onFavorite={workbenchNavigation.onToggleThreadFavorite} onRenamed={workbenchNavigation.onThreadRenamed} onRemoved={workbenchNavigation.onThreadRemoved} hrefAfterRemoving={workbenchNavigation.hrefAfterRemoving} onNavigate={navigate} />, harnessSessionId: detail?.thread.providerSessionId ?? null, harnessSessionUrl: detail?.thread.providerSessionId && (detail.thread.provider === 'codex' || detail.thread.agentId === 'codex') ? `codex://threads/${encodeURIComponent(detail.thread.providerSessionId)}` : null, activeView: toolsTerminalOpen ? 'shell' : 'chat', terminalEnabled: toolsTerminalAvailable, onViewChange: view => { if (view === 'shell') toggleTerminal(); },
-        toolPanels: [...threadInspector.toolPanels, ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigateFromWorkbench, onPrefetchThread: prefetchThread, onSearch: () => setSearchOpen(true), searchOpen, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
+        toolPanels: [...threadInspector.toolPanels, ...(quickAskOffered && phoneWidth ? [{ id: 'quick-ask', label: translate('workbench.quickAsk'), tooltip: quickAskMark?.label ?? translate('workbench.quickAskOpen'), icon: <MessageCircleQuestion data-icon="quick-ask" />, active: quickAsk.open, onToggle: () => { if (quickAsk.open) quickAsk.close(); else quickAsk.begin(); }, ...(quickAskMark ? { attention: quickAskMark.status } : {}) }] : []), ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigateFromWorkbench, onPrefetchThread: prefetchThread, onSearch: () => setSearchOpen(true), searchOpen, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
         deviceLabel={relayRouteDeviceId ?? searchLabels.localDevice}
         allowGlobal={!hostScope && (relayThreadIsOwner || (relayAccess?.scope === 'device' && (relayAccess.threadAccess === 'read' || relayAccess.threadAccess === 'control')))}
         onNavigate={(match, query) => {
@@ -4839,7 +4854,7 @@ export function ThreadDetailPage() {
         <div className="host-muted flex flex-1 items-center justify-center px-6 py-12 text-center">
           {translate("workbench.unableToResolveThisThread")}</div>
       )}
-      dialogs={<>{dialogs}{quickAsk.open && detail && <QuickAskPanel entries={quickAsk.entries} quote={quickAsk.quote} conversation={quickAskColumn} sendShortcut={shellNav?.sendShortcut ?? 'ctrlEnter'} onAsk={quickAsk.ask} onRetry={quickAsk.retry} onRemoveQuote={quickAsk.removeQuote} onClose={quickAsk.close} onToSideChat={() => { const exchanges = quickAsk.exchanges(); quickAsk.handOff(); sideChat.ask(undefined, exchanges); }} />}{rewindTurnId && detail && <RewindDialog hasDraft={!!chatDraft.prompt || !!chatDraft.attachments.length} hasQueuedPrompts={!!detail.pendingSteers?.length} threadId={detail.thread.id} turnId={rewindTurnId} deviceId={relayRouteDeviceId} onClose={() => setRewindTurnId(null)} onRestored={prompt => {
+      dialogs={<>{dialogs}{quickAsk.open && detail && <QuickAskPanel state={quickAsk} conversation={quickAskColumn} sendShortcut={shellNav?.sendShortcut ?? 'ctrlEnter'} onToSideChat={conversationId => { const exchanges = quickAsk.exchanges(conversationId); sideChat.ask(undefined, exchanges, quickAsk.handOff(conversationId)); }} />}{rewindTurnId && detail && <RewindDialog hasDraft={!!chatDraft.prompt || !!chatDraft.attachments.length} hasQueuedPrompts={!!detail.pendingSteers?.length} threadId={detail.thread.id} turnId={rewindTurnId} deviceId={relayRouteDeviceId} onClose={() => setRewindTurnId(null)} onRestored={prompt => {
         setChatDraft({ prompt: prompt.text, attachments: prompt.attachments });
         void fetchThreadDetail(detail.thread.id, { limit: INITIAL_DETAIL_TURN_PAGE_SIZE }, relayRouteDeviceId).then(setDetail);
       }} />}{settingsDialogVisible && dialogDetail && <HarnessSettingsDialog

@@ -92,6 +92,8 @@ impl Supervisor {
             })
         })?;
         self.context_steps.remove(id);
+        // Its quick asks went with it (ON DELETE CASCADE); stop their answers.
+        self.quick_asks.cancel_thread(id);
         Ok(())
     }
 

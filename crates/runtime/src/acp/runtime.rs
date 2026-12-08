@@ -1868,12 +1868,14 @@ impl AgentRuntime for AcpRuntime {
         cwd: &str,
         settings: SessionSettings,
         prompt: &str,
+        stream: crate::actor::QuickStream,
     ) -> Result<crate::actor::QuickAnswer> {
         ensure!(
             session_id.starts_with("deepseek::"),
             "unsupported_quick_ask: this harness has no quick ask"
         );
-        self.dsh_quick_ask(session_id, cwd, settings, prompt).await
+        self.dsh_quick_ask(session_id, cwd, settings, prompt, stream)
+            .await
     }
     async fn discard_session_store(&self, session_id: &str) -> Result<()> {
         // DSH keeps every session, forks included, until something removes it.

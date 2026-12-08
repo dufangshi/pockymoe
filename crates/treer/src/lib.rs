@@ -257,6 +257,13 @@ pub fn gate(method: &str, path: &str, allowed_thread: impl Fn(&str) -> bool) -> 
 }
 
 pub fn event_allowed(event: &Value, allowed_thread: impl Fn(&str) -> bool) -> bool {
+    // The device owner's quick asks are theirs alone (docs/quick-ask.md).
+    if event["type"]
+        .as_str()
+        .is_some_and(|kind| kind.starts_with("thread.quickAsk."))
+    {
+        return false;
+    }
     event
         .get("threadId")
         .and_then(Value::as_str)
@@ -571,6 +578,10 @@ mod tests {
         ));
         assert!(!event_allowed(
             &json!({"type":"device.ports.changed"}),
+            |_| true
+        ));
+        assert!(!event_allowed(
+            &json!({"type":"thread.quickAsk.delta","threadId":"root"}),
             |_| true
         ));
         assert!(source("controller-api", "agent-interface", 1, false, false).is_some());

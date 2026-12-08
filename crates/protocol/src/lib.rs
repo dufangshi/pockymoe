@@ -757,6 +757,11 @@ pub struct ControlCaps {
     /// entering it (`POST /api/threads/{id}/quick-ask`, docs/quick-ask.md).
     #[serde(default)]
     pub quick_ask: bool,
+    /// Quick asks are kept per thread in conversations and stream
+    /// (`/api/threads/{id}/quick-asks`); older Supervisors have only the
+    /// one-shot route.
+    #[serde(default)]
+    pub quick_ask_conversations: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,6 +829,7 @@ impl AgentProviderCapabilitiesDto {
                 goals: false,
                 live_model_switch: false,
                 quick_ask: false,
+                quick_ask_conversations: false,
             },
             management: ManagementCaps {
                 models: true,

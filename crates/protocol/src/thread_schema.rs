@@ -132,6 +132,10 @@ string_enum! {
         ThreadHarnessReady => "thread.harness.ready",
         ThreadCollaborationUpdated => "thread.collaboration.updated",
         ThreadContextDelivered => "thread.context.delivered",
+        // The owner's quick asks beside a thread (docs/quick-ask.md); never
+        // sent to anyone else and never part of the thread.
+        ThreadQuickAskUpdated => "thread.quickAsk.updated",
+        ThreadQuickAskDelta => "thread.quickAsk.delta",
         RuntimeUsageUpdated => "runtime.usage.updated",
         RuntimeTimingUpdated => "runtime.timing.updated",
         RuntimeSubscriptionUpdated => "runtime.subscription.updated",

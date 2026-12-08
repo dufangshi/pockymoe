@@ -478,6 +478,9 @@ impl FakeRuntime {
         };
         adapter_for(self.agent_id()).patch_capabilities(&mut caps, &negotiated);
         caps.sessions.import_local = true;
+        // A scripted quick ask (`quick_ask` below), for the Web's tests.
+        caps.controls.quick_ask = true;
+        caps.controls.quick_ask_conversations = true;
         caps
     }
 
@@ -539,6 +542,55 @@ fn emit(
 
 #[async_trait]
 impl AgentRuntime for FakeRuntime {
+    /// Streams `Aside: <question>` word by word. A question with `[slow]`
+    /// writes slowly (for Stop), and one with `[fail]` fails like an
+    /// upstream error.
+    async fn quick_ask(
+        &self,
+        _session_id: &str,
+        _cwd: &str,
+        _settings: SessionSettings,
+        prompt: &str,
+        stream: crate::actor::QuickStream,
+    ) -> Result<crate::actor::QuickAnswer> {
+        let question = prompt.rsplit("\n\n").next().unwrap_or(prompt).trim();
+        let pause =
+            std::time::Duration::from_millis(if question.contains("[slow]") { 400 } else { 20 });
+        stream.phase(crate::actor::QuickPhase::Thinking);
+        tokio::time::sleep(pause).await;
+        if question.contains("[fail]") {
+            anyhow::bail!("model: API Error: 529 overloaded (fake)");
+        }
+        let answer = format!("Aside: {question}");
+        stream.phase(crate::actor::QuickPhase::Writing);
+        for (index, word) in answer.split(' ').enumerate() {
+            if stream.cancel.is_cancelled() {
+                anyhow::bail!("stopped: the quick ask was stopped");
+            }
+            stream.text(&if index == 0 {
+                word.to_owned()
+            } else {
+                format!(" {word}")
+            });
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                () = stream.cancel.cancelled() => anyhow::bail!("stopped: the quick ask was stopped"),
+            }
+        }
+        Ok(crate::actor::QuickAnswer {
+            answer,
+            method: "fake-quick-ask".into(),
+            model: None,
+            usage: crate::actor::QuickUsage {
+                requests: 1,
+                input_tokens: 1000 + prompt.len() as u64,
+                cached_input_tokens: 1000,
+                cache_write_input_tokens: 0,
+                output_tokens: question.len() as u64 / 4 + 2,
+            },
+            refused_tools: 0,
+        })
+    }
     fn provider(&self) -> Provider {
         self.provider
     }

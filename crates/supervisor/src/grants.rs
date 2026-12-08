@@ -578,8 +578,9 @@ pub(crate) fn owner_only(path: &str) -> bool {
         || (path.starts_with("/api/threads/") && path.ends_with("/project-mail"))
         // Side chats are the owner's own asides (docs/side-chats.md).
         || (path.starts_with("/api/threads/") && path.ends_with("/side-chats"))
-        // Experimental quick ask (docs/quick-ask.md): the owner's own aside too.
+        // Quick asks (docs/quick-ask.md): the owner's own asides too.
         || (path.starts_with("/api/threads/") && path.ends_with("/quick-ask"))
+        || (path.starts_with("/api/threads/") && path.contains("/quick-asks"))
         || path.starts_with("/api/environments")
         || path.starts_with("/api/environment-requests")
         || path.starts_with("/api/transport/trust")
@@ -755,6 +756,13 @@ pub(crate) fn websocket_event_allowed(
 ) -> bool {
     if p.is_owner() {
         return true;
+    }
+    // The owner's quick asks are theirs alone (docs/quick-ask.md).
+    if event["type"]
+        .as_str()
+        .is_some_and(|kind| kind.starts_with("thread.quickAsk."))
+    {
+        return false;
     }
     let shell = event["shellId"].as_str();
     // The output of the caller's own profile sign-in terminal.

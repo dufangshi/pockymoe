@@ -11,7 +11,10 @@ mod thread_worktree;
 pub use thread_worktree::NewThreadWorktree;
 mod harness_release;
 pub use handoff::{HandoffPreview, HarnessSwitchInput};
-pub use quick_ask::{QuickAskInput, QuickAskResult};
+pub use quick_ask::{
+    QuickAskConversationDto, QuickAskConversationInput, QuickAskExchangeDto, QuickAskInput,
+    QuickAskListDto, QuickAskMeta, QuickAskQuestion, QuickAskResult,
+};
 pub use side_chat::{SideChatCreated, SideChatInput};
 mod inbox_reminder;
 pub(crate) mod peer_work;
@@ -400,6 +403,8 @@ pub struct Supervisor {
     pub(crate) thread_deletions: thread_delete::ThreadDeletions,
     /// The optional local-mode passcode, cached from `kv`.
     pub local_access: std::sync::RwLock<Option<crate::local_access::LocalAccess>>,
+    /// Quick ask answers being written (`quick_ask`).
+    pub(crate) quick_asks: quick_ask::QuickAskRuns,
 }
 
 fn harness_context_key(thread_id: &str) -> String {
@@ -518,6 +523,7 @@ impl Supervisor {
             antigravity_auth: antigravity_auth.clone(),
             context_steps: crate::context_steps::ContextSteps::new(&config.database_url),
             local_access: std::sync::RwLock::new(local_access),
+            quick_asks: Default::default(),
             thread_host: Default::default(),
             profile_authority: Default::default(),
             automation_gate: Default::default(),

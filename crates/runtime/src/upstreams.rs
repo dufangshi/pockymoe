@@ -283,6 +283,15 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     s.profiles.retain(|p| p.id != id);
     save(dir, &s)
 }
+/// The saved upstream's name for a profile id, without its secrets.
+pub fn profile_name(dir: &Path, id: &str) -> Option<String> {
+    load(dir)
+        .ok()?
+        .profiles
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.name)
+}
 pub fn active_profile(dir: &Path, harness: &str) -> Result<Option<Profile>> {
     let s = load(dir)?;
     Ok(s.active

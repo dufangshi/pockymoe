@@ -473,9 +473,10 @@ impl AgentRuntime for ProtocolRouter {
         cwd: &str,
         settings: SessionSettings,
         prompt: &str,
+        stream: crate::actor::QuickStream,
     ) -> Result<crate::actor::QuickAnswer> {
         self.session(session_id)
-            .quick_ask(session_id, cwd, settings, prompt)
+            .quick_ask(session_id, cwd, settings, prompt, stream)
             .await
     }
     async fn discard_session_store(&self, session_id: &str) -> Result<()> {

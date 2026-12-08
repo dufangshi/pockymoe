@@ -289,6 +289,167 @@
   }
 }
 
+/* The conversations, like terminal tabs: a scrolling row, + at its end. */
+.quick-ask-tabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--theme-border);
+}
+
+.quick-ask-tab-list {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.quick-ask-tab-list::-webkit-scrollbar {
+  display: none;
+}
+
+.quick-ask-tab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  max-width: 160px;
+  border-radius: 6px;
+  color: var(--theme-fg-muted);
+}
+
+.quick-ask-tab[data-selected] {
+  background: var(--theme-hover);
+  color: var(--theme-fg);
+}
+
+.quick-ask-tab-select {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.quick-ask-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-ask-tab-input {
+  width: 120px;
+  height: 24px;
+  margin: 2px 0 2px 4px;
+  padding: 0 6px;
+  border: 1px solid var(--theme-accent-solid);
+  border-radius: 4px;
+  background: var(--theme-input, var(--theme-bg));
+  color: var(--theme-fg);
+  font: inherit;
+  font-size: 12px;
+}
+
+.quick-ask-tab-close {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--theme-fg-muted);
+  cursor: pointer;
+}
+
+.quick-ask-tab-close::after {
+  content: '';
+  position: absolute;
+  inset: -6px -4px;
+}
+
+.quick-ask-tab-select:focus-visible,
+.quick-ask-tab-close:focus-visible,
+.quick-ask-stop:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .quick-ask-tab:not([data-selected]):hover {
+    color: var(--theme-fg);
+  }
+
+  .quick-ask-tab-close:hover {
+    background: var(--theme-hover);
+    color: var(--theme-fg);
+  }
+}
+
+/* Its menu opens over the panel. */
+.managed-menu.quick-ask-menu {
+  z-index: 111;
+}
+
+.quick-ask-load-error {
+  padding: 10px 14px 0;
+}
+
+/* Who answered, like a turn's footer. */
+.quick-ask-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin: 4px 0 0;
+  color: var(--theme-fg-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.quick-ask-footer-cache {
+  opacity: 0.8;
+}
+
+.quick-ask-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  margin-left: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--theme-border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--theme-fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.quick-ask-answer .quick-ask-status {
+  margin-top: 4px;
+}
+
+.quick-ask-send.is-stop {
+  border: 1px solid var(--theme-border-strong);
+  background: transparent;
+  color: var(--theme-fg);
+}
+
 @media (max-width: 639px) {
   .quick-ask-icon-btn {
     width: 40px;
@@ -304,12 +465,68 @@
     min-height: 44px;
   }
 
-  .quick-ask-input {
+  .quick-ask-input,
+  .quick-ask-tab-input {
     font-size: 16px; /* iOS zooms into smaller fields */
+  }
+
+  .quick-ask-tab-select {
+    height: 36px;
+  }
+
+  .quick-ask-tab-close {
+    width: 28px;
+    height: 28px;
+  }
+
+  .quick-ask-stop {
+    min-height: 32px;
   }
 }
 
 /* Terminal draws square edges (theme packs change appearance only). */
-:root[data-theme-preset='terminal'] :is(.quick-ask-panel, .quick-ask-question, .quick-ask-input, .quick-ask-send, .quick-ask-secondary, .quick-ask-icon-btn) {
+:root[data-theme-preset='terminal'] :is(.quick-ask-panel, .quick-ask-question, .quick-ask-input, .quick-ask-send, .quick-ask-secondary, .quick-ask-icon-btn, .quick-ask-tab, .quick-ask-tab-close, .quick-ask-tab-input, .quick-ask-stop, .quick-ask-chip) {
   border-radius: 0;
+}
+
+/* The reopen chip beside the turn navigation, drawn like it. */
+.quick-ask-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--theme-border-strong) 70%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--theme-panel) 84%, transparent);
+  color: var(--theme-fg-soft);
+  font: inherit;
+  font-size: 12px;
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  backdrop-filter: blur(14px) saturate(130%);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.12);
+  cursor: pointer;
+}
+
+.quick-ask-chip::after {
+  content: '';
+  position: absolute;
+  inset: -5px -2px;
+}
+
+.quick-ask-chip-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-ask-chip:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .quick-ask-chip:hover {
+    background: var(--theme-hover);
+    color: var(--theme-fg);
+  }
 }

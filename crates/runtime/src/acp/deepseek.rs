@@ -1065,6 +1065,7 @@ pub(super) fn patch_capabilities(
         caps.branching.fork_at = true;
         // A quick ask is that fork plus one hidden prompt (`acp/quick_ask.rs`).
         caps.controls.quick_ask = true;
+        caps.controls.quick_ask_conversations = true;
     }
 }
 
