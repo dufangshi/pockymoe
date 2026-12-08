@@ -230,7 +230,7 @@
   gap: 10px;
   min-height: 48px;
   margin: 2px 0;
-  padding: 6px 34px 6px 8px;
+  padding: 6px 10px 6px 8px;
   border: 1.5px solid transparent;
   border-radius: 14px;
   color: var(--plum-chrome-soft);
@@ -255,18 +255,14 @@
 :theme .thread-ui-shell .matter-workbench .matter-thread-row[aria-current='page'] small { color: var(--plum-chrome-soft); }
 :theme .thread-ui-shell .matter-workbench .matter-thread-row:has(> .matter-status-dot[data-status='unread']) .matter-thread-copy > span { color: var(--plum-chrome-fg); font-weight: 800; }
 
-/* The "…" menu appears on hover or focus with a mouse; touch keeps it visible. */
+/* The row's geometry (where the ⋯ and the agent count sit, when the ⋯ shows)
+   belongs to the workbench; the pack only gives its larger rows' measures:
+   18px title lines with no gap, and a rounder ⋯. */
+:theme .thread-ui-shell .matter-workbench .matter-thread-entry { --row-line2: 9px; }
 :theme .matter-thread-entry > .recent-thread-actions { right: 5px; border-radius: 10px; color: var(--plum-chrome-muted); }
 :theme .matter-thread-entry > .recent-thread-actions:is(:active, [aria-expanded='true']) { background: var(--plum-chrome-active); color: var(--plum-chrome-fg); }
 @media (hover: hover) {
   :theme .matter-thread-entry > .recent-thread-actions:is(:hover, [aria-expanded='true']) { background: var(--plum-chrome-active); color: var(--plum-chrome-fg); }
-}
-@media (hover: hover) {
-  :theme .thread-ui-shell .matter-workbench .matter-thread-entry > .matter-thread-row { padding-right: 10px; }
-  :theme .thread-ui-shell .matter-workbench .matter-thread-entry:is(:hover, :focus-visible, :has(:focus-visible), :has(> [aria-expanded='true'])) > .matter-thread-row { padding-right: 38px; }
-  :theme .matter-thread-entry > .recent-thread-actions { opacity: 0; transition: opacity 120ms; }
-  :theme .matter-thread-entry:is(:hover, :focus-visible, :has(:focus-visible)) > .recent-thread-actions,
-  :theme .matter-thread-entry > .recent-thread-actions[aria-expanded='true'] { opacity: 1; }
 }
 
 /* Agent threads: a pill that opens a stitched branch of smaller rows. */
@@ -321,8 +317,8 @@
 
 /* A conversation's agent threads: a soft plum pill in its row, opening a
    smaller-avatar list below on a plum guide line. */
-:theme .thread-ui-shell .matter-workbench .matter-thread-entry.matter-thread-entry:has(> .matter-agent-toggle) > .matter-thread-row { padding-right: 72px; }
-:theme .thread-ui-shell .matter-workbench .matter-agent-toggle { right: 36px; color: var(--plum-chrome-soft); font-weight: 700; }
+:theme .thread-ui-shell .matter-workbench .matter-agent-toggle { color: var(--plum-chrome-soft); font-weight: 700; }
+:theme .thread-ui-shell .matter-workbench .matter-agent-ghost { font-weight: 700; }
 :theme .thread-ui-shell .matter-workbench .matter-agent-toggle:is(:active, [aria-expanded='true']) { background: rgb(199 166 255 / 20%); color: var(--plum-chrome-fg); }
 @media (hover: hover) {
   :theme .thread-ui-shell .matter-workbench .matter-agent-toggle:is(:hover, [aria-expanded='true']) { background: rgb(199 166 255 / 20%); color: var(--plum-chrome-fg); }
@@ -940,7 +936,7 @@
   :theme .thread-ui-shell .matter-workbench .matter-sidebar-heading :where(button) { width: 44px; height: 44px; border-radius: 14px; }
   :theme .thread-ui-shell .matter-workbench .matter-sidebar-heading svg { width: 19px; height: 19px; }
   :theme .thread-ui-shell .matter-workbench .matter-section-heading { height: 44px; }
-  :theme .thread-ui-shell .matter-workbench .matter-thread-row { min-height: 56px; padding-right: 48px; }
+  :theme .thread-ui-shell .matter-workbench .matter-thread-row { min-height: 56px; }
   :theme .thread-ui-shell .matter-workbench .matter-thread-copy > span { font-size: 14px; }
   :theme .thread-ui-shell .matter-workbench .matter-thread-copy small { font-size: 12px; }
   :theme .matter-thread-entry > .recent-thread-actions { right: 4px; width: 40px; height: 44px; }
