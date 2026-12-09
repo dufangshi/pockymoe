@@ -38,6 +38,7 @@ import {
   type SplitNavigationThread,
   type SplitThreadSelection,
 } from '../pages/useWorkbenchSplitCatalog';
+import { useWorkspaceSort } from '../lib/workspaceOrder';
 
 export type { SplitThreadSelection } from '../pages/useWorkbenchSplitCatalog';
 export interface ScopeSelection {
@@ -69,6 +70,7 @@ type Location = {
 
 export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
   useI18n();
+  const [workspaceSort] = useWorkspaceSort();
   const { devicePeer } = useHostCapabilities();
   const {
     deviceId,
@@ -253,7 +255,7 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
     targetDevice: string | null,
     deviceName?: string,
   ) =>
-    rankSplitWorkspaces(items).map((workspace) => (
+    rankSplitWorkspaces(items, workspaceSort).map((workspace) => (
       <button
         type="button"
         className="workbench-thread-picker-row"

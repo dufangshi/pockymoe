@@ -158,3 +158,45 @@ describe('workspace sharing from the menu', () => {
     expect(screen.queryByRole('menuitem', { name: 'Share…' })).toBeNull();
   });
 });
+
+describe('workspace times and order', () => {
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const DAY = 86_400_000;
+  const list: WorkspaceDto[] = [
+    { ...workspace, id: 'old', label: 'Alpha', createdAt: ago(100 * DAY), lastOpenedAt: ago(2 * 3_600_000) },
+    { ...workspace, id: 'new', label: 'Beta', createdAt: ago(DAY), lastOpenedAt: null },
+    { ...workspace, id: 'pinned', label: 'Gamma', isFavorite: true, createdAt: ago(10 * DAY), lastOpenedAt: ago(20 * DAY) },
+  ];
+  const names = () => screen.getAllByRole('article').map(row => row.getAttribute('aria-label'));
+
+  beforeEach(() => localStorage.clear());
+
+  it('labels when each workspace was added and last opened, with the exact times a tap away', async () => {
+    vi.mocked(fetchWorkspaces).mockResolvedValue(list);
+    render(<MemoryRouter><WorkspacesPage /></MemoryRouter>);
+    const alpha = within(await screen.findByRole('article', { name: 'Alpha' }));
+    const times = alpha.getByRole('button', { name: 'Added 3 months ago Last opened 2 hours ago' });
+    expect(times.getAttribute('title')).toContain('Last opened ');
+    expect(times.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(times);
+    expect(times.getAttribute('aria-pressed')).toBe('true');
+    expect(times.textContent).toContain(new Date(list[0]!.lastOpenedAt!).toLocaleString('en'));
+    expect(within(screen.getByRole('article', { name: 'Beta' })).getByRole('button', { name: 'Added yesterday Not opened yet' })).toBeTruthy();
+  });
+
+  it('keeps pinned workspaces first and remembers the chosen order', async () => {
+    vi.mocked(fetchWorkspaces).mockResolvedValue(list);
+    render(<MemoryRouter><WorkspacesPage /></MemoryRouter>);
+    await screen.findByText('Alpha');
+    // Last opened by default; a workspace never opened comes after the opened ones.
+    expect(names()).toEqual(['Gamma', 'Alpha', 'Beta']);
+    fireEvent.click(screen.getByRole('button', { name: 'Sort workspaces: Last opened' }));
+    expect(screen.getByRole('menuitemradio', { name: 'Last opened' }).getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Date added' }));
+    expect(names()).toEqual(['Gamma', 'Beta', 'Alpha']);
+    expect(localStorage.getItem('pockymoe.workspaceSort.v1')).toBe('created');
+    fireEvent.click(screen.getByRole('button', { name: 'Sort workspaces: Date added' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Name' }));
+    expect(names()).toEqual(['Gamma', 'Alpha', 'Beta']);
+  });
+});

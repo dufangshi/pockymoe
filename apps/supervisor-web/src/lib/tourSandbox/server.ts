@@ -564,6 +564,10 @@ function apiRoutes(parts: string[], url: URL, init: RequestInit, method: string)
         space.isFavorite = Boolean(body<{ isFavorite?: boolean; favorite?: boolean }>(init).isFavorite ?? body<{ favorite?: boolean }>(init).favorite);
         return json(space);
       }
+      if (third === 'open' && method === 'POST') {
+        space.lastOpenedAt = now();
+        return json(space);
+      }
       if (third === 'threads') {
         if (method === 'POST') return json(createThread({ ...body<{ title?: string }>(init), workspaceId: second }));
         return json(listThreads(url.searchParams.get('includeAgentThreads') === 'true', second));
