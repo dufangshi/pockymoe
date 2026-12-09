@@ -715,8 +715,10 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(page.getByRole('menuitemradio', { name: /turn/i })).toHaveCount(0);
   await page.keyboard.press('Escape');
 
-  // 3. Review quote from diff lines -> composer quote mark (G1-18).
-  const addedLine = dock.locator('[data-kind="add"]').first();
+  // 3. Review quote from diff lines -> composer quote mark (G1-18). The all-changes view lists the
+  // staged section (src/parser.rs) first, so pick the first added line of the unstaged src/main.rs.
+  const addedLine = dock.locator('section[data-patch-file="src/main.rs"] .thread-git-line[data-kind="add"]').first();
+  await expect(addedLine).toHaveAttribute('data-text', '    let count: usize = 42;');
   await addedLine.evaluate(node => {
     const selection = window.getSelection()!;
     const range = document.createRange();
@@ -729,12 +731,12 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Review this change');
   await page.getByRole('button', { name: 'Add to message', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await expect(dock.getByTestId('git-quote-notice')).toContainText('Added to message');
+  await expect(dock.getByTestId('git-quote-notice')).toContainText('Added to message (src/main.rs:2)');
   await page.getByTestId('workbench-close-inspector').click();
   // The quote joins the composer's annotation stack; its excerpt names the file and lines.
   await expect(page.locator('.composer-quote-stack-open')).toBeVisible();
   await page.locator('.composer-quote-stack-open').click();
-  await expect(page.locator('.quote-stack-text').first()).toContainText('main.rs:');
+  await expect(page.locator('.quote-stack-text').first()).toHaveText('main.rs:2 let count: usize = 42;');
   await page.keyboard.press('Escape');
 
   // Reopen Git inspector to test History commit graph: worktree-led horizontal strip with
