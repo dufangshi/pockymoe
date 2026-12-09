@@ -1,7 +1,6 @@
 import { devicesHref } from '../lib/devicesRoute';
 import { WorkspacesFrame, useDesktopWorkspaceLayout } from '../desktop/WorkspacesFrame';
 import type { ReactNode } from 'react';
-import { getLocale } from '@pockymoe/thread-ui/i18n';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark, PathChip } from '@pockymoe/thread-ui';
 import { DeviceEncryptionStatus } from '../components/DeviceEncryptionStatus';
@@ -9,7 +8,6 @@ import { DeviceProtectionPrompt } from '../components/DeviceSetupProgress';
 import { TourLauncherButton } from '../components/onboarding/TourProvider';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { ProductHeader } from '../components/ProductHeader';
-import { prText } from '../components/git/pr/text';
 import {
   useEffect,
   useMemo,
@@ -21,7 +19,6 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ChevronDown,
   FileInput,
-  GitPullRequest,
   LayoutDashboard,
   Pin,
   Plus,
@@ -59,24 +56,12 @@ import {
 import { isTourDevice, onTourRoute } from '../lib/tourSandbox/tourDevice';
 import { useCreateWindows } from '../components/create/CreateWindows';
 import { useVsCodeTunnelName, vsCodeTunnelUrl } from '../lib/vscodeTunnel';
-
-function sortWorkspaces(left: WorkspaceDto, right: WorkspaceDto) {
-  if (left.isFavorite !== right.isFavorite) {
-    return left.isFavorite ? -1 : 1;
-  }
-  return Date.parse(right.lastOpenedAt ?? right.createdAt) - Date.parse(left.lastOpenedAt ?? left.createdAt);
-}
+import { sortWorkspaces, useWorkspaceSort } from '../lib/workspaceOrder';
+import { exactTime, relativeTime } from '../lib/relativeTime';
+import { WorkspaceSortMenu } from '../components/WorkspaceSortMenu';
 
 function errorText(caught: unknown, fallback: string) {
   return caught instanceof Error ? caught.message : fallback;
-}
-
-function lastOpenedLabel(value: string | null) {
-  if (!value) {
-    return translate("files.notOpenedYet");
-  }
-
-  return translate("files.opened", { value1: new Date(value).toLocaleString(getLocale()) });
 }
 
 /** The workspaces of this device shared with this account, from the relay's grants. */
@@ -195,7 +180,9 @@ export function WorkspacesPage() {
     };
   }, [loadAttempt, relayDeviceId]);
 
-  const sortedWorkspaces = useMemo(() => [...workspaces].sort(sortWorkspaces), [workspaces]);
+  const [workspaceSort] = useWorkspaceSort();
+  // Re-sorted when the language changes too: names compare in the reader's locale.
+  const sortedWorkspaces = useMemo(() => sortWorkspaces(workspaces, workspaceSort), [workspaces, workspaceSort, i18nLocale]);
 
   async function handleFavorite(workspace: WorkspaceDto) {
     if (favoriteWorkspaceId) {
@@ -337,7 +324,6 @@ export function WorkspacesPage() {
       {desktopLayout ? <header className="desktop-workspaces-title"><h1>{translate('files.workspaces')}</h1><button className="product-icon-button" aria-label={translate('desktopDevices.refresh')} title={translate('desktopDevices.refresh')} disabled={loading} onClick={() => { setLoading(true); setLoadAttempt(attempt => attempt + 1); }}><RefreshCw size={16} className={loading ? 'request-spin' : undefined} aria-hidden /></button></header> : <ProductHeader title={translate("files.workspaces")} subtitle={deviceName?.deviceId === deviceId ? deviceName.name : undefined} {...(relayDeviceId ? {backHref: devicesHref(), backLabel: translate("files.backToDevices")} : {})} actions={<>
         {!relayDeviceId && <TourLauncherButton showLabel />}
         {shellNav?.openThreadMap && <button type="button" onClick={shellNav.openThreadMap} aria-label={translate('workbench.threadMap')} title={translate('workbench.threadMap')} className="product-icon-button"><LayoutDashboard data-icon="thread-map" size={19} /></button>}
-        {!sharedOnly && <Link to={currentRelayScopedPath('/pull-requests')} aria-label={prText('title')} title={prText('title')} className="product-icon-button"><GitPullRequest data-icon="pull-requests" size={19} /></Link>}
         {!sharedOnly && <Link to={currentRelayScopedPath('/threads/import')} aria-label={translate("files.importSession")} title={translate("files.importSession")} className="product-icon-button"><FileInput data-icon="import" size={19} /></Link>}
         {!sharedOnly && <button type="button" aria-haspopup="dialog" onClick={() => openNewWorkspace({ deviceId })} aria-label={translate("files.addWorkspace")} title={translate("files.addWorkspace")} className="product-icon-button"><Plus data-icon="add" size={20} /></button>}
       </>} />}
@@ -408,6 +394,8 @@ export function WorkspacesPage() {
 
       {!loading && sortedWorkspaces.length > 0 ? (
         <section aria-label={translate("files.workspaceRegistry")}>
+          {/* Pinned workspaces stay first; the rest follow the order chosen here. */}
+          {sortedWorkspaces.length > 1 ? <div className="workspace-list-head"><WorkspaceSortMenu /></div> : null}
           <div className="product-list !overflow-visible">
             {sortedWorkspaces.map((workspace) => (
               <WorkspaceRow
@@ -524,12 +512,7 @@ function WorkspaceRow({ workspace, readOnly, favoriteBusy, onFavorite, favoriteM
           {workspace.agentIsolated ? <span className="relative z-20 inline-flex shrink-0"><IsolationMark kind="workspace" /></span> : null}
         </div>
         <PathChip path={workspace.absPath} className="workspace-path-chip relative z-20 mt-1" />
-        <time
-          dateTime={workspace.lastOpenedAt ?? undefined}
-          className="mt-1 block text-xs text-[var(--theme-fg-muted)]"
-        >
-          {lastOpenedLabel(workspace.lastOpenedAt)}
-        </time>
+        <WorkspaceTimes workspace={workspace} />
       </div>
 
       {readOnly ? null : <div className="flex items-center gap-1 pr-2 sm:pr-3">
@@ -556,6 +539,33 @@ function WorkspaceRow({ workspace, readOnly, favoriteBusy, onFavorite, favoriteM
         {isolationMark}
       </div>}
     </article>
+  );
+}
+
+/**
+ * When the workspace was added and when its owner last opened it, as two
+ * labelled relative times. Hovering shows the exact times; a tap or click
+ * (touch, keyboard) switches the line to them (§8).
+ */
+function WorkspaceTimes({ workspace }: { workspace: WorkspaceDto }) {
+  useI18n();
+  const [exact, setExact] = useState(false);
+  const added = exactTime(workspace.createdAt);
+  const opened = exactTime(workspace.lastOpenedAt);
+  const addedLine = translate('files.workspaceAdded', { time: (exact ? added : relativeTime(workspace.createdAt)) ?? '—' });
+  const openedLine = opened
+    ? translate('files.workspaceLastOpened', { time: (exact ? opened : relativeTime(workspace.lastOpenedAt)) ?? opened })
+    : translate('files.notOpenedYet');
+  const title = [
+    translate('files.workspaceAdded', { time: added ?? '—' }),
+    opened ? translate('files.workspaceLastOpened', { time: opened }) : translate('files.notOpenedYet'),
+  ].join('\n');
+  return (
+    <button type="button" className="workspace-times relative z-20" title={exact ? undefined : title} aria-pressed={exact} onClick={() => setExact(value => !value)}>
+      <time dateTime={workspace.createdAt}>{addedLine}</time>
+      <span aria-hidden="true">·</span>
+      {opened ? <time dateTime={workspace.lastOpenedAt ?? undefined}>{openedLine}</time> : <span>{openedLine}</span>}
+    </button>
   );
 }
 

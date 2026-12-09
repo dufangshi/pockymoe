@@ -18,6 +18,7 @@ import {
 } from './sharedDeviceTrust';
 import { safetyCode } from './accountVault';
 import { sharingTrustStore } from './sharingTrustStore';
+import { sharingDeviceName, sharingDeviceText } from './sharingDeviceI18n';
 export { safetyCode } from './accountVault';
 
 export type ShareKind = 'share' | 'grant';
@@ -58,21 +59,32 @@ export const recipientAccount = (kind: ShareKind, id: string) =>
     if (code === 'recipient_account_missing') throw new RecipientAccountMissingError();
     throw error;
   });
-export const deviceGrants = (deviceId: string) =>
+/** A protected device the browser had to reach is offline or not answering;
+    the message names it (docs/account-key-trust.md#sharing). */
+export class DeviceUnreachableError extends Error {
+  constructor(public readonly deviceId: string, public readonly deviceName: string, offline = false) {
+    super(sharingDeviceText(offline ? 'deviceOffline' : 'deviceNotAnswering', { device: deviceName || sharingDeviceText('deviceById', { id: deviceId.slice(0, 8) }) }));
+  }
+}
+export const deviceGrants = (deviceId: string, deviceName?: string) =>
   deviceRequest<{ grants: DeviceGrant[] }>(
     deviceId,
     'api/transport/grants',
+    undefined,
+    deviceName,
   ).then((r) => r.grants);
-export const deleteDeviceGrant = (deviceId: string, grantId: string) =>
+export const deleteDeviceGrant = (deviceId: string, grantId: string, deviceName?: string) =>
   deviceRequest(
     deviceId,
     'api/transport/grants/' + encodeURIComponent(grantId),
     { method: 'DELETE' },
+    deviceName,
   );
 async function deviceRequest<T>(
   deviceId: string,
   path: string,
   init?: RequestInit,
+  deviceName?: string,
 ) {
   try {
     return await request<T>(path, init, { deviceId });
@@ -87,7 +99,11 @@ async function deviceRequest<T>(
             String(error.code),
           )))
     )
-      throw new Error(translate('sharing.protectedOnline'));
+      throw new DeviceUnreachableError(
+        deviceId,
+        deviceName ?? '',
+        'code' in error && error.code === 'device_offline',
+      );
     throw error;
   }
 }
@@ -113,7 +129,7 @@ async function protectedForSharing(row: ShareRow) {
   // prevents a relay omission from downgrading an owner to legacy sharing.
   if (await isProtectedSharingDevice(row.deviceId)) {
     if (row.deviceConnected === false)
-      throw new Error(translate('sharing.protectedOnline'));
+      throw new DeviceUnreachableError(row.deviceId, row.deviceName, true);
     return true;
   }
   return false;
@@ -257,7 +273,7 @@ export async function syncDeviceGrant(kind: ShareKind, source: ShareRow, confirm
   if (expected && (returned.accountKeyId !== expected.accountKeyId || returned.accountPublicKey !== expected.accountPublicKey))
     throw new Error(translate('sharing.stateChangedText', { name: row.targetUsername, device: row.deviceName }));
   const account = expected ?? returned;
-  const grants = await deviceGrants(row.deviceId);
+  const grants = await deviceGrants(row.deviceId, row.deviceName);
   const existing = grants.find(
     (g) => g.relayRef.kind === kind && g.relayRef.id === row.id,
   );
@@ -269,6 +285,7 @@ export async function syncDeviceGrant(kind: ShareKind, source: ShareRow, confirm
     row.deviceId,
     'api/transport/grants/' + encodeURIComponent(grant.grantId),
     { method: 'PUT', body: JSON.stringify(grant) },
+    row.deviceName,
   );
   return grant;
 }
@@ -296,9 +313,24 @@ export async function sharingMutation<T>(
   if (operation === 'revoke') {
     // Load every bound or locally certified device before deleting anything. A malicious
     // portal cannot hide/reassign the grant's device or claim it is unpaired.
+    // Every device is asked before anything is deleted; the error names all of
+    // the ones that did not answer, not only the first.
     const inventory = [];
-    for (const deviceId of await sharingGrantDevices())
-      inventory.push({ deviceId, grants: await deviceGrants(deviceId) });
+    const unreachable: string[] = [];
+    for (const deviceId of await sharingGrantDevices()) {
+      try {
+        inventory.push({ deviceId, grants: await deviceGrants(deviceId) });
+      } catch (error) {
+        if (!(error instanceof DeviceUnreachableError)) throw error;
+        unreachable.push(deviceId);
+      }
+    }
+    if (unreachable.length) {
+      const devices = await request<RelayPortalSummaryDto>('relay/portal').then((portal) => portal.devices, () => undefined);
+      throw new Error(sharingDeviceText('revokeNeedsDevices', {
+        devices: unreachable.map((deviceId) => sharingDeviceName(deviceId, devices)).join(', '),
+      }));
+    }
     for (const { deviceId, grants } of inventory)
       for (const grant of grants)
         if (grant.relayRef.kind === kind && grant.relayRef.id === id)

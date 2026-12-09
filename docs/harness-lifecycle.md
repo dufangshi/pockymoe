@@ -248,6 +248,9 @@ WebSocket (`/ws`, and relay clients through the same session code):
   it when the connection, relay client or tunnel ends. A shared connection counts
   only threads it controls, judged like `/interrupt`: a read-only viewer never
   keeps the owner's harness loaded. Only the first 64 IDs are considered.
+  The owner's own report also marks the threads' workspaces as opened
+  (`lastOpenedAt`, at most once a minute each, [workspaces](workspaces.md));
+  shared and Treer-scoped connections do not.
 - The Supervisor emits `thread.runtime.loaded` with `{loadReason}` and
   `thread.runtime.released` with `{reason}` (`view`, `idle`, `limit`,
   `explicit`, `deleted`, `closed`).

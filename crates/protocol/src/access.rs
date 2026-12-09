@@ -2046,8 +2046,6 @@ mod source_control_access_tests {
             "/api/threads/root/source-control/cleanup",
             "/api/threads/root/source-control/removeWorktree",
             "/api/threads/root/source-control/review",
-            "/api/source-control/pull-requests",
-            "/api/source-control/pull-requests?state=all",
             "/api/source-control/pull-requests/detail",
             "/api/source-control/pull-requests/files",
             "/api/source-control/pull-requests/draftSave",
@@ -2056,7 +2054,6 @@ mod source_control_access_tests {
             "/api/source-control/pull-requests/merge",
             "/api/source-control/pull-requests/guide",
             "/api/source-control/pull-requests/workOn",
-            "/api/source-control/pull-request-views",
             "/api/source-control/ssh-key/import",
         ] {
             for method in ["GET", "POST", "PUT", "DELETE"] {

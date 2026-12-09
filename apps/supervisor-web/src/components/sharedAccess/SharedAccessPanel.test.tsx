@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RelayAccessGrantDto, RelayPortalSummaryDto, RelaySessionShareDto } from '@pockymoe/shared';
 import { SharedAccessPanel } from './SharedAccessPanel';
+import type { SharingDevices } from './useSharingDevices';
 
 vi.mock('../SignedShareDetails', () => ({ SignedShareDetails: () => <p>signed details</p>, AccountSafetyCode: () => <p>my safety code</p> }));
 
@@ -21,11 +22,11 @@ const grant: RelayAccessGrantDto = {
 };
 const portal = { user: { id: 'me' }, devices: [], sharedWithMe: [], sharedByMe: [share], sharedThreadsWithMe: [grant] } as unknown as RelayPortalSummaryDto;
 
-function renderPanel(direction: 'in' | 'out', attention = new Map()) {
+function renderPanel(direction: 'in' | 'out', attention = new Map(), devices?: SharingDevices, shown = portal) {
   const actions = { onOpen: vi.fn(), onEdit: vi.fn(), onRevoke: vi.fn(), onLeave: vi.fn(), onShowCode: vi.fn() };
   const onDirectionChange = vi.fn();
-  render(<SharedAccessPanel portal={portal} loading={false} direction={direction} onDirectionChange={onDirectionChange}
-    attention={attention} onAttentionRefresh={vi.fn()} busyKey={null} actions={actions} />);
+  render(<SharedAccessPanel portal={shown} loading={false} direction={direction} onDirectionChange={onDirectionChange}
+    attention={attention} onAttentionRefresh={vi.fn()} busyKey={null} actions={actions} {...(devices ? { devices } : {})} />);
   return { actions, onDirectionChange };
 }
 
@@ -115,5 +116,43 @@ describe('SharedAccessPanel', () => {
     renderPanel('out');
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search names, devices or people' }), { target: { value: 'nothing-like-this' } });
     expect(screen.getByText('No share matches.')).toBeTruthy();
+  });
+
+  it('names the offline device a managing action needs in that share\'s actions, not above the list', () => {
+    const offlineShare = { ...share, deviceConnected: false };
+    const shown = { ...portal, sharedByMe: [offlineShare] } as RelayPortalSummaryDto;
+    renderPanel('out', new Map(), { locked: false, protectedIds: new Set(['dev-1', 'dev-old']), offline: [{ deviceId: 'dev-1', name: 'Supervisor' }, { deviceId: 'dev-old', name: 'Old Mac' }] }, shown);
+    // Viewing raises nothing.
+    expect(screen.queryByRole('button', { name: 'Why it is unavailable' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Video pipeline/ }));
+    const edit = screen.getByRole('button', { name: 'Edit permissions' }) as HTMLButtonElement;
+    const revoke = screen.getByRole('button', { name: 'Revoke' }) as HTMLButtonElement;
+    expect(edit.disabled).toBe(true);
+    expect(revoke.disabled).toBe(true);
+    const reasons = screen.getAllByRole('button', { name: 'Why it is unavailable' });
+    expect(reasons).toHaveLength(2);
+    fireEvent.click(reasons[0]!);
+    expect(screen.getByText("Supervisor is offline. Changing this share's permissions needs it online.")).toBeTruthy();
+    fireEvent.click(reasons[1]!);
+    expect(screen.getByText('Stopping a share first removes it from every protected device on your account. Not reachable now: Supervisor, Old Mac.')).toBeTruthy();
+    // Access history needs no device.
+    expect((screen.getByRole('button', { name: 'Access history' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('keeps edit open for an online share; only another offline device blocks a revoke', () => {
+    renderPanel('out', new Map(), { locked: false, protectedIds: new Set(['dev-1', 'dev-old']), offline: [{ deviceId: 'dev-old', name: 'Old Mac' }] });
+    fireEvent.click(screen.getByRole('button', { name: /Video pipeline/ }));
+    expect((screen.getByRole('button', { name: 'Edit permissions' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'Revoke' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Why it is unavailable' }));
+    expect(screen.getByText(/Not reachable now: Old Mac\./)).toBeTruthy();
+  });
+
+  it('leaves the actions to ask for the account when this browser is locked', () => {
+    const { actions } = renderPanel('out', new Map(), { locked: true, protectedIds: new Set(), offline: [] });
+    fireEvent.click(screen.getByRole('button', { name: /Video pipeline/ }));
+    expect(screen.queryByRole('button', { name: 'Why it is unavailable' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    expect(actions.onRevoke).toHaveBeenCalled();
   });
 });

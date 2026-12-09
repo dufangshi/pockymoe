@@ -281,7 +281,7 @@ describe('signed grant sharing', () => {
       sharingMutation('share', 'create', undefined, async () => ({
         id: row.id,
       }), input),
-    ).rejects.toThrow(/protected device must be online/);
+    ).rejects.toThrow(/device device is not answering\. Try again when it is online/);
   });
   it('reconciles missing, orphan, updated account keys and unchanged grants by relayRef kind and id', () => {
     const active = grantForRow('share', row, account, 'active');
@@ -329,7 +329,7 @@ describe('signed grant sharing', () => {
       sharingMutation('share', 'create', undefined, async () => ({
         id: row.id,
       }), input),
-    ).rejects.toThrow(/protected device must be online/);
+    ).rejects.toThrow(/is not answering\. Try again when it is online/);
   });
   it('flags permission drift after an edit response is lost and its relay row rolls back', () => {
     const grant = {
@@ -401,13 +401,16 @@ it('checks every certified device even when the portal hides or reassigns the ro
   expect(mutate).toHaveBeenCalledOnce();
 });
 it('keeps the relay row if any certified device is offline, even when no grant is visible elsewhere', async () => {
-  state.certified.mockResolvedValue(['visible', 'hidden-offline']);
-  state.request.mockImplementation(async (_path, _init, options) => {
-    if (options.deviceId === 'hidden-offline') throw { statusCode: 503 };
+  state.certified.mockResolvedValue(['visible', 'hidden-offline', 'unlisted-offline']);
+  state.request.mockImplementation(async (path, _init, options) => {
+    if (path === 'relay/portal') return { devices: [{ id: 'visible', name: 'Desk' }, { id: 'hidden-offline', name: 'Old Mac' }] };
+    if (options.deviceId === 'hidden-offline') throw { code: 'device_offline' };
+    if (options.deviceId === 'unlisted-offline') throw { statusCode: 504 };
     return { grants: [] };
   });
   const mutate = vi.fn(async () => ({}));
-  await expect(sharingMutation('share', 'revoke', row.id, mutate)).rejects.toThrow(/protected device must be online/);
+  // Every device that did not answer is named, not only the first.
+  await expect(sharingMutation('share', 'revoke', row.id, mutate)).rejects.toThrow('Not reachable now: Old Mac, unlisted device unlisted');
   expect(mutate).not.toHaveBeenCalled();
   expect(state.request.mock.calls.some(c => c[1]?.method === 'DELETE')).toBe(false);
 });

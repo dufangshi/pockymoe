@@ -521,7 +521,7 @@ async fn migrates_node_0030_history_and_policies_idempotently() {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
-            assert_eq!(runtime_migration_count, 40);
+            assert_eq!(runtime_migration_count, 41);
             assert_eq!(legacy_metadata_count, 2);
             assert_eq!(
                 migrated_metadata.0,
@@ -546,7 +546,7 @@ async fn migrates_node_0030_history_and_policies_idempotently() {
                 |row| row.get(0),
             )?;
             assert_eq!(turns, 3);
-            assert_eq!(migrations, 40);
+            assert_eq!(migrations, 41);
             Ok(())
         })
         .unwrap();
@@ -858,6 +858,31 @@ fn second_review_existing_trust_schema_gains_subject_index_without_losing_tombst
         assert_eq!(c.query_row("SELECT count(*) FROM account_revocations",[],|r|r.get::<_,u64>(0))?,1);
         Ok(())
     }).unwrap();
+}
+#[test]
+fn removed_pull_requests_page_views_are_deleted_once_and_review_state_stays() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pr-views.sqlite");
+    let db = Database::open(&path).unwrap();
+    // A database from before the device-wide Pull requests page was removed.
+    db.with(|c| {
+        c.execute_batch("DELETE FROM __remote_codex_runtime_migrations WHERE version>=41; INSERT INTO kv VALUES('pr-saved-views','[{\"id\":\"v1\",\"name\":\"Mine\",\"query\":{}}]'); INSERT INTO kv VALUES('other','kept'); INSERT INTO pull_request_guides VALUES('github.com/a/b#1','h','{}','2026-12-01T00:00:00Z');")?;
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.get_kv("pr-saved-views").unwrap(), None);
+    assert_eq!(db.get_kv("other").unwrap().as_deref(), Some("kept"));
+    db.with(|c| {
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM pull_request_guides", [], |r| r
+                .get::<_, u64>(0))?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
 }
 #[test]
 fn bound_device_database_gains_org_trust_tables_and_keeps_its_trust_rows() {

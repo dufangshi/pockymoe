@@ -3,31 +3,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ExternalLink,
-  GitPullRequest,
   Pencil,
   RefreshCw,
   Send,
   X,
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
-import { relayScopedPath } from '../../../lib/relayRoutes';
 import { fetchGitBranches, type GitBranches } from '../../../lib/gitApi';
 import { gitText } from '../../../lib/gitI18n';
-import { PullRequestList } from './review/PullRequestList';
 import { PullRequestReview } from './review/PullRequestReview';
-import { DEFAULT_QUERY, normalizeQuery } from './review/listModel';
 import { Body, ChecksMark, PullStateBadge, PullStateMark, normalizeReviewState } from './review/parts';
-import {
-  fetchPullRequests,
-  fetchViews,
-  saveViews,
-  type ChecksState,
-  type ListQuery,
-  type PageResponse,
-  type PullDetail,
-  type PullState,
-  type SavedView,
-} from './review/reviewApi';
+import type { ChecksState, PullDetail, PullState } from './review/reviewApi';
 import { rt } from './review/reviewText';
 import { Select, confirmAsync, ErrorMark, PathChip, matchesSendModKey } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -48,7 +33,8 @@ interface LinkedPullMeta {
 }
 
 const LIST_STATE_KEY = 'pockymoe.pr.listState';
-const ALL_QUERY_KEY = (device: string | null | undefined) => `pockymoe.pullRequests.query:${device ?? 'local'}`;
+/** Linked PRs whose title and state are read when the panel opens. */
+const LINKED_DETAIL_LIMIT = 8;
 
 function readListState(): PrListState {
   try {
@@ -60,14 +46,6 @@ function readListState(): PrListState {
 
 function saveListState(state: PrListState) {
   try { localStorage.setItem(LIST_STATE_KEY, state); } catch { /* optional */ }
-}
-
-function readAllQuery(deviceId: string | null | undefined): ListQuery {
-  try {
-    return normalizeQuery(JSON.parse(localStorage.getItem(ALL_QUERY_KEY(deviceId)) ?? 'null'));
-  } catch {
-    return DEFAULT_QUERY;
-  }
 }
 
 function asString(value: unknown) {
@@ -126,92 +104,6 @@ function collectBaseBranches(
   return [...names];
 }
 
-/**
- * In-dock "All pull requests" list so opening the list stays inside the Git
- * dock instead of replacing the thread page. Offers an explicit "Open in new
- * page" link for the standalone `/pull-requests` page.
- */
-function DockAllPullRequests({
-  deviceId,
-  onBack,
-  onOpenPull,
-}: {
-  deviceId?: string | null | undefined;
-  onBack: () => void;
-  onOpenPull: (url: string) => void;
-}) {
-  const [query, setQueryState] = useState<ListQuery>(() => readAllQuery(deviceId));
-  const [page, setPage] = useState<PageResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [views, setViews] = useState<SavedView[]>([]);
-  const [revision, setRevision] = useState(0);
-
-  const setQuery = useCallback((next: ListQuery) => {
-    setQueryState(next);
-    try { localStorage.setItem(ALL_QUERY_KEY(deviceId), JSON.stringify(next)); } catch { /* optional */ }
-  }, [deviceId]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setError(null);
-    void fetchPullRequests(deviceId, query.state, controller.signal)
-      .then(next => { setPage(next); setError(null); })
-      .catch(caught => {
-        if (!controller.signal.aborted) setError(caught instanceof Error ? caught.message : String(caught));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [deviceId, query.state, revision]);
-
-  useEffect(() => {
-    void fetchViews(deviceId)
-      .then(value => setViews(value.views.map(view => ({ ...view, query: normalizeQuery(view.query) }))))
-      .catch(() => {});
-  }, [deviceId]);
-
-  const updateViews = useCallback(async (next: SavedView[]) => {
-    const saved = await saveViews(deviceId, next);
-    setViews(saved.views.map(view => ({ ...view, query: normalizeQuery(view.query) })));
-  }, [deviceId]);
-
-  return (
-    <section className="pr-dock-all" aria-label={rt('allPullRequests')} data-testid="pr-dock-all">
-      <div className="pr-dock-all-head">
-        <button
-          type="button"
-          className="pr-icon-btn"
-          onClick={onBack}
-          aria-label={t('back')}
-          title={t('back')}
-        >
-          <ChevronLeft size={16} aria-hidden="true" />
-        </button>
-        <strong>{rt('allPullRequests')}</strong>
-        <Link className="pr-page-open-link" to={relayScopedPath('/pull-requests', deviceId)}>
-          <ExternalLink size={13} aria-hidden="true" />
-          <span>{t('openInNewPage')}</span>
-        </Link>
-      </div>
-      <PullRequestList
-        page={page}
-        loading={loading}
-        error={error}
-        query={query}
-        onQuery={setQuery}
-        views={views}
-        onViews={updateViews}
-        selected={null}
-        onOpen={pull => onOpenPull(pull.url)}
-        onRefresh={() => setRevision(value => value + 1)}
-      />
-    </section>
-  );
-}
-
 export interface PullRequestsPanelProps {
   threadId: string;
   workingCopyId?: string | undefined;
@@ -237,7 +129,6 @@ export function PullRequestsPanel({
 }: PullRequestsPanelProps) {
   useI18n();
   const [reviewing, setReviewing] = useState<string | null>(initialUrl ?? null);
-  const [browsingAll, setBrowsingAll] = useState(false);
 
   const [links, setLinks] = useState<ItemLink[]>([]);
   const [pullMeta, setPullMeta] = useState<Record<string, LinkedPullMeta>>({});
@@ -307,30 +198,32 @@ export function PullRequestsPanel({
     return () => { alive = false; };
   }, [reload]);
 
-  // Opportunistically enrich linked PR rows with title, state badge and check mark.
-  const hasLinkedPr = links.some(item => item.kind === 'pr');
+  // Enrich this thread's linked PR rows with title and state: one host read per
+  // linked PR when the set of links changes, never a device-wide listing.
+  const linkedPullKey = links.filter(link => link.kind === 'pr').slice(0, LINKED_DETAIL_LIMIT).map(link => `${link.number} ${link.url}`).join('\n');
   useEffect(() => {
-    if (!hasLinkedPr) return;
-    const controller = new AbortController();
-    void fetchPullRequests(deviceId, 'all', controller.signal)
-      .then(page => {
-        if (controller.signal.aborted || !Array.isArray(page?.pulls)) return;
-        setPullMeta(current => {
-          const next = { ...current };
-          for (const pull of page.pulls) {
-            next[pull.url] = {
-              title: pull.title,
-              state: normalizeReviewState(pull.state),
-              draft: pull.draft,
-              checks: pull.checks,
-            };
-          }
-          return next;
-        });
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [deviceId, hasLinkedPr, links.length]);
+    if (!linkedPullKey) return;
+    let alive = true;
+    const pulls = linkedPullKey.split('\n').map(line => {
+      const [number, url] = line.split(' ', 2);
+      return { number: Number(number), url: url ?? '' };
+    });
+    void Promise.all(pulls.map(pull => sourceAction(threadId, 'show', { workingCopyId, number: pull.number, kind: 'pr', url: pull.url }, deviceId)
+      .then(result => ({ url: pull.url, data: result.data as Data | null }))
+      .catch(() => null))).then(rows => {
+      if (!alive) return;
+      setPullMeta(current => {
+        const next = { ...current };
+        for (const row of rows) {
+          const rowTitle = row?.data ? asString(row.data.title) : '';
+          if (!row?.data || !rowTitle) continue;
+          next[row.url] = { title: rowTitle, state: normalizePullState(row.data), draft: Boolean(row.data.draft), checks: current[row.url]?.checks ?? null };
+        }
+        return next;
+      });
+    });
+    return () => { alive = false; };
+  }, [deviceId, threadId, workingCopyId, linkedPullKey]);
 
   // Load local/remote branches (for New PR pre-fill & remote detection) and local cleanup suggestions.
   useEffect(() => {
@@ -366,7 +259,6 @@ export function PullRequestsPanel({
     setBrowseResult(null);
     setActionResult(null);
     setCreating(false);
-    setBrowsingAll(false);
     setError('');
     setBusy(false);
   }, [workingCopyId]);
@@ -534,16 +426,6 @@ export function PullRequestsPanel({
     );
   }
 
-  if (browsingAll) {
-    return (
-      <DockAllPullRequests
-        deviceId={deviceId}
-        onBack={() => setBrowsingAll(false)}
-        onOpenPull={nextUrl => setReviewing(nextUrl)}
-      />
-    );
-  }
-
   const effectiveFilterState: PrListState = itemKind === 'issue' && listState === 'merged' ? 'closed' : listState;
   const stateOptions = itemKind === 'pr'
     ? [
@@ -586,23 +468,6 @@ export function PullRequestsPanel({
       <div className="pr-dock-header">
         <div className="pr-dock-title-bar">
           <strong>{t('title')}</strong>
-          <button
-            type="button"
-            className="pr-icon-btn"
-            onClick={() => setBrowsingAll(true)}
-            aria-label={rt('allPullRequests')}
-            title={rt('allPullRequests')}
-          >
-            <GitPullRequest size={15} aria-hidden="true" />
-          </button>
-          <Link
-            className="pr-icon-btn"
-            to={relayScopedPath('/pull-requests', deviceId)}
-            aria-label={t('openInNewPage')}
-            title={t('openInNewPage')}
-          >
-            <ExternalLink size={15} aria-hidden="true" />
-          </Link>
           <button
             type="button"
             className="pr-icon-btn"

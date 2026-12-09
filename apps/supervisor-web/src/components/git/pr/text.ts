@@ -5,7 +5,6 @@ const messages = {
   open: ['开放中', 'Open'], closed: ['已关闭', 'Closed'], merged: ['已合并', 'Merged'],
   stateFilter: ['状态筛选', 'State filter'],
   stateOpen: ['开放中', 'Open'], stateMerged: ['已合并', 'Merged'], stateClosed: ['已关闭', 'Closed'], stateAll: ['全部', 'All'],
-  openInNewPage: ['在新页面打开', 'Open in new page'],
   openInBrowser: ['在浏览器打开', 'Open in browser'],
   edit: ['编辑', 'Edit'],
   moreActions: ['更多操作', 'More actions'],

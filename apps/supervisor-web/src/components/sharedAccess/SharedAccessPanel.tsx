@@ -49,6 +49,9 @@ import {
   type ShareScope,
 } from './model';
 import type { AttentionState } from './useShareAttention';
+import { NO_SHARING_DEVICES, type SharingDevices } from './useSharingDevices';
+import { sharingDeviceText } from '../../lib/sharingDeviceI18n';
+import { ErrorMark } from '@pockymoe/thread-ui';
 import './shared-access.css';
 
 const VIEW_KEY = 'pockymoe.sharedAccess.view';
@@ -110,6 +113,7 @@ export function SharedAccessPanel({
   busyKey,
   actions,
   outgoingNotice,
+  devices = NO_SHARING_DEVICES,
 }: {
   portal: RelayPortalSummaryDto | null;
   loading: boolean;
@@ -121,6 +125,8 @@ export function SharedAccessPanel({
   actions: SharedAccessActions;
   /** Grants a device still holds without a relay record (my shares only). */
   outgoingNotice?: ReactNode;
+  /** Which protected devices my managing actions need, for their disabled reasons. */
+  devices?: SharingDevices;
 }) {
   useI18n();
   const [view, setViewState] = useState<SharedView>(readView);
@@ -146,7 +152,7 @@ export function SharedAccessPanel({
     if (current) onAttentionRefresh();
     return current === key ? null : key;
   });
-  const rowProps = { attention, busyKey, actions, expanded, onToggle: toggle };
+  const rowProps = { attention, busyKey, actions, expanded, onToggle: toggle, devices };
   const views: Array<{ id: SharedView; label: string; Icon: typeof List }> = [
     { id: 'list', label: translate('sharing.viewList'), Icon: List },
     { id: 'devices', label: translate('sharing.viewDevices'), Icon: MonitorSmartphone },
@@ -214,6 +220,7 @@ interface RowProps {
   actions: SharedAccessActions;
   expanded: string | null;
   onToggle: (key: string) => void;
+  devices: SharingDevices;
 }
 
 function Presence({ connected, name }: { connected: boolean | undefined; name?: string }) {
@@ -250,7 +257,7 @@ function subtitle(item: SharedItem, { showDevice = true, showPerson = true, show
   return parts.map((part, index) => <span key={index} className="shared-sub-part">{part}</span>);
 }
 
-function ShareRow({ item, attention, busyKey, actions, expanded, onToggle, depth = 0, showDevice = true, showPerson = true, title = item.title }: RowProps & { item: SharedItem; depth?: 0 | 1; showDevice?: boolean; showPerson?: boolean; title?: string }) {
+function ShareRow({ item, attention, busyKey, actions, expanded, onToggle, devices, depth = 0, showDevice = true, showPerson = true, title = item.title }: RowProps & { item: SharedItem; depth?: 0 | 1; showDevice?: boolean; showPerson?: boolean; title?: string }) {
   // A thread nested under its workspace does not name the workspace again.
   const showWorkspace = depth === 0;
   const open = expanded === item.key;
@@ -291,13 +298,28 @@ function ShareRow({ item, attention, busyKey, actions, expanded, onToggle, depth
           </button>
         ) : null}
       </div>
-      {open ? <ShareDetail id={detailId} item={item} busy={busyKey === item.key} actions={actions} /> : null}
+      {open ? <ShareDetail id={detailId} item={item} busy={busyKey === item.key} actions={actions} devices={devices} /> : null}
     </div>
   );
 }
 
-function ShareDetail({ id, item, busy, actions }: { id: string; item: SharedItem; busy: boolean; actions: SharedAccessActions }) {
+/** Why a managing action can't run now, naming the device it needs. Viewing
+    never needs a device; only these actions do (docs/account-key-trust.md#sharing). */
+function manageBlocks(item: SharedItem, devices: SharingDevices) {
+  // Without an unlocked account the page says so once; the actions ask for it.
+  if (devices.locked) return { edit: undefined, revoke: undefined };
+  const edit = devices.protectedIds.has(item.deviceId) && item.deviceConnected === false
+    ? sharingDeviceText('editNeedsDevice', { device: item.deviceName })
+    : undefined;
+  const revoke = devices.offline.length
+    ? sharingDeviceText('revokeNeedsDevices', { devices: devices.offline.map(device => device.name).join(', ') })
+    : undefined;
+  return { edit, revoke };
+}
+
+function ShareDetail({ id, item, busy, actions, devices }: { id: string; item: SharedItem; busy: boolean; actions: SharedAccessActions; devices: SharingDevices }) {
   const [history, setHistory] = useState(false);
+  const blocked = item.direction === 'out' ? manageBlocks(item, devices) : { edit: undefined, revoke: undefined };
   const waiting = item.direction === 'in' && item.source.row.pending === true;
   const events = item.source.row.accessEvents ?? [];
   return (
@@ -320,7 +342,7 @@ function ShareDetail({ id, item, busy, actions }: { id: string; item: SharedItem
         <div><dt>{translate('sharing.createdAt')}</dt><dd>{formatDate(item.createdAt)}</dd></div>
         {item.expiresAt ? <div><dt>{translate('sharing.expiresAt')}</dt><dd>{formatDate(item.expiresAt)}</dd></div> : null}
       </dl>
-      {item.direction === 'out' ? <SignedShareDetails kind={item.source.kind} row={item.source.row} onStopSharing={() => actions.onRevoke(item)} /> : null}
+      {item.direction === 'out' ? <SignedShareDetails kind={item.source.kind} row={item.source.row} onStopSharing={() => actions.onRevoke(item)} quietWhenLocked={devices.locked} /> : null}
       {history ? (
         <section className="shared-history" aria-label={translate('sharing.recentAccess')}>
           {events.length ? (
@@ -341,10 +363,16 @@ function ShareDetail({ id, item, busy, actions }: { id: string; item: SharedItem
           </>
         ) : (
           <>
-            <button type="button" className="shared-action" disabled={busy} onClick={() => actions.onEdit(item)}><SlidersHorizontal size={15} aria-hidden="true" />{translate('sharing.editPermissions')}</button>
+            <span className="shared-action-slot">
+              <button type="button" className="shared-action" disabled={busy || Boolean(blocked.edit)} onClick={() => actions.onEdit(item)}><SlidersHorizontal size={15} aria-hidden="true" />{translate('sharing.editPermissions')}</button>
+              {blocked.edit ? <ErrorMark kind="unavailable" message={blocked.edit} /> : null}
+            </span>
             <button type="button" className="shared-action" aria-expanded={history} onClick={() => setHistory(value => !value)}><History size={15} aria-hidden="true" />{translate('sharing.accessHistory')}</button>
             <span className="shared-detail-spacer" />
-            <button type="button" className="shared-action" data-tone="danger" disabled={busy} onClick={() => actions.onRevoke(item)}><UserRoundMinus size={15} aria-hidden="true" />{translate('sharing.revoke')}</button>
+            <span className="shared-action-slot">
+              <button type="button" className="shared-action" data-tone="danger" disabled={busy || Boolean(blocked.revoke)} onClick={() => actions.onRevoke(item)}><UserRoundMinus size={15} aria-hidden="true" />{translate('sharing.revoke')}</button>
+              {blocked.revoke ? <ErrorMark kind="unavailable" message={blocked.revoke} /> : null}
+            </span>
           </>
         )}
       </div>

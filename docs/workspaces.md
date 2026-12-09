@@ -1,0 +1,53 @@
+# Workspaces: added, last opened and order
+
+A workspace is a folder on a device that Pockymoe lists threads in. Every list
+of a device's workspaces shows them in one order and says when each one was
+added and last opened.
+
+## Created and last opened
+
+- **Added** (`createdAt`) is when the workspace was added to the Supervisor,
+  not when the folder was created on disk. The card says 「添加于 3 个月前」 /
+  "Added 3 months ago", with the same verb as 「添加工作区」.
+- **Last opened** (`lastOpenedAt`) is the last time the device's owner opened
+  the workspace or any of its threads:
+  - the owner's page opens the workspace's thread list (`/threads?workspaceId=…`
+    calls `POST /api/workspaces/{id}/open`), or
+  - the owner's page displays one of its threads. The Web and the desktop
+    client report the threads they display over the Supervisor socket
+    (`thread.view`, the same report that keeps harnesses loaded,
+    [harness lifecycle](harness-lifecycle.md)). A tab that comes back after
+    being hidden for a minute, or a reconnect, counts as opening again.
+- These do not count: agent activity (turns, delegates, schedules), CLI reads and
+  `pockymoe attach` (a Treer workload, not a person opening the workspace),
+  Treer-scoped pages, and share recipients' visits.
+- Writes are throttled per workspace. Within a minute of the last recorded
+  open, more opens are not written (`OPEN_MARK_INTERVAL`,
+  `crates/runtime/src/service/workspace_opens.rs`). The throttle is kept in
+  memory, so a Supervisor restart may write once more.
+- A new workspace starts with no last-opened time (「尚未打开」). Before opens
+  were recorded, the Supervisor stored the creation time in `last_opened_at`.
+  A stored value equal to `created_at` therefore reads as not opened, with no
+  migration.
+
+The card shows both facts on one muted line of relative times
+(「添加于 3 个月前 · 上次打开 2 小时前」). Hovering shows the exact times. A tap
+or a click (touch, keyboard) switches the line to the exact times and back.
+
+## Order
+
+Pinned workspaces always come first. The rest follow the order chosen in the
+switcher above the list (`WorkspaceSortMenu`):
+
+| Order | Rule |
+| --- | --- |
+| 最近打开 / Last opened (default) | Newest last open first; never-opened ones after them, newest added first |
+| 添加时间 / Date added | Newest added first |
+| 名称 / Name | By name in the reader's language, numbers in numeric order |
+
+Ties fall back to the name. The choice is kept per browser
+(`localStorage` key `pockymoe.workspaceSort.v1`) and applies at once to every
+list of a device's workspaces: the Workspaces page, the new-thread window's
+workspace field (which also preselects the first workspace in this order) and
+the split/thread picker's workspace rows (`lib/workspaceOrder.ts`). The
+sidebar's thread list keeps its own drag order.

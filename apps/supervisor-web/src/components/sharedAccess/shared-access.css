@@ -20,6 +20,9 @@
 .shared-panel-filters > button[aria-pressed='true'] { background: var(--theme-fg); border-color: var(--theme-fg); color: var(--theme-bg); }
 .shared-panel-filters > button[data-tone='warn'] { color: var(--status-warning-fg); border-color: var(--status-warning-border, var(--theme-border)); background: var(--status-warning-bg); }
 .shared-panel-filters > button[data-tone='warn'][aria-pressed='true'] { background: var(--status-warning-fg); color: var(--theme-panel); }
+.shared-panel-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; padding: 8px 10px 8px 12px; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); color: var(--theme-fg-muted); font-size: 13px; line-height: 1.4; }
+.shared-panel-notice > svg { flex: none; }
+.shared-panel-notice > span { flex: 1 1 16rem; min-width: 0; }
 .shared-panel-empty { padding: 28px 16px; border: 1px dashed var(--theme-border); border-radius: 12px; text-align: center; font-size: 13px; color: var(--theme-fg-muted); }
 
 .shared-list, .shared-group { border: 1px solid var(--theme-border); border-radius: 12px; background: var(--theme-panel); overflow: hidden; min-width: 0; }
@@ -83,6 +86,7 @@
 .shared-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--theme-border); }
 .shared-detail-spacer { flex: 1; }
 .shared-action { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--theme-border); background: var(--theme-panel); color: var(--theme-fg); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.shared-action-slot { display: inline-flex; align-items: center; gap: 4px; }
 .shared-action:active { background: var(--theme-hover); }
 .shared-action:disabled { opacity: .5; cursor: not-allowed; }
 .shared-action[data-tone='primary'] { border-color: var(--theme-accent-solid, var(--theme-accent)); background: var(--theme-accent-solid, var(--theme-accent)); color: var(--theme-accent-solid-fg, var(--theme-accent-fg)); }

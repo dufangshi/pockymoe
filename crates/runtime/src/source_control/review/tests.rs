@@ -772,13 +772,6 @@ fn drafts_viewed_marks_guides_and_views_persist_per_author() {
     store::apply_viewed(&db, key, &mut files[..1]).unwrap();
     store::save_guide(&db, key, "h1", &json!({"headSha":"h1","stops":[]})).unwrap();
     assert_eq!(store::guide(&db, key).unwrap().unwrap()["headSha"], "h1");
-    let views = store::save_views(
-        &db,
-        &json!([{"id":"v1","name":"Needs me","query":{"involvement":"reviewing"}}]),
-    )
-    .unwrap();
-    assert_eq!(store::views(&db).unwrap(), views);
-    assert!(store::save_views(&db, &json!([{"id":"v1","name":"","query":{}}])).is_err());
 }
 
 #[test]
@@ -882,13 +875,14 @@ fn stacks_are_inferred_from_bases_and_github_stacks_are_read() {
         summary_at(4, "d", "c"),
     ];
     pulls[4].state = "merged".into();
-    stack::infer(&mut pulls);
-    let at = |n: u64| pulls.iter().find(|p| p.number == n).unwrap().stack.clone();
-    assert_eq!(at(1).map(|s| (s.position, s.size)), Some((1, 3)));
-    assert_eq!(at(2).map(|s| (s.position, s.size)), Some((2, 3)));
-    assert_eq!(at(3).map(|s| s.position), Some(3));
-    assert_eq!(at(9), None, "a lone PR is not a stack");
-    assert_eq!(at(4), None, "merged PRs are not layers");
+    assert!(
+        stack::inferred(&pulls, 9).is_none(),
+        "a lone PR is not a stack"
+    );
+    assert!(
+        stack::inferred(&pulls, 4).is_none(),
+        "merged PRs are not layers"
+    );
     let found = stack::inferred(&pulls, 2).unwrap();
     assert_eq!(found.base, "main");
     assert_eq!(
@@ -925,13 +919,14 @@ fn stacks_are_inferred_from_bases_and_github_stacks_are_read() {
         [(1, "merged"), (2, "merged"), (3, "open"), (4, "open")]
     );
     // Two open PRs from the same branch name (forks) give no parent.
-    let mut forks = vec![
+    let forks = vec![
         summary_at(1, "a", "main"),
         summary_at(5, "a", "main"),
         summary_at(2, "b", "a"),
     ];
-    stack::infer(&mut forks);
-    assert!(forks.iter().all(|p| p.stack.is_none()));
+    assert!([1, 5, 2]
+        .iter()
+        .all(|&n| stack::inferred(&forks, n).is_none()));
     // A recorded GitHub stack (cli/cli, logins replaced): bottom to top, merged layers kept.
     let recorded: Value = serde_json::from_str(include_str!("fixtures/github-stack.json")).unwrap();
     let native = stack::map_native(&repo(HostKind::Github), &recorded).unwrap();

@@ -1,5 +1,5 @@
 //! Review state kept on the Supervisor, so a phone and a desktop see the same
-//! drafts, viewed files, guides and saved views. Host data is never cached here.
+//! drafts, viewed files and guides. Host data is never cached here.
 use super::*;
 use crate::db::Database;
 use rusqlite::{params, OptionalExtension};
@@ -238,42 +238,4 @@ pub fn save_guide(db: &Database, key: &str, head: &str, guide: &Value) -> Result
         )?;
         Ok(())
     })
-}
-
-const VIEWS_KEY: &str = "pr-saved-views";
-
-pub fn views(db: &Database) -> Result<Value> {
-    Ok(db
-        .get_kv(VIEWS_KEY)?
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_else(|| json!([])))
-}
-
-/// Replace the saved views. Each is `{id, name, query}`; the query is the page's
-/// own filter object, stored as given within size limits.
-pub fn save_views(db: &Database, input: &Value) -> Result<Value> {
-    let list = input.as_array().context("Views must be a list")?;
-    ensure!(list.len() <= 50, "At most 50 saved views");
-    let mut clean = Vec::new();
-    for view in list {
-        let id = view["id"]
-            .as_str()
-            .filter(|i| !i.is_empty() && i.len() <= 64)
-            .context("View id required")?;
-        let name = view["name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .context("View name required")?;
-        ensure!(name.chars().count() <= 80, "View name too long");
-        ensure!(view["query"].is_object(), "View query required");
-        ensure!(
-            view["query"].to_string().len() <= 4096,
-            "View query too large"
-        );
-        clean.push(json!({"id":id,"name":name,"query":view["query"]}));
-    }
-    let value = Value::Array(clean);
-    db.set_kv(VIEWS_KEY, &value.to_string())?;
-    Ok(value)
 }

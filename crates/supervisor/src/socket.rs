@@ -183,7 +183,20 @@ async fn run_socket_session(
                 };
                 if message["type"] == "thread.view" {
                     if input_principal.is_some_and(|p| !p.valid(&state)) { break; }
-                    viewer.set(viewed_threads(&state, principal.as_ref(), thread.as_deref(), &message).into_iter().filter(|id| scope.as_ref().is_none_or(|s|s.allows(id))));
+                    let viewed: Vec<String> = viewed_threads(&state, principal.as_ref(), thread.as_deref(), &message).into_iter().filter(|id| scope.as_ref().is_none_or(|s|s.allows(id))).collect();
+                    // The owner's own page opened these threads' workspaces
+                    // (docs/workspaces.md#created-and-last-opened); a share
+                    // recipient's or a Treer-scoped page does not count.
+                    if scope.is_none() && principal.as_ref().is_none_or(|p| p.is_owner()) && !viewed.is_empty() {
+                        let state = state.clone();
+                        let opened = viewed.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(error) = state.note_threads_opened(&opened) {
+                                tracing::debug!(%error, "could not record opened workspaces");
+                            }
+                        });
+                    }
+                    viewer.set(viewed);
                     continue;
                 }
                 if input_principal.is_some_and(|p| !p.valid(&state)) { break; }
@@ -574,6 +587,43 @@ mod tests {
         // A closed browser tab or a relay client that went away.
         drop(session);
         eventually(|| !state.thread_displayed("b")).await;
+    }
+
+    #[tokio::test]
+    async fn the_owner_viewing_a_thread_opens_its_workspace() {
+        let (dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+        let workspace = state
+            .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
+                abs_path: Some(dir.path().to_string_lossy().into()),
+                git_url: None,
+                label: None,
+            })
+            .unwrap();
+        assert_eq!(workspace.last_opened_at, None);
+        let thread = state
+            .create_thread(pockymoe_protocol::CreateThreadInput {
+                workspace_id: workspace.id.clone(),
+                title: None,
+                provider: Some(pockymoe_protocol::Provider::Codex),
+                agent_id: None,
+                model: "default".into(),
+                reasoning_effort: None,
+                approval_mode: "yolo".into(),
+                parent_thread_id: None,
+            })
+            .await
+            .unwrap();
+        let (output, _outgoing) = mpsc::channel();
+        let session = SocketSession::spawn(state.clone(), output);
+        assert!(session.send(json!({"type":"thread.view","threadIds":[thread.id]})));
+        eventually(|| {
+            state
+                .get_workspace(&workspace.id)
+                .unwrap()
+                .last_opened_at
+                .is_some()
+        })
+        .await;
     }
 
     #[tokio::test]

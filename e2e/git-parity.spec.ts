@@ -190,41 +190,6 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
         },
       });
     }
-    if (url.pathname.endsWith('/source-control/pull-requests')) {
-      const state = url.searchParams.get('state') ?? 'open';
-      return route.fulfill({
-        json: {
-          state,
-          fetchedAt: '2026-11-30T05:00:00Z',
-          viewers: { 'github.com': 'dev' },
-          repositories: [{ repository: { host: 'github.com', owner: 'dufangshi', name: 'pockymoe', kind: 'github' }, workspaceId: workspace.id, workspaceLabel: 'pockymoe' }],
-          pulls: [
-            {
-              url: 'https://github.com/dufangshi/pockymoe/pull/218',
-              number: 218,
-              title: 'Git panel highlighting, commit clarity, and scrollable PR view',
-              state: state === 'merged' ? 'merged' : state === 'closed' ? 'closed' : 'open',
-              draft: false,
-              author: { login: 'dev' },
-              repository: { host: 'github.com', owner: 'dufangshi', name: 'pockymoe', kind: 'github' },
-              headRef: 'agent/git-panel3',
-              baseRef: 'main',
-              headSha: 'abc123456789',
-              createdAt: '2026-11-29T10:00:00Z',
-              updatedAt: '2026-11-30T04:00:00Z',
-              checks: 'passed',
-              reviewDecision: 'approved',
-              requestedReviewers: [],
-              additions: 120,
-              deletions: 18,
-              changedFiles: 6,
-              comments: 3,
-              labels: [{ name: 'ui', color: '0e8a16' }],
-            },
-          ],
-        },
-      });
-    }
     if (url.pathname.endsWith('/source-control/pull-requests/detail')) {
       return route.fulfill({
         json: {
@@ -284,9 +249,6 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
       prActions.push({ action: 'comment', body });
       return route.fulfill({ json: { ok: true } });
     }
-    if (url.pathname.endsWith('/source-control/pull-request-views')) {
-      return route.fulfill({ json: { views: [] } });
-    }
     return route.fulfill({ json: {} });
   });
 
@@ -309,6 +271,12 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
     const action = url.pathname.split('/source-control/')[1] ?? '';
     const body = (route.request().postDataJSON?.() ?? {}) as Record<string, unknown>;
     prActions.push({ action, body });
+    // Linked PR rows read their own title and state (no device-wide PR list).
+    if (action === 'show' && body.kind === 'pr') {
+      return route.fulfill({
+        json: { data: { number: 218, title: 'Git panel highlighting, commit clarity, and scrollable PR view', state: 'open', draft: false, html_url: 'https://github.com/dufangshi/pockymoe/pull/218' } },
+      });
+    }
     if (action === 'list') {
       const state = String(body.state ?? 'open');
       if (state === 'merged') {
@@ -876,10 +844,12 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   }
   await page.keyboard.press('Escape');
 
-  // 4. PR view: state filter + persistence, All PRs stays in dock + explicit Open in new page,
+  // 4. PR view: state filter + persistence, no device-wide PR list or page,
   // tidied detail (Merge split, ⋯ menu, body preview + Edit, tabs), and long detail scrolls to its last control.
   await dock.getByRole('button', { name: 'PR', exact: true }).click();
-  await expect(dock.getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
+  await expect(dock.getByRole('button', { name: /#218.*Git panel highlighting/ })).toBeVisible();
+  await expect(dock.getByRole('button', { name: 'All PRs' })).toHaveCount(0);
+  await expect(dock.getByRole('link', { name: 'Open in new page' })).toHaveCount(0);
 
   // State filter defaults to Open, switches to Merged, persists per browser, sends state to host API, and shows count.
   await dock.getByRole('combobox', { name: 'State filter' }).click();
@@ -889,15 +859,6 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(dock.getByText('Merged · 2 PRs')).toBeVisible();
   expect(prActions.some(entry => entry.action === 'list' && entry.body.state === 'merged')).toBe(true);
 
-  // Clicking "All PRs" stays inside the dock (URL stays on /threads/:id) and shows explicit "Open in new page".
-  await dock.getByRole('button', { name: 'All PRs' }).click();
-  const dockAll = dock.getByTestId('pr-dock-all');
-  await expect(dockAll).toBeVisible();
-  expect(page.url()).toContain(`/threads/${id}`);
-  await expect(dockAll.getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
-  await expect(dockAll.getByText('Open · 1 PR')).toBeVisible();
-  await expect(dockAll.locator('.pr-pills-strip.git-hscroll')).toBeVisible();
-  await dockAll.getByRole('button', { name: 'Back' }).click();
 
   // Open a long PR detail at a compact viewport height -> enters the single unified PullRequestReview directly.
   await page.setViewportSize({ width: 1280, height: 720 });

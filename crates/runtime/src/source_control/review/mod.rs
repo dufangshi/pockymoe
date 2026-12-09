@@ -1,7 +1,7 @@
 //! Pull request review across hosts: one normalized model for lists, detail,
 //! files and review threads, so the Web, the CLI and agents read the same shape
 //! whatever the host. Host-specific requests live in one module per host; local
-//! state (drafts, viewed files, guides, saved views) lives in `store`.
+//! state (drafts, viewed files, guides) lives in `store`.
 use super::hosts::{Host, HostKind, Repository};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ pub struct Label {
     pub color: Option<String>,
 }
 
-/// One row of the Pull requests page.
+/// A PR's summary: a host list row (stack inference) and the head of its detail.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PullSummary {

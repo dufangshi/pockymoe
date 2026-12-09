@@ -9,7 +9,7 @@ import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { MessageSquarePlus, Plus, Settings } from 'lucide-react';
 import { ErrorMark, MatterWorkbench } from '@pockymoe/thread-ui';
 import type { RelayEffectiveAccessDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
-import { fetchRelayAccess, fetchThreads, fetchWorkspace, fetchWorkspaces, fetchWorkspaceThreads, relayModeActive } from '../lib/api';
+import { fetchRelayAccess, fetchThreads, fetchWorkspace, fetchWorkspaces, fetchWorkspaceThreads, markWorkspaceOpened, relayModeActive } from '../lib/api';
 import { newThreadScope, workspaceShare } from '../lib/shareRules';
 import { currentRelayDeviceIdFromPath, currentWorkspacesHref, relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
@@ -58,7 +58,9 @@ export function ThreadsPage() {
     const accessRequest = relayRoute && deviceId && workspaceId
       ? fetchRelayAccess({ deviceId, workspaceId }).catch(() => null)
       : Promise.resolve(null);
+    let readAccess: RelayEffectiveAccessDto | null = null;
     void accessRequest.then(found => {
+      readAccess = found;
       if (active) setAccess(found);
       return workspaceShare(found) && found.workspaceId === workspaceId
         ? Promise.all([fetchWorkspaceThreads(workspaceId, true), fetchWorkspace(workspaceId).then(value => [value])])
@@ -69,6 +71,8 @@ export function ThreadsPage() {
       if (!found && hostScope) { setThreads(items); return; }
       if (!found) throw new Error(translate("workbench.workspaceNotFound"));
       setWorkspace(found); setThreads(items);
+      // The owner opened this workspace (docs/workspaces.md); a share recipient's visit is not recorded.
+      if (!hostScope && readAccess?.kind !== 'shared') void markWorkspaceOpened(found.id).catch(() => undefined);
     }).catch(caught => {
       if (active) setError(caught instanceof Error ? caught.message : translate("workbench.unableToOpenWorkspace"));
     }).finally(() => { if (active) setLoading(false); });

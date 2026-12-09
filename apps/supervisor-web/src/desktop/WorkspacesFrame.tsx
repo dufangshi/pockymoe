@@ -3,7 +3,7 @@ import { SiteInboxTrigger } from '../components/inbox/SiteInboxTrigger';
 import { relayModeActive } from '../lib/api';
 import { useSyncExternalStore, useMemo, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { FileInput, GitPullRequest, LayoutDashboard, Plus, Settings } from 'lucide-react';
+import { FileInput, LayoutDashboard, Plus, Settings } from 'lucide-react';
 import { MatterWorkbench, Select } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useDesktopSurface, useDesktopWorkbench } from './context';
@@ -13,10 +13,9 @@ import { appUrl } from '../lib/webBase';
 import { devicesHref } from '../lib/devicesRoute';
 import { AccountHubTabs } from './devices/DevicesNavigation';
 import { workbenchUrls } from '../lib/workbenchUrls';
-import { currentRelayScopedPath, relayDeviceIdFromPath, relayScopedPath, threadIdFromPath, workspacesHref } from '../lib/relayRoutes';
+import { currentRelayScopedPath, relayDeviceIdFromPath, threadIdFromPath, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
-import { prText } from '../components/git/pr/text';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
@@ -55,7 +54,6 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
   const actions = <div className="desktop-workspace-actions">
     {!sharedOnly && <button type="button" aria-haspopup="dialog" onClick={() => openNewWorkspace({ deviceId })}><Plus size={16} aria-hidden />{translate('files.addWorkspace')}</button>}
     {!sharedOnly && <Link to={currentRelayScopedPath('/threads/import')}><FileInput size={16} aria-hidden />{translate('files.importSession')}</Link>}
-    {!sharedOnly && <Link to={relayScopedPath('/pull-requests', deviceId)}><GitPullRequest size={16} aria-hidden />{prText('title')}</Link>}
     <button onClick={surface?.openMap}><LayoutDashboard size={16} aria-hidden />{translate('workbench.threadMap')}</button>
   </div>;
   return <div className="thread-ui-shell thread-ui-viewport-constrained desktop-workspaces-shell" data-theme-effective={shell?.effectiveTheme} data-theme-mode={shell?.themeMode}>

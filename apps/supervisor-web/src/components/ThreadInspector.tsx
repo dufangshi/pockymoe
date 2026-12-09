@@ -103,7 +103,7 @@ export function useThreadInspector({
   useI18n();
   const navigate = useNavigate();
   const [dshConsoleReload, setDshConsoleReload] = useState(0);
-  // `?pr=URL` (from the Pull requests page's "Open beside thread") opens the
+  // `?pr=URL` (from a PR review's "Open beside thread") opens the
   // Git dock on that PR's review once; the URL keeps no other dock state.
   const pullRequest = new URLSearchParams(useLocation().search).get('pr') ?? undefined;
   const [view, setViewState] = useState<InspectorView | null>(() => pullRequest ? 'git' : readOpenView());
