@@ -22,6 +22,9 @@ import { Select, ErrorMark } from '@pockymoe/thread-ui';
 import { SharedAccessPanel } from '../components/sharedAccess/SharedAccessPanel';
 import { sharedItems, type ShareDirection, type SharedItem } from '../components/sharedAccess/model';
 import { useShareAttention } from '../components/sharedAccess/useShareAttention';
+import { useSharingDevices } from '../components/sharedAccess/useSharingDevices';
+import { SharingAccountNotice } from '../components/sharedAccess/SharingAccountNotice';
+import { ensureBrowserAccess } from './AccountUnlockPrompt';
 import { SecurityVerification } from '../components/RelaySecurity';
 import { securityRequest, type SecurityStatus } from '../lib/relaySecurity';
 import { request } from '../lib/api';
@@ -875,17 +878,25 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
 
   const outgoingItems = useMemo(() => sharedItems(portal, 'out'), [portal]);
   const { attention, refresh: refreshAttention } = useShareAttention(outgoingItems);
+  // The window-only instance has no share list to explain.
+  const sharingDevices = useSharingDevices(dialogsOnly ? null : portal);
+  // Changing or stopping a share needs the account key: a locked browser asks
+  // for it first (the prompt layer), then the action goes on; closing it stops.
+  const unlockedThen = (next: () => void) => {
+    if (!sharingDevices.locked) { next(); return; }
+    void ensureBrowserAccess('shared-by-me').then(next, () => undefined);
+  };
   const shareActions = {
     onOpen: (item: SharedItem) => item.source.kind === 'share' ? openSharedSession(item.source.row) : openSharedGrant(item.source.row),
-    onEdit: (item: SharedItem) => {
+    onEdit: (item: SharedItem) => unlockedThen(() => {
       setDialogError(null);
       if (item.source.kind === 'share') setEditingShare(item.source.row);
       else setEditingGrant(item.source.row);
-    },
-    onRevoke: (item: SharedItem) => {
+    }),
+    onRevoke: (item: SharedItem) => unlockedThen(() => {
       setError(null);
       setRevokeTarget(item.source.kind === 'share' ? { kind: 'share', share: item.source.row } : { kind: 'grant', grant: item.source.row });
-    },
+    }),
     onLeave: (item: SharedItem) => {
       setError(null);
       setLeaveTarget(item);
@@ -908,7 +919,10 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
       onAttentionRefresh={refreshAttention}
       busyKey={busy}
       actions={shareActions}
-      outgoingNotice={portal ? <><OrphanDeviceGrants portal={portal} kind="share" /><OrphanDeviceGrants portal={portal} kind="grant" /></> : null}
+      devices={sharingDevices}
+      // One notice slot: the account-wide unlock, or grants a device still
+      // holds without a share. Device problems belong to each share's actions.
+      outgoingNotice={!portal ? null : sharingDevices.locked ? <SharingAccountNotice /> : <OrphanDeviceGrants portal={portal} />}
     />
   );
 

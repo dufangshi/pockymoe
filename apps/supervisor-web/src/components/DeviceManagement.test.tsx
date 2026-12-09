@@ -25,7 +25,7 @@ vi.mock('../lib/api', () => ({
   setSelectedRelayThreadId: vi.fn(), updateRelayGrant: vi.fn(), updateRelayShare: vi.fn(),
   fetchAgentIsolation: vi.fn(), setDeviceIsolation: vi.fn(),
 }));
-vi.mock('../lib/accountVault', () => ({ requireUnlock: vi.fn() }));
+vi.mock('../lib/accountVault', () => ({ requireUnlock: vi.fn(), currentAccount: vi.fn(async () => null), currentBrowser: vi.fn(async () => null) }));
 vi.mock('../lib/accountAuth', () => ({ accountPasswordProof: vi.fn() }));
 vi.mock('../lib/deviceEnrollment', () => ({ prepareDeviceEnrollment: vi.fn() }));
 vi.mock('../lib/deviceRemoval', () => ({ removeDeviceFromAccount: vi.fn() }));
@@ -45,7 +45,7 @@ vi.mock('../lib/remoteDeviceProtection', () => ({
   REMOTE_PROTECTION_CHANGED_EVENT: 'pockymoe-remote-protection-changed',
 }));
 vi.mock('./DeviceEncryptionStatus', () => ({ DeviceEncryptionStatus: () => null }));
-vi.mock('./SignedShareDetails', () => ({ SignedShareDetails: () => null, OrphanDeviceGrants: () => null }));
+vi.mock('./SignedShareDetails', () => ({ SignedShareDetails: () => null, OrphanDeviceGrants: () => <p>orphan grants</p> }));
 
 const device: RelayDeviceDto = {
   id: 'test-device', ownerUserId: 'test-user', name: 'Test laptop', token: null,
@@ -401,4 +401,17 @@ it('reads the portal once for its windows only and asks no device for presence',
   } finally {
     vi.useRealTimers();
   }
+});
+
+// docs/account-key-trust.md#sharing: a locked browser is said once above my
+// shares, with Unlock; no device is asked and no anonymous mark appears.
+it('says once above my shares that this browser must unlock the account', async () => {
+  const row = { id: 's1', deviceId: device.id, deviceName: device.name, deviceConnected: true, targetUserId: 'u-joe', targetUsername: 'joe', threadId: 't1', threadTitle: 'Video pipeline',
+    threadAccess: 'read', workspaceAccess: 'none', createdAt: '2026-10-01T00:00:00Z', accessEvents: [] };
+  vi.mocked(fetchRelayPortal).mockResolvedValue({ user: { id: 'test-user' } as never, devices: [device], sharedWithMe: [], sharedByMe: [row as never] });
+  render(<MemoryRouter initialEntries={['/desktop/devices?tab=shared&dir=out']}><DeviceManagement sharingOnly /></MemoryRouter>);
+  expect(await screen.findByText(/hasn't unlocked your account/)).toBeVisible();
+  expect(screen.getAllByRole('button', { name: 'Unlock' })).toHaveLength(1);
+  expect(screen.queryByRole('button', { name: 'Why it is unavailable' })).toBeNull();
+  expect(screen.queryByText('orphan grants')).toBeNull();
 });
