@@ -41,7 +41,7 @@ it('revokes on vault-bound devices with no local certificate and on locally cert
 it('fails closed before relay removal or device deletions if an uncertified bound device cannot be reached', async () => {
   state.bound.mockResolvedValue(['offline']); state.request.mockRejectedValue({ statusCode: 503 });
   const mutate = vi.fn();
-  await expect(sharing.sharingMutation('share', 'revoke', row.id, mutate)).rejects.toThrow(/must be online/);
+  await expect(sharing.sharingMutation('share', 'revoke', row.id, mutate)).rejects.toThrow('Not reachable now: device offline.');
   expect(mutate).not.toHaveBeenCalled();
   expect(state.request.mock.calls.some(c => c[1]?.method === 'DELETE')).toBe(false);
 });

@@ -945,6 +945,19 @@ the recipient, with the one action that fixes it
 for its owner shows **Waiting for {owner} to confirm** and **Show my code**
 instead of **Open**.
 
+Viewing my shares needs no device and raises no error. Only the managing actions
+need one, and a share's details say which one when it can't: **Edit
+permissions** is disabled with "{device} is offline. Changing this share's
+permissions needs it online." while the share's protected device is offline,
+and **Revoke** is disabled while any protected device of the account is offline,
+naming them ("… Not reachable now: {devices}.", see **Revoking** below). Approving
+or signing a share on an offline device names it the same way. A details check
+that fails says **Can't check on {device}** with the reason and **Retry**. When
+this browser holds no account or browser key, nothing on a protected device can
+be checked or changed: one line above my shares says so with **Unlock** (the
+unlock window), instead of a mark on every share; **Edit permissions** and
+**Revoke** ask for the unlock first and then go on.
+
 **Leaving a share.** A recipient can give up a thread, workspace or device shared
 with them: **Leave** in the row's details asks first, then
 `POST /relay/shares/{id}/leave` or `POST /relay/grants/{id}/leave` ends it at the
@@ -1251,13 +1264,19 @@ changed**: the device refuses them until the owner compares and confirms the new
 or with the check off signs after the review). A grant without a relay row (the
 share was revoked or left at the relay while the device was unreachable) is
 listed above my shares: "The share with {recipient} has ended, but {device}
-still holds their signed grant.", with **Revoke**. Every signing action shows the
-review first.
+still holds their signed grant.", with **Revoke**. This check reads every device
+in the vault's bound list or certified here, not the relay's device list, so the
+relay cannot hide one (a device it does not list is named "unlisted device
+{id}"). It is a background check, for shares and grants in one pass: a device
+the relay shows offline is not asked, and a device that does not answer keeps
+its last result without a mark. Every signing action shows the review first.
 
 **Revoking** deletes the grant on every device in the vault's bound list and every
 device whose certificate this browser has verified, except devices removed from
 the account, then deletes the relay row. It reads the grants of all those devices
-first and fails before deleting anything while one of them is unreachable.
+first and fails before deleting anything while one of them is unreachable; the
+error names every device that did not answer, and **Revoke** stays disabled
+with those names while the relay shows one of them offline.
 Deleting the last grant for a recipient key drops that recipient's browser
 registrations; a later grant lets the same, still valid browser certificates
 register again.

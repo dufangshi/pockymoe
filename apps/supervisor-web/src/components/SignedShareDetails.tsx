@@ -15,6 +15,7 @@ import { clearTransportKeyCache } from '../lib/relayTransportCrypto';
 import { sharedInviteUrl } from '../lib/sharedInvite';
 import { announceSharingChanged } from '../lib/sharePending';
 import { useRequireSafetyCode } from '../lib/sharingPreferences';
+import { sharingDeviceName, sharingDeviceText } from '../lib/sharingDeviceI18n';
 import {
   approveRelayShare,
   confirmRecipient,
@@ -76,7 +77,7 @@ async function loadCheck(kind: ShareKind, row: ShareRow): Promise<ShareCheck> {
     ? await Promise.all([safetyCode(account.accountKeyId), recipientVerified(account, row.targetUserId)])
     : ['', false];
   const entry = protectedDevice && account && row.deviceConnected !== false
-    ? reconcileGrants([{ kind, row, account }], await deviceGrants(row.deviceId))[0]
+    ? reconcileGrants([{ kind, row, account }], await deviceGrants(row.deviceId, row.deviceName))[0]
     : undefined;
   return { protectedDevice, account, code, verifiedHere, entry };
 }
@@ -100,10 +101,14 @@ export function SignedShareDetails({
   kind,
   row,
   onStopSharing,
+  quietWhenLocked = false,
 }: {
   kind: ShareKind;
   row: ShareRow;
   onStopSharing?: (() => void) | undefined;
+  /** The page already says once that this browser has not unlocked the
+      account (`SharingAccountNotice`); a check that fails for it adds no mark. */
+  quietWhenLocked?: boolean | undefined;
 }) {
   useI18n();
   const requireCode = useRequireSafetyCode();
@@ -113,6 +118,7 @@ export function SignedShareDetails({
   // The last result stays on screen while a refresh checks again.
   const [check, setCheck] = useState<ShareCheck>();
   const [loadError, setLoadError] = useState<string>();
+  const [accountLocked, setAccountLocked] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [inviteError, setInviteError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -139,8 +145,11 @@ export function SignedShareDetails({
         setCheck(next);
         setLoadError(undefined);
       })
-      .catch((error: unknown) => {
-        if (active) setLoadError(error instanceof Error ? error.message : translate('sharing.deviceCertificateInvalid'));
+      .catch(async (error: unknown) => {
+        const locked = !(await currentAccount().catch(() => null));
+        if (!active) return;
+        setAccountLocked(locked);
+        setLoadError(error instanceof Error ? error.message : translate('sharing.deviceCertificateInvalid'));
       });
     return () => {
       active = false;
@@ -154,7 +163,7 @@ export function SignedShareDetails({
   const device = row.deviceName;
   const offline = row.deviceConnected === false;
   const needsDevice = Boolean(check?.protectedDevice) && (state === 'pending' || state === 'missing' || state === 'different' || state === 'changed');
-  const unavailable = needsDevice && offline ? translate('sharing.protectedOnline') : undefined;
+  const unavailable = needsDevice && offline ? sharingDeviceText('signNeedsDevice', { device }) : undefined;
 
   function run(action: () => Promise<unknown>) {
     setBusy(true);
@@ -266,9 +275,9 @@ export function SignedShareDetails({
           {state === 'pending' && requireCode ? <p className="signed-share-hint">{translate('sharing.checkOffHint')}</p> : null}
         </section>
       ) : null}
-      {!check && loadError ? (
+      {!check && loadError && !(quietWhenLocked && accountLocked) ? (
         <p className="flex items-center gap-1.5 text-[var(--theme-fg-muted)]">
-          {translate('devices.unavailable')}
+          {sharingDeviceText('checkUnavailableOn', { device })}
           <ErrorMark message={loadError} onRetry={() => setRevision((r) => r + 1)} />
         </p>
       ) : null}
@@ -330,31 +339,39 @@ export function SafetyCodeEntry({ name, expected, busy, unavailable, error, onAp
   </div>;
 }
 
-/** Device grants without a relay row: listed for revocation. Reloads only when
-    my shares or their devices' presence change, not on every portal refresh. */
+/** Device grants without a relay row: listed for revocation, shares and grants
+    in one pass. Reloads only when my shares or their devices' presence change,
+    not on every portal refresh. A background check: a device the relay reports
+    offline is not asked, and one that does not answer keeps its last result
+    without a mark (docs/ui-principles.md §11). Devices come from the vault, not
+    the relay's list, so a relay cannot hide one. */
 export function OrphanDeviceGrants({
   portal,
   kind,
 }: {
   portal: RelayPortalSummaryDto;
-  kind: ShareKind;
+  /** Only one kind; both when omitted. */
+  kind?: ShareKind | undefined;
 }) {
   useI18n();
   const [orphans, setOrphans] = useState<
     { deviceId: string; grant: DeviceGrant }[]
   >([]);
-  // A refresh that fails keeps the last inventory; only one that never
-  // loaded says why. A failed revoke is a mark after its button.
-  const [loaded, setLoaded] = useState(false);
+  // Only an account whose certificates fail to verify says why; a failed
+  // revoke is a mark after its button.
   const [error, setError] = useState<string>();
   const [revokeError, setRevokeError] = useState<{ grantId: string; message: string }>();
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
-  const rows = kind === 'share' ? portal.sharedByMe : (portal.grantsByMe ?? []);
-  const rowsKey = rows.map((r) => `${r.deviceId}:${r.id}`).sort().join('|');
+  const kinds: ShareKind[] = kind ? [kind] : ['share', 'grant'];
+  const kindsKey = kinds.join(',');
+  const rows = kinds.flatMap((k) => (k === 'share' ? portal.sharedByMe : (portal.grantsByMe ?? [])).map((row) => ({ kind: k, row })));
+  const rowsKey = rows.map(({ kind: k, row }) => `${k}:${row.deviceId}:${row.id}`).sort().join('|');
   const presenceKey = portal.devices.map((d) => `${d.id}:${d.connected}`).sort().join('|');
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  const devicesRef = useRef(portal.devices);
+  devicesRef.current = portal.devices;
   useEffect(() => {
     const refresh = () => setRevision((r) => r + 1);
     window.addEventListener(OWNER_UNLOCKED_EVENT, refresh);
@@ -363,26 +380,41 @@ export function OrphanDeviceGrants({
   }, []);
   useEffect(() => {
     let active = true;
+    const wanted = kindsKey.split(',') as ShareKind[];
     void (async () => {
       const found: { deviceId: string; grant: DeviceGrant }[] = [];
-      for (const deviceId of await sharingGrantDevices()) {
-        const grants = await deviceGrants(deviceId);
+      const unread = new Set<string>();
+      const devices = devicesRef.current;
+      const offline = new Set(devices.filter((d) => d.connected === false).map((d) => d.id));
+      await Promise.all((await sharingGrantDevices()).map(async (deviceId) => {
+        if (offline.has(deviceId)) { unread.add(deviceId); return; }
+        let grants: DeviceGrant[];
+        try {
+          grants = await deviceGrants(deviceId, sharingDeviceName(deviceId, devices));
+        } catch {
+          unread.add(deviceId);
+          return;
+        }
         for (const grant of grants.filter(
           (g) =>
-            g.relayRef.kind === kind &&
+            wanted.includes(g.relayRef.kind) &&
             (g.expiresAt === null || g.expiresAt > Date.now()),
         )) {
           if (
             !rowsRef.current.some(
-              (r) => r.deviceId === deviceId && r.id === grant.relayRef.id,
+              ({ kind: k, row: r }) => k === grant.relayRef.kind && r.deviceId === deviceId && r.id === grant.relayRef.id,
             )
           )
             found.push({ deviceId, grant });
         }
-      }
+      }));
       if (active) {
-        setOrphans(found);
-        setLoaded(true);
+        // A device that was not read keeps what it showed before.
+        setOrphans((previous) => [
+          ...found,
+          ...previous.filter((o) => unread.has(o.deviceId) &&
+            !rowsRef.current.some(({ kind: k, row: r }) => k === o.grant.relayRef.kind && r.id === o.grant.relayRef.id)),
+        ]);
         setError(undefined);
       }
     })().catch((e: unknown) => {
@@ -394,14 +426,17 @@ export function OrphanDeviceGrants({
     return () => {
       active = false;
     };
-  }, [rowsKey, presenceKey, kind, revision]);
+  }, [rowsKey, presenceKey, kindsKey, revision]);
+  if (!orphans.length && !error) return null;
   return (
     <div className="space-y-3">
-      {orphans.map(({ deviceId, grant }) => (
+      {orphans.map(({ deviceId, grant }) => {
+        const deviceName = sharingDeviceName(deviceId, portal.devices);
+        return (
         <section key={grant.grantId} className="signed-share-state" data-tone="warn" aria-label={translate('sharing.stillActive')}>
           <p className="signed-share-title">
             <ShieldAlert size={14} aria-hidden="true" />
-            <span>{translate('sharing.orphanGrant', { name: grant.grantee.label, device: portal.devices.find((d) => d.id === deviceId)?.name ?? deviceId.slice(0, 8) })}</span>
+            <span>{translate('sharing.orphanGrant', { name: grant.grantee.label, device: deviceName })}</span>
           </p>
           <div className="signed-share-actions">
             <button
@@ -410,7 +445,7 @@ export function OrphanDeviceGrants({
               onClick={() => {
                 setBusy(true);
                 setRevokeError(undefined);
-                void deleteDeviceGrant(deviceId, grant.grantId)
+                void deleteDeviceGrant(deviceId, grant.grantId, deviceName)
                   .then(() => setRevision((r) => r + 1))
                   .catch((e: unknown) =>
                     setRevokeError({
@@ -428,8 +463,9 @@ export function OrphanDeviceGrants({
             {revokeError?.grantId === grant.grantId && <ErrorMark message={revokeError.message} />}
           </div>
         </section>
-      ))}
-      {error && !loaded && (
+        );
+      })}
+      {error && (
         <p className="flex items-center gap-1.5 text-sm text-[var(--theme-fg-muted)]">
           {translate('devices.unavailable')}
           <ErrorMark message={error} onRetry={() => setRevision((r) => r + 1)} />

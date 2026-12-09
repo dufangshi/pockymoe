@@ -18,13 +18,14 @@ const state = vi.hoisted(() => ({
   verified: vi.fn(),
   ownerKey: vi.fn(),
   announce: vi.fn(),
+  vaultDevices: vi.fn(async () => ['device']),
   reconciliation: 'missing',
   requireCode: true,
 }));
 const account = { accountKeyId: vectors.account.accountKeyId, accountPublicKey: vectors.account.accountPublicKey };
 vi.mock('../lib/sharedDeviceTrust', () => ({
   isProtectedSharingDevice: state.paired,
-  sharingGrantDevices: async () => ['device'],
+  sharingGrantDevices: () => state.vaultDevices(),
   sharingOwnerAccountKeyId: state.ownerKey,
 }));
 vi.mock('../lib/accountVault', () => ({ currentAccount: state.account }));
@@ -92,6 +93,7 @@ beforeEach(() => {
   state.ownerKey.mockResolvedValue(account.accountKeyId);
   state.reconciliation = 'missing';
   state.requireCode = true;
+  state.vaultDevices.mockReset().mockResolvedValue(['device']);
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
     value: { writeText: vi.fn().mockResolvedValue(undefined) },
@@ -211,7 +213,7 @@ it('keeps the grant action on an offline protected device, disabled, with the re
   await screen.findByText(CODE);
   expect(screen.getByRole('button', { name: 'They match, confirm' })).toBeDisabled();
   fireEvent.click(await screen.findByRole('button', { name: 'Why it is unavailable' }));
-  expect(screen.getByText(/protected device must be online/)).toBeVisible();
+  expect(screen.getByText('Laptop is offline. Signing this share onto it needs it online.')).toBeVisible();
   expect(state.grants).not.toHaveBeenCalled();
   expect(
     screen.queryByRole('button', { name: 'Copy invite link' }),
@@ -269,7 +271,8 @@ it('shows orphan device authorization and revokes it even when its relay row has
     grantsByMe: [],
   } as unknown as RelayPortalSummaryDto;
   const rendered = render(<OrphanDeviceGrants portal={portal} kind="share" />);
-  expect(await screen.findByText('The share with Recipient has ended, but device still holds their signed grant.')).toBeVisible();
+  // The relay does not list the device: the vault still names it, by its short ID.
+  expect(await screen.findByText('The share with Recipient has ended, but unlisted device device still holds their signed grant.')).toBeVisible();
   // An equal portal from the next refresh reads no device again.
   const loads = state.grants.mock.calls.length;
   rendered.rerender(<OrphanDeviceGrants portal={{ ...portal, devices: [] }} kind="share" />);
@@ -277,7 +280,7 @@ it('shows orphan device authorization and revokes it even when its relay row has
   expect(state.grants.mock.calls.length).toBe(loads);
   fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
   await waitFor(() =>
-    expect(state.revoke).toHaveBeenCalledWith('device', 'orphan'),
+    expect(state.revoke).toHaveBeenCalledWith('device', 'orphan', 'unlisted device device'),
   );
 });
 
@@ -325,4 +328,57 @@ it('shows a changed-key signing failure and never approves the relay row', async
   expect(state.approve).not.toHaveBeenCalled();
   fireEvent.click(await screen.findByRole('button', { name: 'Why it failed' }));
   expect(within(screen.getByRole('dialog', { name: 'Why it failed' })).getByText('Recipient key changed')).toBeVisible();
+});
+
+it('reads each device once for shares and grants, skips one the relay shows offline, and says nothing for one that does not answer', async () => {
+  state.vaultDevices.mockResolvedValue(['desk', 'old-mac', 'busy']);
+  state.grants.mockImplementation(async (deviceId: string) => {
+    if (deviceId === 'busy') throw new Error('busy is not answering. Try again when it is online.');
+    return [
+      { grantId: 'left-share', relayRef: { kind: 'share', id: 'gone' }, grantee: { label: 'Joe' }, expiresAt: null },
+      { grantId: 'left-grant', relayRef: { kind: 'grant', id: 'gone-too' }, grantee: { label: 'Ann' }, expiresAt: null },
+      { grantId: 'kept', relayRef: { kind: 'grant', id: 'live' }, grantee: { label: 'Bo' }, expiresAt: null },
+    ];
+  });
+  const portal = {
+    devices: [
+      { id: 'desk', name: 'Desk', connected: true },
+      { id: 'old-mac', name: 'Old Mac', connected: false },
+      { id: 'busy', name: 'Busy box', connected: true },
+    ],
+    sharedByMe: [],
+    grantsByMe: [{ id: 'live', deviceId: 'desk' }],
+  } as unknown as RelayPortalSummaryDto;
+  render(<OrphanDeviceGrants portal={portal} />);
+  expect(await screen.findByText('The share with Joe has ended, but Desk still holds their signed grant.')).toBeVisible();
+  expect(screen.getByText('The share with Ann has ended, but Desk still holds their signed grant.')).toBeVisible();
+  expect(screen.queryByText(/Bo has ended/)).toBeNull();
+  expect(state.grants.mock.calls.map(([id]) => id).sort()).toEqual(['busy', 'desk']);
+  // No anonymous page-level mark for a background check.
+  expect(screen.queryByText('Unavailable')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Why it failed' })).toBeNull();
+});
+
+it('renders nothing when no device holds a leftover grant', async () => {
+  const portal = { devices: [{ id: 'device', name: 'Laptop', connected: true }], sharedByMe: [], grantsByMe: [] } as unknown as RelayPortalSummaryDto;
+  const { container } = render(<OrphanDeviceGrants portal={portal} />);
+  await waitFor(() => expect(state.grants).toHaveBeenCalled());
+  expect(container).toBeEmptyDOMElement();
+});
+
+it('names the device a share check could not reach instead of a bare Unavailable', async () => {
+  state.grants.mockRejectedValue(new Error('Laptop is not answering. Try again when it is online.'));
+  render(<SignedShareDetails kind="share" row={row} />);
+  expect(await screen.findByText("Can't check on Laptop")).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Why it failed' }));
+  expect(within(screen.getByRole('dialog', { name: 'Why it failed' })).getByText('Laptop is not answering. Try again when it is online.')).toBeVisible();
+});
+
+it('leaves a check that failed for a locked account to the page notice', async () => {
+  state.paired.mockRejectedValue(new Error('certificate'));
+  state.account.mockResolvedValue(null);
+  render(<SignedShareDetails kind="share" row={row} quietWhenLocked />);
+  await waitFor(() => expect(state.paired).toHaveBeenCalled());
+  await act(async () => { await new Promise((done) => setTimeout(done, 20)); });
+  expect(screen.queryByText("Can't check on Laptop")).toBeNull();
 });
