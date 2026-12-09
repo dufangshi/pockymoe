@@ -504,6 +504,16 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 41,
+        name: "remove_pull_request_views",
+        // The device-wide Pull requests page was removed (docs/source-control.md).
+        // Drops the saved list views it kept; per-PR review state stays.
+        apply: |conn| {
+            conn.execute("DELETE FROM kv WHERE key='pr-saved-views'", [])?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

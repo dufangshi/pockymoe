@@ -88,7 +88,6 @@ import { startQuietEnrollment } from './lib/quietEnrollment';
 import { effectiveColorMode, themeChromeColor, useThemeRegistry } from './lib/themePacks';
 
 // The relay admin console is for the relay's administrator only.
-const PullRequestsPage = lazy(() => import('./pages/PullRequestsPage'));
 const RelayAdminPage = lazy(() => import('./pages/RelayAdminPage').then(module => ({ default: module.RelayAdminPage })));
 const DesktopWindowFrame = lazy(() => import('./desktop/DesktopWindowFrame'));
 const DesktopEntry = lazy(() => import('./desktop/DesktopEntry'));
@@ -328,11 +327,7 @@ function AppShell({
   const isThreadsRoute =
     layoutPathname === '/threads' ||
     /^\/devices\/[^/]+\/threads$/.test(layoutPathname);
-  // The Pull requests page scrolls its list and its open PR on their own.
-  const isPullRequestsRoute =
-    layoutPathname === '/pull-requests' ||
-    /^\/devices\/[^/]+\/pull-requests$/.test(layoutPathname);
-  const isViewportLockedRoute = isThreadDetailRoute || isThreadsRoute || isPullRequestsRoute;
+  const isViewportLockedRoute = isThreadDetailRoute || isThreadsRoute;
   const isThreadWorkspaceRoute =
     isThreadsRoute || isThreadDetailRoute;
   const isWorkspacesRoute =
@@ -349,7 +344,7 @@ function AppShell({
   // `/threads/new` and `/workspaces/new` only open a window over a workspace page:
   // they keep that page's shell, so following one does not rebuild the navigation.
   const isCreateLinkRoute = /^(?:\/devices\/[^/]+)?\/(?:threads|workspaces)\/new$/.test(layoutPathname);
-  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (isCreateLinkRoute || layoutPathname.startsWith('/desktop/devices') || layoutPathname === '/relay-account' || layoutPathname === '/schedules' || layoutPathname.startsWith('/desktop/orgs') || layoutPathname.startsWith('/desktop/projects') || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
+  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (isCreateLinkRoute || layoutPathname.startsWith('/desktop/devices') || layoutPathname === '/relay-account' || layoutPathname === '/schedules' || layoutPathname.startsWith('/desktop/orgs') || layoutPathname.startsWith('/desktop/projects') || isThreadWorkspaceRoute || isWorkspacesRoute);
   const isNativeApp =
     new URLSearchParams(location.search).get('nativeApp') === '1';
 
@@ -516,7 +511,7 @@ function AppShell({
               ? 'pt-0'
               : isThreadWorkspaceRoute
                 ? 'pt-0'
-                : isWorkspacesRoute || isPullRequestsRoute
+                : isWorkspacesRoute
                   ? 'pt-[env(safe-area-inset-top)] sm:pt-4'
                   : 'pt-4'
           } ${
@@ -768,7 +763,6 @@ function SupervisorRoutes({
         <Route path="/desktop/devices/:id/setup" element={<Suspense fallback={<DesktopOpening />}>{surface === 'desktop' ? <DesktopDevicesRoute /> : <WebDevicesRoute />}</Suspense>} />
         <Route path="/workspaces" element={<WorkspacesPage />} />
         <Route path="/workspaces/new" element={<NewWorkspaceRoute />} />
-        <Route path="/pull-requests" element={<Suspense fallback={null}><PullRequestsPage /></Suspense>} />
         <Route path="/relay-account" element={<RelayAccountPage />} />
         <Route path="/schedules" element={<SchedulesPage />} />
         <Route path="/desktop/orgs" element={<OrgsPage />} />
@@ -784,7 +778,6 @@ function SupervisorRoutes({
         <Route path="/threads/:id" element={<ThreadRoutePluginScope><ThreadDetailPage /></ThreadRoutePluginScope>} />
         <Route path="/devices/:relayDeviceId/workspaces" element={<WorkspacesPage />} />
         <Route path="/devices/:relayDeviceId/workspaces/new" element={<NewWorkspaceRoute />} />
-        <Route path="/devices/:relayDeviceId/pull-requests" element={<Suspense fallback={null}><PullRequestsPage /></Suspense>} />
         <Route path="/devices/:relayDeviceId/threads" element={<ThreadsPage />} />
         <Route path="/devices/:relayDeviceId/threads/import" element={<ThreadImportPage />} />
         <Route path="/devices/:relayDeviceId/threads/new" element={<NewThreadRoute />} />

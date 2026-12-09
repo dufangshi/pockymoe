@@ -1,9 +1,8 @@
-//! Supervisor glue: which repositories this device knows, the device-wide PR
-//! list, and the review actions the Web, the CLI and agents call.
+//! Supervisor glue: which repositories this device knows (to find a reviewed
+//! PR's local checkout) and the review actions the Web, the CLI and agents call.
 use super::*;
 use crate::source_control::hosts::Host;
 use crate::Supervisor;
-use futures_util::{stream, StreamExt};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -127,86 +126,7 @@ impl Supervisor {
             .find(|k| same(&k.repository, repo) && k.root.is_some())
     }
 
-    /// Every PR in the device's repositories in one state. Filtering by author,
-    /// review, checks and text happens in the page, on this one list.
-    pub async fn pull_request_page(&self, state: &str) -> Result<Value> {
-        let known = self.review_repositories()?;
-        let results: Vec<(KnownRepository, Result<Vec<PullSummary>>)> = stream::iter(known)
-            .map(|known| async move {
-                let result = async {
-                    let host = self.source_host(&known.repository)?;
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(45),
-                        list(host.as_ref(), &known.repository, state),
-                    )
-                    .await
-                    .context("Host did not answer in time")?
-                }
-                .await;
-                (known, result)
-            })
-            .buffer_unordered(4)
-            .collect()
-            .await;
-        let mut hosts: Vec<Repository> = Vec::new();
-        let mut pulls = Vec::new();
-        let mut repositories = Vec::new();
-        for (known, result) in results {
-            let entry = json!({
-                "repository": known.repository,
-                "workspaceId": known.workspace_id,
-                "workspaceLabel": known.workspace_label,
-            });
-            match result {
-                Ok(list) => {
-                    if !hosts.iter().any(|h| h.host == known.repository.host) {
-                        hosts.push(known.repository.clone());
-                    }
-                    let mut entry = entry;
-                    entry["count"] = json!(list.len());
-                    repositories.push(entry);
-                    pulls.extend(list);
-                }
-                Err(error) => {
-                    let mut entry = entry;
-                    entry["error"] = json!(bounded(&error.to_string(), 300));
-                    repositories.push(entry);
-                }
-            }
-        }
-        // Who "me" is on each host, for the author and review-requested filters.
-        let viewers: serde_json::Map<String, Value> = stream::iter(hosts)
-            .map(|repo| async move {
-                let login = async {
-                    let host = self.source_host(&repo).ok()?;
-                    let value = host
-                        .request("GET", &host.identity_path(), None)
-                        .await
-                        .ok()?;
-                    opt_str(&value["login"])
-                        .or(opt_str(&value["username"]))
-                        .or(opt_str(&value["nickname"]))
-                }
-                .await;
-                (repo.host, login.map(Value::String).unwrap_or(Value::Null))
-            })
-            .buffer_unordered(4)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect();
-        stack::infer(&mut pulls);
-        pulls.sort_by(|a: &PullSummary, b| b.updated_at.cmp(&a.updated_at));
-        Ok(json!({
-            "state": state,
-            "pulls": pulls,
-            "repositories": repositories,
-            "viewers": viewers,
-            "fetchedAt": pockymoe_protocol::now_rfc3339(),
-        }))
-    }
-
-    /// A review action on a PR named by URL (the Web's device-wide surface).
+    /// A review action on a PR named by URL (the thread Git panel's review).
     pub async fn pull_request_review(
         self: &Arc<Self>,
         url: &str,
@@ -557,7 +477,7 @@ impl Supervisor {
         Ok((head, files, on_host))
     }
 
-    /// "Work on PR" from the Pull requests page: a new idle thread in the
+    /// "Work on PR" from a PR review: a new idle thread in the
     /// repository's workspace, on a managed worktree at the PR head.
     async fn pull_request_work_on(
         &self,
@@ -679,13 +599,6 @@ impl Supervisor {
         };
         self.pull_request_review_on(&repo, number, action, input, caller)
             .await
-    }
-
-    pub fn pull_request_views(&self) -> Result<Value> {
-        Ok(json!({"views":store::views(&self.db)?}))
-    }
-    pub fn save_pull_request_views(&self, input: &Value) -> Result<Value> {
-        Ok(json!({"views":store::save_views(&self.db, &input["views"])?}))
     }
 }
 
