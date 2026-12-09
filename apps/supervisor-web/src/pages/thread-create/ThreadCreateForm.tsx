@@ -41,6 +41,7 @@ import {
 import { workspaceShare } from '../../lib/shareRules';
 import { currentRelayDeviceIdFromPath } from '../../lib/relayRoutes';
 import { worktreeNameFromTitle, worktreePathPreview, worktreeText } from '../../lib/worktreeI18n';
+import { readWorkspaceSort, sortWorkspaces, useWorkspaceSort } from '../../lib/workspaceOrder';
 
 function canStart(backend: AgentBackendDto) {
   return backend.enabled && backend.capabilities.sessions.resume && backend.capabilities.turns.start;
@@ -190,6 +191,8 @@ export function ThreadCreateForm({
 
   const hostScope = useHostScope();
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
+  // The order of the Workspaces page: pinned, then the reader's choice.
+  const [workspaceSort] = useWorkspaceSort();
   const [backends, setBackends] = useState<AgentBackendDto[]>([]);
   const [allAgentOptions, setAgentOptions] = useState<ModelOptionDto[]>([]);
   // A recipient whose grant gives them their own sign-ins on this device.
@@ -349,7 +352,7 @@ export function ThreadCreateForm({
         const requested = initialWorkspaceId ?? null;
         setWorkspaceId(
           requested === null
-            ? (workspaceRecords[0]?.id ?? '')
+            ? (sortWorkspaces(workspaceRecords, readWorkspaceSort())[0]?.id ?? '')
             : workspaceRecords.some((workspace) => workspace.id === requested)
               ? requested
               : '',
@@ -748,7 +751,7 @@ export function ThreadCreateForm({
             className={`${controlClass} min-w-0 flex-1`}
           >
             {!workspaceId ? <option value="">{translate("workbench.chooseAWorkspace")}</option> : null}
-            {workspaces.map((workspace) => (
+            {sortWorkspaces(workspaces, workspaceSort).map((workspace) => (
               <option key={workspace.id} value={workspace.id}>
                 {workspace.label} · {shortPath(workspace.absPath)}
               </option>

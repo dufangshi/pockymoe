@@ -8,6 +8,7 @@ import type {
 } from '@pockymoe/shared';
 import type { WorkbenchThread } from '@pockymoe/thread-ui';
 import { relayModeActive, request } from '../lib/api';
+import { readWorkspaceSort, sortWorkspaces, type WorkspaceSort } from '../lib/workspaceOrder';
 
 export interface SplitThreadSelection {
   deviceId: string | null;
@@ -86,13 +87,9 @@ export function rankSplitDevices(
     );
   });
 }
-export function rankSplitWorkspaces(workspaces: WorkspaceDto[]) {
-  return [...workspaces].sort(
-    (a, b) =>
-      Number(Boolean(b.isFavorite)) - Number(Boolean(a.isFavorite)) ||
-      (b.lastOpenedAt ?? '').localeCompare(a.lastOpenedAt ?? '') ||
-      a.label.localeCompare(b.label),
-  );
+/** The workspace order of every workspace list: pinned, then the reader's choice (docs/workspaces.md). */
+export function rankSplitWorkspaces(workspaces: WorkspaceDto[], sort: WorkspaceSort = readWorkspaceSort()) {
+  return sortWorkspaces(workspaces, sort);
 }
 
 /** Explicit transports never mutate the browser's selected device or route. */

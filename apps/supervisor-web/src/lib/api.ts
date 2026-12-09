@@ -2319,6 +2319,11 @@ export function updateWorkspaceFavorite(
   });
 }
 
+/** The owner opened the workspace's thread list (docs/workspaces.md); the Supervisor throttles the write. */
+export function markWorkspaceOpened(id: string) {
+  return request<WorkspaceDto>(`api/workspaces/${encodeURIComponent(id)}/open`, { method: 'POST' });
+}
+
 export function connectSupervisorEvents(
   onEvent: (event: ThreadEventEnvelope) => void,
   target?: { deviceId: string | null; threadId: string | null },

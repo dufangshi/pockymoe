@@ -31,6 +31,7 @@ pub(crate) mod thread_summary;
 mod turn_selection;
 mod update;
 mod watches;
+mod workspace_opens;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -399,6 +400,8 @@ pub struct Supervisor {
     pub subscription_usage: crate::subscription::SubscriptionUsage,
     pub device_monitor: crate::device_metrics::DeviceMonitor,
     pub(crate) harness: harness_release::HarnessState,
+    /// When each workspace was last marked opened (`workspace_opens`).
+    pub(crate) workspace_opens: workspace_opens::WorkspaceOpens,
     /// Deleted threads whose history remains (`thread_delete`).
     pub(crate) thread_deletions: thread_delete::ThreadDeletions,
     /// The optional local-mode passcode, cached from `kv`.
@@ -565,6 +568,7 @@ impl Supervisor {
             subscription_usage: Default::default(),
             device_monitor: Default::default(),
             harness: Default::default(),
+            workspace_opens: Default::default(),
             thread_deletions: Default::default(),
         };
         for runtime in supervisor.runtimes.values() {
@@ -1258,14 +1262,15 @@ impl Supervisor {
                 "SELECT id, host_id, label, abs_path, is_favorite, created_at, last_opened_at FROM workspaces ORDER BY created_at DESC",
             )?;
             let rows = stmt.query_map([], |row| {
+                let created_at: String = row.get(5)?;
                 Ok(WorkspaceDto {
                     id: row.get(0)?,
                     host_id: row.get(1)?,
                     label: row.get(2)?,
                     abs_path: row.get(3)?,
                     is_favorite: row.get::<_, i64>(4)? != 0,
-                    created_at: row.get(5)?,
-                    last_opened_at: row.get(6)?,
+                    last_opened_at: workspace_opens::recorded_open(&created_at, row.get(6)?),
+                    created_at,
                     agent_isolated: false,
                 })
             })?;
@@ -1353,7 +1358,7 @@ impl Supervisor {
         self.db.with(|conn| {
             conn.execute(
                 "INSERT INTO workspaces(id, host_id, label, abs_path, is_favorite, created_at, last_opened_at)
-                 VALUES (?1,?2,?3,?4,0,?5,?5)",
+                 VALUES (?1,?2,?3,?4,0,?5,NULL)",
                 params![id, self.db.host_id, label, abs_path.to_string_lossy().to_string(), now],
             )?;
             Ok(())
@@ -1380,17 +1385,6 @@ impl Supervisor {
             conn.execute(
                 "UPDATE workspaces SET is_favorite=?1 WHERE id=?2",
                 params![favorite as i64, id],
-            )?;
-            Ok(())
-        })?;
-        self.get_workspace(id)
-    }
-
-    pub fn open_workspace(&self, id: &str) -> Result<WorkspaceDto> {
-        self.db.with(|conn| {
-            conn.execute(
-                "UPDATE workspaces SET last_opened_at=?1 WHERE id=?2",
-                params![now_rfc3339(), id],
             )?;
             Ok(())
         })?;
@@ -2327,7 +2321,7 @@ impl Supervisor {
         self.db.with(|conn| {
             conn.execute(
                 "INSERT INTO workspaces(id, host_id, label, abs_path, is_favorite, created_at, last_opened_at)
-                 VALUES (?1,?2,?3,?4,0,?5,?5)",
+                 VALUES (?1,?2,?3,?4,0,?5,NULL)",
                 params![id, self.db.host_id, label, stored, now],
             )?;
             Ok(())

@@ -46,6 +46,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Git](git.md): the Git panel, rewind, diffs and Git writes
 - [VS Code through Remote Tunnels](vscode.md): the owner's official VS Code on vscode.dev, install, sign-in, running, privacy
 - [Worktree management](worktrees.md): thread working copies, actual cwd and controlled execution
+- [Workspaces](workspaces.md): when a workspace was added and last opened (what counts as opening), and the shared list order
 - [Agent isolation](agent-isolation.md): keep agents outside a device or workspace out of it
 - [Dokploy connections and persistent sandboxes](environments.md): standalone sandboxes, sudo/locked/TUN profiles, host sign-in and directory mounts, joining an account (yours or a friend's)
 - [Org sandboxes](sandboxes.md): org-owned devices assigned to one member; provisioner delegations, sandbox records, hand-offs and revocations; the provisioner's Dokploy provider, compose shape, volumes, reassignment and enrolment escrow; the sandbox image and its `container-run` keeper (not available in the product yet)
