@@ -15,17 +15,15 @@ authentication and Git SSH/HTTPS transport credentials are separate.
 Thread tools → Linked PRs and issues shows the thread's links and watch status.
 The Git panel's PR view uses a fixed header and browse toolbar above one
 scrollable dock body (at every dock width and on phones). It lists linked PRs
-(enriched with title, state badge, and check mark) and issues, accepts manual
+(enriched with title and state badge, one host read per linked PR) and issues, accepts manual
 links, browses host items with a per-browser state filter (`open`, `merged`,
 `closed`, `all`; default `open`, showing the active state and item count), and
 creates PRs or issues. "New pull request" pre-fills the current branch as head
 and the default branch as base (folding "Stack on PR" under Advanced options),
 pushes the current branch if it has no upstream, and only offers "Publish
 repository" when no remote exists; "Cleanup suggestions (N)" appears when merged
-worktrees are detected. The "All pull requests" list icon opens the device-wide
-PR list in place inside the dock without leaving the thread; opening the
-standalone `/pull-requests` page is an explicit "Open in new page" control with
-an external-page icon. Opening any linked or browsed PR enters the single
+worktrees are detected. There is no device-wide PR list: the view covers the
+thread's repository and its linked items only. Opening any linked or browsed PR enters the single
 unified `PullRequestReview` view directly (with Edit title & description,
 Watch/Unwatch, and Create worktree in its `⋯` menu; merged and closed PRs show
 explicit state badges with no conflict claim and no enabled merge, review, or
@@ -62,18 +60,13 @@ REST summaries do not provide
 the same required-check and merge-queue detail as GitHub GraphQL.
 One watch is active per thread. Starting another replaces the previous watch.
 
-## Pull requests page and review
+## PR review
 
-Workspaces → Pull requests (`/pull-requests`, `/devices/ID/pull-requests`) lists the
-PRs of every repository this device knows: the remotes of its workspaces (fork
-upstreams included) and repositories of linked PRs. The state (open, merged,
-closed, all) is read from the hosts; involvement (authored, review requested),
-review decision, checks, drafts and repository narrow the same list, and the
-search box accepts `author:`, `label:`, `-label:`, `draft:`, `is:draft` and
-`review:`. Sorts: merge readiness (approved and passing first, drafts and
-failing later), updated, newest, oldest, largest, smallest. The last filters are
-kept per browser; saved views are kept on the Supervisor
-(`/api/source-control/pull-request-views`), so every browser of the device sees them.
+A PR opened from a thread's Git panel (a linked PR, a browsed PR of the thread's
+repository, or a stack layer) shows its review in the dock. The device-wide
+Pull requests page, its in-dock "All PRs" list and its saved views were removed;
+upgrading drops the saved views (runtime migration 41). Nothing lists or polls
+the PRs of every repository on the device.
 
 An open PR shows Conversation (description, reviewers, comments, reviews, review
 threads with Reply and Resolve), Code (changed files with the Git panel's diff
@@ -88,7 +81,7 @@ review in its Git dock; the dock's PR view also has a Review button per linked P
   send the owner's. The review summary is a draft too. Submit sends Comment,
   Approve or Request changes with every draft in one review; only what was sent is
   cleared. A draft written on an older head says so.
-- **Head guard.** The page pins the head it loaded. A poll (every minute and when
+- **Head guard.** The review pins the head it loaded. A poll (every minute and when
   the page shows again) notices new commits and offers "Load new commits". Submit
   and merge carry that head and are refused when the host has moved on (GitHub,
   Forgejo and GitLab approval also guard in the write itself).
@@ -196,7 +189,6 @@ or a linked PR (`pockymoe guide pr`). Agent drafts are separate from the owner's
 
 Owner-only, like every `/api/source-control/` route:
 
-- `GET /api/source-control/pull-requests?state=open|closed|merged|all` → `{pulls, repositories, viewers, fetchedAt}`
 - `POST /api/source-control/pull-requests/{action}` with `url` and the action's fields:
   `detail`, `head`, `files`, `drafts`, `draftSave`, `draftDelete`, `submit`
   (`event`, `body`, `expectedHead`), `reply`, `resolve`, `comment`, `update`, `viewed`
@@ -205,7 +197,6 @@ Owner-only, like every `/api/source-control/` route:
   `removeAgentCredits`), `mergeMessage`, `rerun` (`token`), `revert`, `guide`,
   `guideShow`, `link` (`threadId`), `workOn` (`workspaceId`), `stack`,
   `mergeStack` (`method`, `expectedHeads: [{number, headSha}]`), `rebaseStack` (`expectedHeads`).
-- `GET/PUT /api/source-control/pull-request-views`
 - Settings: `review` in `/api/source-control/settings` (`removeAgentCredits`,
   `guideSource`, `guideModel`, `guideInstructions`, `guideWorkspaceInstructions`).
 

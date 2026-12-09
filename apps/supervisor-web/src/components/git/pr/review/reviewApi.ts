@@ -49,31 +49,9 @@ export interface DetailResponse {
   workspace: { id: string | null; label: string | null } | null; removeAgentCredits: boolean;
   stack?: Stack | null;
 }
-export interface PageResponse {
-  state: string; pulls: PullSummary[]; fetchedAt: string; viewers: Record<string, string | null>;
-  repositories: { repository: Repository; workspaceId: string | null; workspaceLabel: string | null; count?: number; error?: string }[];
-}
-export interface SavedView { id: string; name: string; query: ListQuery }
-export interface ListQuery {
-  state: 'open' | 'closed' | 'merged' | 'all'; involvement: 'all' | 'authored' | 'reviewing'; author: string;
-  draft: 'all' | 'only' | 'hide'; review: 'all' | 'approved' | 'changesRequested' | 'reviewRequired' | 'none';
-  checks: 'all' | 'passed' | 'failed' | 'pending'; repository: string; search: string; sort: SortKey;
-}
-export type SortKey = 'ready' | 'updated' | 'newest' | 'oldest' | 'largest' | 'smallest';
-
-export function fetchPullRequests(deviceId: string | null | undefined, state: string, signal?: AbortSignal) {
-  return request<PageResponse>(`${sourceRoot(deviceId)}/source-control/pull-requests?state=${encodeURIComponent(state)}`, signal ? { signal } : undefined);
-}
 export function reviewAction<T = unknown>(deviceId: string | null | undefined, action: string, url: string, input: Record<string, unknown> = {}, signal?: AbortSignal) {
   return request<T>(`${sourceRoot(deviceId)}/source-control/pull-requests/${action}`, { method: 'POST', body: JSON.stringify({ ...input, url }), ...(signal ? { signal } : {}) });
 }
-export function fetchViews(deviceId: string | null | undefined) {
-  return request<{ views: SavedView[] }>(`${sourceRoot(deviceId)}/source-control/pull-request-views`);
-}
-export function saveViews(deviceId: string | null | undefined, views: SavedView[]) {
-  return request<{ views: SavedView[] }>(`${sourceRoot(deviceId)}/source-control/pull-request-views`, { method: 'PUT', body: JSON.stringify({ views }) });
-}
-
 /** A PR's place in a stack; position 1 sits on the base branch. */
 export interface StackRef { id: string; position: number; size: number; native: boolean }
 export interface StackLayer { number: number; url: string; title: string; state: PullState; draft: boolean; headRef: string; headSha: string; baseRef: string }

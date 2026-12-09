@@ -48,14 +48,6 @@ pub struct StackHead {
     pub head_sha: String,
 }
 
-fn repo_key(p: &PullSummary) -> String {
-    format!(
-        "{}/{}/{}",
-        p.repository.host, p.repository.owner, p.repository.name
-    )
-    .to_lowercase()
-}
-
 /// Open PRs of one repository grouped into chains: each group is ordered from
 /// the layer on a plain branch upward. A branch with two PRs on top lists both
 /// children in number order after their parent.
@@ -105,40 +97,6 @@ fn chains(pulls: &[&PullSummary]) -> Vec<Vec<usize>> {
         }
     }
     groups
-}
-
-/// Fill `stack` for open PRs that sit in an inferred stack (host stacks stay).
-pub fn infer(pulls: &mut [PullSummary]) {
-    let mut keys: Vec<String> = pulls.iter().map(repo_key).collect();
-    keys.sort();
-    keys.dedup();
-    for key in keys {
-        let members: Vec<usize> = (0..pulls.len())
-            .filter(|&i| repo_key(&pulls[i]) == key && pulls[i].stack.is_none())
-            .collect();
-        let refs: Vec<&PullSummary> = members.iter().map(|&i| &pulls[i]).collect();
-        let groups = chains(&refs);
-        let assigned: Vec<(usize, StackRef)> = groups
-            .iter()
-            .flat_map(|group| {
-                let root = refs[group[0]].number;
-                group.iter().enumerate().map(move |(position, &local)| {
-                    (
-                        local,
-                        StackRef {
-                            id: format!("inferred-{root}"),
-                            position: position as u64 + 1,
-                            size: group.len() as u64,
-                            native: false,
-                        },
-                    )
-                })
-            })
-            .collect();
-        for (local, reference) in assigned {
-            pulls[members[local]].stack = Some(reference);
-        }
-    }
 }
 
 fn layer(p: &PullSummary) -> StackLayer {

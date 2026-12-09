@@ -1,10 +1,5 @@
-/* Pull requests page and PR review. Theme variables only, so packs restyle it
+/* PR review. Theme variables only, so packs restyle it
    (docs/theme-packs.md); behaviour never depends on the pack. */
-.pr-page { display: flex; flex-direction: column; min-height: 0; min-width: 0; height: 100%; color: var(--theme-fg); font-size: 13px; }
-.pr-split { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
-@media (min-width: 1100px) { .pr-split[data-detail] { grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); } .pr-split[data-detail] .pr-list { border-right: 1px solid var(--theme-border); } }
-@media (max-width: 1099px) { .pr-split[data-detail] .pr-list { display: none; } }
-
 .pr-icon { display: inline-grid; place-items: center; flex: none; min-width: 32px; height: 32px; padding: 0 6px; gap: 4px; grid-auto-flow: column; border: 0; border-radius: 7px; background: transparent; color: var(--theme-fg-muted); font: inherit; }
 .pr-icon svg { width: 16px; height: 16px; }
 .pr-icon.is-active { color: var(--theme-accent); }
@@ -41,35 +36,12 @@
 .pr-mark[data-decision='changesRequested'] { color: var(--status-warning-fg); }
 .pr-mark[data-decision='reviewRequired'] { color: var(--theme-fg-muted); }
 
-/* List */
-.pr-list { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
-.pr-list-bar { display: flex; align-items: center; gap: 4px; padding: 8px 8px 4px 12px; }
-.pr-search { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; height: 34px; padding: 0 9px; border: 1px solid var(--theme-border); border-radius: 8px; background: var(--theme-surface); }
-.pr-search svg { width: 15px; height: 15px; flex: none; color: var(--theme-fg-muted); }
-.pr-search input:not([type='checkbox']):not([type='radio']) { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: inherit; font: inherit; }
-.pr-pills-strip { flex: none; --hscroll-bg: var(--theme-panel); }
-.pr-pills { display: flex; gap: 6px; padding: 4px 12px 8px; overflow-x: auto; scrollbar-width: none; }
-.pr-pills::-webkit-scrollbar { display: none; }
-.pr-pills .pm-select { flex: none; min-height: 30px; font-size: 12.5px; }
-.pr-clear { display: inline-flex; align-items: center; gap: 4px; flex: none; min-height: 30px; padding: 0 8px; border: 0; background: transparent; color: var(--theme-accent); font: inherit; font-size: 12.5px; white-space: nowrap; }
-.pr-clear svg { width: 13px; height: 13px; }
-.pr-list-note { display: flex; align-items: center; gap: 6px; padding: 0 12px 6px; color: var(--theme-fg-muted); font-size: 12px; }
-.pr-list-summary { margin: 0; padding: 0 12px 6px; color: var(--theme-fg-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.pr-rows { flex: 1; min-height: 0; margin: 0; padding: 0 0 max(12px, env(safe-area-inset-bottom)); overflow-y: auto; list-style: none; border-top: 1px solid var(--theme-border); }
-.pr-rows > li + li { border-top: 1px solid var(--theme-border); }
-.pr-row { display: flex; align-items: flex-start; gap: 9px; width: 100%; min-height: 56px; padding: 9px 12px; border: 0; background: transparent; color: inherit; font: inherit; text-align: start; }
-.pr-row > .pr-mark { margin-top: 2px; }
-.pr-row[aria-current='true'] { background: var(--theme-surface-strong, var(--theme-surface)); box-shadow: inset 3px 0 0 var(--theme-accent-solid); }
-.pr-row-main { display: grid; gap: 3px; flex: 1; min-width: 0; }
-.pr-row-title { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; }
-.pr-row-title-text { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.35; }
+/* Shared row metadata */
 .pr-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; margin: 0; color: var(--theme-fg-muted); font-size: 12px; }
 .pr-row-meta code { font-size: 11.5px; }
-.pr-label { display: inline-flex; align-items: center; gap: 4px; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 9px; border: 1px solid var(--theme-border); font-size: 11px; }
-.pr-label::before { content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pr-label, var(--theme-fg-muted)); }
-@media (hover: hover) { .pr-row:hover, .pr-icon:hover:not(:disabled) { background: var(--theme-hover); color: var(--theme-fg); } }
-.pr-row:active, .pr-icon:active:not(:disabled), .pr-button:active { background: var(--theme-hover); }
-.pr-row:focus-visible, .pr-icon:focus-visible, .pr-button:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: -2px; }
+@media (hover: hover) { .pr-icon:hover:not(:disabled) { background: var(--theme-hover); color: var(--theme-fg); } }
+.pr-icon:active:not(:disabled), .pr-button:active { background: var(--theme-hover); }
+.pr-icon:focus-visible, .pr-button:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: -2px; }
 
 /* Menus */
 .pr-menu { position: fixed; z-index: 120; display: grid; min-width: 220px; max-width: min(320px, calc(100vw - 16px)); max-height: min(70vh, 480px); overflow-y: auto; padding: 4px; border: 1px solid var(--theme-border); border-radius: 9px; background: var(--theme-panel); color: var(--theme-fg); box-shadow: var(--theme-shadow, 0 8px 24px #0003); font-size: 13px; }
@@ -98,8 +70,6 @@
   .pr-tabs { gap: 0; }
   .pr-tabs > button { padding: 0 9px; font-size: 12.5px; }
 }
-/* Narrow, the page header's Back already returns to the list. */
-@media (max-width: 1099px) { .pr-split .pr-review-head > .pr-back { display: none; } .pr-split .pr-review-head .pr-review-title { grid-column: 1 / 3; } }
 .pr-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 12px 0; padding: 7px 10px; border: 1px solid var(--status-warning-border); border-radius: 8px; background: var(--status-warning-bg); color: var(--theme-fg); font-size: 12.5px; }
 .pr-banner[data-tone='error'] { border-color: var(--status-danger-border); background: var(--status-danger-bg); }
 .pr-banner > span { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 6px; }

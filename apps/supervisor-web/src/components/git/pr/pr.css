@@ -57,8 +57,7 @@
    PR dock layout inside ThreadGitPanel (.thread-git-body):
    Fixed header + single scroll region at every dock width and on phones.
    ============================================================================ */
-.pr-dock-panel,
-.pr-dock-all {
+.pr-dock-panel {
   display: flex;
   flex-direction: column;
   flex: 1 1 0;
@@ -72,34 +71,13 @@
   color: var(--theme-fg);
 }
 
-.pr-dock-all > .pr-list {
-  flex: 1 1 0;
-  min-height: 0;
-}
-
-.pr-dock-header,
-.pr-dock-all-head {
+.pr-dock-header {
   flex: none;
   display: grid;
   gap: 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--theme-border);
   background: var(--theme-panel);
-}
-
-.pr-dock-all-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.pr-dock-all-head strong {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .pr-dock-title-bar {
@@ -119,8 +97,7 @@
   white-space: nowrap;
 }
 
-.pr-dock-panel .pr-icon-btn,
-.pr-dock-all .pr-icon-btn {
+.pr-dock-panel .pr-icon-btn {
   display: inline-grid;
   place-items: center;
   flex: none;
@@ -136,8 +113,7 @@
   cursor: pointer;
 }
 
-.pr-dock-panel .pr-toolbar-btn,
-.pr-dock-all .pr-page-open-link {
+.pr-dock-panel .pr-toolbar-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -658,20 +634,17 @@
   text-decoration: none;
 }
 
-.pr-dock-panel :is(button, a, input, textarea):focus-visible,
-.pr-dock-all :is(button, a, input, textarea):focus-visible {
+.pr-dock-panel :is(button, a, input, textarea):focus-visible {
   outline: 2px solid var(--theme-accent-solid);
   outline-offset: -2px;
 }
 
 @media (hover: hover) {
   .pr-dock-panel .pr-icon-btn:hover:not(:disabled),
-  .pr-dock-all .pr-icon-btn:hover:not(:disabled),
   .pr-dock-panel .pr-detail-tab:hover:not(:disabled) {
     background: var(--theme-hover);
     color: var(--theme-fg);
   }
-  .pr-dock-all .pr-page-open-link:hover,
   .pr-dock-panel .pr-toolbar-btn:hover:not(:disabled),
   .pr-dock-panel .pr-quiet-btn:hover:not(:disabled) {
     background: var(--theme-hover);
@@ -685,14 +658,12 @@
 }
 
 @media (max-width: 639px) {
-  .pr-dock-panel .pr-icon-btn,
-  .pr-dock-all .pr-icon-btn {
+  .pr-dock-panel .pr-icon-btn {
     width: 40px;
     height: 40px;
     min-height: 40px;
   }
   .pr-dock-panel .pr-toolbar-btn,
-  .pr-dock-all .pr-page-open-link,
   .pr-browse-bar .pm-select,
   .pr-browse-search-group > button,
   .pr-dock-panel .pr-detail-tab,
@@ -721,8 +692,7 @@
   .pr-tab-entry,
   .pr-merge-split,
   .pr-tab-entry-state
-),
-:root[data-theme-preset='terminal'] .pr-dock-all :is(.pr-icon-btn, .pr-page-open-link) {
+) {
   border-radius: 0;
 }
 

@@ -63,41 +63,6 @@ beforeEach(() => {
     if (path.includes('/source-control/pull-requests/update') || path.includes('/source-control/pull-requests/')) {
       return { ok: true };
     }
-    if (path.includes('/source-control/pull-requests')) {
-      return {
-        state: 'open',
-        pulls: [
-          {
-            url: 'https://github.com/a/b/pull/42',
-            number: 42,
-            title: 'Review me',
-            state: 'open',
-            draft: false,
-            author: { login: 'alice' },
-            repository: { owner: 'a', name: 'b', host: 'github.com', kind: 'github' },
-            headRef: 'feat/x',
-            baseRef: 'main',
-            headSha: 'reviewed-head',
-            createdAt: '2026-11-29T10:00:00Z',
-            updatedAt: '2026-11-29T11:00:00Z',
-            checks: 'passed',
-            reviewDecision: null,
-            requestedReviewers: [],
-            additions: 10,
-            deletions: 2,
-            changedFiles: 1,
-            comments: 0,
-            labels: [],
-          },
-        ],
-        fetchedAt: '2026-11-29T11:00:00Z',
-        viewers: {},
-        repositories: [{ repository: { owner: 'a', name: 'b', host: 'github.com', kind: 'github' }, workspaceId: 'w1', workspaceLabel: 'b' }],
-      };
-    }
-    if (path.includes('/pull-request-views')) {
-      return { views: [] };
-    }
     return {
       links: [
         {
@@ -113,6 +78,9 @@ beforeEach(() => {
   action.mockImplementation(async (_thread: string, op: string) => {
     if (op === 'watchStatus') return { state: { active: false } };
     if (op === 'cleanup') return { suggestions: [] };
+    if (op === 'show') {
+      return { data: { number: 42, title: 'Review me', state: 'open', draft: false, html_url: 'https://github.com/a/b/pull/42' } };
+    }
     if (op === 'list') {
       return {
         data: [
@@ -136,10 +104,13 @@ it('opens PullRequestReview directly from a linked PR row (single detail view) a
     />,
   );
 
-  // Enriched linked PR row shows title, Open badge, check mark — and no duplicate Review icon button.
-  // The title arrives with the row's second (enrichment) request; allow for a loaded CI runner.
+  // Enriched linked PR row shows title and Open badge — and no duplicate Review icon button.
+  // The title arrives with the row's own `show` read; allow for a loaded CI runner.
   const rowBtn = await screen.findByRole('button', { name: /#42.*Review me/ }, { timeout: 5000 });
   expect(within(rowBtn).getByText('Open')).toBeVisible();
+  // One host read for the linked PR, never the removed device-wide PR listing.
+  expect(action).toHaveBeenCalledWith('thread', 'show', { workingCopyId: 'copy', number: 42, kind: 'pr', url: 'https://github.com/a/b/pull/42' }, 'device');
+  expect(request.mock.calls.some(([path]) => /\/source-control\/pull-requests(\?|$)|pull-request-views/.test(String(path)))).toBe(false);
   expect(screen.queryByRole('button', { name: 'Review #42' })).toBeNull();
   expect(screen.queryByTestId('pr-detail-card')).toBeNull();
 
@@ -171,9 +142,6 @@ it('shows merged PR state in the unified review view without conflict claim or m
         headSha: 'merged-head',
       });
     }
-    if (path.includes('/source-control/pull-requests')) {
-      return { state: 'all', pulls: [], fetchedAt: '2026-11-29T11:00:00Z', viewers: {}, repositories: [] };
-    }
     return {
       links: [
         { url: 'https://github.com/a/b/pull/39', number: 39, kind: 'pr', repository: { owner: 'a', name: 'b', host: 'github.com', kind: 'github' } },
@@ -181,6 +149,7 @@ it('shows merged PR state in the unified review view without conflict claim or m
     };
   });
 
+  action.mockImplementation(async (_thread: string, op: string) => (op === 'cleanup' ? { suggestions: [] } : { data: [] }));
   render(<PullRequestsPanel threadId="thread" workingCopyId="copy" />);
   fireEvent.click(await screen.findByRole('button', { name: /a\/b · PR #39/ }));
   const review = await screen.findByTestId('pr-review');
@@ -275,12 +244,13 @@ it('preserves comment drafts for a linked issue after a failed host request', as
   expect(screen.getByDisplayValue('Keep this draft')).toBeTruthy();
 });
 
-it('remembers the state filter per browser, sends state to host list, and keeps All pull requests in the dock', async () => {
+it('remembers the state filter per browser and browses only the thread repository', async () => {
   render(<PullRequestsPanel threadId="thread" />);
   await screen.findByRole('button', { name: /#42.*Review me/ });
 
-  // Explicit Open in new page link points to /pull-requests, while All pull requests stays in dock
-  expect(screen.getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
+  // The device-wide Pull requests list and page are gone from the dock.
+  expect(screen.queryByRole('button', { name: 'All PRs' })).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Open in new page' })).toBeNull();
 
   // Switch state filter to Merged, browse, and verify count + state summary + localStorage persistence
   fireEvent.click(screen.getByRole('combobox', { name: 'State filter' }));
@@ -293,14 +263,4 @@ it('remembers the state filter per browser, sends state to host list, and keeps 
   );
   expect(await screen.findByText('Merged · 1 PR')).toBeVisible();
   expect(screen.getByRole('button', { name: '#99 Merged cleanup' })).toBeVisible();
-
-  // Clicking All PRs opens the list inside the dock with an explicit Open in new page link and horizontal scroll filter strip
-  fireEvent.click(screen.getByRole('button', { name: 'All PRs' }));
-  const dockAll = await screen.findByTestId('pr-dock-all');
-  expect(within(dockAll).getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
-  expect(await within(dockAll).findByText('Open · 1 PR')).toBeVisible();
-  expect(within(dockAll).getByText('Review me')).toBeVisible();
-  const filterStrip = dockAll.querySelector('.pr-pills-strip.git-hscroll');
-  expect(filterStrip).not.toBeNull();
-  expect(within(filterStrip as HTMLElement).getByRole('group', { name: 'Filters' })).toHaveClass('pr-pills');
 });
