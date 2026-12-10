@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { loadExportSnapshot } from './transcriptExport';
+import { loadExportSnapshot, loadExportSnapshotReport } from './transcriptExport';
 import { downloadThreadImage, fetchThreadDetail, fetchThreadTurnDetail } from './api';
 
 vi.mock('./api', () => ({ downloadThreadImage: vi.fn(), fetchThreadDetail: vi.fn(), fetchThreadTurnDetail: vi.fn() }));
@@ -40,4 +40,18 @@ it.each(['turn',null])('exports every standalone switch anchored at %s', async (
   const snapshot=await loadExportSnapshot('thread',{mode:'latest',limit:10});
   expect(snapshot.harnessSwitches).toEqual(switches);
   expect(snapshot.turnCount).toBe(anchor ? 1 : 0);
+});
+
+it('leaves out images that cannot be read and counts them instead of failing', async () => {
+  vi.mocked(fetchThreadDetail).mockResolvedValue({ thread: { title: 'Fork' }, totalTurnCount: 1,
+    turns: [{ id: 'turn', status: 'completed', items: [
+      { id: 'prompt', kind: 'userMessage', text: '[PHOTO ./.temp/threads/other/a.png] [PHOTO ./.temp/threads/own/b.png]' },
+    ] }] } as never);
+  vi.mocked(downloadThreadImage).mockImplementation(async (_id, path) => {
+    if (path.includes('/other/')) throw new Error('image is not an attachment of this thread');
+    return new Blob(['image'], { type: 'image/png' });
+  });
+  const { snapshot, omittedImages } = await loadExportSnapshotReport('thread', { mode: 'latest', limit: 10 });
+  expect(omittedImages).toBe(1);
+  expect(Object.keys(snapshot.images!)).toEqual(['./.temp/threads/own/b.png']);
 });

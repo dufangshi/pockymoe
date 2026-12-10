@@ -1,3 +1,4 @@
+mod attachment_lineage;
 pub(crate) mod automation;
 mod automation_cron;
 mod automation_statistics;
@@ -3138,18 +3139,17 @@ impl Supervisor {
         }))
     }
 
+    /// An image a prompt of the thread names: its own attachment, or one of a
+    /// thread its history was copied from (`attachment_lineage.rs`).
     pub fn thread_image(&self, id: &str, rel: &str) -> Result<(Vec<u8>, &'static str)> {
-        let thread = self.get_thread(id)?;
-        let workspace = self.get_workspace(&thread.workspace_id)?;
-        files::read_thread_image(Path::new(&workspace.abs_path), id, rel)
+        let mut image = self.open_lineage_image(id, rel)?;
+        Ok((image.read_all()?, image.mime))
     }
 
     /// Validate and open a thread image without reading it, with the same
     /// checks as [`Self::thread_image`].
     pub fn open_thread_image(&self, id: &str, rel: &str) -> Result<files::ThreadImageFile> {
-        let thread = self.get_thread(id)?;
-        let workspace = self.get_workspace(&thread.workspace_id)?;
-        files::open_thread_image(Path::new(&workspace.abs_path), id, rel)
+        self.open_lineage_image(id, rel)
     }
 
     pub fn thread_thumbnail_cache_dir(&self) -> PathBuf {
@@ -4399,7 +4399,13 @@ impl Supervisor {
         let now = now_rfc3339();
         let title = format!("{} / fork", detail.thread.title);
         let catalog = self.model_pricing();
-        self.db.with(|conn| {
+        let copied_turn_count = turn_count.min(detail.turns.len());
+        // The fork owns copies of the files its copied prompts name, so they
+        // outlive the source and the fork's own checks accept them.
+        let renamed =
+            self.copy_fork_attachments(detail, &detail.turns[..copied_turn_count], &new_id);
+        let rename = |text: &str| attachment_lineage::rewrite_attachment_refs(text, &renamed);
+        let saved = self.db.with(|conn| {
             conn.execute(
                 "INSERT INTO threads(id, workspace_id, provider, agent_id, provider_session_id, source, title, model,
                     reasoning_effort, collaboration_mode, approval_mode, status, created_at, updated_at, sandbox_mode, fast_mode,
@@ -4433,7 +4439,8 @@ impl Supervisor {
                     .items
                     .iter()
                     .find(|item| item.kind == "userMessage")
-                    .map(|item| item.text.as_str());
+                    .map(|item| rename(&item.text));
+                let display_prompt = display_prompt.as_deref();
                 let (source_usage, source_pricing_model, source_pricing_tier): (
                     Option<String>,
                     Option<String>,
@@ -4498,6 +4505,11 @@ impl Supervisor {
                 for item in &turn.items {
                     let mut copied = item.clone();
                     copied.source_turn_id = Some(new_turn_id.clone());
+                    if copied.kind == "userMessage" && !renamed.is_empty() {
+                        copied.text = rename(&copied.text);
+                        copied.preview_text = copied.preview_text.as_deref().map(rename);
+                        copied.detail_text = copied.detail_text.as_deref().map(rename);
+                    }
                     conn.execute(
                         "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
                          VALUES (?1,?2,?3,?4,?5,?6,?6)",
@@ -4514,7 +4526,13 @@ impl Supervisor {
             }
             handoff::copy_switch_entries(conn, detail, &new_id, &copied_turns, selected_turn_id.as_deref())?;
             Ok(())
-        })?;
+        });
+        if let Err(error) = saved {
+            if !renamed.is_empty() {
+                self.discard_fork_attachments(&detail.workspace.abs_path, &new_id);
+            }
+            return Err(error);
+        }
         Ok((
             self.get_thread(&new_id)?,
             selected_turn_id,

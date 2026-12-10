@@ -33,6 +33,17 @@ export async function loadExportSnapshot(
   input: ExportThreadTranscriptInput,
   all = false,
 ): Promise<PublicTranscriptSnapshot> {
+  return (await loadExportSnapshotReport(id, input, all)).snapshot;
+}
+
+/** The snapshot, and how many of its images could not be read. Such an image
+ *  is left out of `images`, so the transcript shows its attachment tile with
+ *  the file name (docs/account-key-trust.md#public-links). */
+export async function loadExportSnapshotReport(
+  id: string,
+  input: ExportThreadTranscriptInput,
+  all = false,
+): Promise<{ snapshot: PublicTranscriptSnapshot; omittedImages: number }> {
   const selected = input.mode === 'selected' ? new Set(input.turnIds) : null;
   const limit = Math.min(100, Math.max(1, input.limit ?? 10));
   if (selected && (!selected.size || selected.size > 10_000))
@@ -93,13 +104,20 @@ export async function loadExportSnapshot(
   );
   snapshot.images = {};
   let imageBytes = 0;
+  let omittedImages = 0;
   for (const path of paths) {
-    const blob = await downloadThreadImage(id, path);
+    let blob: Blob;
+    try {
+      blob = await downloadThreadImage(id, path);
+    } catch {
+      omittedImages += 1;
+      continue;
+    }
     imageBytes += blob.size;
     if (imageBytes > 10 * 1024 * 1024) throw new Error(translate("sharing.attachmentsExceedThe10MBPublicSnapshot"));
     snapshot.images[path] = await dataUrl(blob);
   }
-  return snapshot;
+  return { snapshot, omittedImages };
 }
 
 async function standaloneCss() {

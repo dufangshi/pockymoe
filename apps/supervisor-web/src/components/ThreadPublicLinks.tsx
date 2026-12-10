@@ -3,10 +3,10 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { useEffect, useState } from 'react';
 import type { ThreadExportTurnOptionDto } from '@pockymoe/shared';
-import { Copy, Link2, Trash2, Check } from 'lucide-react';
+import { Copy, Link2, Trash2, Check, ImageOff } from 'lucide-react';
 import { request, fetchThreadExportTurns } from '../lib/api';
 import { createPublicLinkKey, encryptPublicSnapshot, rememberPublicLinkKey, forgetPublicLinkKey, publicLinkUrl } from '../lib/publicLinkCrypto';
-import { loadExportSnapshot } from '../lib/transcriptExport';
+import { loadExportSnapshotReport } from '../lib/transcriptExport';
 interface SnapshotLink {
   id: string;
   createdAt: string;
@@ -35,6 +35,8 @@ export function ThreadPublicLinks({
   const [scope, setScope] = useState('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [liveUpdates, setLiveUpdates] = useState(false);
+  // Images of the last created link that could not be read and were left out.
+  const [omittedImages, setOmittedImages] = useState(0);
   const path = `relay/thread-links?${new URLSearchParams({ deviceId, threadId })}`;
   useEffect(() => {
     let live = true;
@@ -78,7 +80,9 @@ export function ThreadPublicLinks({
   async function create() {
     setBusy(true);
     setError(null);
+    setOmittedImages(0);
     let publicationToken: string | undefined;
+    let omitted = 0;
     try {
       const turnIds = scope === 'all' ? turns.map(turn => turn.turnId) : [...selected];
       if (!turnIds.length) throw new Error(translate("sharing.selectAtLeastOneTurn"));
@@ -87,8 +91,9 @@ export function ThreadPublicLinks({
       let snapshot;
       if (liveUpdates) {
         try {
-          const publication = await request<{ token: string; snapshot: unknown }>(`api/threads/${threadId}/publications`, { method: 'POST', body: JSON.stringify({ turnIds, theme, encryptionKey }) });
+          const publication = await request<{ token: string; snapshot: unknown; omittedImages?: number }>(`api/threads/${threadId}/publications`, { method: 'POST', body: JSON.stringify({ turnIds, theme, encryptionKey }) });
           publicationToken = publication.token;
+          omitted = publication.omittedImages ?? 0;
           if (!publication.snapshot || (publication.snapshot as { version?: number }).version !== 2)
             throw new Error(translate("sharing.encryptedLiveLinkRequiresDeviceUpdate"));
           // The relay reads the ciphertext capability; do not forward the device
@@ -97,7 +102,8 @@ export function ThreadPublicLinks({
           throw new Error(translate("sharing.unableToEnableLiveSharingMakeSure", { value1: error instanceof Error ? error.message : '' }));
         }
       } else {
-        const projection = await loadExportSnapshot(threadId, { mode: 'selected', turnIds });
+        const { snapshot: projection, omittedImages } = await loadExportSnapshotReport(threadId, { mode: 'selected', turnIds });
+        omitted = omittedImages;
         snapshot = await encryptPublicSnapshot({ ...projection, theme }, encryptionKey);
       }
       const link = await request<SnapshotLink>('relay/thread-links', {
@@ -114,6 +120,7 @@ export function ThreadPublicLinks({
       if (publicationToken) link.publicationToken = publicationToken;
       publicationToken = undefined;
       setLinks((current) => [link, ...current]);
+      setOmittedImages(omitted);
       await copy(link, 'create');
     } catch (e) {
       if (publicationToken) await request(`api/publications/${publicationToken}`, { method: 'DELETE' }).catch(() => {});
@@ -174,6 +181,7 @@ export function ThreadPublicLinks({
         {mark('create')}
       </div>
       {copied && <p role="status" className="thread-export-dialog-subtitle flex items-center gap-2"><Check size={14} />{translate("sharing.readOnlyLinkCopied")}</p>}
+      {omittedImages > 0 && <p role="status" className="thread-public-link-omitted thread-export-dialog-subtitle flex items-center gap-2"><ImageOff size={14} className="shrink-0" aria-hidden="true" />{translate("sharing.imagesLeftOut", { count: omittedImages })}</p>}
       {!links.length && error?.at === 'links' && (
         <p className="thread-export-dialog-subtitle flex items-center gap-1.5 text-sm">{translate("devices.unavailable")}{mark('links')}</p>
       )}

@@ -1368,6 +1368,12 @@ full link later.
   link is opened, the relay refreshes its cached ciphertext at most every 5
   seconds, marks it stale when the device does not answer and never replaces an
   encrypted cache with plaintext.
+- Images: both kinds embed the `[PHOTO …]` images of the shared prompts, read
+  through the thread's image checks ([prompt attachments](prompt-attachments.md#forks)).
+  An image that cannot be read (missing, or not the thread's) is left out rather
+  than failing the link: the reader sees its attachment tile with the file name,
+  and the sharing dialog says how many were left out (`omittedImages` in the
+  publication response for live links).
 
 Revoking deletes the relay link and then sends an encrypted owner
 `DELETE /api/publications/{token}`; a strict device refuses the relay's own
