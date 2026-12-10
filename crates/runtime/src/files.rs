@@ -501,16 +501,16 @@ impl ThreadImageFile {
 }
 
 pub fn open_thread_image(root: &Path, thread_id: &str, rel: &str) -> Result<ThreadImageFile> {
+    open_thread_image_of(root, &[thread_id], rel)
+}
+
+/// Like [`open_thread_image`], for a thread whose history was copied from
+/// others: `owners` is the thread itself first, then the threads its turns
+/// were copied from (`Supervisor::attachment_owners`). An image under any other
+/// thread's directory is refused.
+pub fn open_thread_image_of(root: &Path, owners: &[&str], rel: &str) -> Result<ThreadImageFile> {
     let path = assert_within(root, Path::new(rel))?;
-    // Historical uploads already use this per-thread namespace. Resolve symlinks
-    // before checking ownership, so a link to another thread/private file fails.
-    let attachment_root = root.canonicalize()?.join(".temp/threads").join(thread_id);
-    if assert_within(root, &attachment_root)? != attachment_root {
-        bail!("attachment directory must not be a symbolic link");
-    }
-    if !path.starts_with(&attachment_root) || path == attachment_root {
-        bail!("image is not an attachment of this thread");
-    }
+    let attachment_root = owned_attachment_root(root, owners, &path)?;
     let mut file = File::open(&path)?;
     let metadata = file.metadata()?;
     if metadata.len() > THREAD_IMAGE_MAX_BYTES {
@@ -534,6 +534,28 @@ pub fn open_thread_image(root: &Path, thread_id: &str, rel: &str) -> Result<Thre
         immutable_name,
         path,
     })
+}
+
+/// The attachment directory of `owners` that holds `path` (already resolved
+/// by [`assert_within`]). Historical uploads use this per-thread namespace.
+/// Symlinks are resolved before ownership is checked, so a link to another
+/// thread's or a private file fails, and so does a linked directory.
+pub fn owned_attachment_root(root: &Path, owners: &[&str], path: &Path) -> Result<PathBuf> {
+    let base = root.canonicalize()?.join(".temp/threads");
+    for owner in owners {
+        if owner.is_empty() || owner.contains(['/', '\\']) || matches!(*owner, "." | "..") {
+            continue;
+        }
+        let attachment_root = base.join(owner);
+        if !path.starts_with(&attachment_root) || path == attachment_root {
+            continue;
+        }
+        if assert_within(root, &attachment_root)? != attachment_root {
+            bail!("attachment directory must not be a symbolic link");
+        }
+        return Ok(attachment_root);
+    }
+    bail!("image is not an attachment of this thread")
 }
 
 /// `sanitize_file_name` in service.rs names uploads `<stem>-<8 hex>[.<ext>]`.

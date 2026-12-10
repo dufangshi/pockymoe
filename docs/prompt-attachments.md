@@ -72,6 +72,26 @@ worker operation.
 
 `.temp/threads/.gitignore` keeps all of it out of `git add`.
 
+## Forks
+
+A fork, a side chat and a fork onto another harness copy turns into a new thread.
+The new thread gets its own copy of each file its copied prompts name (a hard link
+where the file system allows, otherwise a copy) under `.temp/threads/<new thread>/`,
+and its prompts name the copies, so the files stay its own when the source is
+deleted (`crates/runtime/src/service/attachment_lineage.rs`). A file behind a
+symbolic link, or outside the source's own files, is not copied.
+
+Forks made before this still name their source's files. The thread's image route
+(`GET /api/threads/{id}/assets/image`) and share links accept such a file when:
+
+- one of the thread's own prompts names exactly that path, and
+- its directory belongs to a thread the turns were copied from
+  (`thread_turns.history_copy_of`, followed back through earlier forks) that still
+  exists, in the same workspace and under the same profile.
+
+Any other thread's file, and any path whose links lead out of an accepted
+directory, is still refused ("image is not an attachment of this thread").
+
 ## Cleanup
 
 An unfinished upload is removed 24 hours after it started, by a sweep at startup, every

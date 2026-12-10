@@ -102,8 +102,12 @@ impl Supervisor {
             )?;
             Ok(())
         })?;
-        match self.read_publication(&token).await {
-            Ok(snapshot) => Ok(json!({"token":token,"snapshot":snapshot})),
+        match self.build_publication(&token).await {
+            // `omittedImages`: images left out because they could not be read;
+            // the owner's dialog warns about them (docs/account-key-trust.md#public-links).
+            Ok((snapshot, omitted)) => {
+                Ok(json!({"token":token,"snapshot":snapshot,"omittedImages":omitted}))
+            }
             Err(error) => {
                 self.revoke_publication(&token)?;
                 Err(error)
@@ -123,6 +127,15 @@ impl Supervisor {
     }
 
     pub async fn read_publication(&self, token: &str) -> Result<Value> {
+        self.build_publication(token)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// The published snapshot, and how many of its images could not be read.
+    /// Such an image is left out of `images`, so the reader sees its attachment
+    /// tile without a picture, instead of the whole link failing.
+    async fn build_publication(&self, token: &str) -> Result<(Value, usize)> {
         uuid::Uuid::parse_str(token)?;
         let policy: Publication = self.db.with(|conn| {
             let raw: Option<String> = conn
@@ -170,6 +183,7 @@ impl Supervisor {
         let mut turns = Vec::new();
         let mut images = serde_json::Map::new();
         let mut image_bytes = 0;
+        let mut omitted = HashSet::new();
         for crate::service::NumberedTurn { turn, .. } in selected.turns {
             let projected = project_turn(&turn);
             for message in projected["messages"].as_array().unwrap() {
@@ -186,10 +200,17 @@ impl Supervisor {
                         continue;
                     };
                     let path = path.trim();
-                    if images.contains_key(path) {
+                    if images.contains_key(path) || omitted.contains(path) {
                         continue;
                     }
-                    let (bytes, mime) = self.thread_image(&policy.thread_id, path)?;
+                    let (bytes, mime) = match self.thread_image(&policy.thread_id, path) {
+                        Ok(image) => image,
+                        Err(error) => {
+                            tracing::debug!(%error, "published image left out");
+                            omitted.insert(path.to_string());
+                            continue;
+                        }
+                    };
                     image_bytes += bytes.len();
                     ensure!(
                         image_bytes <= 10 * 1024 * 1024,
@@ -211,8 +232,9 @@ impl Supervisor {
             snapshot.to_string().len() <= 16 * 1024 * 1024,
             "Published transcript exceeds 16 MB"
         );
+        let omitted = omitted.len();
         match policy.encryption_key {
-            Some(key) => encrypt_snapshot(&snapshot, &key),
+            Some(key) => encrypt_snapshot(&snapshot, &key).map(|sealed| (sealed, omitted)),
             None => {
                 // Binding can happen through a separate offline SQLite connection
                 // while this async read is in flight.
@@ -221,7 +243,7 @@ impl Supervisor {
                     ensure!(!bound,"Publication not found");
                     Ok(())
                 })?;
-                Ok(snapshot)
+                Ok((snapshot, omitted))
             }
         }
     }

@@ -5,17 +5,17 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ThreadPublicLinks } from './ThreadPublicLinks';
 import { request, fetchThreadExportTurns } from '../lib/api';
 import { decryptPublicSnapshot } from '../lib/publicLinkCrypto';
-import { loadExportSnapshot } from '../lib/transcriptExport';
+import { loadExportSnapshotReport } from '../lib/transcriptExport';
 
 vi.mock('../lib/api', () => ({ request: vi.fn(), fetchThreadExportTurns: vi.fn() }));
-vi.mock('../lib/transcriptExport', () => ({ loadExportSnapshot: vi.fn() }));
+vi.mock('../lib/transcriptExport', () => ({ loadExportSnapshotReport: vi.fn() }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 beforeEach(() => { localStorage.clear(); Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto }); vi.clearAllMocks(); vi.mocked(fetchThreadExportTurns).mockResolvedValue({ totalTurnCount: 2, turns: [1, 2].map(n => ({ turnId: `turn-${n}`, turnNumber: n, status: 'completed', startedAt: null, userPromptPreview: `Prompt ${n}` })) }); });
 
 it('waits for explicit creation and shares only selected turns', async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
-  vi.mocked(loadExportSnapshot).mockResolvedValue({ title: 'Test snapshot', turns: [] } as never);
+  vi.mocked(loadExportSnapshotReport).mockResolvedValue({ snapshot: { title: 'Test snapshot', turns: [] }, omittedImages: 0 } as never);
   let resolveList!: (value: unknown) => void;
   vi.mocked(request).mockImplementation(async (_url, init) => {
     if (init?.method === 'POST') return { id: 'new-link', turnCount: 1, createdAt: '2026-09-19T12:00:00Z' };
@@ -23,7 +23,7 @@ it('waits for explicit creation and shares only selected turns', async () => {
   });
   render(<StrictMode><ThreadPublicLinks deviceId="mac" threadId="thread" /></StrictMode>);
   await waitFor(() => expect(screen.getByRole('button', { name: 'Create & copy link' })).toBeEnabled());
-  expect(loadExportSnapshot).not.toHaveBeenCalled();
+  expect(loadExportSnapshotReport).not.toHaveBeenCalled();
   fireEvent.click(screen.getByLabelText('Choose turns'));
   fireEvent.click(screen.getByLabelText('Share turn 1'));
   fireEvent.click(screen.getByRole('button', { name: 'Create & copy link' }));
@@ -31,7 +31,7 @@ it('waits for explicit creation and shares only selected turns', async () => {
   resolveList([]);
   await waitFor(() => expect(screen.getByLabelText('Public share URL')).toHaveValue(writeText.mock.calls[0]![0]));
   expect(vi.mocked(request).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
-  expect(loadExportSnapshot).toHaveBeenCalledWith('thread', { mode: 'selected', turnIds: ['turn-2'] });
+  expect(loadExportSnapshotReport).toHaveBeenCalledWith('thread', { mode: 'selected', turnIds: ['turn-2'] });
   expect(screen.getByRole('status')).toHaveTextContent('Read-only link copied');
   const body = JSON.parse(vi.mocked(request).mock.calls.find(([, init]) => init?.method === 'POST')![1]!.body as string);
   expect(Object.keys(body.snapshot)).toEqual(['version', 'iv', 'ciphertext']);
@@ -41,7 +41,7 @@ it('waits for explicit creation and shares only selected turns', async () => {
 
 it('retains the created URL when clipboard access is unavailable', async () => {
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
-  vi.mocked(loadExportSnapshot).mockResolvedValue({ title: 'Test snapshot', turns: [] } as never);
+  vi.mocked(loadExportSnapshotReport).mockResolvedValue({ snapshot: { title: 'Test snapshot', turns: [] }, omittedImages: 0 } as never);
   vi.mocked(request).mockImplementation(async (_url, init) => init?.method === 'POST'
     ? { id: 'manual-copy', turnCount: 1, createdAt: '2026-09-19T12:00:00Z' } : []);
   render(<ThreadPublicLinks deviceId="mac" threadId="thread" />);
@@ -71,7 +71,7 @@ it('requires explicit live consent and configures the device before publishing i
   expect(JSON.parse(posts[1]![1]!.body as string).encryptionKey).toBeUndefined();
   expect(JSON.parse(posts[1]![1]!.body as string).snapshot).toBeUndefined();
   expect(JSON.parse(posts[1]![1]!.body as string).publicationToken).toBe('capability');
-  expect(loadExportSnapshot).not.toHaveBeenCalled();
+  expect(loadExportSnapshotReport).not.toHaveBeenCalled();
 });
 
 it('withholds encrypted URLs whose keys were not kept and preserves legacy copy URLs', async () => {
@@ -110,4 +110,32 @@ it('revokes a persisted live publication through the owner channel as well as th
   await waitFor(() => expect(request).toHaveBeenCalledWith('api/publications/publication-capability', { method: 'DELETE' }));
   expect(request).toHaveBeenCalledWith('relay/public-links/revoke-live', { method: 'DELETE' });
   expect(screen.queryByLabelText('Public share URL')).toBeNull();
+});
+
+it('creates the link without unreadable images and says how many were left out', async () => {
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn().mockResolvedValue(undefined) } });
+  vi.mocked(loadExportSnapshotReport).mockResolvedValue({ snapshot: { title: 'Fork', turns: [] }, omittedImages: 2 } as never);
+  vi.mocked(request).mockImplementation(async (_url, init) => init?.method === 'POST'
+    ? { id: 'partial', turnCount: 2, createdAt: '2026-12-10T12:00:00Z' } : []);
+  render(<ThreadPublicLinks deviceId="mac" threadId="thread" />);
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Create & copy link' })).toBeEnabled());
+  expect(screen.queryByText(/could not be read/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Create & copy link' }));
+  expect(await screen.findByText('2 images could not be read, so the link shows their file names instead.')).toHaveAttribute('role', 'status');
+  expect((screen.getByLabelText('Public share URL') as HTMLInputElement).value).toMatch(/\/s\/partial#k=/);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('warns about images a live publication left out', async () => {
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn().mockResolvedValue(undefined) } });
+  vi.mocked(request).mockImplementation(async (url, init) => {
+    if (String(url).endsWith('/publications')) return { token: 'capability', snapshot: { version: 2, iv: 'opaque', ciphertext: 'opaque' }, omittedImages: 1 };
+    if (init?.method === 'POST') return { id: 'live-partial', live: true, turnCount: 2, createdAt: '2026-12-10T12:00:00Z' };
+    return [];
+  });
+  render(<ThreadPublicLinks deviceId="mac" threadId="thread" />);
+  fireEvent.click(screen.getByRole('checkbox', { name: /Keep updated/ }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Create & copy link' })).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: 'Create & copy link' }));
+  expect(await screen.findByText('1 image could not be read, so the link shows its file name instead.')).toBeInTheDocument();
 });
