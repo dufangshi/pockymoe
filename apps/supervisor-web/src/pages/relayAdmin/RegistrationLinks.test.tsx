@@ -8,7 +8,6 @@ import { setLocale } from '@pockymoe/thread-ui/i18n';
 import type { RelaySessionDto } from '@pockymoe/shared';
 import links from './__fixtures__/registration-links.json';
 
-vi.setConfig({ testTimeout: 20_000 });
 
 const calls: Array<{ path: string; method: string }> = [];
 let empty = false;

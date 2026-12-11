@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""Fail closed unless the final SHA's trusted aggregate succeeded.
+"""Fail closed unless a passing run of the trusted aggregate covered the final tree.
 
 Only the named aggregate job matters. A visible quarantine failure must not
 turn a successful aggregate into a publication failure.
 
-The aggregate counts from the push run on main, or, while that run has not
-finished, from the pull request that became this commit when the two trees
-are identical: the same files were already checked, so waiting for main to
-check them again only delays publication. A push run that finished without
-success always blocks.
+Two runs can cover the final SHA on main:
+
+- the push run on main for that SHA, when its latest attempt's aggregate passed;
+- the pull request that was merged as that SHA, when it came from this
+  repository, targeted main, its head has the same tree as the merge commit
+  and its latest aggregate passed: its checks already saw exactly these files.
+
+The second counts whatever the push run on main reports. With identical trees
+that run checks the same files again, so it can only differ through timing or
+the runner, and a red rerun of covered files must not block a release (main's
+push CI also skips its suites in that case: `--covered-by-pull-request`). A
+SHA that neither covers is blocked: no tree is published that no passing run
+checked.
 """
 import argparse
 import hashlib
@@ -47,21 +55,30 @@ def require_aggregate(repository, sha, override_reason=None, query=api):
             and r.get("event") == "push" and r.get("head_branch") == "main"
             and r.get("head_repository", {}).get("full_name") == repository
             and r.get("path", "").split("@")[0] == f".github/workflows/{workflow}"]
-    message = f"Publication blocked: {check} must pass on the final main SHA {sha}. Wait for or repair that aggregate; quarantine is not a gate. Emergency use requires explicit --allow-unchecked-ci REASON."
+    message = f"Publication blocked: {check} must pass on the final main SHA {sha}, or on the merged pull request with the same tree. Wait for or repair that aggregate; quarantine is not a gate. Emergency use requires explicit --allow-unchecked-ci REASON."
+    state, latest = "missing", None
     if runs:
         latest = max(runs, key=lambda r: (r["created_at"], r["id"]))
         state = aggregate_state(repository, latest, check, query)
         if state == "success":
             print(f"Required aggregate passed: {check}; final SHA {sha}; run {latest['id']}, attempt {latest.get('run_attempt', 1)}", flush=True)
             return
-        if state == "failed":
-            raise RuntimeError(message)
-    # No verdict from main yet: accept the merged pull request's own aggregate
-    # when it checked exactly these files.
+    # The merged pull request's own aggregate counts when it checked exactly
+    # these files, whether main's push run is pending, missing or red.
     accepted = identical_pull_request_run(repository, workflow, check, sha, query)
     if accepted is None:
         raise RuntimeError(message)
-    print(f"Required aggregate passed: {check}; final SHA {sha} has the same tree as pull request #{accepted[0]} head {accepted[1]}; run {accepted[2]}, attempt {accepted[3]}", flush=True)
+    note = f"; main push run {latest['id']} is {state}, a rerun of the files that pull request covered" if state == "failed" else ""
+    print(f"Required aggregate passed: {check}; final SHA {sha} has the same tree as pull request #{accepted[0]} head {accepted[1]}; run {accepted[2]}, attempt {accepted[3]}{note}", flush=True)
+
+
+def covered_by_pull_request(repository, sha, query=api):
+    """The identical-tree pull request run that covers `sha`, or None. Main's
+    push CI asks this to skip suites that the pull request already ran."""
+    if repository not in CONFIG or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError("Required CI aggregate needs a known repository and full final SHA")
+    workflow, check = CONFIG[repository]
+    return identical_pull_request_run(repository, workflow, check, sha, query)
 
 
 def aggregate_state(repository, run, check, query):
@@ -110,12 +127,20 @@ def identical_pull_request_run(repository, workflow, check, sha, query):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repository", required=True, choices=CONFIG)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--allow-unchecked-ci", metavar="REASON")
+    parser.add_argument("--covered-by-pull-request", action="store_true",
+                        help="exit 0 only when the merged identical-tree pull request's aggregate passed (main's push CI)")
     args = parser.parse_args()
     try:
+        if args.covered_by_pull_request:
+            covered = covered_by_pull_request(args.repository, args.sha)
+            if covered is None:
+                parser.exit(1, f"{args.sha} is not covered by a passing identical-tree pull request\n")
+            print(f"Covered by pull request #{covered[0]} head {covered[1]}: run {covered[2]}, attempt {covered[3]}", flush=True)
+            return
         require_aggregate(args.repository, args.sha, args.allow_unchecked_ci)
     except RuntimeError as error:
         parser.exit(1, str(error) + "\n")

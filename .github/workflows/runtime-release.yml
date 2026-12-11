@@ -445,8 +445,9 @@ jobs:
   # The sandbox image (docs/sandboxes.md) for this release. Publishing it is
   # off until the repository variable POCKYMOE_PUBLISH_SANDBOX_IMAGE is
   # 'true' (open question 1 of the sandbox design). It runs only after the
-  # runtime release exists and cannot change it: a failure here leaves the
-  # release as published (continue-on-error) and only shows in this job.
+  # runtime release exists and cannot change it: with `optional` its job is
+  # continue-on-error, so a failure leaves the release as published, keeps
+  # this run green and shows as a warning in the job and the summary.
   sandbox-image:
     # always(): the release job may follow a skipped relay step, which would
     # otherwise skip this job too.
@@ -459,3 +460,4 @@ jobs:
     uses: ./.github/workflows/sandbox-image.yml
     with:
       version: ${{ needs.release.outputs.version }}
+      optional: true

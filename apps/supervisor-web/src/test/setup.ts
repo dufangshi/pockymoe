@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 import { afterEach } from 'vitest';
 import { clearDeviceResourceCache } from '../lib/useDeviceResource';
 
@@ -23,6 +23,12 @@ if (typeof globalThis.window !== 'undefined' && !globalThis.window.matchMedia) {
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
 }
+
+// findBy*/waitFor wait for a stated condition; their 1 s default limit made
+// that condition race the machine's load instead (a flow that renders in
+// 300 ms idle missed it on a busy CI runner). A passing wait returns as soon
+// as the condition holds, so this only delays the report of a real failure.
+configure({ asyncUtilTimeout: 5000 });
 
 afterEach(() => {
   cleanup();

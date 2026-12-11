@@ -12,7 +12,7 @@ The shared UI repository has no required check; `thread-ui.sha` is checked here.
 | --- | --- |
 | Rust, Cargo configuration, migrations | Linux formatting and `cargo check --workspace --locked` |
 | Protocol crate, shared package, Cargo manifests/lockfile | Protocol wire tests and Rust/TS thread discriminant contract tests |
-| Supervisor Web, shared/plugin packages, `thread-ui.sha`, `ci.yml`, `.github/actions/web-setup` | Three parallel jobs, each set up by `.github/actions/web-setup` (pinned shared UI, dependencies, shared UI build): Web typecheck; Vitest in two shards; production build, delivered status styles and the focused production Chromium check |
+| Supervisor Web, shared/plugin packages, `thread-ui.sha`, `ci.yml`, `.github/actions/web-setup` | Three parallel jobs, each set up by `.github/actions/web-setup` (pinned shared UI, dependencies, shared UI build): Web typecheck; Vitest in four shards; production build, delivered status styles and the focused production Chromium check |
 | Native bootstrap, legacy npm launcher or Node scripts | Native SH/legacy launcher, updater, and historical publishing-script unit tests; no product installation or release build |
 | Treer integration packaging | Bundled setup freshness, shell syntax and offline Python installer/configuration tests |
 | GitHub Actions workflows | actionlint; ShellCheck warnings/errors (not style or informational suggestions) |
@@ -25,6 +25,17 @@ Root Node manifests/lockfiles and TypeScript configuration select their affected
 package checks. Web changes do not compile Rust. npm-only changes need neither
 pnpm installation nor Web compilation.
 
+Web Vitest gives a test 20 s and a Testing Library wait (`findBy*`, `waitFor`)
+5 s: many suites drive whole panels through jsdom, and on a 4-vCPU runner with
+four workers they take two to four times their idle time, so the defaults
+(5 s and 1 s) failed tests that pass in a second idle. A passing wait returns
+as soon as its condition holds. Wait on the state the test needs (a call made,
+an element shown), never on a sleep, and do not raise these per test. In CI
+(`CI` set) a failed test runs once more, as nextest does for Rust; one that
+then passes is listed by `src/test/flakyReporter.ts` as a warning annotation
+and in the job summary under "Flaky Web tests" and should be fixed. Local runs
+do not retry.
+
 Web Vitest keeps its default exclusions and excludes `apps/supervisor-web/e2e/`.
 That directory contains Playwright suites; run them with an explicit config,
 spec and browser project following the focused E2E skill. Unit files outside
@@ -32,6 +43,15 @@ spec and browser project following the focused E2E skill. Unit files outside
 
 `PR checks complete` aggregates selected job results, including failures and
 cancellations, and is the only main-repository check intended to be required.
+
+A push to main whose merge commit has the same tree as the head of the pull
+request that became it, and whose aggregate passed on that pull request, runs
+no suites: `Select relevant checks` asks `scripts/required_aggregate.py
+--covered-by-pull-request` and selects nothing, so the push aggregate passes in
+about a minute. The pull request already checked these exact files; running
+them again could only add a timing failure. Any other push (a branch that did
+not contain main when it merged, a failed or unreachable query) runs its
+selected suites as before.
 Version-only diffs parse the allowed root package/workspace/owned lockfile
 version fields; any dependency, removal or other field change selects its normal
 tier. Unknown inputs select Rust, Web and script checks conservatively.
@@ -135,6 +155,14 @@ made each account test take 20-65 s. nextest reports a test past 10 s as slow
 and stops it at 60 s; keep timer-bound tests on short, injectable durations.
 A failed test runs once more before the gate fails, and one that then passes
 is listed as FLAKY in the summary and should be fixed.
+
+The optional `Publish the sandbox image` job runs after publication and is
+`continue-on-error` there: the release stands either way. Its builds fetch
+packages from the pinned snapshot.ubuntu.com snapshot, which answered 503 for
+minutes during the 0.14.37 and 2026-11-30 runs; apt retries each file and each
+image build is tried once more after a minute. If it still fails, the job warns
+and the image is published later with
+`gh workflow run sandbox-image.yml -f version=X.Y.Z`.
 The release profile builds without whole-program LTO and with four codegen
 units for the two largest crates (`Cargo.toml` has the measurements); the
 native build caches carry a `-profileN` key suffix that must be bumped whenever
@@ -173,14 +201,17 @@ requires `Client checks complete` in the client repository. The latest run attem
 must have a successful aggregate; missing, failed or unqueryable results
 block publication.
 
-While the push run on main has not finished, the aggregate of the pull request
-that was merged as that commit counts instead, when the pull request came from
-this repository, targeted main, and its head has the same tree as the merge
-commit: its checks already saw exactly these files. This holds when the branch
-contained main when it merged, which `ship.py` arranges. A push run that
-finished without a successful aggregate blocks publication whatever the pull
-request reported. A separate non-required quarantine failure is ignored by this
-gate. Branch protection is a repository setting and these workflows do not change it.
+The aggregate of the pull request that was merged as that commit counts as
+well, when the pull request came from this repository, targeted main, its head
+has the same tree as the merge commit and its latest aggregate passed: its
+checks already saw exactly these files. This holds when the branch contained
+main when it merged, which `ship.py` arranges. It counts whatever main's push
+run reports, pending or red: a second run of identical files differs only by
+timing or runner, and the publish-time recheck must not fail a release that
+the first gate passed because a later rerun was red. A SHA that neither a
+passing main push aggregate nor such a pull request covers is blocked, so no
+tree is published that no passing run checked. A separate non-required
+quarantine failure is ignored by this gate. Branch protection is a repository setting and these workflows do not change it.
 
 An emergency `allow_unchecked_ci` dispatch reason (client CLI:
 `--allow-unchecked-ci REASON`) bypasses only this CI aggregate. The log records the

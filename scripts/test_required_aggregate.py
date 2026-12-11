@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 from unittest.mock import Mock
-from required_aggregate import require_aggregate
+from required_aggregate import covered_by_pull_request, require_aggregate
 
 class AggregateTests(unittest.TestCase):
     sha = 'a' * 40
@@ -60,12 +60,36 @@ class AggregateTests(unittest.TestCase):
                      dict(pr_jobs=[{'name':'Client checks complete','status':'completed','conclusion':'failure'}]),
                      dict(pr_jobs=[{'name':'Client checks complete','status':'in_progress','conclusion':None}])]:
             with self.assertRaisesRegex(RuntimeError, 'Publication blocked'): self.pull_case(**case)
-    def test_a_failed_main_run_blocks_even_when_the_pull_request_passed(self):
+    def test_a_red_main_rerun_of_an_identical_tree_does_not_block(self):
+        # Main's push run checked the same files again and went red (a flaky
+        # test): the pull request already covered this tree, so it counts.
         failed = [{'name':'Client checks complete','status':'completed','conclusion':'failure'}]
-        with self.assertRaisesRegex(RuntimeError, 'Publication blocked'):
-            self.pull_case(push_runs=[self.run_data(status='completed')], push_jobs=failed)
-        with self.assertRaisesRegex(RuntimeError, 'Publication blocked'):
-            self.pull_case(push_runs=[self.run_data(status='completed')], push_jobs=[])
+        output = self.pull_case(push_runs=[self.run_data(status='completed')], push_jobs=failed)
+        self.assertIn('pull request #7', output)
+        self.assertIn('main push run 1 is failed', output)
+        self.assertIn('pull request #7', self.pull_case(push_runs=[self.run_data(status='completed')], push_jobs=[]))
+    def test_a_red_main_run_blocks_when_no_pull_request_covers_the_tree(self):
+        failed = [{'name':'Client checks complete','status':'completed','conclusion':'failure'}]
+        for case in [dict(head_tree='t2'), dict(pr_jobs=failed), dict(pr_run=False)]:
+            with self.assertRaisesRegex(RuntimeError, 'Publication blocked'):
+                self.pull_case(push_runs=[self.run_data(status='completed')], push_jobs=failed, **case)
+    def test_main_ci_skips_only_a_tree_a_passing_pull_request_checked(self):
+        head = 'c' * 40
+        def query(tree, conclusion):
+            pull = dict(number=7, merge_commit_sha=self.sha, merged_at='x', base={'ref':'main','repo':{'full_name':'dufangshi/pockymoe-app'}},
+                        head={'sha':head,'repo':{'full_name':'dufangshi/pockymoe-app'}})
+            def answer(path):
+                if 'event=pull_request' in path: return {'workflow_runs': [self.run_data(head_sha=head, event='pull_request', id=9, run_attempt=1)]}
+                if path.endswith(f'/git/commits/{self.sha}'): return {'tree': {'sha': 't1'}}
+                if path.endswith(f'/git/commits/{head}'): return {'tree': {'sha': tree}}
+                if path.endswith('/pulls?per_page=100'): return [pull]
+                if '/runs/9/' in path: return {'jobs': [{'name':'Client checks complete','status':'completed','conclusion':conclusion}]}
+                raise AssertionError(path)
+            return answer
+        self.assertEqual(covered_by_pull_request('dufangshi/pockymoe-app', self.sha, query('t1', 'success')), (7, head, 9, 1))
+        self.assertIsNone(covered_by_pull_request('dufangshi/pockymoe-app', self.sha, query('t2', 'success')))
+        self.assertIsNone(covered_by_pull_request('dufangshi/pockymoe-app', self.sha, query('t1', 'failure')))
+        with self.assertRaises(RuntimeError): covered_by_pull_request('dufangshi/pockymoe-app', 'short', query('t1', 'success'))
     def test_newer_failure_replaces_old_success(self):
         latest=self.run_data(id=2,created_at='2026-11-04T01:00:00Z')
         with self.assertRaises(RuntimeError): self.check([self.run_data(),latest], [])

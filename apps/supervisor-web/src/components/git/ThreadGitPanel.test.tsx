@@ -1116,7 +1116,7 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
 
     // G2-08: refuses direct git/stage while conflict markers remain; Cancel keeps it unstaged
     fireEvent.click(markBtn);
-    const guardDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+    const guardDialog = await screen.findByRole('dialog');
     expect(guardDialog).toHaveTextContent('Conflict markers remain');
     expect(git.gitWrite).not.toHaveBeenCalled();
     fireEvent.click(within(guardDialog).getByRole('button', { name: 'Cancel' }));
@@ -1125,7 +1125,7 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
 
     // Explicit second step ("Mark anyway") proceeds to git/stage
     fireEvent.click(markBtn);
-    const confirmAnyway = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+    const confirmAnyway = await screen.findByRole('dialog');
     fireEvent.click(within(confirmAnyway).getByRole('button', { name: 'Mark anyway' }));
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith(
       'thread',
@@ -1138,7 +1138,7 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
     const readyNotice = await screen.findByTestId('git-notice-conflicts');
     expect(readyNotice).toHaveTextContent('Merge in progress · conflicts resolved');
     fireEvent.click(within(readyNotice).getByRole('button', { name: 'Abort merge' }));
-    const dialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+    const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Abort merge' }));
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith(
       'thread',
@@ -1147,7 +1147,7 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
       undefined,
     ));
     await waitFor(() => expect(screen.queryByTestId('git-notice-conflicts')).toBeNull());
-  }, 20_000); // A long user flow (group, block, mark, abort); 5 s was too tight on loaded CI runners.
+  });
 
   it('G1-04: shows BOTH staged and unstaged labelled sections in All changes with matching totals', async () => {
     vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({

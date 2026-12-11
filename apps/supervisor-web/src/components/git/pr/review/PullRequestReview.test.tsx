@@ -43,7 +43,12 @@ it('notices new commits and moves the reviewed head only after Load new commits'
   renderReview();
   await screen.findByRole('heading', { name: /Stream tokens/ });
   head = 'head-8';
-  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  // The page-shown listener is a passive effect that can register after the
+  // heading is painted, so show the page until the head check actually ran.
+  await waitFor(() => {
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(calls.some(call => call.action === 'head')).toBe(true);
+  });
   expect(await screen.findByText(/New commits were pushed/)).toBeTruthy();
   current = detail({ headSha: 'head-8' });
   fireEvent.click(screen.getByRole('button', { name: 'Load new commits' }));

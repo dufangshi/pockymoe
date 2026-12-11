@@ -51,7 +51,9 @@ python3 scripts/ship.py release --windows  # 同上，并构建、发布 Windows
 - **发版前不要让 PR 久等。** 版本号在发版那一刻才选，所以别的会话先发版也不会冲突；但 PR 开着的时间越长，合并 main 时的冲突越多。要问用户的事在开始发版前问完。
 - **只有一个会话在发版。** `check` 报告别的发版 PR 或运行时，等它结束再发，不要抢同一个版本号。
 - **停下后先读原因再重跑。** 失败的检查：`gh pr checks N`；失败的发版 job：`gh run view RUN --log-failed`。修复、提交后再次运行 `ship.py release` 即可接着走；已发布的版本不可覆盖，只能发下一个版本。
-- **合并后门禁立即通过的条件**：分支合并时已包含 main（`ship.py` 会先合并 main），这样合并提交和 PR 头的文件完全相同，门禁直接采用 PR 的检查结果，不必等 main 再检查一遍。合并期间 main 又变了时，门禁等 main 自己的检查。
+- **合并后门禁立即通过的条件**：分支合并时已包含 main（`ship.py` 会先合并 main），这样合并提交和 PR 头的文件完全相同，门禁直接采用 PR 的检查结果；main 的 push CI 也因此跳过各套件、直接通过，即使 main 的运行之后红了（同一文件树的重跑只会因时序或 runner 不同），门禁和发布前复查仍采用 PR 的结果。合并期间 main 又变了时，main 照常跑所选套件，门禁等它通过。
+- **Web 单测在 CI 里失败一次会自动重跑一次**（Rust 的 nextest 也是）。只在重跑时通过的测试在 job 摘要和警告注释里列为 flaky：发版不受阻，但要修。
+- **沙箱镜像 job（optional）失败不影响发版**：发版运行保持绿色，job 里有警告；之后用 `gh workflow run sandbox-image.yml -f version=X.Y.Z` 补发该版本的镜像。
 
 手动 dispatch 仍然可用（例如只重发）：
 
@@ -75,6 +77,6 @@ verify 默认 `validation=auto`：从最近可信 runtime release SHA 到最终 
 
 Relay 部署还需 `POCKYMOE_RELAY_SSH_FINGERPRINT`、`POCKYMOE_RELAY_HOSTNAME` 和既有 `REMOTE_CODEX_RELAY_DEPLOY_HOST/USER/PASSWORD/PORT` secrets，先运行 `--mask --relay-host`。此部署已确认在 Cloudflare 后：审计 NPM 是否原样保留 visitor header，再通过运行容器到 Relay 的短暂 TCP 连接和宿主机 socket 表观察实际 peer（不能假设 loopback 或 bridge gateway）。同一原始备份下，仅补齐缺失的 peer 信任/visitor-header 配置，保留已有值与备份。失败只输出固定类别；源站不可绕过这一无法从内部证明的属性只输出 `origin-isolation-unverified` 警告，不能冒充认证或现场验证。转发配置与实际 peer 验证仍然是部署门禁。
 
-发布前最终 main SHA 的 `PR checks complete` 必须已成功：采用可信 main push 的最新尝试；它尚未结束时，采用合并成该提交、来自本仓库且头部文件树与之完全相同的 PR 的聚合结果；main 的运行以非成功结束则一律阻止。写入前再次核对。quarantine 的独立非必需 job 失败不阻塞聚合。紧急 `allow_unchecked_ci` 输入仅覆盖此 CI 聚合，日志记录最终 SHA 与原因摘要，不输出任意事故文本；所有资产/签名/扫描/祖先/不可变门禁仍必需。Relay build-only 和 runtime dry-run 不发布，不需要已有 main 聚合。正式发布/部署不取消写入中的运行。
+发布前最终 main SHA 必须被一次通过的 `PR checks complete` 覆盖：可信 main push 最新尝试的聚合成功；或者合并成该提交、来自本仓库、目标为 main 且头部文件树与之完全相同的 PR 的最新聚合成功（无论 main 的运行是否结束、是否失败）。两者都没有则阻止：不发布任何没有通过运行检查过的文件树。写入前再次核对。quarantine 的独立非必需 job 失败不阻塞聚合。紧急 `allow_unchecked_ci` 输入仅覆盖此 CI 聚合，日志记录最终 SHA 与原因摘要，不输出任意事故文本；所有资产/签名/扫描/祖先/不可变门禁仍必需。Relay build-only 和 runtime dry-run 不发布，不需要已有 main 聚合。正式发布/部署不取消写入中的运行。
 
 启用 main 保护后，主仓的版本和 `thread-ui.sha` 更新通过 PR 合并，再从 main dispatch；不要直接 push main。共享 UI 仓仍无必需 CI，保持先推送完整 SHA，再在主仓 PR 更新 pin。

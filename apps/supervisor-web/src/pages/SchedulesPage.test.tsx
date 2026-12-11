@@ -250,7 +250,7 @@ it('pins to the account, duplicates as a new schedule, and unpins a cancelled sc
   // Cancel unpins.
   fireEvent.click(screen.getByRole('button', { name: 'More actions for Watch issues' }));
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Cancel schedule…' }));
-  const confirmDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+  const confirmDialog = await screen.findByRole('dialog');
   fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel schedule' }));
   await waitFor(() => expect(vi.mocked(deviceRequest)).toHaveBeenCalledWith('mac', 'api/threads/t-b/automations/b/cancel', { method: 'POST' }));
   await waitFor(() => expect(pins).toEqual([{ deviceId: 'mac', automationId: 'a' }]));
@@ -382,7 +382,7 @@ it('cancels an orphaned deleted-thread row via POST /api/automations/cancel, dis
   expect(cancelItem).not.toBeDisabled();
   fireEvent.click(cancelItem);
 
-  const confirmDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+  const confirmDialog = await screen.findByRole('dialog');
   fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel schedule' }));
 
   await waitFor(() => expect(vi.mocked(deviceRequest)).toHaveBeenCalledWith(
@@ -466,7 +466,7 @@ it('handles bulk selection across two devices, Shift+click range, Esc exit, offl
 
   // Cancel schedules… shows one shared confirmation listing count and both devices.
   fireEvent.click(within(toolbar).getByRole('button', { name: 'Cancel schedules…' }));
-  const confirmDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+  const confirmDialog = await screen.findByRole('dialog');
   expect(confirmDialog).toHaveTextContent('4 schedules across 2 devices (Mac: 3, Old Linux: 1)');
   fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel 4 schedules' }));
 
@@ -510,7 +510,7 @@ it('reaches Needs attention cleanup in three clicks (filter -> Select all -> Can
   fireEvent.click(screen.getByTestId('schedules-attention-select-all'));
   // Click 3: Cancel schedules… opens confirmation.
   fireEvent.click(within(screen.getByTestId('schedules-bulk-bar')).getByRole('button', { name: 'Cancel schedules…' }));
-  const confirmDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+  const confirmDialog = await screen.findByRole('dialog');
   expect(confirmDialog).toHaveTextContent('Cancel 2 schedules?');
   fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel 2 schedules' }));
 

@@ -11,9 +11,13 @@ COPY --from=node_runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_mod
 COPY ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources
 
 # Package versions are fixed by the signed Ubuntu snapshot and base digest.
+# snapshot.ubuntu.com answers 503 now and then (it failed the 0.14.37 sandbox
+# image); apt retries each download with backoff, here and in images built
+# from this one.
 # hadolint ignore=DL3008
 RUN test "$(dpkg --print-architecture)" = amd64 \
     && rm -f /etc/apt/sources.list \
+    && printf 'Acquire::Retries "6";\n' > /etc/apt/apt.conf.d/80-pockymoe-retries \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates curl git gh python3 ripgrep \
