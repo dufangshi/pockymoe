@@ -1387,7 +1387,10 @@ full link later.
 - The page folds a turn like the app: the last two answers and the last
   reply stay open, earlier answers fold behind "N earlier answers", and the
   progress notes between answers are one line ("6 notes") that opens in
-  place. A prompt sent while the agent worked never folds away. The thread's
+  place. The work before the first answer belongs to the turn's line, which
+  gives the turn's counts once and opens those notes; a line that opens
+  nothing has no chevron, and a stretch holding all of the turn's work shows
+  only its notes and time. A prompt sent while the agent worked never folds away. The thread's
   turn navigation (previous and next turn, and Latest) sits at the bottom right;
   as in the thread, a phone shows only Latest. On a live link, Latest keeps
   following new content while the reader stays at the end.

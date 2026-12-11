@@ -8,5 +8,7 @@ New: Shared links have the thread's turn navigation: previous and next turn, and
   Latest, which keeps following a live link.
 Changed: Shared links look the same to everyone: they use the Classic theme in the
   sharer's light or dark mode, whatever theme the reader picked.
+Fixed: A folded turn no longer repeats its work counts on a line right under the
+  turn's own line when that line holds all of the turn's work.
 Fixed: On a phone, a table in a shared answer no longer made the whole page wider
   than the screen.
