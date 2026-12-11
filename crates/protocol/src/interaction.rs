@@ -69,7 +69,7 @@ pub const THREAD_INTERACTION_GUIDES: &[(&str, &str, &str)] = &[
     ),
     (
         "slack-triage",
-        "Turn Slack bug reports into Plane work items: the triage thread, its rules file and the 30-minute run",
+        "Turn Slack bug and feature reports into Plane work items and answer follow-ups: the triage thread, its rules file and its tasks",
         include_str!("../../../skills/thread-interaction/guides/slack-triage.md"),
     ),
     (
