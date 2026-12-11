@@ -1,11 +1,12 @@
-Share links work for forked conversations.
+Slack triage handles bug and feature reports and follow-ups as they arrive
+
+**New**
+
+- **Slack follow-ups.** With the Plane-Slack bridge's feed revision 5, Plane rules can take bug reports, feature requests and follow-ups (a mention of the bot in a report's Slack thread) separately. A follow-up names its report and work item, and the triage thread answers it with `pockymoe plane comment`, which the bridge posts back to Slack.
 
 **Changed**
 
-- A picture that cannot be read no longer stops a share link: the link shows its file name, and the share window says how many pictures were left out.
-
-**Fixed**
-
-- **Share links of forks.** "Share read-only link" failed with "image is not an attachment of this thread" for a fork or side chat whose prompts carried pictures from the conversation it came from, and those pictures did not show in the fork itself. Forks now get their own copies of the files, and older forks show their source's pictures again.
+- The Slack triage guide (`pockymoe guide slack-triage`) and its ready-to-paste prompt now deliver each report and follow-up to the triage thread as a task; the 30-minute automation is no longer needed. Rules saved with the older `[bug]` and mention triggers keep working and stay visible in the rule form.
+- `pockymoe plane create --slack-ref` refuses the ref of a follow-up; comment on its report's work item instead.
 
 Update a device from Settings → Check/Update.

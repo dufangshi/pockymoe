@@ -31,7 +31,7 @@ delivery state.
 | Schedule a prompt or react to a turn ending | `automation create` | `guide automation` |
 | Call a model API for an experiment or script | `model list`, then `model ask` or the listed base URL with `$POCKYMOE_TOKEN` as the key | `guide models` |
 | Find or read Plane work items (issues) | `plane query --project P --state-group started --assignee me`, `plane show P-12` | `guide plane` |
-| Create a Plane work item or comment, or triage Slack bug reports | `plane create --project P --title T --description-file F`, `plane comment P-12 --body-file F` | `guide slack-triage` |
+| Create a Plane work item or comment, or triage Slack reports and follow-ups | `plane create --project P --title T --description-file F`, `plane comment P-12 --body-file F` | `guide slack-triage` |
 | See where you are | `thread self`, `thread tree`, `thread status ID` | `guide delegate` |
 | Fix connection or credential problems | | `guide connection` |
 

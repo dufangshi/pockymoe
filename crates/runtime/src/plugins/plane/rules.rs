@@ -14,11 +14,16 @@ pub const EVENT_TYPES: [(&str, &str); 5] = [
     ("commentEdited", "comment.updated"),
     (SLACK_REPORT, SLACK_REPORT),
 ];
-/// A bug report the bridge saw in a Slack channel (FEED.md revision 4). Its
-/// rules name it as is and use only the Slack conditions.
+/// A report or follow-up the bridge saw in a Slack channel (FEED.md revisions
+/// 4 and 5). Its rules name it as is and use only the Slack conditions.
 pub const SLACK_REPORT: &str = "slack.report";
-/// How a Slack message became a report: a `[bug]` tag or a mention of the bot.
-pub const TRIGGERS: [&str; 2] = ["bug_tag", "mention"];
+/// How a Slack message became a report. Revision 5: a tagged mention (`bug`,
+/// `feature`) or a mention in a report's thread (`followup`); revision 4
+/// bridges send `bug_tag` and `mention`. An open set like origins:
+/// `match.triggers` takes any [`valid_origin`]-shaped token.
+pub const KNOWN_TRIGGERS: [&str; 5] = ["bug", "feature", "followup", "bug_tag", "mention"];
+/// The trigger of a follow-up in a report's Slack thread (FEED.md revision 5).
+pub const FOLLOWUP: &str = "followup";
 /// Conditions about a work item, which a `slack.report` rule cannot use.
 const WORK_ITEM_MATCH_KEYS: [&str; 11] = [
     "projects",
@@ -218,6 +223,21 @@ fn origins(value: Option<&Value>, errors: &mut Vec<String>) -> BTreeSet<String> 
             "match.origins has invalid values {}; an origin is a lowercase word of letters, digits, '_' or '-', at most {ORIGIN_MAX} characters, such as {}",
             list(bad),
             list(KNOWN_ORIGINS)
+        ));
+    }
+    out
+}
+
+/// `match.triggers`: any trigger token, not only the [`KNOWN_TRIGGERS`], so a
+/// rule can name a trigger a later bridge adds.
+fn triggers(value: Option<&Value>, errors: &mut Vec<String>) -> BTreeSet<String> {
+    let out = strings(value, "match.triggers", errors, true, None);
+    let bad: Vec<&String> = out.iter().filter(|t| !valid_origin(t)).collect();
+    if !bad.is_empty() {
+        errors.push(format!(
+            "match.triggers has invalid values {}; a trigger is a lowercase word of letters, digits, '_' or '-', at most {ORIGIN_MAX} characters, such as {}",
+            list(bad),
+            list(&KNOWN_TRIGGERS[..3])
         ));
     }
     out
@@ -568,13 +588,7 @@ pub fn parse_rule(raw: &Value) -> (Option<Rule>, Vec<String>) {
         origins: origins(m.get("origins"), &mut errors),
         slack,
         slack_channels: slack_channels(m.get("slackChannels"), &mut errors),
-        triggers: strings(
-            m.get("triggers"),
-            "match.triggers",
-            &mut errors,
-            true,
-            Some(&TRIGGERS),
-        ),
+        triggers: triggers(m.get("triggers"), &mut errors),
         slack_private: match m.get("slackPrivate") {
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),

@@ -2188,6 +2188,50 @@ async fn the_bridge_source_writes_with_its_own_plane_connection() {
     );
     let status = action(&s, "status", json!({})).await.unwrap();
     assert_eq!(status["writes"]["available"], true);
+
+    // FEED.md revision 5: a follow-up delivered to the triage thread names its
+    // report's work item. It never gets a work item of its own; the thread
+    // (or a child) answers on the report's item.
+    let follow = "slack:T1:C2:1764800000.000004";
+    store
+        .remember(&[
+            json!({"id": 11, "key": "slack.report:T1:C2:1764800000.000004", "type": "slack.report",
+            "ref": follow, "slack": {"channelId": "C2", "isPrivate": false, "trigger": "followup",
+            "threadTs": "1764800000.000003"},
+            "followup": {"parentRef": reference, "workItem": "PROJ-1"}}),
+        ])
+        .unwrap();
+    store
+        .append_journal(&[
+            json!({"k": "d-2", "t": "delivered", "rule": "slack bugs", "eventId": 11,
+        "eventKey": "slack.report:T1:C2:1764800000.000004", "thread": "t-triage", "ts": 2.0}),
+        ])
+        .unwrap();
+    let posted = data.lock().unwrap().posted.len();
+    let refused = action(
+        &s,
+        "create",
+        json!({"project": "PROJ", "title": "Follow-up", "slackRef": follow, "callerLineage": ["t-triage"]}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.starts_with("conflict: slack:T1:C2:1764800000.000004 is a follow-up in the Slack thread of slack:T1:C2:1764800000.000003, not a new report; comment on PROJ-1"),
+        "{refused}"
+    );
+    let out = action(
+        &s,
+        "comment",
+        json!({"identifier": "PROJ-1", "body": "Still open: see the trace.",
+            "footer": {"threadTitle": "Triage"}, "callerLineage": ["t-child", "t-triage"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["identifier"], "PROJ-1");
+    let all = data.lock().unwrap().posted.clone();
+    assert_eq!(all.len(), posted + 1, "only the comment was posted");
+    assert!(all[posted].0.ends_with("/comments/"), "{:?}", all[posted]);
     s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
     s.builtin_plugin_background_tick();
 }

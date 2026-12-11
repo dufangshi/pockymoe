@@ -1030,6 +1030,21 @@ impl PlanePlugin {
             )?,
             None => None,
         };
+        // A follow-up belongs to its report's work item (one Slack thread, one
+        // work item): answer it there instead.
+        if let Some(event) = report.as_ref().filter(|e| message::is_followup(e)) {
+            let (parent, item) = message::followup_fields(event);
+            let target = match item {
+                Ok(Some(item)) => format!("comment on {item} with `pockymoe plane comment {item}`"),
+                _ => format!(
+                    "handle the parent report {parent} first, then comment on its work item"
+                ),
+            };
+            bail!(
+                "conflict: {} is a follow-up in the Slack thread of {parent}, not a new report; {target}",
+                request.slack_ref.as_deref().unwrap_or("?")
+            );
+        }
         if let (Some(reference), false) = (&request.slack_ref, request.allow_duplicate) {
             if let Some(done) = store.created_for(reference) {
                 bail!(
