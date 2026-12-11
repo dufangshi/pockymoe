@@ -43,6 +43,8 @@ export async function loadExportSnapshotReport(
   id: string,
   input: ExportThreadTranscriptInput,
   all = false,
+  // Public links show the agent's prose; HTML exports keep each turn's last reply.
+  { prose = false }: { prose?: boolean } = {},
 ): Promise<{ snapshot: PublicTranscriptSnapshot; omittedImages: number }> {
   const selected = input.mode === 'selected' ? new Set(input.turnIds) : null;
   const limit = Math.min(100, Math.max(1, input.limit ?? 10));
@@ -83,7 +85,7 @@ export async function loadExportSnapshotReport(
       ? 'dark'
       : 'light';
   turns = await Promise.all(turns.map(turn => turn.hasDeferredItems ? fetchThreadTurnDetail(id, turn.id) : turn));
-  const snapshot = transcriptSnapshot(title, turns, theme);
+  const snapshot = transcriptSnapshot(title, turns, theme, { prose });
   snapshot.harnessSwitches = switches.filter(entry => !entry.afterTurnId || turns.some(turn => turn.id === entry.afterTurnId));
   if (input.options?.includeTokenAndPrice === false)
     snapshot.turns.forEach((turn) => {

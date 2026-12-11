@@ -30,14 +30,16 @@ and numbers), but one that hides a list's markers must draw its own; Web's
 The terminal cursor is steady even when terminal output requests a blink.
 Mermaid embeds static edge styling in its SVG, including expanded images.
 
-**The relay admin console is the one exception: it always shows Classic.** It is
-an operations tool shared by whoever runs the relay, so it keeps one fixed look
-that its charts, tables and status marks were drawn for, instead of following a
-pack chosen for the workbench. While `/relay-admin` is open, `pinTheme` in the
-registry applies Classic without touching the stored choice, other tabs or the
-Settings selection; the light or dark mode still follows the color mode setting
-(a single-mode pack does not fix it there). Leaving the console puts the chosen
-pack back at once.
+**Two screens always show Classic: the relay admin console and public share
+pages.** The admin console is an operations tool shared by whoever runs the
+relay, so it keeps one fixed look that its charts, tables and status marks were
+drawn for, instead of following a pack chosen for the workbench. A public share
+(`/s/{id}`) looks the same to every reader, whatever pack their browser has
+saved. While either is open, `pinTheme` in the registry applies Classic without
+touching the stored choice, other tabs or the Settings selection. The console's
+light or dark mode follows the color mode setting; a share's comes from the link
+(the sharer's mode when it was created). In both, a single-mode pack does not
+fix the mode. Leaving the screen puts the chosen pack back at once.
 
 Packs hold no JavaScript. Their CSS is checked and rewritten so that it cannot
 reach the network, but a pack can still hide or restyle any part of the page, so
@@ -347,7 +349,8 @@ when the applied pack lists the flag (`useThemeFeature(flag)`):
   theme-color meta. Imported packs are validated and compiled again when applied.
 - `pinTheme(id)` shows one theme while a screen is mounted and returns a
   function that restores the choice; applying a pin of Classic is synchronous,
-  so it lands before the first paint. Only the relay admin console uses it.
+  so it lands before the first paint. The relay admin console and the public
+  share page use it.
 - The registry's `fixedMode` is the applied pack's only mode (or null);
   `app.tsx` passes the setting through `effectiveColorMode` and gives the shells
   the pack's mode as `data-theme-mode` (their palettes key on it), and the registry sets

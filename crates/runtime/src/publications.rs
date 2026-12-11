@@ -1,5 +1,6 @@
 //! Explicitly published transcripts. A capability can read only the owner's
 //! selected turns and turns created after publication, never a private DTO.
+use crate::history::{is_substantive_answer, turn_activity, ActivityRow};
 use crate::Supervisor;
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload},
@@ -7,7 +8,7 @@ use aes_gcm::{
 };
 use anyhow::{ensure, Result};
 use base64::Engine;
-use pockymoe_protocol::{now_rfc3339, ThreadTurnDto};
+use pockymoe_protocol::{now_rfc3339, ThreadHistoryItemDto, ThreadTurnDto};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,7 +34,14 @@ struct Publication {
     // None is only for already-stored plaintext v1 publication capabilities.
     #[serde(default)]
     encryption_key: Option<String>,
+    /// What each turn shows. `prose` (links created since the field exists): the
+    /// agent's messages with tool work reduced to counts. None (older links): only
+    /// the turn's last reply, so an existing link never starts publishing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection: Option<String>,
 }
+
+const PROSE_PROJECTION: &str = "prose";
 
 /// Binding removes legacy capabilities in the same transaction as the trust pin.
 pub fn delete_keyless_publications(conn: &rusqlite::Connection) -> Result<()> {
@@ -90,6 +98,7 @@ impl Supervisor {
                 .into(),
                 created_at: now_rfc3339(),
                 encryption_key: Some(input.encryption_key),
+                projection: Some(PROSE_PROJECTION.into()),
             })
         })?;
         self.db.with(|conn| {
@@ -184,8 +193,13 @@ impl Supervisor {
         let mut images = serde_json::Map::new();
         let mut image_bytes = 0;
         let mut omitted = HashSet::new();
+        let prose = policy.projection.as_deref() == Some(PROSE_PROJECTION);
         for crate::service::NumberedTurn { turn, .. } in selected.turns {
-            let projected = project_turn(&turn);
+            let projected = if prose {
+                project_prose_turn(&turn)
+            } else {
+                project_turn(&turn)
+            };
             for message in projected["messages"].as_array().unwrap() {
                 if message["role"] != "user" {
                     continue;
@@ -227,7 +241,10 @@ impl Supervisor {
             }
             turns.push(projected);
         }
-        let snapshot = json!({"title":title,"createdAt":policy.created_at,"updatedAt":now_rfc3339(),"live":true,"turnCount":turns.len(),"turns":turns,"theme":policy.theme,"images":images});
+        let mut snapshot = json!({"title":title,"createdAt":policy.created_at,"updatedAt":now_rfc3339(),"live":true,"turnCount":turns.len(),"turns":turns,"theme":policy.theme,"images":images});
+        if prose {
+            snapshot["projection"] = PROSE_PROJECTION.into();
+        }
         ensure!(
             snapshot.to_string().len() <= 16 * 1024 * 1024,
             "Published transcript exceeds 16 MB"
@@ -249,6 +266,99 @@ impl Supervisor {
     }
 }
 
+/// A turn as readers of a `prose` link see it (docs/account-key-trust.md#public-links):
+/// prompts and every agent message with text, in order. Each message carries
+/// `work`, the counts and times of the operations before it (never a command,
+/// input, output, path or query). `answer` marks the replies the app keeps in
+/// view (substantive ones and a finished turn's last message); `workAfter` is
+/// what ran after the last message. Reasoning is left out.
+fn project_prose_turn(turn: &ThreadTurnDto) -> Value {
+    let published = |item: &ThreadHistoryItemDto| {
+        item.kind == "userMessage" || (item.kind == "agentMessage" && !item.text.trim().is_empty())
+    };
+    let final_id = if turn.status == "inProgress" {
+        None
+    } else {
+        turn.items
+            .iter()
+            .rfind(|i| published(i) && i.kind == "agentMessage")
+            .map(|i| i.id.as_str())
+    };
+    // The Supervisor's own stretches, keyed by the published item after each.
+    let rows: Vec<ActivityRow> = turn
+        .items
+        .iter()
+        .map(|item| {
+            let number = |key: &str| item.extra.get(key).and_then(Value::as_i64).unwrap_or(0);
+            ActivityRow {
+                item_id: item.id.clone(),
+                kind: Some(item.kind.to_string()),
+                status: item.status.as_deref().unwrap_or("").to_lowercase(),
+                anchor: published(item),
+                paths: None,
+                changed_files: number("changedFiles"),
+                added: number("addedLines"),
+                removed: number("removedLines"),
+                started_at: item.created_at.clone(),
+                ended_at: item
+                    .extra
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| item.created_at.clone()),
+            }
+        })
+        .collect();
+    let mut work: std::collections::HashMap<Option<String>, Value> = turn_activity(&rows)
+        .remove("segments")
+        .and_then(|segments| match segments {
+            Value::Array(segments) => Some(segments),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|mut segment| {
+            let before = segment["before"].as_str().map(str::to_string);
+            let fields = segment.as_object_mut()?;
+            fields.remove("before");
+            fields.remove("reasoning");
+            Some((before, segment))
+        })
+        .collect();
+    let messages: Vec<Value> = turn
+        .items
+        .iter()
+        .filter(|item| published(item))
+        .map(|item| {
+            let mut message = json!({"role":if item.kind == "userMessage" {"user"} else {"assistant"},"text":item.text,"createdAt":item.created_at});
+            if item.kind == "agentMessage"
+                && (final_id == Some(item.id.as_str()) || is_substantive_answer(item))
+            {
+                message["answer"] = true.into();
+            }
+            // A prompt sent while the agent worked also follows work.
+            if let Some(counts) = work.remove(&Some(item.id.clone())).filter(has_operations) {
+                message["work"] = counts;
+            }
+            message
+        })
+        .collect();
+    let mut projected = turn_meta(turn, messages);
+    if let Some(after) = work.remove(&None).filter(has_operations) {
+        projected["workAfter"] = after;
+    }
+    projected
+}
+
+/// A stretch of only reasoning has nothing left to show once reasoning is dropped.
+fn has_operations(segment: &Value) -> bool {
+    segment.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .any(|(key, value)| !key.ends_with("At") && value.as_i64().unwrap_or(0) > 0)
+    })
+}
+
 fn project_turn(turn: &ThreadTurnDto) -> Value {
     let final_message = if turn.status == "inProgress" {
         None
@@ -259,6 +369,11 @@ fn project_turn(turn: &ThreadTurnDto) -> Value {
         })
     };
     let messages: Vec<_> = turn.items.iter().filter(|i| i.kind == "userMessage" || final_message.is_some_and(|last| std::ptr::eq(*i, last))).map(|i| json!({"role":if i.kind == "userMessage" {"user"} else {"assistant"},"text":i.text,"createdAt":i.created_at})).collect();
+    turn_meta(turn, messages)
+}
+
+/// Times, model and the public usage numbers of a turn, around its messages.
+fn turn_meta(turn: &ThreadTurnDto, messages: Vec<Value>) -> Value {
     let usage = turn.token_usage.as_ref().map(|value| {
         let fields = ["totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "cacheWriteOneHourInputTokens", "outputTokens", "reasoningOutputTokens"];
         json!({"total":public_numbers(&value["total"], &fields),"last":public_numbers(&value["last"], &fields),"modelContextWindow":value["modelContextWindow"].as_u64()})

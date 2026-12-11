@@ -271,7 +271,7 @@ pub fn turn_activity(rows: &[ActivityRow]) -> serde_json::Map<String, serde_json
 
 /// Keep aligned with thread-ui's answerSections.ts. Length is in Unicode code
 /// points, so Chinese and emoji do not accidentally use UTF-8 byte thresholds.
-fn is_substantive_answer(item: &ThreadHistoryItemDto) -> bool {
+pub(crate) fn is_substantive_answer(item: &ThreadHistoryItemDto) -> bool {
     if item.kind != "agentMessage" {
         return false;
     }

@@ -31,7 +31,8 @@ it('waits for explicit creation and shares only selected turns', async () => {
   resolveList([]);
   await waitFor(() => expect(screen.getByLabelText('Public share URL')).toHaveValue(writeText.mock.calls[0]![0]));
   expect(vi.mocked(request).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
-  expect(loadExportSnapshotReport).toHaveBeenCalledWith('thread', { mode: 'selected', turnIds: ['turn-2'] });
+  // Links publish the agent's prose (docs/account-key-trust.md#public-links).
+  expect(loadExportSnapshotReport).toHaveBeenCalledWith('thread', { mode: 'selected', turnIds: ['turn-2'] }, false, { prose: true });
   expect(screen.getByRole('status')).toHaveTextContent('Read-only link copied');
   const body = JSON.parse(vi.mocked(request).mock.calls.find(([, init]) => init?.method === 'POST')![1]!.body as string);
   expect(Object.keys(body.snapshot)).toEqual(['version', 'iv', 'ciphertext']);

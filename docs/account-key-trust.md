@@ -1368,6 +1368,32 @@ full link later.
   link is opened, the relay refreshes its cached ciphertext at most every 5
   seconds, marks it stale when the device does not answer and never replaces an
   encrypted cache with plaintext.
+- What a link shows (`projection: "prose"` in the snapshot): every prompt and
+  every agent message with text, in their order, including progress notes.
+  Before each message, and after the last one (`workAfter`), the operations that
+  ran are published only as counts and times (`work`: commands, edits and
+  changed lines, reads, searches, tools, sub-agents, failures, first start and
+  last update), never a command, input, output, file path or search query.
+  Reasoning is not published. `answer` marks the replies the page keeps in view:
+  substantive ones (the rule of the app's folded turn) and a finished turn's
+  last message; a running turn's newest message is not marked until the turn
+  ends. The browser (`transcriptSnapshot` with `prose`) and the device
+  (`project_prose_turn`) build the same projection.
+- Links created before this projection keep their old one: a live link whose
+  stored policy has no `projection` field still publishes the prompts and each
+  turn's last reply only, so an existing link never starts showing more. Snapshot
+  links keep the content they were encrypted with; a snapshot without
+  `projection` renders as before. HTML exports also keep the last-reply form.
+- The page folds a turn like the app: the last two answers and the last
+  reply stay open, earlier answers fold behind "N earlier answers", and the
+  progress notes between answers are one line ("6 notes") that opens in
+  place. A prompt sent while the agent worked never folds away. The thread's
+  turn navigation (previous and next turn, and Latest) sits at the bottom right;
+  as in the thread, a phone shows only Latest. On a live link, Latest keeps
+  following new content while the reader stays at the end.
+- Every reader sees the page in Classic, in the light or dark mode the link
+  was created with: the page pins Classic over the reader's own theme pack
+  without changing their stored choice ([theme packs](theme-packs.md)).
 - Images: both kinds embed the `[PHOTO …]` images of the shared prompts, read
   through the thread's image checks ([prompt attachments](prompt-attachments.md#forks)).
   An image that cannot be read (missing, or not the thread's) is left out rather

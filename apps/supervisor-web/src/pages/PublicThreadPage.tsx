@@ -1,9 +1,9 @@
 import { relayUrl } from '../lib/relayOrigin';
 import { LanguageSwitcher } from '@pockymoe/thread-ui/i18n';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { decryptPublicSnapshot, PublicLinkKeyError } from '../lib/publicLinkCrypto';
-import { effectiveColorMode, useThemeRegistry } from '../lib/themePacks';
+import { CLASSIC_THEME_ID, pinTheme, useThemeRegistry } from '../lib/themePacks';
 import { useParams } from 'react-router-dom';
 import {
   PublicTranscript,
@@ -23,11 +23,16 @@ export function PublicThreadPage() {
     return () => window.removeEventListener('hashchange', changed);
   }, []);
   const [error, setError] = useState('');
-  // A single-mode theme pack keeps its own color mode over the snapshot's.
+  // Every reader sees a share in Classic, in the sharer's light or dark: the
+  // reader's own pack is pinned away while the page is shown, without touching
+  // the stored choice, and comes back when it unmounts (docs/theme-packs.md).
+  useLayoutEffect(() => pinTheme(CLASSIC_THEME_ID), []);
+  // Re-run the document effect below after the app's own theme effect, which a
+  // pin can trigger (a single-mode pack stops fixing the mode).
   const themeRegistry = useThemeRegistry();
   const shown = useMemo(
-    () => snapshot && { ...snapshot, theme: effectiveColorMode(snapshot.theme ?? 'dark', themeRegistry) },
-    [snapshot, themeRegistry],
+    () => snapshot && { ...snapshot, theme: snapshot.theme ?? 'dark' },
+    [snapshot],
   );
   useEffect(() => {
     const robots = document.createElement('meta');
@@ -74,26 +79,25 @@ export function PublicThreadPage() {
       robots.remove();
     };
   }, [id, fragment]);
+  const theme = shown?.theme;
   useEffect(() => {
-    if (!shown) return;
-    const previous = document.documentElement.getAttribute(
-      'data-theme-effective',
-    );
-    document.documentElement.setAttribute(
-      'data-theme-effective',
-      shown.theme,
-    );
+    if (!theme) return;
+    const root = document.documentElement;
+    const previous = root.getAttribute('data-theme-effective');
+    const previousScheme = root.style.colorScheme;
+    root.setAttribute('data-theme-effective', theme);
+    root.style.colorScheme = theme;
     return () => {
-      if (previous)
-        document.documentElement.setAttribute('data-theme-effective', previous);
-      else document.documentElement.removeAttribute('data-theme-effective');
+      if (previous) root.setAttribute('data-theme-effective', previous);
+      else root.removeAttribute('data-theme-effective');
+      root.style.colorScheme = previousScheme;
     };
-  }, [shown]);
+  }, [theme, themeRegistry]);
   return (
-    <div className="thread-ui-shell public-thread-page min-h-screen bg-[var(--theme-bg)] text-[var(--theme-fg)]">
+    <div className="thread-ui-shell public-thread-page min-h-screen bg-[var(--theme-bg)] text-[var(--theme-fg)]" data-theme-effective={theme}>
       <div className="px-4 py-3"><LanguageSwitcher /></div>
       {shown ? (
-        <PublicTranscript snapshot={shown} />
+        <PublicTranscript snapshot={shown} navigation />
       ) : (
         <p role="status" className="p-8 text-center">
           {error || translate("sharing.loadingSharedThread")}
