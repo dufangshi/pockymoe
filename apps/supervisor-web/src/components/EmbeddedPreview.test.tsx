@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { EmbeddedPreview, GATEWAY_MESSAGE, gatewayCode } from './EmbeddedPreview';
 import { openDevicePortPreview } from '../lib/portPreview';
@@ -27,13 +27,19 @@ it('opens again when the gateway in its frame says the session or lease ended, b
   const lease = { leaseId: 'cli_lease', expiresAt: Date.now() + 60_000 };
   render(<EmbeddedPreview deviceId="device" mappingId="mapping" lease={lease} title="Editor" />);
   const frame = await screen.findByTitle('Editor') as HTMLIFrameElement;
+  // The frame can paint before its message listener (a passive effect) is
+  // added; flush effects so the messages below reach it.
+  await act(async () => {});
   // Another frame or origin, and answers that reopening does not fix, are ignored.
   post(window, 'lease-required');
   post(frame.contentWindow, 'lease-required', 'https://evil.example.test');
   post(frame.contentWindow, 'service-not-running');
   expect(openDevicePortPreview).toHaveBeenCalledTimes(1);
   post(frame.contentWindow, 'lease-required');
-  expect(await screen.findByTitle('Editor')).toHaveAttribute('src', `${PREVIEW}/?__rc_launch=ticket-2`);
+  // The same frame element is reopened: wait for its new address, then for
+  // the listener of that address.
+  await waitFor(() => expect(screen.getByTitle('Editor')).toHaveAttribute('src', `${PREVIEW}/?__rc_launch=ticket-2`));
+  await act(async () => {});
   // The refused lease is not offered again: the device is asked for a new one.
   expect(vi.mocked(openDevicePortPreview).mock.calls[1]![4]).toBeUndefined();
   post(frame.contentWindow, 'sign-in-required');

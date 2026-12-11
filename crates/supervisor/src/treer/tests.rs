@@ -1729,7 +1729,10 @@ async fn browser_self_delete_finishes_when_treer_closes_the_callers_attach() {
         )
         .send(),
     );
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    // Both waits poll for the state they need; the bounds only stop a hang.
+    // 3 s failed twice in the release gate, where the fake Treer (a Python
+    // process) starts slowly beside a full pool of tests.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !signal.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -1737,7 +1740,7 @@ async fn browser_self_delete_finishes_when_treer_closes_the_callers_attach() {
     .await
     .unwrap();
     socket.close(None).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if f.hub
                 .live

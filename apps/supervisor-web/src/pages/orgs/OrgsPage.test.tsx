@@ -391,7 +391,7 @@ it('revoking a channel asks first, and cancelling signs nothing', async () => {
   const revoke = async () => {
     fireEvent.click(within(row).getByRole('button', { name: 'More actions for Web → API' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Revoke channel…' }));
-    return screen.findByRole('alertdialog', { name: 'Revoke the channel Web → API?' }).catch(() => screen.findByRole('dialog', { name: 'Revoke the channel Web → API?' }));
+    return screen.findByRole('dialog', { name: 'Revoke the channel Web → API?' });
   };
   let confirm = await revoke();
   fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));

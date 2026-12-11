@@ -11,6 +11,11 @@ on:
         description: Runtime version of a published release, for example 0.14.11
         required: true
         type: string
+      optional:
+        description: A failure is reported but does not fail the calling run (the runtime release)
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       version:
@@ -26,6 +31,11 @@ jobs:
     name: Publish the sandbox image
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # Called by the runtime release after it published: the release stands
+    # either way, so a failed image (an Ubuntu snapshot outage) shows here and
+    # in the summary without turning the release run red. Dispatch this
+    # workflow by hand to publish the image of that release.
+    continue-on-error: ${{ inputs.optional == true }}
     permissions:
       contents: read
       packages: write
@@ -50,8 +60,17 @@ jobs:
           grep -E '  (remote-codex-linux-x64-gnu|remote-codex-web\.zip)$' SHA256SUMS > selected-sums
           test "$(wc -l < selected-sums)" = 2
           sha256sum -c selected-sums
+      # The Ubuntu snapshot mirror sometimes answers 503 for minutes; apt
+      # retries each file, and the build is tried once more after a pause
+      # (finished layers are reused).
       - name: Build the environment image the sandbox image extends
-        run: docker build --platform linux/amd64 --tag pockymoe-environment-api:release containers/environment
+        shell: bash
+        run: |
+          for attempt in 1 2; do
+            docker build --platform linux/amd64 --tag pockymoe-environment-api:release containers/environment && exit 0
+            [ "$attempt" = 2 ] || { echo "::warning::Environment image build failed; retrying in 60 s"; sleep 60; }
+          done
+          exit 1
       - name: Build and push the immutable versioned image
         shell: bash
         env:
@@ -72,8 +91,19 @@ jobs:
             cat inspect-error >&2
             exit 1
           fi
-          containers/sandbox/build.sh --binary release-assets/remote-codex-linux-x64-gnu \
-            --web release-assets/remote-codex-web.zip --tag "$image" \
-            --environment-image pockymoe-environment-api:release
+          for attempt in 1 2; do
+            containers/sandbox/build.sh --binary release-assets/remote-codex-linux-x64-gnu \
+              --web release-assets/remote-codex-web.zip --tag "$image" \
+              --environment-image pockymoe-environment-api:release && break
+            [ "$attempt" = 2 ] && exit 1
+            echo "::warning::Sandbox image build failed; retrying in 60 s"; sleep 60
+          done
           docker push "$image"
           echo "Published ${image}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Say how to publish the image later
+        if: failure()
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "::warning::The sandbox image for ${VERSION} was not published. The runtime release is unaffected; dispatch sandbox-image.yml with version ${VERSION} to publish it."
+          echo "Sandbox image for ${VERSION} not published: dispatch \`sandbox-image.yml\` with version ${VERSION}." >> "$GITHUB_STEP_SUMMARY"

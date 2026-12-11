@@ -213,7 +213,7 @@ it('creates a sandbox with a profile, TUN, an allowed directory, a sign-in and a
     ),
   );
   expect(JSON.stringify(localStorage)).not.toContain('secret-1');
-}, 20_000);
+});
 
 it('hides host mounts for a connection on a remote Dokploy server', async () => {
   vi.mocked(api.fetchEnvironments).mockResolvedValue({

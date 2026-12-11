@@ -216,6 +216,19 @@ export default defineConfig(({ mode }) => {
       // Browser suites use Playwright's explicit config and project selection.
       exclude: [...configDefaults.exclude, 'e2e/**'],
       setupFiles: './src/test/setup.ts',
+      // Many suites drive whole panels through jsdom. On a 4-vCPU CI runner
+      // running four test workers they take 2-4x their idle time, and the
+      // 5 s default failed tests that pass in 1-2 s idle. A real hang still
+      // fails, just later.
+      testTimeout: 20_000,
+      hookTimeout: 20_000,
+      // In CI only, a failed test runs once more (as nextest does for Rust);
+      // one that then passes is listed by the flaky reporter as a warning
+      // annotation and in the job summary so it gets fixed, not ignored.
+      retry: process.env.CI ? 1 : 0,
+      reporters: process.env.GITHUB_ACTIONS === 'true'
+        ? ['default', 'github-actions', './src/test/flakyReporter.ts']
+        : ['default'],
       server: {
         deps: {
           inline: [
