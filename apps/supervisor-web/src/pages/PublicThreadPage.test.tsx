@@ -4,8 +4,11 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import fixture from '../../../../tests/fixtures/public-link-v2.json';
 import { PublicThreadPage } from './PublicThreadPage';
+import { pinTheme } from '../lib/themePacks';
 
-vi.mock('@pockymoe/thread-ui', () => ({ PublicTranscript: ({ snapshot }: { snapshot: { title: string; theme: string; stale?: boolean } }) => <div data-testid="transcript">{snapshot.title} {snapshot.theme} {snapshot.stale ? 'stale' : ''}</div> }));
+vi.mock('@pockymoe/thread-ui', () => ({ PublicTranscript: ({ snapshot, navigation }: { snapshot: { title: string; theme: string; stale?: boolean }; navigation?: boolean }) => <div data-testid="transcript" data-navigation={navigation}>{snapshot.title} {snapshot.theme} {snapshot.stale ? 'stale' : ''}</div> }));
+const release = vi.fn();
+vi.mock('../lib/themePacks', async (importOriginal) => ({ ...(await importOriginal<object>()), pinTheme: vi.fn(() => release) }));
 beforeEach(() => {
   Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto });
   history.replaceState(null, '', '/');
@@ -39,4 +42,24 @@ it('explains missing and wrong keys and stops retrying until the fragment change
   window.dispatchEvent(new HashChangeEvent('hashchange'));
   expect(await screen.findByTestId('transcript')).toHaveTextContent(fixture.snapshot.title);
   expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('shows every reader the Classic theme in the sharer\'s mode, with turn navigation, and restores the page after', async () => {
+  const root = document.documentElement;
+  root.setAttribute('data-theme-effective', 'dark');
+  root.style.colorScheme = 'dark';
+  localStorage.setItem('pockymoe-theme-preset', 'terminal');
+  page({ ...fixture.envelope }, `#k=${fixture.key}`);
+  const transcript = await screen.findByTestId('transcript');
+  expect(pinTheme).toHaveBeenCalledWith('classic');
+  expect(transcript).toHaveAttribute('data-navigation', 'true');
+  // The fixture was shared in light mode: the page follows it, not the reader.
+  expect(root.getAttribute('data-theme-effective')).toBe('light');
+  expect(root.style.colorScheme).toBe('light');
+  expect(transcript.closest('.public-thread-page')).toHaveAttribute('data-theme-effective', 'light');
+  cleanup();
+  expect(release).toHaveBeenCalled();
+  expect(root.getAttribute('data-theme-effective')).toBe('dark');
+  expect(root.style.colorScheme).toBe('dark');
+  expect(localStorage.getItem('pockymoe-theme-preset')).toBe('terminal');
 });

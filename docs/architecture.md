@@ -125,7 +125,8 @@ include. SQL picks the exported turns (`mode=latest` newest `limit`, or
 `mode=selected` `turnIds`) and their position in the thread from turn metadata,
 then loads those turns' items in one query; the picker reads turn metadata and
 user messages only. A public link loads its selected turns and the turns after
-it was created, never the rest of the thread.
+it was created, never the rest of the thread, and publishes their prose with
+operations as counts only ([public links](account-key-trust.md#public-links)).
 
 HTTP responses are compressed (gzip or brotli, by `Accept-Encoding`) when the
 body is at least 1 KB of text, JSON, JavaScript, XML or SVG. SSE, WebSocket

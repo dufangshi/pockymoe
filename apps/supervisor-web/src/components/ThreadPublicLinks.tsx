@@ -102,7 +102,7 @@ export function ThreadPublicLinks({
           throw new Error(translate("sharing.unableToEnableLiveSharingMakeSure", { value1: error instanceof Error ? error.message : '' }));
         }
       } else {
-        const { snapshot: projection, omittedImages } = await loadExportSnapshotReport(threadId, { mode: 'selected', turnIds });
+        const { snapshot: projection, omittedImages } = await loadExportSnapshotReport(threadId, { mode: 'selected', turnIds }, false, { prose: true });
         omitted = omittedImages;
         snapshot = await encryptPublicSnapshot({ ...projection, theme }, encryptionKey);
       }

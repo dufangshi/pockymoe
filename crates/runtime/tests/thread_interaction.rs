@@ -133,7 +133,7 @@ async fn publication_selects_history_and_includes_future_until_revoked() {
         s.db.with(|conn| {
             conn.execute("INSERT INTO thread_turns(id,thread_id,status,ordinal) VALUES (?1,?2,'completed',?3)", params![turn,thread,ordinal])?;
             conn.execute("UPDATE thread_turns SET token_usage_json=?1 WHERE id=?2", params![json!({"total":{"totalTokens":10,"private":"internal"},"last":{"inputTokens":5},"private":"internal"}).to_string(),turn])?;
-            for (n, kind, text, phase) in [(0,"userMessage",format!("prompt {ordinal}"),""),(1,"reasoning","private reasoning".into(),""),(2,"agentMessage","private commentary".into(),"commentary"),(3,"agentMessage",format!("answer {ordinal}"),"final_answer")] {
+            for (n, kind, text, phase) in [(0,"userMessage",format!("prompt {ordinal}"),""),(1,"reasoning","private reasoning".into(),""),(2,"agentMessage",format!("progress note {ordinal}"),"commentary"),(3,"commandExecution","private command".into(),""),(4,"agentMessage",format!("answer {ordinal}"),"final_answer")] {
                 let item = format!("{turn}-{n}");
                 conn.execute("INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at) VALUES (?1,?2,?3,?1,?4,?5,?5)",params![item,thread,turn,json!({"id":item,"kind":kind,"text":text,"phase":phase}).to_string(),format!("2026-09-20T00:00:0{n}Z")])?;
             }
@@ -174,6 +174,25 @@ async fn publication_selects_history_and_includes_future_until_revoked() {
     let updated = decrypt_publication(&updated);
     assert_eq!(updated["turnCount"], 2);
     assert!(updated.to_string().contains("answer 3"));
+    // New links show the agent's prose; operations are only counts and times.
+    assert_eq!(updated["projection"], "prose");
+    let messages = &updated["turns"][1]["messages"];
+    assert_eq!(
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["prompt 3", "progress note 3", "answer 3"]
+    );
+    assert!(messages[1].get("answer").is_none());
+    assert_eq!(messages[2]["answer"], true);
+    assert_eq!(messages[2]["work"]["commands"], 1);
+    assert!(
+        messages[1].get("work").is_none(),
+        "a stretch of only reasoning shows nothing"
+    );
     assert!(!updated.to_string().contains("prompt 2"));
     assert!(!updated.to_string().contains("private"));
     assert!(!updated.to_string().contains(&thread));
@@ -181,6 +200,28 @@ async fn publication_selects_history_and_includes_future_until_revoked() {
         .read_publication(&uuid::Uuid::new_v4().simple().to_string())
         .await
         .is_err());
+    // A link created before the projection field keeps showing only the last reply.
+    s.db.with(|conn| {
+        conn.execute(
+            "UPDATE kv SET value=json_remove(value,'$.projection') WHERE key=?1",
+            [format!("publication:{token}")],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let legacy = decrypt_publication(&s.read_publication(token).await.unwrap());
+    assert!(legacy.get("projection").is_none());
+    assert_eq!(
+        legacy["turns"][1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["prompt 3", "answer 3"]
+    );
+    assert!(!legacy.to_string().contains("progress note"));
+    assert!(legacy["turns"][1].get("workAfter").is_none());
     // Previously persisted policies still produce plaintext for existing v1 links.
     s.db.with(|conn| {
         conn.execute(
@@ -212,6 +253,71 @@ async fn publication_selects_history_and_includes_future_until_revoked() {
     assert_eq!(s.read_publication(token).await.unwrap()["turnCount"], 2);
     s.revoke_publication(token).unwrap();
     assert!(s.read_publication(token).await.is_err());
+}
+
+#[tokio::test]
+async fn prose_publication_shows_a_running_turn_without_a_final_answer() {
+    let (_dir, s) = setup();
+    let thread = thread(&s, Provider::Codex).await;
+    let turn = uuid::Uuid::new_v4().to_string();
+    let long = "Long finding. ".repeat(60);
+    s.db.with(|conn| {
+        conn.execute("INSERT INTO thread_turns(id,thread_id,status,ordinal) VALUES (?1,?2,'inProgress',1)", params![turn, thread])?;
+        for (n, kind, text, status) in [
+            (0, "userMessage", "prompt", ""),
+            (1, "commandExecution", "cat /secret/path", "completed"),
+            (2, "fileRead", "/secret/path", "failed"),
+            (3, "agentMessage", long.as_str(), ""),
+            (4, "webSearch", "secret query", "completed"),
+            (5, "agentMessage", "still checking", ""),
+            (6, "commandExecution", "make private-target", "inProgress"),
+        ] {
+            let item = format!("{turn}-{n}");
+            conn.execute("INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at) VALUES (?1,?2,?3,?1,?4,?5,?5)", params![item, thread, turn, json!({"id":item,"kind":kind,"text":text,"status":status,"createdAt":format!("2026-09-20T00:00:0{n}Z")}).to_string(), format!("2026-09-20T00:00:0{n}Z")])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let key =
+        serde_json::from_str::<Value>(include_str!("../../../tests/fixtures/public-link-v2.json"))
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let created = s
+        .create_publication(
+            &thread,
+            pockymoe_runtime::publications::CreatePublication {
+                turn_ids: vec![turn],
+                theme: "dark".into(),
+                encryption_key: key,
+            },
+        )
+        .await
+        .unwrap();
+    let snapshot = decrypt_publication(&created["snapshot"]);
+    let projected = &snapshot["turns"][0];
+    let messages = projected["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["user", "assistant", "assistant"]
+    );
+    // A long reply is an answer even while the turn runs; the latest message is not
+    // promoted to the final answer until the turn ends.
+    assert_eq!(messages[1]["answer"], true);
+    assert!(messages[2].get("answer").is_none());
+    assert_eq!(messages[1]["work"]["commands"], 1);
+    assert_eq!(messages[1]["work"]["reads"], 1);
+    assert_eq!(messages[1]["work"]["failed"], 1);
+    assert_eq!(messages[2]["work"]["searches"], 1);
+    assert_eq!(projected["workAfter"]["commands"], 1);
+    let text = snapshot.to_string();
+    for private in ["secret", "private-target", "cat "] {
+        assert!(!text.contains(private), "{private} leaked");
+    }
 }
 async fn until(mut check: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(8), async {
