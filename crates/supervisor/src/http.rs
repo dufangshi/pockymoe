@@ -507,6 +507,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
         )
         .route("/api/threads/{id}/search", get(thread_search))
         .route(
+            "/api/threads/{id}/file-locations/{action}",
+            get(crate::linked_files::locations).post(crate::linked_files::update_location),
+        )
+        .route(
             "/api/threads/{id}/working-context",
             get(crate::worktrees::context),
         )
@@ -3334,6 +3338,10 @@ async fn workspace_download(
     .await
     .map_err(|error| map_err(error.into()))?
     .map_err(map_err)?;
+    workspace_download_response(download)
+}
+
+pub(crate) fn workspace_download_response(download: WorkspaceDownload) -> Result<Response, ApiErr> {
     match download {
         WorkspaceDownload::File { path, file } => {
             let filename = path

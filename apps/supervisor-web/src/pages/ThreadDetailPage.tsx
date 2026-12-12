@@ -86,6 +86,7 @@ import {
 } from '../../../../packages/shared/src/index';
 import { appSettingsSections, useAppSettingsChrome } from '../components/AppShellSettingsDialog';
 import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
+import { ThreadFiles } from '../components/ThreadFiles';
 import { ThreadProjectBadge } from '../components/projects/ThreadProjectBadge';
 import { ThreadProfileChip, threadProfileComposer, useThreadProfile } from '../components/deviceSetup/ThreadProfile';
 import { ThreadProjectMail } from '../components/projects/ThreadProjectMail';
@@ -104,7 +105,6 @@ import {
   useWorkbenchPresentation,
   splitShown,
   ThreadShellPanel,
-  ThreadGraphWorkspacePanel,
   ThreadTimeline,
   type ThreadShellControlState,
   type ThreadShellPanelHandle,
@@ -4816,7 +4816,7 @@ export function ThreadDetailPage() {
       threadActionsButton={threadActionsButton}
       surfaceActions={surfaceActions}
       workspaceFeatures={SUPERVISOR_WORKSPACE_FEATURES}
-      workspaceContent={<div className="workbench-tool-target flex min-h-0 flex-1 flex-col" data-testid="workbench-tool-target" data-device={toolsDevice} data-workspace={toolsDetail?.workspace.id ?? ''} data-thread={toolsDetail?.thread.id ?? ''}>{toolsDetail ? <ThreadGraphWorkspacePanel detail={toolsDetail} status={toolsUseReference ? null : status} plugins={plugins} workspaceAdapter={workspaceAdapter} activeView="chat" features={SUPERVISOR_WORKSPACE_FEATURES} focusPathRequest={workspaceFocusPathRequest} onActiveFileChange={setToolsFile} /> : <p className="workbench-reference-status">{translate('workbench.loadingThreadDetail')}</p>}
+      workspaceContent={<div className="workbench-tool-target flex min-h-0 flex-1 flex-col" data-testid="workbench-tool-target" data-device={toolsDevice} data-workspace={toolsDetail?.workspace.id ?? ''} data-thread={toolsDetail?.thread.id ?? ''}>{toolsDetail ? <ThreadFiles key={JSON.stringify([toolsDevice,toolsDetail.thread.id,workspaceAdapter?.resourceScopeKey])} device={toolsDevice} owner={!hostScope && (!toolsRelay || toolsAccess?.kind === 'owner')} detail={toolsDetail} status={toolsUseReference ? null : status} plugins={plugins} workspaceAdapter={workspaceAdapter} activeView="chat" features={SUPERVISOR_WORKSPACE_FEATURES} focusPathRequest={workspaceFocusPathRequest} onActiveFileChange={setToolsFile} /> : <p className="workbench-reference-status">{translate('workbench.loadingThreadDetail')}</p>}
         {toolsDetail && toolsCanControl ? <FileAskBar
           disabledReason={toolsUseReference ? null : promptDisabledReason}
           value={toolsDraft.prompt} attachmentCount={toolsDraft.attachments.length}

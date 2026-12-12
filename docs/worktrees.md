@@ -92,6 +92,33 @@ cwd does not describe every directory it accesses through internal `cd`,
 worktree lifecycle operations through the manager; arbitrary filesystem and
 shell access can still bypass that convention.
 
+## Explorer folders and recent outputs
+
+Explorer starts in the workspace. The device owner can switch to the thread's
+worktree, pin or hide a folder, or add an absolute folder path. These choices
+belong to that thread. They do not change its workspace, command cwd, Git
+selection or share. External folders start read-only. **Allow editing** pins
+one folder and enables conditional saves of existing text files on supported
+devices. Making it read-only, hiding it or unpinning it revokes that permission.
+Replacing the folder on disk invalidates the permission too. Agent suggestions
+cannot override these choices. The index and external-folder operations are
+owner-only, including for devices with whole-device write grants.
+
+The index combines associated working copies, reported tool locations, file
+changes and paths in replies. Shell `cd`, `pushd` and `git -C` are hints, not
+proof of the current directory. Discovery samples up to 48 recent items in
+each of the last 64 turns, with a 2 MiB text budget. It checks individual
+paths on disk without recursively scanning directories or loading thumbnails.
+It suggests at most eight additional folders and twelve outputs. Images get
+at most four places, two per directory, with a separate file-check budget.
+Numbered intermediate frames are suppressed unless highlighted in a reply or
+published. Older or unreported files can still be opened from the tree.
+
+From inside its own thread an agent can run `pockymoe files add-root PATH`
+to suggest a folder or `pockymoe files publish PATH` to highlight a finished
+file. These commands point to local files, never upload or share them. Refresh
+Explorer to pick up changes during a running turn.
+
 ## Service boundaries
 
 CLI, Web and harness integrations use the Rust worktree service. The manager

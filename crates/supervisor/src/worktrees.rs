@@ -185,6 +185,7 @@ pub(crate) async fn cli(state: &Arc<Supervisor>, input: Value) -> anyhow::Result
         Ok(match input["operation"].as_str().unwrap_or("") {
             "worktreeCreate"=>state.worktree_create(&thread,&input)?,
             "worktreeList"=>state.worktree_context(&thread)?,
+            "fileSuggest" | "filePublish" => state.set_thread_location(&thread,input["path"].as_str().unwrap_or_default(),if input["operation"]=="filePublish" {"publish"} else {"suggest"})?,
             "worktreeCurrent"=>state.worktree_current(&thread,cwd)?,
             "worktreeShow"=>json!({"workingCopy":state.worktree_copy(&thread,id)?}),
             "worktreeAdopt"=>json!({"workingCopy":state.worktree_adopt(&thread,input["path"].as_str().unwrap_or(""))?}),

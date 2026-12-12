@@ -1738,6 +1738,20 @@ async fn a_whole_device_grant_with_write_previews_files_outside_the_workspace() 
     for (workspace_access, allowed) in [("read", false), ("write", true)] {
         g.workspace_access = workspace_access.into();
         put(&state.db, &g.grant_id, &g, &owner, owner_trust::now()).unwrap();
+        for action in ["index", "tree", "document", "edit", "save"] {
+            let route = format!("/api/threads/{thread}/file-locations/{action}");
+            let method = if matches!(action, "edit" | "save") {
+                "POST"
+            } else {
+                "GET"
+            };
+            assert_eq!(
+                request(&state, Some(&p), &key, method, &route, json!({}))
+                    .await
+                    .0,
+                403
+            );
+        }
         let (status, body) = request(&state, Some(&p), &key, "GET", &path, Value::Null).await;
         if allowed {
             assert_eq!(status, 200, "{body}");
@@ -1824,6 +1838,14 @@ async fn a_workspace_grant_lists_starts_and_opens_threads_only_in_its_workspace(
         ("GET", format!("/api/workspaces/{}/files/tree", shared.id)),
         ("POST", format!("/api/workspaces/{}/threads", shared.id)),
         ("POST", "/api/threads/in-shared/shell".to_string()),
+        (
+            "GET",
+            "/api/threads/in-shared/file-locations/index".to_string(),
+        ),
+        (
+            "POST",
+            "/api/threads/in-shared/file-locations/edit".to_string(),
+        ),
         (
             "GET",
             "/api/threads/in-shared/linked-files/raw?path=%2Fetc%2Fhostname".to_string(),

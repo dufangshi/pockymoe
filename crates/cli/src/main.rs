@@ -735,6 +735,11 @@ enum Commands {
     },
     /// Manage a thread's Git worktrees and inspect its actual working directory.
     Worktree(worktrees::WorktreeArgs),
+    /// Suggest a directory or publish a finished file in this thread's Files panel.
+    Files {
+        #[command(subcommand)]
+        command: worktrees::FilesCommand,
+    },
     /// Pull requests using the owner’s host sign-in.
     Pr(source_control::SourceControlArgs),
     /// Browse, create, comment on and link issues.
@@ -1200,6 +1205,10 @@ async fn run() -> Result<()> {
             let value = threads::Client::new(cli.connection)?
                 .source_control(args, true)
                 .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Commands::Files { command } => {
+            let value = threads::Client::new(cli.connection)?.files(command).await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Commands::Worktree(args) => {

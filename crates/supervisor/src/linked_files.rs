@@ -1,15 +1,130 @@
 //! Read-only host file previews. Besides the owner, only a whole-device grant with
 //! workspace write access reaches them (`access::linked_files_allowed`).
-use crate::http::{static_content_type, stream_file, AppState};
+use crate::{
+    file_documents::{actor, FileActor},
+    http::{err, map_err, static_content_type, stream_file, ApiErr, AppState},
+};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
+use pockymoe_runtime::execution::spawn_blocking;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct LocationQuery {
+    root: String,
+    path: String,
+}
+
+fn check_owner(
+    scope: Option<Extension<crate::treer::Scope>>,
+    principal: Option<Extension<crate::owner_trust::BrowserPrincipal>>,
+) -> Result<(), ApiErr> {
+    if scope.is_some() || principal.is_some_and(|caller| !caller.0.is_owner()) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Owner access required",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn locations(
+    Path((thread, action)): Path<(String, String)>,
+    State(state): State<AppState>,
+    scope: Option<Extension<crate::treer::Scope>>,
+    principal: Option<Extension<crate::owner_trust::BrowserPrincipal>>,
+    caller: Option<Extension<FileActor>>,
+    Query(query): Query<LocationQuery>,
+) -> Result<Response, ApiErr> {
+    check_owner(scope, principal)?;
+    if action == "archive" {
+        let download = spawn_blocking(move || {
+            state.get_thread(&thread)?;
+            let root = std::path::Path::new(&query.root);
+            anyhow::ensure!(root.is_absolute() && root.is_dir(), "invalidRoot");
+            pockymoe_runtime::files::prepare_download(root, "")
+        })
+        .await
+        .map_err(|error| map_err(error.into()))?
+        .map_err(map_err)?;
+        return crate::http::workspace_download_response(download);
+    }
+    let result = spawn_blocking(move || {
+        if action == "index" {
+            state.thread_files(&thread)
+        } else {
+            state.thread_file_read(
+                &thread,
+                &query.root,
+                &action,
+                &query.path,
+                &actor(&state, caller),
+            )
+        }
+    })
+    .await
+    .map_err(|error| map_err(error.into()))?
+    .map_err(map_err)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)).into_response())
+}
+
+pub(crate) async fn update_location(
+    Path((thread, action)): Path<(String, String)>,
+    State(state): State<AppState>,
+    scope: Option<Extension<crate::treer::Scope>>,
+    principal: Option<Extension<crate::owner_trust::BrowserPrincipal>>,
+    trusted: Option<Extension<crate::auth::TrustedRelayForward>>,
+    caller: Option<Extension<FileActor>>,
+    Query(query): Query<LocationQuery>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiErr> {
+    check_owner(scope, principal)?;
+    if trusted.is_some() && caller.is_none() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "actorUnavailable",
+            "Update the relay before using external folders.",
+        ));
+    }
+    let result = spawn_blocking(move || {
+        if action == "save" {
+            state.thread_file_save(
+                &thread,
+                &query.root,
+                &actor(&state, caller),
+                serde_json::from_value(body)?,
+            )
+        } else {
+            state.set_thread_location(&thread, body["path"].as_str().unwrap_or_default(), &action)
+        }
+    })
+    .await
+    .map_err(|error| map_err(error.into()))?
+    .map_err(|error| {
+        if error.to_string() == "externalFolderReadOnly" {
+            err(
+                StatusCode::FORBIDDEN,
+                "externalFolderReadOnly",
+                error.to_string(),
+            )
+        } else {
+            err(
+                StatusCode::BAD_REQUEST,
+                "locationUnavailable",
+                error.to_string(),
+            )
+        }
+    })?;
+    Ok(Json(result))
+}
 
 #[derive(Deserialize)]
 pub(crate) struct FileQuery {

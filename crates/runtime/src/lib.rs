@@ -38,6 +38,7 @@ pub mod quick_ask;
 pub mod restart;
 pub mod sandbox;
 pub mod service;
+pub mod thread_files;
 pub mod thread_images;
 pub mod upstreams;
 pub mod vscode_tunnel;

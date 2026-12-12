@@ -210,8 +210,9 @@ async fn run_as(
             }
             state.source_control_action(id, action, scoped).await
         }
-        "threadRewind" | "worktreeCreate" | "worktreeList" | "worktreeCurrent" | "worktreeShow"
-        | "worktreeAdopt" | "worktreeUse" | "worktreeRemove" => {
+        "fileSuggest" | "filePublish" | "threadRewind" | "worktreeCreate" | "worktreeList"
+        | "worktreeCurrent" | "worktreeShow" | "worktreeAdopt" | "worktreeUse"
+        | "worktreeRemove" => {
             anyhow::ensure!(
                 !peer,
                 "forbidden: worktree management requires a local credential"

@@ -2909,7 +2909,7 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 
 /* Phone files: a floating one-field prompt under the file list and the viewer,
    so a question about what is on screen needs no trip back to the conversation. */
-.workbench-tool-target > :not(.file-ask-bar) { flex: 1 1 0; min-height: 0; }
+.workbench-tool-target > :not(.file-ask-bar, .thread-files) { flex: 1 1 0; min-height: 0; }
 .file-ask-bar { display: none; }
 @media (max-width: 639px) {
   .file-ask-bar {

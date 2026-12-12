@@ -24,6 +24,7 @@ delivery state.
 | Ask when blocked and get the answer | `thread ask parent --subject S --text T` | `guide inbox` |
 | Split ordered work across delegates | `task add`, `task claim --wait`, `task done` | `guide tasks` |
 | Create or inspect a thread's Git worktrees | `worktree create --name N`, `worktree current`, `worktree list` | `guide worktrees` |
+| Highlight a finished local deliverable or another project folder in Files | `files publish PATH`, `files add-root DIR` | `files --help` |
 | Use another device's threads or files | `device list`, `thread ... --device`, `fs` | `guide devices` |
 | Write to a thread on another person's device in your project | `project threads`, then `thread send project:DEVICE/THREAD` | `guide devices` |
 | Read a peer's history, or retry a send safely | `transcript ID`, `--request-id` | `guide transcript` |
