@@ -10,6 +10,7 @@ import {
   buildWorkspaceRawFileUrl,
   downloadWorkspaceFile,
   downloadLinkedFile,
+  downloadThreadFolder,
   fetchWorkspaceFilePreview,
   fetchWorkspaceFileTree,
   uploadWorkspaceFile,
@@ -147,7 +148,9 @@ export function useThreadWorkspaceAdapter({
           inside(input.path);
           if (isLinked(input.path) && !linkedFiles) throw new Error(translate("files.linkedFileAccessIsUnavailable"));
           const result = isLinked(input.path)
-            ? await downloadLinkedFile(input.threadId, input.path, deviceId, undefined, input.onProgress)
+            ? input.kind === 'directory'
+              ? await downloadThreadFolder(input.threadId, input.path, deviceId, input.onProgress)
+              : await downloadLinkedFile(input.threadId, input.path, deviceId, undefined, input.onProgress)
             : await downloadWorkspaceFile(workspaceId, { path: input.path }, deviceId, undefined, threadId ?? input.threadId, input.onProgress);
           if (window.pockymoeHost && await (await import('../desktop/download')).nativeSave(result.blob, result.filename)) return;
           const url = URL.createObjectURL(result.blob);

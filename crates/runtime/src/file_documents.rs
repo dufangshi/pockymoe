@@ -357,7 +357,16 @@ impl Supervisor {
     }
     pub fn file_operation(&self, actor: &str, workspace: &str, operation: &str) -> Result<Value> {
         let ws = self.get_workspace(workspace)?;
-        let revision = execution_revision(Path::new(&ws.abs_path))?;
+        self.file_operation_at(actor, workspace, operation, Path::new(&ws.abs_path))
+    }
+    pub(crate) fn file_operation_at(
+        &self,
+        actor: &str,
+        workspace: &str,
+        operation: &str,
+        root: &Path,
+    ) -> Result<Value> {
+        let revision = execution_revision(root)?;
         if let Some((_, pending)) = ACTIVE_OPERATIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -371,11 +380,21 @@ impl Supervisor {
         })
     }
     pub fn file_save(&self, actor: &str, workspace: &str, input: SaveDocument) -> Result<Value> {
+        let ws = self.get_workspace(workspace)?;
+        self.file_save_at(actor, workspace, input, Path::new(&ws.abs_path), || Ok(()))
+    }
+    pub(crate) fn file_save_at(
+        &self,
+        actor: &str,
+        workspace: &str,
+        input: SaveDocument,
+        root: &Path,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         ensure!(cfg!(target_os = "linux"), "unsupportedPlatform");
         let _operation = self.track_file_save(actor, workspace, &input);
         let _gate = mutation_guard();
-        let ws = self.get_workspace(workspace)?;
-        let root = Path::new(&ws.abs_path);
+        authorize()?;
         ensure!(
             uuid::Uuid::parse_str(&input.operation_id).is_ok(),
             "invalidOperationId"

@@ -87,7 +87,24 @@ impl WorktreeCommand {
     }
 }
 
+#[derive(Subcommand)]
+pub enum FilesCommand {
+    /// Suggest an existing folder without changing the working directory.
+    AddRoot { path: PathBuf },
+    /// Highlight a finished local file, not individual intermediate frames.
+    Publish { path: PathBuf },
+}
+
 impl crate::threads::Client {
+    pub async fn files(&self, command: FilesCommand) -> Result<Value> {
+        let (operation, path) = match command {
+            FilesCommand::AddRoot { path } => ("fileSuggest", path),
+            FilesCommand::Publish { path } => ("filePublish", path),
+        };
+        let path = path.canonicalize()?;
+        self.request(json!({"operation":operation,"threadId":self.id("self").await?,"fromThreadId":self.from,"path":path})).await
+    }
+
     pub async fn worktree(&self, args: WorktreeArgs) -> Result<Value> {
         let cwd = std::env::current_dir().context("Cannot read this CLI process's cwd")?;
         let mut input = args.command.request(&cwd)?;

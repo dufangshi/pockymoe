@@ -573,7 +573,8 @@ pub(crate) fn lineage_has_external_control(state: &Supervisor, thread: &str) -> 
 }
 pub(crate) fn owner_only(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
-    (path.starts_with("/api/threads/") && path.ends_with("/environment"))
+    (path.starts_with("/api/threads/") && path.contains("/file-locations/"))
+        || (path.starts_with("/api/threads/") && path.ends_with("/environment"))
         // Another account's mail in the owner's thread (docs/orgs-and-projects.md#in-the-inbox).
         || (path.starts_with("/api/threads/") && path.ends_with("/project-mail"))
         // Side chats are the owner's own asides (docs/side-chats.md).

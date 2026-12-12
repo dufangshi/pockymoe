@@ -514,6 +514,19 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 42,
+        name: "thread_file_locations",
+        apply: |conn| {
+            conn.execute_batch(
+                "CREATE TABLE thread_file_locations (
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                path TEXT NOT NULL, kind TEXT NOT NULL, revision TEXT,
+                PRIMARY KEY(thread_id,path));",
+            )?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

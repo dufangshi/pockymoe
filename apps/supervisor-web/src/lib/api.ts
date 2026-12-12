@@ -1397,6 +1397,10 @@ export function fetchLinkedFilePreview(threadId: string, input: {path: string; o
   const params = new URLSearchParams({path: input.path, offset: String(input.offset ?? 0), limit: String(input.limit ?? 24000)});
   return deviceRequest<ThreadWorkspaceFilePreviewDto>(deviceId, `api/threads/${encodeURIComponent(threadId)}/linked-files/preview?${params}`, {cache: 'no-store'});
 }
+export function downloadThreadFolder(threadId: string, root: string, deviceId?: string | null, onProgress?: DownloadProgress) {
+  return deviceDownload(deviceId, `api/threads/${encodeURIComponent(threadId)}/file-locations/archive?${new URLSearchParams({root})}`, undefined, onProgress);
+}
+
 export async function downloadLinkedFile(threadId: string, path: string,
   deviceId?: string | null,
   signal?: AbortSignal,

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 #[derive(Clone)]
 pub(crate) struct FileActor(pub String);
-fn actor(state: &AppState, forwarded: Option<Extension<FileActor>>) -> String {
+pub(crate) fn actor(state: &AppState, forwarded: Option<Extension<FileActor>>) -> String {
     forwarded.map(|a| a.0 .0).unwrap_or_else(|| {
         format!(
             "local:{}",
