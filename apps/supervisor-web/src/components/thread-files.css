@@ -19,7 +19,10 @@
   flex-shrink: 0;
   min-width: 30px;
 }
-.thread-files button:is(:hover, [aria-expanded=true], [aria-pressed=true]) {
+@media (hover: hover) {
+  .thread-files button:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+}
+.thread-files button:is([aria-expanded=true], [aria-pressed=true]) {
   background: color-mix(in srgb, currentColor 9%, transparent);
 }
 .thread-files .tf-row > button.tf-name { flex: 1; min-width: 0; justify-content: start; overflow: hidden; }
@@ -27,8 +30,8 @@
 .thread-files small { margin-inline-start: auto; max-width: 40%; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--theme-fg-muted); }
 .thread-files .workspace-path-chip { max-width: 100%; padding-inline: 10px; }
 .thread-files .tf-list { max-height: min(34dvh, 285px); overflow: auto; padding-block: 3px; }
-.thread-files input { min-width: 0; flex: 1; background: var(--theme-panel); padding: 6px 8px; }
+.thread-files input[type="text"] { min-width: 0; flex: 1; background: var(--theme-panel); padding: 6px 8px; }
 @media (max-width: 640px) {
   .thread-files .tf-row > button { min-height: 40px; min-width: 40px; }
-  .thread-files input { font-size: 16px; }
+  .thread-files input[type="text"] { font-size: 16px; }
 }

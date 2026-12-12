@@ -3,6 +3,7 @@ import { Check, ChevronDown, Download, EyeOff, FileClock, FileText, FolderOpen, 
 import { confirmAsync, confirmWorkspaceDocumentLeave, ErrorMark, MiddleName, PathChip, relativeWorkspacePath, ThreadGraphWorkspacePanel, type ThreadGraphWorkspacePanelProps, type ThreadWorkspaceAdapter } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { ApiError, deviceRequest } from '../lib/api';
+import { threadFileLabel } from '../lib/threadFilesI18n';
 import './thread-files.css';
 
 type Root = { path: string; source: 'workspace' | 'pin' | 'worktree' | 'observed' | 'candidate'; editable?: boolean };
@@ -39,7 +40,7 @@ function folderAdapter(base: ThreadWorkspaceAdapter, device: string, thread: str
 
 export function ThreadFiles({ device, owner, ...props }: Props) {
   const { locale } = useI18n();
-  const label = (zh: string, en: string) => locale === 'zh-CN' ? zh : en;
+  const label = threadFileLabel(locale);
   const { detail, workspaceAdapter: base, focusPathRequest } = props;
   const thread = detail.thread.id;
   const url = `api/threads/${encodeURIComponent(thread)}/file-locations`;
@@ -92,7 +93,7 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
   }, [focusPathRequest, roots, open]);
   const change = async (action: string, path: string) => {
     if (!confirmWorkspaceDocumentLeave()) return;
-    if (action === 'edit' && !await confirmAsync({ title: label('允许编辑此文件夹？', 'Allow editing in this folder?'), description: path, confirmLabel: label('允许编辑', 'Allow editing') })) return;
+    if (action === 'edit' && !await confirmAsync({ title: label('Allow editing in this folder?'), description: path, confirmLabel: label('Allow editing') })) return;
     setBusy(true);
     try {
       const result = await deviceRequest<{ path: string }>(device, `${url}/${action}`, { method: 'POST', body: JSON.stringify({ path }) }, thread);
@@ -103,10 +104,10 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
   };
   if (!owner || !base || !index || !active) return <>{error && <div className="thread-files"><ErrorMark message={error} /></div>}<ThreadGraphWorkspacePanel key="" {...props} /></>;
   const toggle = (target: typeof panel) => setPanel(panel === target ? null : target);
-  const titles = { workspace: label('工作区', 'Workspace'), pin: label('已固定', 'Pinned'), worktree: 'Worktree', observed: label('线程目录', 'Thread folder'), candidate: label('可能相关', 'Suggested') };
-  const add = label('添加文件夹', 'Add folder');
-  const recent = label('最近产物', 'Recent outputs');
-  const readOnly = label('只读', 'Read only');
+  const titles = { workspace: label('Workspace'), pin: label('Pinned'), worktree: 'Worktree', observed: label('Thread folder'), candidate: label('Suggested') };
+  const add = label('Add folder');
+  const recent = label('Recent outputs');
+  const readOnly = label('Read only');
   return <>
     <div className="thread-files" onKeyDown={event => { if (event.key === 'Escape' && panel) { event.stopPropagation(); setPanel(null); } }}>
       <div className="tf-row">
@@ -115,11 +116,11 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
         </button>
         {index.artifacts.length > 0 && <button type="button" title={recent} aria-expanded={panel === 'artifacts'} onClick={() => toggle('artifacts')}><FileClock />{recent} · {index.artifacts.length}</button>}
         <button type="button" title={add} aria-label={add} aria-expanded={panel === 'add'} onClick={() => toggle('add')}><FolderPlus /></button>
-        <button type="button" title={label('刷新目录和产物', 'Refresh folders and outputs')} disabled={busy} onClick={() => void refresh()}><RefreshCw /></button>
+        <button type="button" title={label('Refresh folders and outputs')} disabled={busy} onClick={() => void refresh()}><RefreshCw /></button>
         {error && <ErrorMark message={error} />}
       </div>
       {panel === 'add' && <form className="tf-row" onSubmit={event => { event.preventDefault(); void change('pin', input.trim()); }}>
-        <input autoFocus aria-label={label('绝对路径', 'Absolute path')} placeholder={label('输入文件夹绝对路径', 'Absolute folder path')} value={input} onChange={event => setInput(event.target.value)} />
+        <input type="text" autoFocus aria-label={label('Absolute path')} placeholder={label('Absolute folder path')} value={input} onChange={event => setInput(event.target.value)} />
         <button type="submit" title={add} disabled={busy || !input.trim()}><Check /></button>
       </form>}
       {panel === 'folders' && <div className="tf-list">
@@ -128,9 +129,9 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
             <FolderOpen /><MiddleName name={entry.path} /><small>{titles[entry.source]}</small>
           </button>
           {entry.source !== 'workspace' && <>
-            <button type="button" disabled={busy} title={entry.editable ? label('设为只读', 'Make read only') : label('允许编辑', 'Allow editing')} onClick={() => void change(entry.editable ? 'pin' : 'edit', entry.path)}>{entry.editable ? <Lock /> : <Pencil />}</button>
-            {entry.source !== 'worktree' && <button type="button" disabled={busy} title={entry.source === 'pin' ? label('取消固定', 'Unpin') : label('固定', 'Pin')} onClick={() => void change(entry.source === 'pin' ? 'remove' : 'pin', entry.path)}>{entry.source === 'pin' ? <PinOff /> : <Pin />}</button>}
-            <button type="button" disabled={busy} title={label('隐藏文件夹', 'Hide folder')} onClick={() => void change('hide', entry.path)}><EyeOff /></button>
+            <button type="button" disabled={busy} title={entry.editable ? label('Make read only') : label('Allow editing')} onClick={() => void change(entry.editable ? 'pin' : 'edit', entry.path)}>{entry.editable ? <Lock /> : <Pencil />}</button>
+            {entry.source !== 'worktree' && <button type="button" disabled={busy} title={entry.source === 'pin' ? label('Unpin') : label('Pin')} onClick={() => void change(entry.source === 'pin' ? 'remove' : 'pin', entry.path)}>{entry.source === 'pin' ? <PinOff /> : <Pin />}</button>}
+            <button type="button" disabled={busy} title={label('Hide folder')} onClick={() => void change('hide', entry.path)}><EyeOff /></button>
           </>}
         </div>)}
         <PathChip path={active.path} className="workspace-path-chip" />
@@ -138,7 +139,7 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
       {panel === 'artifacts' && <div className="tf-list">
         {index.artifacts.map(path => <div className="tf-row" key={path}>
           <button type="button" title={path} className="tf-name" onClick={() => open({ path, requestId: Date.now() })}><FileText /><MiddleName name={nameOf(path)} /><small>{nameOf(path.slice(0, -nameOf(path).length))}</small></button>
-          <button type="button" title={label('下载', 'Download')} onClick={() => void base.downloadNode?.({ threadId: thread, path, kind: 'file' })}><Download /></button>
+          <button type="button" title={label('Download')} onClick={() => void base.downloadNode?.({ threadId: thread, path, kind: 'file' })}><Download /></button>
         </div>)}
       </div>}
     </div>
