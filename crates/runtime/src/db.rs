@@ -519,7 +519,7 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
         name: "thread_file_locations",
         apply: |conn| {
             conn.execute_batch(
-                "CREATE TABLE thread_file_locations (
+                "CREATE TABLE IF NOT EXISTS thread_file_locations (
                 thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
                 path TEXT NOT NULL, kind TEXT NOT NULL, revision TEXT,
                 PRIMARY KEY(thread_id,path));",
