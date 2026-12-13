@@ -15,8 +15,10 @@ mod cc_switch;
 pub mod connections;
 mod discovery;
 mod dsh;
+pub(crate) use dsh::selected_provider;
 mod model_meta;
 pub mod native;
+pub mod policy;
 mod provider_config;
 mod write_engine;
 pub use discovery::{discover_models, discovery_profile, DiscoveryInput};
@@ -25,6 +27,8 @@ pub(crate) use discovery::{normalize_effort, DiscoveredModel};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) curated: bool,
     #[serde(default)]
     pub id: String,
     pub name: String,
@@ -80,6 +84,8 @@ struct Store {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Backup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_profile: Option<Profile>,
     id: String,
     harness: String,
     created_at: String,
@@ -429,7 +435,13 @@ fn configure_grok_models<'a>(
             ] {
                 doc["model"][id].as_table_like_mut().unwrap().remove(key);
             }
-            doc["model"][id]["context_window"] = value(p.context_window);
+            let window = p
+                .models
+                .iter()
+                .find(|entry| entry.id == model)
+                .and_then(|entry| entry.context_window)
+                .unwrap_or(p.context_window);
+            doc["model"][id]["context_window"] = value(window);
         }
     }
     if doc
@@ -668,6 +680,14 @@ fn native_paths(p: &Profile, root: &Path) -> Result<Vec<PathBuf>> {
     })
 }
 fn activate_at(dir: &Path, target: &Profile, root: &Path) -> Result<String> {
+    activate_with_snapshot(dir, target, root, None)
+}
+fn activate_with_snapshot(
+    dir: &Path,
+    target: &Profile,
+    root: &Path,
+    previous_profile: Option<Profile>,
+) -> Result<String> {
     validate(target, true)?;
     let mut s = load(dir)?;
     let files = native_paths(target, root)?
@@ -710,12 +730,17 @@ fn activate_at(dir: &Path, target: &Profile, root: &Path) -> Result<String> {
                 }
             }
         }
-    } else if ["claude", "codex", "gemini"].contains(&p.harness.as_str()) {
+    } else if ["claude", "codex", "gemini"].contains(&p.harness.as_str())
+        && !p.api_key.starts_with("pmg_")
+    {
         // Adopt unowned tuning on the first managed activation, including
         // legacy profiles and explicit presets. Supplied fields take precedence.
         let mut native = provider_config::capture(&p.harness, root)?;
         provider_config::strip_basic_auth(&mut native);
         provider_config::merge_defaults(&mut p.settings_config, native);
+        if p.harness == "codex" && !p.models.is_empty() {
+            policy::clear_global_windows(&mut p.settings_config);
+        }
         if let Some(saved) = s.profiles.iter_mut().find(|old| old.id == p.id) {
             saved.settings_config = p.settings_config.clone();
         }
@@ -723,7 +748,12 @@ fn activate_at(dir: &Path, target: &Profile, root: &Path) -> Result<String> {
     let edits = if p.harness == "grok" {
         let path = root.join("config.toml");
         let mut doc = toml_doc(&path)?;
-        configure_grok_models(&mut doc, &p, std::iter::empty(), &mut s.grok_models)?;
+        configure_grok_models(
+            &mut doc,
+            &p,
+            p.models.iter().map(|model| model.id.as_str()),
+            &mut s.grok_models,
+        )?;
         vec![(path, doc.to_string())]
     } else if p.harness == "deepseek" {
         // Saving a connection is not permission to apply it. Only reconstruct
@@ -755,6 +785,7 @@ fn activate_at(dir: &Path, target: &Profile, root: &Path) -> Result<String> {
         .map(|(path, text)| write_engine::stage(path, text.as_bytes()))
         .collect::<Result<Vec<_>>>()?;
     let backup = Backup {
+        previous_profile,
         id: uuid::Uuid::new_v4().to_string(),
         harness: p.harness.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -827,6 +858,11 @@ pub fn restore(dir: &Path, id: &str) -> Result<()> {
         bail!("Restore the latest backup for this harness first");
     }
     restore_files(&b)?;
+    if let Some(previous) = b.previous_profile {
+        if let Some(profile) = s.profiles.iter_mut().find(|entry| entry.id == previous.id) {
+            *profile = previous;
+        }
+    }
     if let Some(active) = b.active {
         s.active.insert(b.harness.clone(), active);
     } else {
@@ -968,6 +1004,7 @@ pub fn import_config(harness: &str, name: &str, text: &str, key: &str) -> Result
         .and_then(Value::as_str)
         .unwrap_or(text);
     let mut p = Profile {
+        curated: false,
         id: String::new(),
         name: name.into(),
         harness: harness.into(),
@@ -1324,6 +1361,7 @@ mod tests {
     }
     pub(super) fn fixture(harness: &str) -> Profile {
         Profile {
+            curated: false,
             id: uuid::Uuid::new_v4().to_string(),
             name: "Test".into(),
             harness: harness.into(),

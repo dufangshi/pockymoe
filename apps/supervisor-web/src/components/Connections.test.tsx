@@ -102,6 +102,73 @@ beforeEach(() => {
   vi.mocked(request).mockReset();
 });
 
+it('saves filtered model overrides separately and pins every source on apply', async () => {
+  const models = [{ id: 'model-a' }, { id: 'model-b' }];
+  const codex = {
+    modelIds: models.map((model) => model.id),
+    defaultModel: 'model-a',
+    overrides: {},
+  };
+  const primary = local({
+    modelPolicies: { codex },
+    catalog: { models, protocols: ['openai_responses'] },
+  });
+  const other = local({
+    id: 'lab',
+    name: 'Lab',
+    revision: 'r3',
+    modelPolicies: { codex },
+  });
+  server(({ path, method, body }) => {
+    if (method === 'GET')
+      return catalog([primary, other], { modelPoliciesSupported: true });
+    if (path.endsWith('/apply')) return { ok: true };
+    return Object.assign(primary, body, { revision: 'r2' });
+  });
+  renderPage();
+  const row = await screen.findByRole('listitem', { name: 'Work API' });
+  fireEvent.click(within(row).getByRole('button', { name: 'Models' }));
+  const dialog = within(await screen.findByRole('dialog'));
+  fireEvent.change(dialog.getByPlaceholderText('Search name or model ID'), {
+    target: { value: 'model-b' },
+  });
+  fireEvent.click(dialog.getByRole('button', { name: /Set 1 window/ }));
+  fireEvent.click(dialog.getByRole('button', { name: 'Set default model-b' }));
+  fireEvent.click(dialog.getByRole('button', { name: 'Save connection' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(
+    calls
+      .filter((call) => call.method === 'POST')
+      .map((call) => call.body.modelPolicies),
+  ).toEqual([
+    {
+      codex: {
+        ...codex,
+        defaultModel: 'model-b',
+        overrides: { 'model-b': { contextWindow: 1000000 } },
+      },
+    },
+  ]);
+  const harness = within(await harnessRow('Codex'));
+  changeControl(harness.getByLabelText('Connection for Codex'), {
+    target: { value: 'work' },
+  });
+  fireEvent.click(
+    harness.getByRole('button', { name: 'Apply Work API to Codex' }),
+  );
+  const apply = within(await screen.findByRole('dialog'));
+  fireEvent.click(apply.getByRole('checkbox', { name: /Lab/ }));
+  fireEvent.click(apply.getByRole('button', { name: 'Apply' }));
+  await waitFor(() =>
+    expect(calls.find((call) => call.path.endsWith('/apply'))?.body).toEqual({
+      harness: 'codex',
+      model: 'model-b',
+      revision: 'r2',
+      sources: { lab: 'r3' },
+    }),
+  );
+});
+
 /** Edit, Test and Remove sit in the row's More actions menu. */
 async function openEdit(name: string) {
   fireEvent.click(

@@ -101,6 +101,8 @@ pub async fn list(State(s): State<Arc<Supervisor>>) -> Result<Json<Value>, Failu
     let identity = crate::peer_link::relay_identity(&s);
     result["deviceId"] = json!(identity.as_ref().map(|i| &i.device_id));
     result["catalogAvailable"] = json!(false);
+    result["modelPoliciesSupported"] = json!(true);
+    result["routeUsage"] = crate::model_proxy::usage(&s);
     result["harnessProtocols"] = json!({"codex":["openai_responses"],"claude":["anthropic"],"gemini":["gemini"],"grok":["openai_responses","openai_chat"],"deepseek":["anthropic","openai_chat","openai_responses"]});
     if s.relay_connected.load(std::sync::atomic::Ordering::SeqCst) {
         match tokio::time::timeout(
@@ -155,10 +157,16 @@ fn merge_catalog(result: &mut Value, rows: Vec<Value>, self_id: Option<&str>) {
 // Missing headers or modelInputs preserve saved values on an unchanged connection;
 // explicit {} clears them. This lets editors keep secrets out of the browser.
 fn draft(s: &Supervisor, mut input: Value) -> Result<saved::Connection, Failure> {
-    if input.get("headers").is_none() || input.get("modelInputs").is_none() {
+    if input.get("headers").is_none()
+        || input.get("modelInputs").is_none()
+        || input.get("modelPolicies").is_none()
+    {
         if let Some(id) = input["id"].as_str().filter(|id| !id.is_empty()) {
             let old = saved::get(&dir(s), id).map_err(failure)?;
             if input["baseUrl"] == old.base_url && input["protocol"] == old.protocol {
+                if input.get("modelPolicies").is_none() {
+                    input["modelPolicies"] = json!(old.model_policies);
+                }
                 if input.get("headers").is_none() {
                     input["headers"] = json!(old.headers);
                 }
@@ -416,6 +424,10 @@ pub async fn test_draft(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Apply {
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    sources: std::collections::BTreeMap<String, String>,
     harness: String,
     #[serde(default)]
     model: String,
@@ -442,7 +454,57 @@ pub async fn apply(
     let _g = s.upstream_gate.lock().await;
     let root = dir(&s);
     let mut c = saved::get(&root, &id).map_err(failure)?;
+    if input
+        .revision
+        .as_ref()
+        .is_some_and(|revision| revision != &c.revision)
+    {
+        return Err(failure("Connection edit conflict: reload before applying"));
+    }
     c.validate_application(&input.harness).map_err(failure)?;
+    let group = if input.sources.is_empty() {
+        None
+    } else {
+        if !matches!(input.harness.as_str(), "codex" | "claude")
+            || input.sources.len() > 16
+            || !c.model_policies.contains_key(&input.harness)
+        {
+            return Err(failure("Select models before grouping connections"));
+        }
+        let mut members = Vec::new();
+        for (source, revision) in &input.sources {
+            let member = saved::get(&root, source).map_err(failure)?;
+            if source == &id
+                || member.revision != *revision
+                || !member.model_policies.contains_key(&input.harness)
+            {
+                return Err(failure(
+                    "Connection edit conflict: check the selected sources",
+                ));
+            }
+            member
+                .validate_application(&input.harness)
+                .map_err(failure)?;
+            members.push(member);
+        }
+        let local = s
+            .interaction
+            .context
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|context| context.url.clone())
+            .ok_or_else(|| failure("Local model routing is not available"))?;
+        let suffix = if input.harness == "codex" { "/v1" } else { "" };
+        Some(upstreams::policy::Group {
+            base_url: format!(
+                "{}/api/harness-models/{}{suffix}",
+                local.trim_end_matches('/'),
+                input.harness
+            ),
+            members,
+        })
+    };
     let _maintenance = s
         .maintenance_gate
         .clone()
@@ -453,10 +515,19 @@ pub async fn apply(
         .try_write_owned()
         .map_err(|_| failure("Harness is busy: apply conflict"))?;
     let target_model = if input.model.trim().is_empty() {
-        c.model.clone()
+        c.model_policies
+            .get(&input.harness)
+            .map(|policy| policy.default_model.clone())
+            .unwrap_or_else(|| c.model.clone())
     } else {
         input.model.trim().to_string()
     };
+    if c.model_policies
+        .get(&input.harness)
+        .is_some_and(|policy| !policy.model_ids.contains(&target_model))
+    {
+        return Err(failure("Default model is outside the selection"));
+    }
     if let Some(accepts) = input.accepts_images {
         if !target_model.is_empty() {
             let input_list = if accepts {
@@ -473,17 +544,18 @@ pub async fn apply(
         }
     }
     let p = c
-        .profile(&input.harness, "", &input.model)
+        .profile(&input.harness, "", &target_model)
         .map_err(failure)?;
     upstreams::validate(&p, true).map_err(failure)?;
     let restarted = s.restart_harness(&input.harness).await.map_err(failure)?;
-    let mut result = saved::apply_at_with_catalog(
+    let mut result = saved::apply_selection(
         &root,
         &c,
         &input.harness,
         &input.model,
         &s.upstream_home(&input.harness),
         &s.model_pricing(),
+        group,
     )
     .map_err(failure)?;
     result["restartedSessions"] = json!(restarted);

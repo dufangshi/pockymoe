@@ -670,6 +670,11 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             state.clone(),
             crate::auth::require_auth,
         ))
+        .route(
+            "/api/harness-models/{harness}/{*path}",
+            axum::routing::any(crate::model_proxy::harness)
+                .layer(DefaultBodyLimit::max(crate::model_proxy::MAX_REQUEST_BYTES)),
+        )
         .with_state(state)
         .layer(middleware::from_fn_with_state(hub, crate::treer::gate))
         .layer(compression_layer());

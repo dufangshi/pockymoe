@@ -19,6 +19,68 @@ saved connection and returns only `{"text","model"}`. It takes `system`, `user` 
 an optional `model`, in any of the connection's protocols, with the same owner-only
 access as the connection test. The desktop pet uses it for spoken summaries.
 
+## Selecting models
+
+In Settings > Upstreams, filter by harness and open **Models** on a connection.
+**Fetch models** uses the saved credential or the current draft. Search by ID or
+name, select individual models or all matching results, and star the default.
+Enter an ID manually for a private model the endpoint omits. The **Missing**
+filter includes manual IDs and models absent from the last discovery. Fetching
+again preserves the selection and any overrides.
+
+Each harness has its own selection. A batch window change applies to the
+checked rows matching the current filter. Expand a row to edit its display
+name, image input, reasoning levels and, for Codex, Grok and DSH, context
+window. **Reset overrides** returns the row to automatic values. **Automatic
+discovery** clears the entire selection for that harness when saved. Only
+choose capabilities and limits the upstream supports. A higher window can
+delay compaction and increase costs or cause the upstream to reject a turn.
+
+**Save** records the choices on this device. In **Use in harnesses**, choose
+the connection and open **Apply** or **Reapply** to review the default, sources
+and models. Applying updates the harness configuration and restarts its idle
+sessions. A running task blocks application. The latest harness backup restores
+the previous files and applied selection. The saved connection remains editable.
+
+### Multiple sources
+
+For Codex (Responses) and Claude (Messages), select models on two compatible
+local connections. In the primary connection's apply dialog, include the other
+connection. The primary supplies the default and optional subagent model, plus
+the Codex review model. The thread picker shows the source with each model.
+**Selecting a different source sends the conversation and its tool context to
+that source.** There is no automatic fallback or protocol conversion. A group
+can have up to 16 additional sources and 200 models in total.
+
+Keep the device's Supervisor running at the applied address while using a group.
+The harness sends a device-local group key and a source-qualified model ID to
+`/api/harness-models/{harness}`. The handler rejects Relay requests, checks the
+active key and selected ID, then forwards to the saved source with its original
+model ID, credentials and headers. Applying a group rotates its key. Saving or
+syncing a source leaves the applied credentials in use until reapplication.
+Active groups and their backups retain private source snapshots. Group keys,
+snapshots and usage totals stay on the device. Removing a source from a group
+can make its previous thread choice unavailable. Select a remaining model to
+continue. Separate plugin and agent permissions still apply.
+
+Expand usage on a connection to see aggregate request counts, input and output
+tokens and estimated cost by original model ID. Totals cover successful,
+completed proxied responses. Dropped streams can be missed. Count-token requests
+are excluded. Missing usage or pricing is marked unpriced. Consult the provider
+for billing.
+
+### Connection data
+
+`modelPolicies` maps harness IDs to `modelIds`, `defaultModel`, `overrides` and
+optional `subagentModel` and `reviewModel`. Overrides are keyed by original ID.
+Discovery facts stay in `catalog`. On an unchanged endpoint an omitted policy
+map preserves the previous value and `{}` clears it. The management response
+advertises `modelPoliciesSupported` and includes `routeUsage`. Explicit sync
+transfers the policies. The destination discovers its own metadata and applies
+its own selection. Update both Supervisors before syncing a connection with
+policies. Older versions with strict readers can reject the new fields. Back up
+the device's upstream directory before downgrading.
+
 ## Plane connections
 
 Two more kinds hold credentials for the [Plane plugin](plane.md) rather than a
@@ -303,7 +365,7 @@ cannot list connections, apply them, or authorize transfers. Responses use
 | `POST /api/management/connections/test` | Test an unsaved draft with a small text request |
 | `POST /api/management/connections/{id}/models` | Gather metadata using saved credentials and record it |
 | `POST /api/management/connections/{id}/test` | Test saved connection, optionally overriding `model` |
-| `POST /api/management/connections/{id}/apply` | Apply `{harness, model?}` explicitly |
+| `POST /api/management/connections/{id}/apply` | Apply `{harness, model?, revision?, sources?}`. For a group, `sources` maps each additional connection ID to its expected revision. |
 | `POST /api/management/upstreams/native/{harness}/activate` | Restore this harness's native option; body `{revision?}` |
 | `POST /api/management/connections/{id}/transfer-authorizations` | Source owner authorizes `{targetDeviceId, revision}` |
 | `POST /api/management/connections/{id}/sync` | Destination imports `{sourceDeviceId, revision, token, expectedRevision?}` |

@@ -112,6 +112,7 @@ pub fn project_session(response: &Value) -> Option<HarnessProjection> {
             supported_reasoning_efforts: efforts,
             default_reasoning_effort: default_effort,
             input: vec![],
+            context_window: None,
             selection_kind: Some("model".into()),
             acp_agent: None,
         });

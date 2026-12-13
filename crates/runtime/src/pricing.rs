@@ -614,6 +614,7 @@ mod tests {
             supported_reasoning_efforts: vec![],
             default_reasoning_effort: None,
             input: vec![],
+            context_window: None,
             selection_kind: Some("model".into()),
             acp_agent: None,
         }];
@@ -660,6 +661,7 @@ mod tests {
             }],
             default_reasoning_effort: Some("high".into()),
             input: vec![],
+            context_window: None,
             selection_kind: Some("model".into()),
             acp_agent: None,
         }];
@@ -695,6 +697,7 @@ mod tests {
                 supported_reasoning_efforts: vec![],
                 default_reasoning_effort: None,
                 input: vec![],
+                context_window: None,
                 selection_kind: Some("model".into()),
                 acp_agent: None,
             },
@@ -709,6 +712,7 @@ mod tests {
                 default_reasoning_effort: None,
                 // DSH bridge already resolved its actual runtime modality as text-only.
                 input: vec!["text".into()],
+                context_window: None,
                 selection_kind: None,
                 acp_agent: Some("deepseek".into()),
             },

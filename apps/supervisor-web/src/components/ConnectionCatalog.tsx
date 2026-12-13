@@ -23,6 +23,8 @@ import {
   protocolShort,
   isPlaneProtocol,
   servedProtocols,
+  harnessProtocols,
+  type RouteUsage,
   declaredContextWindow,
   tokenCount,
   remoteSources,
@@ -33,6 +35,7 @@ import {
 } from '../lib/connections';
 import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
 import { ConnectionDialog } from './ConnectionDialog';
+import { harnessLabels, useModelText } from './ConnectionModels';
 import { FormDialog } from './FormDialog';
 import { SettingsSkeleton } from './SettingsSkeleton';
 
@@ -56,6 +59,7 @@ type Usage = { harness: string; pending: boolean };
  * Sync copies a remote connection here; applying to a harness happens elsewhere.
  */
 export function ConnectionCatalog({
+  focus = '',
   apiRoot,
   store,
   harnessNames = {},
@@ -63,6 +67,7 @@ export function ConnectionCatalog({
 }: {
   apiRoot: string;
   store: ConnectionCatalogStore;
+  focus?: string;
   /** Display names for harness ids in the catalog's bindings. */
   harnessNames?: Record<string, string>;
   onRefresh?: () => void;
@@ -83,6 +88,7 @@ export function ConnectionCatalog({
     null,
   );
   const [choosing, setChoosing] = useState<ConnectionSummary | null>(null);
+  const [openModels, setOpenModels] = useState(false);
   const [deleting, setDeleting] = useState<ConnectionSummary | null>(null);
   // A result shows where it was asked for: on its row. Only a notice with no row
   // left (a removal) shows at the top of the list.
@@ -115,14 +121,22 @@ export function ConnectionCatalog({
   const usage = (c: ConnectionSummary): Usage[] =>
     c.local
       ? Object.entries(catalog?.bindings ?? {})
-          .filter(([, b]) => b.connectionId === c.id)
+          .filter(([, b]) => b.connectionId === c.id || b.sources?.[c.id])
           .map(([id, b]) => ({
             harness: harnessNames[id] ?? id,
-            pending: !!b.revision && b.revision !== c.revision,
+            pending:
+              !!b.revision && (b.sources?.[c.id] ?? b.revision) !== c.revision,
           }))
       : [];
   const keyword = search.trim().toLowerCase();
   const rows = all
+    .filter(
+      (c) =>
+        !focus ||
+        servedProtocols(c).some((protocol) =>
+          harnessProtocols[focus]?.includes(protocol),
+        ),
+    )
     .filter(
       (c) =>
         !keyword ||
@@ -130,6 +144,7 @@ export function ConnectionCatalog({
           c.name,
           c.baseUrl ?? '',
           c.model ?? '',
+          ...(c.catalog?.models.map((model) => model.id) ?? []),
           ...c.sources.map((s) => s.name),
         ]
           .join(' ')
@@ -140,6 +155,10 @@ export function ConnectionCatalog({
     // Being used by a harness never moves a connection: the order stays put.
     .sort(
       (a, b) =>
+        (focus
+          ? Number(b.c.id === catalog?.bindings[focus]?.connectionId) -
+            Number(a.c.id === catalog?.bindings[focus]?.connectionId)
+          : 0) ||
         stateOrder[a.state] - stateOrder[b.state] ||
         a.c.name.localeCompare(b.c.name),
     );
@@ -199,10 +218,9 @@ export function ConnectionCatalog({
       upsert({ ...c, agentAccess: saved.agentAccess ?? enabled });
       noteRow(
         c.id,
-        translate(
-          enabled ? 'settings.connAgentOn' : 'settings.connAgentOff',
-          { name: c.name },
-        ),
+        translate(enabled ? 'settings.connAgentOn' : 'settings.connAgentOff', {
+          name: c.name,
+        }),
       );
     } catch (e) {
       setRowError((current) => ({
@@ -248,7 +266,10 @@ export function ConnectionCatalog({
             disabled={!catalog}
             aria-label={translate('settings.connAdd')}
             title={translate('settings.connAdd')}
-            onClick={() => setEditing('new')}
+            onClick={() => {
+              setOpenModels(false);
+              setEditing('new');
+            }}
           >
             <Plus size={14} aria-hidden />
             {translate('settings.connAddShort')}
@@ -308,7 +329,11 @@ export function ConnectionCatalog({
           <ErrorMark message={error} />
         </div>
       ) : !catalog ? (
-        <SettingsSkeleton rows={2} label={translate('settings.connLoading')} className="mt-3" />
+        <SettingsSkeleton
+          rows={2}
+          label={translate('settings.connLoading')}
+          className="mt-3"
+        />
       ) : !all.length ? (
         <p className="my-3 rounded-xl border border-dashed border-[var(--theme-border)] p-3 text-xs leading-5 text-[var(--theme-fg-muted)]">
           {translate('settings.connEmpty')}
@@ -327,6 +352,13 @@ export function ConnectionCatalog({
               state={state}
               deviceId={deviceId}
               usage={used}
+              modelTools={!!catalog?.modelPoliciesSupported}
+              stats={catalog?.routeUsage?.[c.id] ?? {}}
+              focus={focus}
+              onModels={() => {
+                setOpenModels(true);
+                setEditing(c);
+              }}
               syncing={syncing === c.id}
               testing={testing === c.id}
               error={syncErrors[c.id] ?? rowError[c.id] ?? ''}
@@ -339,7 +371,10 @@ export function ConnectionCatalog({
               }
               notice={rowNotice[c.id] ?? ''}
               onSync={() => void startSync(c)}
-              onEdit={() => setEditing(c)}
+              onEdit={() => {
+                setOpenModels(false);
+                setEditing(c);
+              }}
               onTest={() => void runTest(c)}
               onAgentAccess={(enabled) => void setAgentAccess(c, enabled)}
               onDelete={() => setDeleting(c)}
@@ -349,6 +384,9 @@ export function ConnectionCatalog({
       )}
       {editing && (
         <ConnectionDialog
+          modelTools={!!catalog?.modelPoliciesSupported}
+          openModels={openModels}
+          initialHarness={focus}
           apiRoot={apiRoot}
           connection={editing === 'new' ? null : editing}
           onClose={() => setEditing(null)}
@@ -410,6 +448,10 @@ export function ConnectionCatalog({
 }
 
 function ConnectionRow({
+  modelTools,
+  stats,
+  focus,
+  onModels,
   connection: c,
   state,
   deviceId,
@@ -426,6 +468,10 @@ function ConnectionRow({
   onDelete,
 }: {
   connection: ConnectionSummary;
+  modelTools: boolean;
+  stats: RouteUsage;
+  focus: string;
+  onModels: () => void;
   state: ConnectionState;
   deviceId: string | null;
   usage: Usage[];
@@ -441,6 +487,7 @@ function ConnectionRow({
   onAgentAccess: (enabled: boolean) => void;
   onDelete: () => void;
 }) {
+  const text = useModelText();
   const remote = remoteSources(c, deviceId);
   const sources = syncSources(c, deviceId);
   const canSync = !!deviceId && (state !== 'local' || sources.length > 0);
@@ -450,7 +497,11 @@ function ConnectionRow({
   const url = c.local ? c.baseUrl?.replace(/^https?:\/\//, '') : undefined;
   // Shortened in the middle: the host's start and the last path segment stay (UI §14).
   const cut = url ? url.lastIndexOf('/') : -1;
-  const urlTail = url ? (cut > 0 && url.length - cut <= 28 ? url.slice(cut) : url.slice(-14)) : '';
+  const urlTail = url
+    ? cut > 0 && url.length - cut <= 28
+      ? url.slice(cut)
+      : url.slice(-14)
+    : '';
   const urlHead = url ? url.slice(0, url.length - urlTail.length) : '';
   const rest = [
     ...(c.local
@@ -460,7 +511,9 @@ function ConnectionRow({
             `${translate('settings.contextWindow')} ${tokenCount(window)}`,
         ]
       : []),
-  ].filter(Boolean).join(' · ');
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const meta = [
     protocols,
     ...(c.local
@@ -544,7 +597,13 @@ function ConnectionRow({
               onClick={() => setFullMeta((value) => !value)}
             >
               {fullMeta || !url ? (
-                <span className={fullMeta ? 'min-w-0 break-all' : 'min-w-0 truncate'}>{meta}</span>
+                <span
+                  className={
+                    fullMeta ? 'min-w-0 break-all' : 'min-w-0 truncate'
+                  }
+                >
+                  {meta}
+                </span>
               ) : (
                 <>
                   {/* The spaces keep the line's text whole ("A · url · model") for copy and find. */}
@@ -554,17 +613,84 @@ function ConnectionRow({
                     <span className="min-w-0 truncate">{urlHead}</span>
                     <span className="shrink-0">{urlTail}</span>
                   </span>
-                  {rest && <>{' '}<span className="min-w-0 max-w-[40%] shrink truncate">· {rest}</span></>}
+                  {rest && (
+                    <>
+                      {' '}
+                      <span className="min-w-0 max-w-[40%] shrink truncate">
+                        · {rest}
+                      </span>
+                    </>
+                  )}
                 </>
               )}
             </button>
-            {fullMeta && c.baseUrl && <CopyButton value={c.baseUrl} label={translate('settings.connCopyBaseUrl')} />}
+            {fullMeta && c.baseUrl && (
+              <CopyButton
+                value={c.baseUrl}
+                label={translate('settings.connCopyBaseUrl')}
+              />
+            )}
           </div>
+          {modelTools && c.local && !isPlaneProtocol(c.protocol) && (
+            <>
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--theme-fg-muted)]">
+                <span>
+                  {text(
+                    `发现 ${c.catalog?.models.length ?? 0} 个模型`,
+                    `${c.catalog?.models.length ?? 0} models found`,
+                  )}
+                </span>
+                {Object.entries(c.modelPolicies ?? {})
+                  .filter(([key]) => !focus || focus === key)
+                  .map(([key, policy]) => (
+                    <span
+                      key={key}
+                      className="text-[var(--theme-accent-strong)]"
+                    >
+                      {harnessLabels[key]} · {policy.modelIds.length}{' '}
+                      {text('已选', 'selected')} ·{' '}
+                      {Object.keys(policy.overrides).length}{' '}
+                      {text('覆写', 'overrides')}
+                    </span>
+                  ))}
+              </div>
+              {Object.keys(stats).length > 0 && (
+                <details className="mt-2 text-xs">
+                  <summary className="settings-summary cursor-pointer">
+                    {text('聚合用量', 'Routed usage')} ·{' '}
+                    {Object.values(stats).reduce(
+                      (sum, row) => sum + row.requests,
+                      0,
+                    )}{' '}
+                    {text('次请求', 'requests')}
+                  </summary>
+                  {Object.entries(stats).map(([id, row]) => (
+                    <p key={id} className="mt-2 break-all tabular-nums">
+                      {id} · ↑ {row.inputTokens.toLocaleString()} · ↓{' '}
+                      {row.outputTokens.toLocaleString()} · {text('约', 'est.')}{' '}
+                      ${row.costUsd.toFixed(4)}{' '}
+                      {row.unpriced
+                        ? text(
+                            `（${row.unpriced} 次未计价）`,
+                            `(${row.unpriced} unpriced)`,
+                          )
+                        : ''}
+                    </p>
+                  ))}
+                </details>
+              )}
+            </>
+          )}
         </div>
         <div
           className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5"
           data-testid="connection-actions"
         >
+          {modelTools && c.local && !isPlaneProtocol(c.protocol) && (
+            <button className={button} type="button" onClick={onModels}>
+              {text('管理模型', 'Models')}
+            </button>
+          )}
           {canSync && (
             <button
               type="button"
@@ -591,7 +717,9 @@ function ConnectionRow({
               onEdit={onEdit}
               onTest={onTest}
               // Plane credentials are not model APIs; agents never call them.
-              agentAccess={isPlaneProtocol(c.protocol) ? undefined : c.agentAccess}
+              agentAccess={
+                isPlaneProtocol(c.protocol) ? undefined : c.agentAccess
+              }
               onAgentAccess={onAgentAccess}
               onDelete={onDelete}
             />

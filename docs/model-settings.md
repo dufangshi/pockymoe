@@ -49,7 +49,15 @@ efforts and visited-model markers live in memory per harness (and isolated
 environment generation), until Supervisor exit. They are not
 a persistent model catalog and have no binary-version expiry.
 
-For an explicitly applied saved connection, except DSH, the runtime requests
+With a [selected model list](upstream-connections.md#selecting-models), the
+picker uses the applied snapshot. Editing a connection and fetching new facts
+leave the picker unchanged until **Apply**. A model's `contextWindow` takes
+precedence over the reference catalog in the picker. Source-qualified IDs keep
+same-named models distinct while pricing uses the original ID. The usage meter
+continues to show the effective window reported by the harness, which may
+reserve some of the configured tokens. DSH keeps other providers available.
+
+For a saved connection in automatic discovery mode, except DSH, the runtime requests
 that upstream's model endpoint instead. Its in-memory cache is scoped by harness
 and a fingerprint of the entire applied profile, expires after 60 seconds, and
 is invalidated on harness restart/apply or legacy upstream discovery. Grok's
@@ -59,7 +67,16 @@ The saved connection's recorded metadata in `<database>.upstreams/connections.js
 is separate: it records the last explicit discovery, without time expiry; an
 endpoint/protocol edit discards it. It is not the runtime's 60-second list cache.
 
-Codex API-key mode can return only its bundled catalog even when the provider
+For a selected list, the device runs `codex debug models --bundled` to create
+a versioned `pockymoe-models-<digest>.json` in the Codex home. Both native
+Codex and the local ACP bridge use the `model_catalog_json` setting. Applying
+requires a Codex build supporting this command and setting. Existing global
+window and compaction settings are removed from the managed configuration so
+the per-model values take effect. Restore the backup for the previous settings.
+Any Codex CLI sharing the same home also sees the change. An isolated harness
+with its own home or network cannot assume access to these files or routes.
+
+In automatic discovery mode, Codex API-key mode can return only its bundled catalog even when the provider
 serves newer IDs. Refreshing that same catalog cannot discover those IDs.
 For an applied saved connection, Pockymoe merges upstream model IDs into the
 owned app-server bridge's `model/list` before codex-acp validates them. Native
