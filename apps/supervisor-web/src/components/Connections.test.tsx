@@ -134,6 +134,33 @@ it('saves filtered model overrides separately and pins every source on apply', a
   });
   fireEvent.click(dialog.getByRole('button', { name: /Set 1 window/ }));
   fireEvent.click(dialog.getByRole('button', { name: 'Set default model-b' }));
+  fireEvent.click(dialog.getByRole('button', { name: /^model-b/ }));
+  const levels = within(
+    dialog.getByRole('group', { name: 'Reasoning levels' }),
+  );
+  const toggle = (name: string) =>
+    fireEvent.click(levels.getByRole('checkbox', { name }));
+  toggle('xhigh');
+  toggle('low');
+  const effort = levels.getByRole('combobox');
+  expect(selectOptions(effort).map((option) => option.dataset.value)).toEqual([
+    '',
+    'low',
+    'xhigh',
+  ]);
+  changeControl(effort, { target: { value: 'xhigh' } });
+  toggle('xhigh');
+  expect(effort).toHaveTextContent('Auto (low)');
+  toggle('low');
+  expect(levels.getByRole('button', { name: 'Auto' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  fireEvent.click(levels.getByRole('button', { name: 'Unsupported' }));
+  expect(levels.queryByRole('combobox')).toBeNull();
+  toggle('high');
+  toggle('minimal');
+  changeControl(levels.getByRole('combobox'), { target: { value: 'high' } });
   fireEvent.click(dialog.getByRole('button', { name: 'Save connection' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   expect(
@@ -145,7 +172,13 @@ it('saves filtered model overrides separately and pins every source on apply', a
       codex: {
         ...codex,
         defaultModel: 'model-b',
-        overrides: { 'model-b': { contextWindow: 1000000 } },
+        overrides: {
+          'model-b': {
+            contextWindow: 1000000,
+            efforts: ['minimal', 'high'],
+            defaultEffort: 'high',
+          },
+        },
       },
     },
   ]);

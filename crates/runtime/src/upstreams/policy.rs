@@ -27,6 +27,8 @@ pub struct ModelOverride {
     pub accepts_images: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 pub struct Group {
@@ -95,6 +97,14 @@ impl ModelPolicy {
                     "Invalid reasoning efforts"
                 );
             }
+            if let Some(default) = &edit.default_effort {
+                ensure!(
+                    edit.efforts
+                        .as_ref()
+                        .is_some_and(|levels| levels.contains(default)),
+                    "Default reasoning effort must be selected"
+                );
+            }
         }
         Ok(())
     }
@@ -140,7 +150,10 @@ impl ModelPolicy {
             }
             if let Some(levels) = &edit.efforts {
                 model.reasoning = Some(ReasoningCapabilities {
-                    default: levels.first().cloned(),
+                    default: edit
+                        .default_effort
+                        .clone()
+                        .or_else(|| levels.first().cloned()),
                     efforts: levels
                         .iter()
                         .map(|level| ReasoningEffortOptionDto {
@@ -253,7 +266,10 @@ fn codex_catalog(models: &mut [DiscoveredModel], bundled: &Value) -> Result<Valu
                 .collect::<Vec<_>>());
         }
         if let Some(reasoning) = &model.reasoning {
-            let mut efforts:Vec<_> = reasoning.efforts.iter().filter(|level|normalize_effort(&level.reasoning_effort).is_some()).map(|level|json!({"effort":level.reasoning_effort,"description":level.description})).collect();
+            let mut efforts: Vec<_> = reasoning.efforts.iter()
+                .filter(|level| normalize_effort(&level.reasoning_effort).is_some())
+                .map(|level| json!({"effort": level.reasoning_effort, "description": level.description}))
+                .collect();
             if efforts.is_empty() {
                 efforts.push(json!({"effort":"none","description":"None"}));
             }
@@ -429,6 +445,26 @@ mod tests {
         policy.overrides.clear();
         policy.default_model = "missing".into();
         assert!(policy.validate("codex").is_err());
+    }
+
+    #[test]
+    fn default_effort_must_belong_to_explicit_levels_and_reaches_codex() {
+        let mut policy = selection();
+        policy.overrides.get_mut("m1").unwrap().default_effort = Some("high".into());
+        policy.validate("codex").unwrap();
+        assert_eq!(
+            serde_json::to_value(&policy).unwrap()["overrides"]["m1"]["defaultEffort"],
+            "high"
+        );
+        let source: Connection = serde_json::from_value(json!({"name":"Example","protocol":"openai_responses","baseUrl":"https://example.invalid"})).unwrap();
+        let mut models = policy.resolve(&source, &json!({}));
+        let bundled = json!({"models":[{"slug":"m1","visibility":"list"}]});
+        let catalog = codex_catalog(&mut models, &bundled).unwrap();
+        assert_eq!(catalog["models"][0]["default_reasoning_level"], "high");
+        for efforts in [None, Some(vec![]), Some(vec!["medium".into()])] {
+            policy.overrides.get_mut("m1").unwrap().efforts = efforts;
+            assert!(policy.validate("codex").is_err());
+        }
     }
 
     #[test]

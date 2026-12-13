@@ -32,6 +32,7 @@ export type ModelOverride = {
   displayName?: string | undefined;
   acceptsImages?: boolean | undefined;
   efforts?: string[] | undefined;
+  defaultEffort?: string | undefined;
 };
 
 export type ModelPolicy = {
@@ -140,6 +141,10 @@ export type DiscoveredModel = {
   contextWindow?: number;
   maxOutputTokens?: number;
   input?: string[];
+  reasoning?: {
+    efforts: { reasoningEffort: string }[];
+    default?: string | null;
+  };
 };
 
 type Discovery = {

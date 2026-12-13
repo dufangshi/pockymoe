@@ -452,6 +452,8 @@ function ApplyDialog({
     imageOverride !== undefined ? imageOverride : imageCap.accepts;
   return (
     <FormDialog
+      secondary
+      className="connection-apply"
       title={translate('settings.connApplyTitle', {
         name: connection.name,
         harness: harness.name,
@@ -571,9 +573,10 @@ function ApplyDialog({
                 <div key={source.id}>
                   <span className="font-medium">{source.name}</span>
                   {source.modelPolicies?.[harness.id]?.modelIds.map((id) => {
+                    const override =
+                      source.modelPolicies?.[harness.id]?.overrides[id];
                     const window =
-                      source.modelPolicies?.[harness.id]?.overrides[id]
-                        ?.contextWindow ??
+                      override?.contextWindow ??
                       source.catalog?.models.find((entry) => entry.id === id)
                         ?.contextWindow;
                     return (
@@ -582,6 +585,23 @@ function ApplyDialog({
                         key={id}
                       >
                         {id} {window ? `· ${window.toLocaleString()}` : ''}
+                        {override?.efforts && (
+                          <span>
+                            {' '}
+                            ·{' '}
+                            {override.efforts.length
+                              ? override.efforts
+                                  .map((level) =>
+                                    level ===
+                                    (override.defaultEffort ??
+                                      override.efforts?.[0])
+                                      ? `${level} (${text('默认', 'default')})`
+                                      : level,
+                                  )
+                                  .join(' / ')
+                              : text('不支持推理', 'No reasoning')}
+                          </span>
+                        )}
                       </p>
                     );
                   })}
@@ -645,7 +665,7 @@ function ApplyDialog({
         <p className="text-xs leading-5 text-[var(--theme-fg-muted)]">
           {translate('settings.connApplyHint')}
         </p>
-        <div className="flex items-center justify-end gap-2">
+        <div className="form-dialog-actions">
           <button
             type="button"
             className="host-secondary-button min-h-10 rounded-lg border px-3 text-[13px] sm:min-h-9"
@@ -694,6 +714,7 @@ function NativeApplyDialog({
   const [error, setError] = useState('');
   return (
     <FormDialog
+      secondary
       title={translate('settings.connApplyTitle', {
         name: label,
         harness: harness.name,
@@ -726,7 +747,7 @@ function NativeApplyDialog({
         <p className="text-xs leading-5 text-[var(--theme-fg-muted)]">
           {translate('settings.connApplyHint')}
         </p>
-        <div className="flex items-center justify-end gap-2">
+        <div className="form-dialog-actions">
           <button
             type="button"
             className="host-secondary-button min-h-10 rounded-lg border px-3 text-[13px] sm:min-h-9"

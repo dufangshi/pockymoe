@@ -361,13 +361,19 @@ export function ConnectionForm({
       }}
     >
       {modelTools && !plane && (
-        <div className="flex gap-1 rounded-xl border border-[var(--theme-border)] p-1 text-xs">
+        <div className="connection-tabs flex gap-1 rounded-xl border border-[var(--theme-border)] p-1 text-xs">
           {[false, true].map((page) => (
             <button
               type="button"
               key={String(page)}
               aria-pressed={page === manage}
-              onClick={() => setModelsPage(page)}
+              onClick={(event) => {
+                setModelsPage(page);
+                const body = event.currentTarget.closest(
+                  '.host-secondary-window-body',
+                );
+                if (body) body.scrollTop = 0;
+              }}
               className={`min-h-10 flex-1 rounded-lg font-medium ${page === manage ? 'bg-[var(--theme-hover)] text-[var(--theme-accent-strong)]' : 'text-[var(--theme-fg-muted)]'}`}
             >
               {page
@@ -679,7 +685,7 @@ export function ConnectionForm({
                       onChange={(e) => setModelFilter(e.target.value)}
                     />
                   )}
-                  <ul className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                  <ul className="space-y-1 pr-0.5">
                     {filteredKnownModels.map((entry) => {
                       const cap = modelImageCapability(
                         entry.id,
@@ -769,7 +775,7 @@ export function ConnectionForm({
           </details>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-2">
+      <div hidden={manage} className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           className="host-secondary-button inline-flex min-h-10 items-center gap-1.5 sm:min-h-9 rounded-lg border px-3 text-xs disabled:opacity-40"
@@ -807,10 +813,8 @@ export function ConnectionForm({
           <ErrorMark message={error} />
         </div>
       )}
-      {/* One row on every width; the save-only hint sits under the dialog title.
-          Sticky offsets start inside the dialog's 24px padding, so reach through it. */}
       <div
-        className={`sticky -bottom-6 -mx-1 -mb-6 grid ${saveFailure ? 'grid-cols-[1fr_1fr_auto]' : 'grid-cols-2'} items-center gap-2 border-t border-[var(--theme-border)] bg-[var(--theme-panel)] px-1 pb-6 pt-2.5 sm:flex sm:justify-end`}
+        className="form-dialog-actions"
         data-testid="connection-form-actions"
       >
         <button

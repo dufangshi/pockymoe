@@ -407,6 +407,7 @@ export function ConnectionCatalog({
       )}
       {choosing && (
         <FormDialog
+          secondary
           title={translate('settings.connChooseSource')}
           description={translate('settings.connChooseSourceHint')}
           onClose={() => setChoosing(null)}
@@ -898,6 +899,7 @@ function DeleteDialog({
   const [error, setError] = useState('');
   return (
     <FormDialog
+      secondary
       title={translate('settings.connRemoveTitle')}
       busy={busy}
       onClose={onClose}
@@ -906,7 +908,7 @@ function DeleteDialog({
         {translate('settings.connRemoveHint')}
       </p>
       <p className="my-3 text-sm font-medium">{name}</p>
-      <div className="flex items-center justify-end gap-2">
+      <div className="form-dialog-actions">
         <button
           type="button"
           autoFocus

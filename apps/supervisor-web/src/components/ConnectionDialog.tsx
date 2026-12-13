@@ -53,8 +53,12 @@ export function ConnectionDialog({
   }
   return (
     <FormDialog
-      className={modelTools ? 'sm:!max-w-[42rem]' : ''}
-      fullScreenOnPhone={modelTools}
+      className={
+        modelTools && !confirmDiscard
+          ? 'connection-editor sm:!max-w-[42rem]'
+          : ''
+      }
+      secondary
       title={translate(
         connection?.id ? 'settings.connEditTitle' : 'settings.connAddTitle',
       )}

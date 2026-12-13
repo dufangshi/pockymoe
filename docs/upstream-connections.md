@@ -24,7 +24,7 @@ access as the connection test. The desktop pet uses it for spoken summaries.
 In Settings > Upstreams, filter by harness and open **Models** on a connection.
 **Fetch models** uses the saved credential or the current draft. Search by ID or
 name, select individual models or all matching results, and star the default.
-Enter an ID manually for a private model the endpoint omits. The **Missing**
+Use **+** next to search to add a private model by ID. The **Missing**
 filter includes manual IDs and models absent from the last discovery. Fetching
 again preserves the selection and any overrides.
 
@@ -35,6 +35,15 @@ window. **Reset overrides** returns the row to automatic values. **Automatic
 discovery** clears the entire selection for that harness when saved. Only
 choose capabilities and limits the upstream supports. A higher window can
 delay compaction and increase costs or cause the upstream to reject a turn.
+
+Check individual reasoning levels in a model's details and choose a **Default
+effort** from those levels. Without an explicit default the first selected
+level in the list is the default. Removing the default clears that choice.
+Clearing the last check returns to **Auto**, which uses discovered or native
+capabilities. **Unsupported** explicitly disables the list. A checked `none`
+offers an off setting alongside other levels. The harness controls how it
+sends each level. For example, Codex can send `max` for an `ultra` turn.
+Check the levels and default in the apply preview before switching.
 
 **Save** records the choices on this device. In **Use in harnesses**, choose
 the connection and open **Apply** or **Reapply** to review the default, sources
@@ -73,6 +82,8 @@ for billing.
 
 `modelPolicies` maps harness IDs to `modelIds`, `defaultModel`, `overrides` and
 optional `subagentModel` and `reviewModel`. Overrides are keyed by original ID.
+An override can specify `efforts` and a `defaultEffort` from that array.
+An empty `efforts` array disables reasoning choices. Omit both for discovery.
 Discovery facts stay in `catalog`. On an unchanged endpoint an omitted policy
 map preserves the previous value and `{}` clears it. The management response
 advertises `modelPoliciesSupported` and includes `routeUsage`. Explicit sync
