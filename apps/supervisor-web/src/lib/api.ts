@@ -1,5 +1,6 @@
 import { playHaptic } from '../desktop/surface';
 import { currentSessionActor, observeSessionActor, sessionRevision } from './sessionActor';
+import { shareSessionRead, waitForThread } from './relayStartup';
 import { appPathname, appUrl } from './webBase';
 import { readAutoCollapseCompletedTurns } from './transcriptPreferences';
 import { deviceRoute, exchange, requireEncryption, TransportError } from './relayTransportCrypto';
@@ -539,6 +540,8 @@ export async function request<T>(
   init?: RequestInit,
   options: { auth?: RequestAuthMode; deviceId?: string | null | undefined; threadScope?: string | undefined } = {},
 ): Promise<T> {
+  const waiting = waitForThread(input, init);
+  if (waiting) await waiting;
   const headers = new Headers(init?.headers);
   if (
     init?.body !== undefined &&
@@ -735,7 +738,7 @@ export async function logout() {
   return result;
 }
 
-export async function fetchRelaySession() {
+export const fetchRelaySession = shareSessionRead(async () => {
   const revision = sessionRevision();
   const result = await request<RelaySessionDto>('relay/auth/session', {
     cache: 'no-store',
@@ -748,7 +751,7 @@ export async function fetchRelaySession() {
   await setAccountSession(result.authenticated ? result.user?.id ?? null : null, (result as RelaySessionDto & { account?: AccountSessionState }).account ?? false);
   if (result.authenticated && result.user) await rememberAccountLogin(result.user);
   return result;
-}
+});
 
 export async function relayLogin(input: {
   identifier: string;
@@ -827,13 +830,15 @@ export async function relayLogout() {
   }
 }
 
-export async function fetchRelayPortal() {
+export const fetchRelayPortal = shareSessionRead(async () => {
+  const revision = sessionRevision();
   // A relay that hangs must not leave the device list "refreshing" for good.
   const summary = await request<RelayPortalSummaryDto>('relay/portal', { signal: AbortSignal.timeout(15_000) });
+  if (revision !== sessionRevision()) throw new DOMException('Account changed', 'AbortError');
   // On the tour's pages the list is the sample device's: the account's own record stays.
   if (!onTourRoute()) await markOwnedDevices(summary.devices.filter(d => d.ownerUserId === summary.user.id).map(d => d.id));
   return summary;
-}
+});
 
 export function fetchRelayAccess(input: {
   deviceId: string;

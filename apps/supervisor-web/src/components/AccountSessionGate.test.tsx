@@ -3,9 +3,10 @@ import { setLocale, translate } from '@pockymoe/thread-ui/i18n';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { AccountSessionGate } from './AccountSessionGate';
+import { observeSessionActor, sessionRevision } from '../lib/sessionActor';
 
 const state = vi.hoisted(() => ({
-  session: vi.fn(), logout: vi.fn(), current: vi.fn(), register: vi.fn(), revocations: vi.fn(), clear: vi.fn(),
+  session: vi.fn(), logout: vi.fn(), current: vi.fn(), register: vi.fn(), renew: vi.fn(),
   unlock: vi.fn(), change: vi.fn(), startOver: vi.fn(), setSession: vi.fn(), oauth: vi.fn(),
   create: vi.fn(), setup: vi.fn(), open: vi.fn(),
 }));
@@ -16,7 +17,7 @@ vi.mock('../lib/accountStore', () => ({ accountStore: async () => 'user' }));
 vi.mock('../lib/accountVaultState', () => ({
   ACCOUNT_CHANGED: 'pockymoe-account-changed',
   AccountTrustError: class extends Error { constructor(public code: string) { super(code); } },
-  accountRevocations: state.revocations, changeAccountPassword: state.change, clearBrowser: state.clear,
+  registerSessionBrowser: state.renew, changeAccountPassword: state.change,
   registerBrowser: state.register, startAccountOver: state.startOver, unlockAccount: state.unlock,
   createVault: state.create, openVault: state.open,
 }));
@@ -25,11 +26,11 @@ const CODE = '0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ';
 function account(fields: Record<string, unknown>) {
   return { authenticated: true, user: { id: 'user', username: 'alice' }, account: { mode: 'account', setupRequired: false, recovery: false, hasVault: true, accountKeyId: 'k', recentAuth: true, ...fields } };
 }
-function renderGate() {
+function renderGate(initial?: NonNullable<React.ComponentProps<typeof AccountSessionGate>['initial']>) {
   return render(
     <MemoryRouter initialEntries={['/relay-devices']}>
       <Routes>
-        <Route element={<AccountSessionGate><p>Device content</p></AccountSessionGate>} path="/relay-devices" />
+        <Route element={<AccountSessionGate {...(initial && { initial })}><p>Device content</p></AccountSessionGate>} path="/relay-devices" />
         <Route element={<p>Sign-in page</p>} path="/relay-portal" />
       </Routes>
     </MemoryRouter>,
@@ -37,16 +38,31 @@ function renderGate() {
 }
 beforeEach(() => {
   vi.clearAllMocks(); setLocale('en');
-  state.session.mockResolvedValue(account({})); state.current.mockResolvedValue({ browserId: 'b1' });
-  state.revocations.mockResolvedValue([]); state.register.mockResolvedValue({}); state.oauth.mockResolvedValue(false);
+  state.session.mockResolvedValue(account({})); state.current.mockResolvedValue({ userId: 'user', browserId: 'b1' });
+  state.renew.mockResolvedValue(true); state.register.mockResolvedValue({}); state.oauth.mockResolvedValue(false);
   state.unlock.mockResolvedValue({ userId: 'user', accountKeyId: 'k' }); state.logout.mockResolvedValue({});
   state.create.mockResolvedValue({ vault: { userId: 'user' }, recoveryCode: CODE }); state.setup.mockResolvedValue(undefined); state.open.mockResolvedValue({});
+});
+
+it.each([false, true])('uses the relay entry only in the same session (account changed: %s)', async changed => {
+  observeSessionActor('relay:user');
+  const revision = sessionRevision();
+  if (changed) {
+    observeSessionActor('relay:other');
+    state.session.mockResolvedValue({ authenticated: false, user: null });
+  }
+  try {
+    renderGate({ revision, session: account({}) as unknown as Awaited<ReturnType<typeof import('../lib/api').fetchRelaySession>> });
+    expect(await screen.findByText(changed ? 'Sign-in page' : 'Device content')).toBeVisible();
+    expect(state.session).toHaveBeenCalledTimes(changed ? 1 : 0);
+    expect(state.renew).toHaveBeenCalledTimes(changed ? 0 : 1);
+  } finally { observeSessionActor(null); }
 });
 
 it('opens the app for a certified browser after re-registering it', async () => {
   renderGate();
   expect(await screen.findByText('Device content')).toBeVisible();
-  expect(state.register).toHaveBeenCalledOnce();
+  expect(state.renew).toHaveBeenCalledOnce();
 });
 
 it('asks a pre-upgrade session to sign in again before any setup, and signs out', async () => {
@@ -134,10 +150,10 @@ it('turns a refused browser registration into a sign-in-again prompt', async () 
 });
 
 it('explains a removed browser from the account-signed list without registering it', async () => {
-  state.revocations.mockResolvedValue([{ kind: 'browser', subjectId: 'b1' }]);
+  state.renew.mockResolvedValue(false);
   renderGate();
   expect(await screen.findByRole('heading', { name: translate('auth.ui.removedTitle') })).toBeVisible();
-  expect(state.clear).toHaveBeenCalledWith('b1'); expect(state.register).not.toHaveBeenCalled();
+  expect(state.renew).toHaveBeenCalledOnce(); expect(state.register).not.toHaveBeenCalled();
 });
 
 it('asks for a new password after a recovery-code unlock', async () => {
