@@ -124,25 +124,33 @@ export async function loadExportSnapshotReport(
 
 async function standaloneCss() {
   const resources = new Map<string, Promise<string>>();
-  const embed = (url: string) => {
-    if (!resources.has(url))
-      resources.set(
-        url,
-        fetch(relayUrl(url), relayFetchInit(url)).then(async (response) => {
-          if (!response.ok)
-            throw new Error(
-              translate("sharing.anExportFontOrStyleResourceCould"),
-            );
-          return dataUrl(await response.blob());
-        }),
-      );
-    return resources.get(url)!;
+  const deadline = AbortSignal.timeout?.(10_000);
+  const embed = async (path: string, base: string) => {
+    try {
+      const url = new URL(path, base).href;
+      let pending = resources.get(url);
+      if (!pending) {
+        pending = fetch(relayUrl(url), relayFetchInit(url, { signal: deadline }))
+          .then(async response => response.ok ? dataUrl(await response.blob()) : 'data:,');
+        resources.set(url, pending);
+      }
+      return await pending;
+    } catch {
+      return 'data:,';
+    }
   };
   async function rules(sheet: CSSStyleSheet): Promise<string> {
     const result: string[] = [];
-    for (const rule of Array.from(sheet.cssRules)) {
-      if (rule instanceof CSSImportRule && rule.styleSheet) {
-        result.push(await rules(rule.styleSheet));
+    let entries: CSSRule[];
+    try {
+      entries = Array.from(sheet.cssRules);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'SecurityError') return '';
+      throw error;
+    }
+    for (const rule of entries) {
+      if (rule instanceof CSSImportRule) {
+        if (rule.styleSheet) result.push(await rules(rule.styleSheet));
         continue;
       }
       let css = rule.cssText;
@@ -152,8 +160,8 @@ async function standaloneCss() {
       for (const match of urls) {
         const path = match[1]!.trim();
         if (path.startsWith('data:') || path.startsWith('#')) continue;
-        const url = new URL(path, sheet.href ?? document.baseURI).href;
-        css = css.replace(match[0], `url("${await embed(url)}")`);
+        const resource = await embed(path, sheet.href ?? document.baseURI);
+        css = css.replace(match[0], `url("${resource}")`);
       }
       result.push(css);
     }
