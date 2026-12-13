@@ -1,6 +1,7 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useState } from 'react';
-import { harnessLabels, useModelText } from './ConnectionModels';
+import { harnessLabels } from './ConnectionModels';
+import { useModelText } from '../lib/upstreamI18n';
 import { request } from '../lib/api';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import { useConnectionCatalog } from '../lib/useConnectionCatalog';
@@ -71,7 +72,7 @@ function DeviceUpstreams({
       {store.catalog?.modelPoliciesSupported && (
         <div className="flex flex-wrap gap-1 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-panel)] p-1">
           {Object.entries({
-            '': text('全部连接', 'All connections'),
+            '': text('allConnections'),
             ...harnessLabels,
           }).map(([key, name]) => (
             <button

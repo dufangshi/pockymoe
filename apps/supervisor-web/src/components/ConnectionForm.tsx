@@ -20,7 +20,8 @@ import {
   type DiscoveredModel,
 } from '../lib/connections';
 import { ConnectionModelField } from './ConnectionModelField';
-import { ConnectionModels, useModelText } from './ConnectionModels';
+import { ConnectionModels } from './ConnectionModels';
+import { useModelText } from '../lib/upstreamI18n';
 import { upstreamPresets } from './upstreamPresets';
 
 const field =
@@ -376,9 +377,7 @@ export function ConnectionForm({
               }}
               className={`min-h-10 flex-1 rounded-lg font-medium ${page === manage ? 'bg-[var(--theme-hover)] text-[var(--theme-accent-strong)]' : 'text-[var(--theme-fg-muted)]'}`}
             >
-              {page
-                ? text('模型管理', 'Models')
-                : text('连接设置', 'Connection')}
+              {page ? text('modelsTab') : text('connectionTab')}
             </button>
           ))}
         </div>
@@ -579,25 +578,17 @@ export function ConnectionForm({
                 }
               }}
             >
-              {busy === 'reload'
-                ? text('获取中…', 'Loading…')
-                : text('获取模型', 'Fetch models')}
+              {busy === 'reload' ? text('loading') : text('fetchModels')}
             </button>
           </div>
           {!canDiscover && (
             <p className="text-xs text-[var(--theme-fg-muted)]">
-              {text(
-                '请先在连接设置中填写地址和密钥。',
-                'Enter the URL and key in Connection first.',
-              )}
+              {text('enterCredentials')}
             </p>
           )}
           {(truncated ?? (unchanged && base?.catalog?.truncated)) && (
             <p className="text-xs text-[var(--theme-fg-muted)]">
-              {text(
-                '上游列表仅显示部分结果。可手动添加缺少的模型 ID。',
-                'Only part of the upstream list is shown. Add missing IDs manually.',
-              )}
+              {text('partialList')}
             </p>
           )}
           <ConnectionModels

@@ -35,7 +35,8 @@ import {
 } from '../lib/connections';
 import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
 import { ConnectionDialog } from './ConnectionDialog';
-import { harnessLabels, useModelText } from './ConnectionModels';
+import { harnessLabels } from './ConnectionModels';
+import { useModelText } from '../lib/upstreamI18n';
 import { FormDialog } from './FormDialog';
 import { SettingsSkeleton } from './SettingsSkeleton';
 
@@ -636,10 +637,7 @@ function ConnectionRow({
             <>
               <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--theme-fg-muted)]">
                 <span>
-                  {text(
-                    `发现 ${c.catalog?.models.length ?? 0} 个模型`,
-                    `${c.catalog?.models.length ?? 0} models found`,
-                  )}
+                  {text('found', { count: c.catalog?.models.length ?? 0 })}
                 </span>
                 {Object.entries(c.modelPolicies ?? {})
                   .filter(([key]) => !focus || focus === key)
@@ -649,32 +647,29 @@ function ConnectionRow({
                       className="text-[var(--theme-accent-strong)]"
                     >
                       {harnessLabels[key]} · {policy.modelIds.length}{' '}
-                      {text('已选', 'selected')} ·{' '}
+                      {text('selectedCount')} ·{' '}
                       {Object.keys(policy.overrides).length}{' '}
-                      {text('覆写', 'overrides')}
+                      {text('overridesCount')}
                     </span>
                   ))}
               </div>
               {Object.keys(stats).length > 0 && (
                 <details className="mt-2 text-xs">
                   <summary className="settings-summary cursor-pointer">
-                    {text('聚合用量', 'Routed usage')} ·{' '}
+                    {text('usage')} ·{' '}
                     {Object.values(stats).reduce(
                       (sum, row) => sum + row.requests,
                       0,
                     )}{' '}
-                    {text('次请求', 'requests')}
+                    {text('requests')}
                   </summary>
                   {Object.entries(stats).map(([id, row]) => (
                     <p key={id} className="mt-2 break-all tabular-nums">
                       {id} · ↑ {row.inputTokens.toLocaleString()} · ↓{' '}
-                      {row.outputTokens.toLocaleString()} · {text('约', 'est.')}{' '}
+                      {row.outputTokens.toLocaleString()} · {text('estimated')}{' '}
                       ${row.costUsd.toFixed(4)}{' '}
                       {row.unpriced
-                        ? text(
-                            `（${row.unpriced} 次未计价）`,
-                            `(${row.unpriced} unpriced)`,
-                          )
+                        ? text('unpriced', { count: row.unpriced })
                         : ''}
                     </p>
                   ))}
@@ -689,7 +684,7 @@ function ConnectionRow({
         >
           {modelTools && c.local && !isPlaneProtocol(c.protocol) && (
             <button className={button} type="button" onClick={onModels}>
-              {text('管理模型', 'Models')}
+              {text('manageModels')}
             </button>
           )}
           {canSync && (

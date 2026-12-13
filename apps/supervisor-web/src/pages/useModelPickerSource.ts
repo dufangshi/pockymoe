@@ -77,6 +77,7 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
     .join('\u0001');
 
   return useMemo<ComposerModelPickerSource | undefined>(() => {
+    if (!canSwitch) return undefined;
     const facts = (model: ModelOptionDto & { contextWindow?: number }) => {
       const wireModel = model.model.replace(/^pmroute-[\da-f-]{36}-/, '');
       const rates = catalog ? modelFactsFromCatalog(catalog, { ...model, model: wireModel }) : null;
@@ -86,7 +87,7 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
       const [id, name] = entry.split('\u0000') as [string, string];
       return { id, name: name || id };
     }) : [];
-    if (!canSwitch || !threadId || !currentAgentId || agents.length < 2) return { facts };
+    if (!threadId || !currentAgentId || agents.length < 2) return { facts };
     const base = `api/threads/${encodeURIComponent(threadId)}/harness`;
     const loadModels = (agentId: string) => {
       const key = `${deviceId ?? 'local'}\u0000${agentId}`;

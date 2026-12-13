@@ -14,7 +14,7 @@ import {
 import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
 import { button, iconButton } from './ConnectionCatalog';
 import { ConnectionModelField } from './ConnectionModelField';
-import { useModelText } from './ConnectionModels';
+import { useModelText } from '../lib/upstreamI18n';
 import { FormDialog } from './FormDialog';
 import { SettingsSkeleton } from './SettingsSkeleton';
 import { UpstreamManagement } from './UpstreamManagement';
@@ -499,7 +499,7 @@ function ApplyDialog({
         {policy ? (
           <>
             <label className="block text-xs">
-              {text('默认模型', 'Default model')}
+              {text('defaultModel')}
               <Select
                 className="host-input mt-1 min-h-10 w-full rounded-lg border border-[var(--theme-border)] px-2"
                 value={model}
@@ -516,7 +516,7 @@ function ApplyDialog({
             {grouped && (
               <fieldset className="rounded-xl border border-[var(--theme-border)] p-3 text-xs">
                 <legend className="px-1 font-medium">
-                  {text('聚合其他上游', 'Include other connections')}
+                  {text('includeOthers')}
                 </legend>
                 {alternatives.map((source) => (
                   <label
@@ -537,38 +537,22 @@ function ApplyDialog({
                     />
                     {source.name} ·{' '}
                     {source.modelPolicies?.[harness.id]?.modelIds.length}{' '}
-                    {text('个模型', 'models')}
+                    {text('models')}
                   </label>
                 ))}
                 <p className="leading-5 text-[var(--theme-fg-muted)]">
                   {alternatives.length
-                    ? text(
-                        '选用其他来源的模型时，对话内容会发给该来源。聚合期间需要此设备的 Supervisor 在线。',
-                        'Selecting a model sends the conversation to its source. Keep this Supervisor running while grouped.',
-                      )
-                    : text(
-                        '在其他兼容连接中选择模型后，可在这里加入聚合。',
-                        'Select models on another compatible connection to include it here.',
-                      )}
+                    ? text('shareHint')
+                    : text('includeHint')}
                 </p>
               </fieldset>
             )}
             <div className="space-y-1 rounded-xl bg-[var(--theme-hover)] p-3 text-xs leading-5">
               <strong>
-                {text('应用预览', 'Preview')} ·{' '}
-                {text(
-                  `${chosen.length + 1} 个来源，${count} 个模型`,
-                  `${chosen.length + 1} sources, ${count} models`,
-                )}
+                {text('preview')} ·{' '}
+                {text('sources', { sources: chosen.length + 1, count: count })}
               </strong>
-              {overLimit && (
-                <p role="alert">
-                  {text(
-                    '最多可聚合 17 个来源、200 个模型。请减少选择。',
-                    'Select at most 17 sources and 200 models.',
-                  )}
-                </p>
-              )}
+              {overLimit && <p role="alert">{text('limit')}</p>}
               {[connection, ...chosen].map((source) => (
                 <div key={source.id}>
                   <span className="font-medium">{source.name}</span>
@@ -595,11 +579,11 @@ function ApplyDialog({
                                     level ===
                                     (override.defaultEffort ??
                                       override.efforts?.[0])
-                                      ? `${level} (${text('默认', 'default')})`
+                                      ? `${level} (${text('defaultLabel')})`
                                       : level,
                                   )
                                   .join(' / ')
-                              : text('不支持推理', 'No reasoning')}
+                              : text('noReasoning')}
                           </span>
                         )}
                       </p>
@@ -607,14 +591,7 @@ function ApplyDialog({
                   })}
                 </div>
               ))}
-              {harness.id === 'codex' && (
-                <p>
-                  {text(
-                    '同一配置目录下的 Codex CLI 也会使用此目录。原有全局窗口和压缩阈值会暂时停用。',
-                    'Applies to Codex CLI sharing this home. Global window and compaction overrides will be suspended.',
-                  )}
-                </p>
-              )}
+              {harness.id === 'codex' && <p>{text('codexHint')}</p>}
             </div>
           </>
         ) : (

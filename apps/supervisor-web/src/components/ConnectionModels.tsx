@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { MiddleName, Select } from '@pockymoe/thread-ui';
-import { useI18n } from '@pockymoe/thread-ui/i18n';
+import { useModelText } from '../lib/upstreamI18n';
 import { ChevronDown, ChevronRight, Plus, Search, Star } from 'lucide-react';
 import {
   harnessProtocols,
@@ -36,11 +36,6 @@ export const harnessLabels: Record<string, string> = {
   grok: 'Grok',
 };
 
-export function useModelText() {
-  const { locale } = useI18n();
-  return (zh: string, en: string) => (locale === 'zh-CN' ? zh : en);
-}
-
 function ReasoningLevels({
   harness,
   edit,
@@ -66,12 +61,10 @@ function ReasoningLevels({
         current && efforts?.includes(current) ? current : undefined,
     });
   }
-  const unsupported = text('不支持', 'Unsupported');
+  const unsupported = text('unsupported');
   return (
     <fieldset className="min-w-0 space-y-1.5">
-      <legend className="font-medium">
-        {text('推理档位', 'Reasoning levels')}
-      </legend>
+      <legend className="font-medium">{text('levels')}</legend>
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
@@ -79,7 +72,7 @@ function ReasoningLevels({
           aria-pressed={!levels}
           onClick={() => setLevels(undefined)}
         >
-          {text('自动', 'Auto')}
+          {text('auto')}
         </button>
         <button
           type="button"
@@ -89,9 +82,9 @@ function ReasoningLevels({
         >
           {unsupported}
         </button>
-        {!!levels?.length && (
+        {levels?.[0] && (
           <label className="ml-auto flex items-center gap-1.5">
-            {text('默认档位', 'Default effort')}
+            {text('defaultEffort')}
             <Select
               className={`${input} !w-auto`}
               value={edit?.defaultEffort ?? ''}
@@ -100,7 +93,7 @@ function ReasoningLevels({
               }
             >
               <option value="">
-                {text(`自动 (${levels[0]})`, `Auto (${levels[0]})`)}
+                {text('autoEffort', { level: levels[0] })}
               </option>
               {levels.map((level) => (
                 <option key={level} value={level}>
@@ -111,7 +104,7 @@ function ReasoningLevels({
           </label>
         )}
       </div>
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(5.5rem,1fr))] gap-1.5">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(6.25rem,1fr))] gap-1.5 sm:grid-cols-4">
         {choices.map((level) => {
           const checked = levels?.includes(level) ?? false;
           return (
@@ -136,7 +129,7 @@ function ReasoningLevels({
       </div>
       {reported && (
         <p className={muted}>
-          {text('上游档位', 'Reported levels')} ·{' '}
+          {text('reportedLevels')} ·{' '}
           {reported.efforts.map((entry) => entry.reasoningEffort).join(' · ') ||
             unsupported}
         </p>
@@ -231,9 +224,9 @@ export function ConnectionModels({
     change({ ...policy, overrides });
   }
   if (!harness) return null;
-  const auto = text('自动', 'Auto');
-  const defaultLabel = text('设为默认', 'Set default');
-  const context = text('上下文', 'Window');
+  const auto = text('auto');
+  const defaultLabel = text('setDefault');
+  const context = text('window');
   const manualId = search.trim();
   const canAdd =
     !!manualId &&
@@ -272,14 +265,14 @@ export function ConnectionModels({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <strong className="text-sm">
-          {text(
-            `已选 ${selected.length} 个 · 发现 ${discovered.length} 个`,
-            `${selected.length} selected · ${discovered.length} found`,
-          )}
+          {text('selection', {
+            selected: selected.length,
+            found: discovered.length,
+          })}
         </strong>
         <Select
           className={`${input} !w-auto`}
-          aria-label={text('模型范围', 'Model scope')}
+          aria-label={text('scope')}
           value={policy ? 'selected' : 'auto'}
           onValueChange={(mode) => {
             if (mode === 'auto') {
@@ -290,30 +283,12 @@ export function ConnectionModels({
             } else select(defaultId ? [defaultId] : all.slice(0, 1));
           }}
         >
-          <option value="auto">
-            {text('自动发现全部', 'Automatic discovery')}
-          </option>
-          <option value="selected">
-            {text('仅使用选中模型', 'Selected models only')}
-          </option>
+          <option value="auto">{text('discover')}</option>
+          <option value="selected">{text('selectedOnly')}</option>
         </Select>
       </div>
-      {!policy && (
-        <p className={muted}>
-          {text(
-            '当前使用自动发现。勾选后，此 Harness 只显示选中的模型。',
-            'Automatic discovery is on. Check models to limit this harness to your selection.',
-          )}
-        </p>
-      )}
-      {policy && !selected.length && (
-        <p role="status">
-          {text(
-            '请选择至少一个模型，或切回自动发现。',
-            'Select a model or switch back to automatic discovery.',
-          )}
-        </p>
-      )}
+      {!policy && <p className={muted}>{text('automaticHint')}</p>}
+      {policy && !selected.length && <p role="status">{text('selectOne')}</p>}
       <div className="connection-model-search flex gap-2">
         <label className="relative min-w-0 flex-1">
           <Search
@@ -334,11 +309,7 @@ export function ConnectionModels({
               event.preventDefault();
               if (adding) addModel();
             }}
-            placeholder={
-              adding
-                ? text('手动输入模型 ID', 'Enter a model ID')
-                : text('搜索名称或模型 ID', 'Search name or model ID')
-            }
+            placeholder={adding ? text('enterModel') : text('search')}
           />
         </label>
         {adding ? (
@@ -348,11 +319,11 @@ export function ConnectionModels({
             className={action}
             onClick={addModel}
           >
-            {text('添加', 'Add')}
+            {text('add')}
           </button>
         ) : (
           <Select
-            aria-label={text('筛选', 'Filter')}
+            aria-label={text('filter')}
             value={filter}
             className={`${input} !w-auto`}
             onValueChange={(value) => {
@@ -360,16 +331,16 @@ export function ConnectionModels({
               results.current?.scrollIntoView?.({ block: 'nearest' });
             }}
           >
-            <option value="all">{text('全部', 'All')}</option>
-            <option value="selected">{text('已选', 'Selected')}</option>
-            <option value="changed">{text('已覆写', 'Overrides')}</option>
-            <option value="missing">{text('未发现', 'Missing')}</option>
+            <option value="all">{text('all')}</option>
+            <option value="selected">{text('selected')}</option>
+            <option value="changed">{text('overrides')}</option>
+            <option value="missing">{text('missing')}</option>
           </Select>
         )}
         <button
           type="button"
           className={action}
-          aria-label={text('手动添加模型', 'Add model manually')}
+          aria-label={text('manualAdd')}
           aria-pressed={adding}
           onClick={(event) => {
             setAdding(!adding);
@@ -388,13 +359,13 @@ export function ConnectionModels({
           }
           onClick={() => select([...selected, ...visible])}
         >
-          {text('全选结果', 'Select results')}
+          {text('selectResults')}
         </button>
         {supportsWindow && activeRows.length > 0 && (
           <>
             <Select
               className={`${input} !w-auto`}
-              aria-label={text('批量设置上下文', 'Batch window')}
+              aria-label={text('batchWindow')}
               value={batch}
               onValueChange={setBatch}
             >
@@ -414,10 +385,7 @@ export function ConnectionModels({
                 })
               }
             >
-              {text(
-                `设置 ${activeRows.length} 个窗口`,
-                `Set ${activeRows.length} windows`,
-              )}
+              {text('setWindows', { count: activeRows.length })}
             </button>
           </>
         )}
@@ -469,9 +437,7 @@ export function ConnectionModels({
                       </span>
                     )}
                   </span>
-                  {!model && (
-                    <span className={muted}>{text('手动', 'Manual')}</span>
-                  )}
+                  {!model && <span className={muted}>{text('manual')}</span>}
                   <span
                     className={`tabular-nums ${edit?.contextWindow ? active : muted}`}
                   >
@@ -509,13 +475,13 @@ export function ConnectionModels({
                       type="button"
                       onClick={() => select([...selected, id])}
                     >
-                      {text('加入列表后编辑能力', 'Add to edit capabilities')}
+                      {text('addToEdit')}
                     </button>
                   ) : (
                     <>
                       <div className="grid gap-2 sm:grid-cols-2">
                         <label>
-                          {text('显示名称', 'Display name')}
+                          {text('displayName')}
                           <input
                             className={input}
                             value={edit?.displayName ?? ''}
@@ -550,7 +516,7 @@ export function ConnectionModels({
                           </label>
                         )}
                         <label>
-                          {text('图片输入', 'Image input')}
+                          {text('imageInput')}
                           <Select
                             className={input}
                             value={
@@ -568,12 +534,8 @@ export function ConnectionModels({
                             }
                           >
                             <option value="auto">{auto}</option>
-                            <option value="true">
-                              {text('支持', 'Supported')}
-                            </option>
-                            <option value="false">
-                              {text('不支持', 'Unsupported')}
-                            </option>
+                            <option value="true">{text('supported')}</option>
+                            <option value="false">{text('unsupported')}</option>
                           </Select>
                         </label>
                       </div>
@@ -585,8 +547,7 @@ export function ConnectionModels({
                       />
                       <div className="flex flex-wrap items-center justify-between gap-1">
                         <span className={muted}>
-                          {text('上游窗口', 'Reported window')}{' '}
-                          {model?.contextWindow ?? '—'}
+                          {text('reportedWindow')} {model?.contextWindow ?? '—'}
                         </span>
                         <button
                           className={action}
@@ -602,7 +563,7 @@ export function ConnectionModels({
                             })
                           }
                         >
-                          {text('恢复自动', 'Reset overrides')}
+                          {text('reset')}
                         </button>
                       </div>
                     </>
@@ -613,9 +574,7 @@ export function ConnectionModels({
           );
         })}
         {!visible.length && (
-          <p className={`p-4 text-center ${muted}`}>
-            {text('没有匹配的模型', 'No matching models')}
-          </p>
+          <p className={`p-4 text-center ${muted}`}>{text('noMatches')}</p>
         )}
       </div>
       {policy && ['codex', 'claude'].includes(harness) && (
@@ -624,9 +583,7 @@ export function ConnectionModels({
             .filter((key) => key !== 'reviewModel' || harness === 'codex')
             .map((key) => (
               <label className="min-w-0" key={key}>
-                {key === 'reviewModel'
-                  ? text('审查模型', 'Review model')
-                  : text('子代理模型', 'Subagent model')}
+                {key === 'reviewModel' ? text('review') : text('subagent')}
                 <Select
                   className={input}
                   value={policy[key] ?? ''}
@@ -647,14 +604,7 @@ export function ConnectionModels({
       )}
       {Object.values(policy?.overrides ?? {}).some(
         (edit) => edit.contextWindow,
-      ) && (
-        <p className={`leading-5 ${muted}`}>
-          {text(
-            '覆写会改变客户端的上下文预算。请确认上游支持此长度，过长的请求可能失败或产生额外费用。',
-            'Overrides change the client budget. Verify the upstream limit to avoid rejected requests or extra costs.',
-          )}
-        </p>
-      )}
+      ) && <p className={`leading-5 ${muted}`}>{text('windowHint')}</p>}
     </div>
   );
 }
