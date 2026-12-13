@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 const api = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}/api`;
 type Turn = { ordinal: number; items: { kind: string; text: string }[] };
@@ -38,6 +39,48 @@ function seed(thread: string, turns: Turn[]) {
     db.exec('COMMIT');
   } finally { db.close(); }
 }
+
+test('HTML export keeps the selected turn offline when optional styles fail', async ({ page, request, browser }, testInfo) => {
+  const thread = await start(request, await mkdtemp(path.join(tmpdir(), 'thread-export-')));
+  const items = [
+    { kind: 'userMessage', text: 'What is the final result?' },
+    { kind: 'agentMessage', text: 'Selected answer' },
+  ];
+  seed(thread, [
+    { ordinal: 1, items: [{ kind: 'agentMessage', text: 'Unselected answer' }] },
+    { ordinal: 2, items },
+  ]);
+  await page.goto(`/threads/${thread}`);
+  await page.getByRole('button', { name: 'Thread tools', exact: true }).click();
+  await page.getByRole('button', { name: 'Download transcript', exact: true }).click();
+  await page.locator('.matter-actions-dialog').getByRole('combobox').click();
+  await page.getByRole('option', { name: 'Custom' }).click();
+  const rows = page.locator('.thread-export-dialog-turn-row');
+  await expect(rows).toHaveCount(2);
+  await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  await rows.filter({ hasText: 'Turn 2' }).getByRole('checkbox').check();
+  await page.route('**/missing-export.woff2', route => route.fulfill({ status: 404 }));
+  await page.route('**/missing-export.png', route => route.abort());
+  await page.addStyleTag({ content: `
+    @font-face { font-family: MissingExport; src: url('/missing-export.woff2'); }
+    .unused-decoration { background-image: url('/missing-export.png'); }
+  ` });
+  const downloaded = page.waitForEvent('download', { timeout: 12000 });
+  await page.getByRole('button', { name: 'Export HTML', exact: true }).click();
+  const html = testInfo.outputPath('selected.html');
+  await (await downloaded).saveAs(html);
+  const offline = await browser.newPage({ offline: true });
+  try {
+    await offline.goto(pathToFileURL(html).href);
+    const text = await offline.locator('body').innerText();
+    expect(text).toContain('What is the final result?');
+    expect(text).toContain('Selected answer');
+    expect(text).not.toContain('Unselected answer');
+    const styles = await offline.locator('style').first().textContent();
+    expect(styles).not.toContain('missing-export.');
+    expect(styles).toMatch(/url\("data:[^"]+;base64,/);
+  } finally { await offline.close(); }
+});
 
 async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), 'thread-files-'));
