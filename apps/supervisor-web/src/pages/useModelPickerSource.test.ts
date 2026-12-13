@@ -60,11 +60,13 @@ describe('useModelPickerSource', () => {
     const { result } = renderHook(() => useModelPickerSource({
       thread, deviceId: 'device-2', cwd: '/w', agentOptions: agents, canSwitch: true, onSwitched: vi.fn(), onForked: vi.fn(),
     }));
-    await waitFor(() => expect(result.current?.facts).toBeDefined());
+    const routed = { ...models[0]!, model: 'pmroute-11111111-1111-1111-1111-111111111111-haiku', contextWindow: 1000000 };
+    expect(result.current?.facts?.(routed)).toMatchObject({ contextWindow: 1000000 });
+    await waitFor(() => expect(result.current?.facts?.(models[0]!)).toEqual({ contextWindow: 200000, inputUsdPerMillion: 1, outputUsdPerMillion: 5 }));
+    expect(result.current?.facts?.(routed)).toEqual({ contextWindow: 1000000, inputUsdPerMillion: 1, outputUsdPerMillion: 5 });
     const switching = result.current!.switching!;
     expect(switching.currentAgentId).toBe('codex');
     expect(switching.agents).toEqual([{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude Agent' }]);
-    expect(result.current!.facts!(models[0]!)).toEqual({ contextWindow: 200000, inputUsdPerMillion: 1, outputUsdPerMillion: 5 });
 
     await switching.loadModels('claude');
     await switching.loadModels('claude');
