@@ -9,6 +9,9 @@ import { FormDialog } from './FormDialog';
  * discard, and focus returns to the control that opened the dialog.
  */
 export function ConnectionDialog({
+  modelTools = false,
+  openModels = false,
+  initialHarness = '',
   apiRoot,
   connection,
   protocols,
@@ -16,6 +19,9 @@ export function ConnectionDialog({
   onClose,
 }: {
   apiRoot: string;
+  modelTools?: boolean;
+  openModels?: boolean;
+  initialHarness?: string;
   connection?: ConnectionSummary | null;
   protocols?: ConnectionProtocol[];
   onSaved: (connection: ConnectionSummary) => void;
@@ -47,6 +53,12 @@ export function ConnectionDialog({
   }
   return (
     <FormDialog
+      className={
+        modelTools && !confirmDiscard
+          ? 'connection-editor sm:!max-w-[42rem]'
+          : ''
+      }
+      secondary
       title={translate(
         connection?.id ? 'settings.connEditTitle' : 'settings.connAddTitle',
       )}
@@ -81,6 +93,9 @@ export function ConnectionDialog({
       )}
       <div hidden={confirmDiscard}>
         <ConnectionForm
+          modelTools={modelTools}
+          initialHarness={initialHarness}
+          openModels={openModels}
           apiRoot={apiRoot}
           initial={connection ?? null}
           {...(protocols ? { protocols } : {})}

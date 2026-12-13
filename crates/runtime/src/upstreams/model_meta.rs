@@ -144,7 +144,7 @@ const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// RUN_TIMEOUT bounds the whole run: the process, its output and its pipe.
 /// A descendant that keeps stdout open must not hold the model cache lock.
-fn run(program: &std::path::Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn run(program: &std::path::Path, args: &[&str]) -> Result<Vec<u8>, String> {
     run_until(program, args, Instant::now() + RUN_TIMEOUT)
 }
 

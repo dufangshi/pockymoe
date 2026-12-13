@@ -9,6 +9,13 @@ fn provider_id(p: &Profile) -> String {
     // across model switches. Leave the old shared slot intact for session resume.
     format!("remote-codex-{}", p.id)
 }
+pub(crate) fn selected_provider(p: &Profile) -> String {
+    if p.api_type == "anthropic" {
+        "deepseek-official".to_owned()
+    } else {
+        provider_id(p)
+    }
+}
 fn credential_ref(p: &Profile) -> String {
     format!(
         "REMOTE_CODEX_DSH_{}",
@@ -396,7 +403,7 @@ fn project(p: &Profile, credentials: &mut Yaml, rows: &mut Vec<Yaml>) -> Result<
             meta.as_ref(),
             previous_selected,
         )];
-        for previous in existing {
+        for previous in existing.into_iter().filter(|_| !p.curated) {
             let Some(id) = previous["id"].as_str().filter(|id| *id != p.model) else {
                 continue;
             };
@@ -560,6 +567,7 @@ pub fn import_live(root: &Path, name: &str) -> Result<Profile> {
         .and_then(Yaml::as_str)
         .ok_or_else(|| anyhow!("No API key is stored in the DSH credentials file"))?;
     Ok(Profile {
+        curated: false,
         id: String::new(),
         name: name.into(),
         harness: "deepseek".into(),

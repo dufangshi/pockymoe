@@ -995,6 +995,8 @@ pub struct AgentBackendDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOptionDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
     pub id: String,
     pub model: String,
     pub display_name: String,

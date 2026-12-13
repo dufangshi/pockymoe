@@ -2313,6 +2313,7 @@ impl AgentRuntime for AcpRuntime {
                     supported_reasoning_efforts: vec![],
                     default_reasoning_effort: None,
                     input: vec![],
+                    context_window: None,
                     selection_kind: Some("agent".into()),
                     acp_agent: Some(json!({
                         "id": entry.id,
@@ -5525,6 +5526,7 @@ fn default_model_stub(agent_id: Option<&str>) -> Vec<ModelOptionDto> {
         ],
         default_reasoning_effort: Some("medium".into()),
         input: vec![],
+        context_window: None,
         selection_kind: Some("model".into()),
         acp_agent: None,
     }]
@@ -5591,6 +5593,7 @@ fn list_command_models(
             supported_reasoning_efforts: vec![],
             default_reasoning_effort: None,
             input: vec![],
+            context_window: None,
             selection_kind: Some("model".into()),
             acp_agent: None,
         })
@@ -5675,6 +5678,7 @@ pub(super) fn models_from_config_options(options: &Value) -> Vec<ModelOptionDto>
                 supported_reasoning_efforts: efforts.clone(),
                 default_reasoning_effort: default_effort(&efforts),
                 input: vec![],
+                context_window: None,
                 selection_kind: Some("model".into()),
                 acp_agent: None,
             })

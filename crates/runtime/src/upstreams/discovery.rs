@@ -102,6 +102,7 @@ impl DiscoveredModel {
             supported_reasoning_efforts: efforts,
             default_reasoning_effort: default,
             input: self.input.clone(),
+            context_window: self.context_window,
             selection_kind: Some("model".into()),
             acp_agent: None,
         }
@@ -340,6 +341,7 @@ pub struct DiscoveryInput {
 
 pub fn discovery_profile(dir: &Path, input: DiscoveryInput) -> Result<Profile> {
     let mut p = Profile {
+        curated: false,
         id: input.id,
         name: "Model discovery".into(),
         harness: input.harness,

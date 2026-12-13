@@ -4920,6 +4920,57 @@ impl Supervisor {
         // Relay-owned LiteLLM metadata supplies stable names and per-model
         // effort choices when a harness only exposes opaque model ids.
         self.enrich_model_options(&mut models);
+        let key = agent_id.unwrap_or_else(|| match provider {
+            Provider::Acp | Provider::Codex => "codex",
+            Provider::Claude => "claude",
+            Provider::Opencode => "opencode",
+        });
+        let harness = key.strip_prefix("acp:").unwrap_or(key);
+        if matches!(harness, "codex" | "claude" | "grok" | "gemini" | "deepseek") {
+            let root = crate::upstreams::directory(&self.config.database_url);
+            if let Some(profile) =
+                crate::upstreams::active_profile(&root, harness)?.filter(|p| !p.models.is_empty())
+            {
+                if harness == "deepseek" {
+                    let provider = crate::upstreams::selected_provider(&profile);
+                    models.retain_mut(|model| {
+                        let Ok([owner, id]) = serde_json::from_str::<[String; 2]>(&model.model)
+                        else {
+                            return true;
+                        };
+                        if owner != provider {
+                            return true;
+                        }
+                        if let Some(found) = profile.models.iter().find(|entry| entry.id == id) {
+                            model.context_window = found.context_window;
+                            if profile.curated {
+                                let mut option = found.option(&profile, Some(model));
+                                option.model = model.model.clone();
+                                option.id = model.id.clone();
+                                *model = option;
+                            }
+                            return true;
+                        }
+                        !profile.curated
+                    });
+                } else {
+                    models = profile
+                        .models
+                        .iter()
+                        .map(|entry| {
+                            let previous = models.iter().find(|model| model.model == entry.id);
+                            let mut option = entry.option(&profile, previous);
+                            if option.input.is_empty() {
+                                option.input = previous
+                                    .map(|model| model.input.clone())
+                                    .unwrap_or_default();
+                            }
+                            option
+                        })
+                        .collect();
+                }
+            }
+        }
         let mut names: Value = self
             .db
             .get_kv("model_display_names")?

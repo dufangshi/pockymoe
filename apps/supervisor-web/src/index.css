@@ -3075,6 +3075,34 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 .host-secondary-window[data-slot='dialog-content'] { display: flex; flex-direction: column; overflow: clip !important; }
 .host-secondary-window > [data-slot='dialog-header'] { flex-shrink: 0; padding-right: 36px; text-align: left; }
 .host-secondary-window-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.connection-editor { height: min(54rem, var(--sheet-height, 100dvh)); container: editor / size; }
+.connection-editor .host-secondary-window-body, .connection-apply .host-secondary-window-body {
+  scrollbar-width: thin;
+  scroll-padding-block: 8px 64px;
+  overflow-wrap: anywhere;
+}
+.connection-editor .host-secondary-window-body {
+  --connection-tabs-height: 50px;
+  flex: 1;
+  scroll-padding-top: calc(var(--connection-tabs-height) + 60px);
+}
+.connection-editor .host-secondary-window-body > div { height: 100%; }
+.connection-editor form { display: flex; flex-direction: column; min-height: 100%; }
+.connection-editor form > * { flex-shrink: 0; }
+.connection-editor form > .form-dialog-actions { margin-top: auto; }
+.connection-tabs, .connection-model-search {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--theme-panel);
+}
+.connection-tabs { height: var(--connection-tabs-height); box-shadow: 0 0 0 1px var(--theme-panel); }
+.connection-model-search { top: var(--connection-tabs-height); padding-block: 6px; }
+@container editor (height < 440px) {
+  .connection-editor .host-secondary-window-body { --connection-tabs-height: 0px; }
+  .connection-editor .connection-tabs { position: static; height: auto; }
+  .connection-editor [data-slot='dialog-description'] { display: none; }
+}
 /* Blur behind a window is the phone sheet's (UI §4); on a desktop every form window dims the same way. */
 @media (max-width: 639px) { .host-secondary-window-overlay { backdrop-filter: blur(6px); } }
 /* One footer for form windows: a lead action on the left, then Cancel and the primary action at the end (UI §1). */

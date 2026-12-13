@@ -36,6 +36,8 @@ pub struct Connection {
     /// Overrides upstream discovery and the shared catalog; absent falls back to them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_inputs: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_policies: BTreeMap<String, policy::ModelPolicy>,
     /// What the upstream declared about itself when last inspected. Owned by
     /// the Supervisor: clients cannot supply it, and it is not synchronized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +76,8 @@ pub fn is_model_protocol(protocol: &str) -> bool {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, String>,
     pub connection_id: String,
     pub profile_id: String,
     pub model: String,
@@ -92,6 +96,8 @@ struct Connections {
     applied: BTreeMap<String, Binding>,
     #[serde(default)]
     backup_bindings: BTreeMap<String, Option<Binding>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    routes: BTreeMap<String, Connection>,
     /// Connections the owner lets this device's agents call (`agent_proxy`).
     /// Kept beside the connections, not in them: it is this device's decision,
     /// is never synchronized, and older versions can still read the file.
@@ -99,6 +105,20 @@ struct Connections {
     agent_access: BTreeSet<String>,
 }
 impl Connections {
+    fn prune_routes(&mut self) {
+        let used: BTreeSet<_> = self
+            .bindings
+            .values()
+            .chain(self.backup_bindings.values().flatten())
+            .flat_map(|binding| {
+                binding
+                    .sources
+                    .iter()
+                    .map(|(id, revision)| format!("{id}/{revision}"))
+            })
+            .collect();
+        self.routes.retain(|key, _| used.contains(key));
+    }
     fn summary(&self, c: &Connection) -> Value {
         let mut summary = c.summary();
         summary["agentAccess"] = json!(self.agent_access.contains(&c.id));
@@ -123,13 +143,20 @@ impl Connection {
         json!({"id":self.id,"name":self.name,"protocol":self.protocol,"baseUrl":self.base_url,
             "authType":self.auth_type,"model":self.model,"headers":self.headers.keys().map(|k|(k,MASK)).collect::<BTreeMap<_,_>>(),
             "hasApiKey":!self.api_key.is_empty(),"revision":self.revision,"local":true,"sources":[],"legacyHarness":self.legacy_harness,
-            "modelInputs":self.model_inputs,"catalog":self.catalog})
+            "modelInputs":self.model_inputs,"modelPolicies":self.model_policies,"catalog":self.catalog})
     }
     pub fn metadata(&self) -> Value {
         json!({"id":self.id,"name":self.name,"protocol":self.protocol,"revision":self.revision})
     }
     pub fn validate(&self) -> Result<()> {
         ensure_protocol(&self.protocol)?;
+        for (harness, rules) in &self.model_policies {
+            ensure!(
+                is_model_protocol(&self.protocol),
+                "A model connection is required"
+            );
+            rules.validate(harness)?;
+        }
         if !is_model_protocol(&self.protocol) {
             return self.validate_plane();
         }
@@ -341,6 +368,7 @@ impl Connection {
             }
         }
         Ok(Profile {
+            curated: false,
             id: id.into(),
             name: self.name.clone(),
             harness: harness.into(),
@@ -439,6 +467,7 @@ fn from_profile(p: &Profile) -> Connection {
         legacy_harness: Some(p.harness.clone()),
         context_windows: BTreeMap::from([(p.harness.clone(), p.context_window)]),
         model_inputs: BTreeMap::new(),
+        model_policies: BTreeMap::new(),
         catalog: None,
     }
 }
@@ -458,6 +487,7 @@ pub fn migrate(dir: &Path) -> Result<()> {
                     .bindings
                     .entry(p.harness.clone())
                     .or_insert_with(|| Binding {
+                        sources: BTreeMap::new(),
                         connection_id: c.id.clone(),
                         profile_id: p.id.clone(),
                         model: p.model.clone(),
@@ -700,7 +730,7 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     let mut s = read(dir)?;
     if effective_bindings(dir, &s)?
         .values()
-        .any(|v| v.connection_id == id)
+        .any(|v| v.connection_id == id || v.sources.contains_key(id))
     {
         bail!("Connection is in use by a harness");
     }
@@ -710,6 +740,25 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
 }
 pub fn binding(dir: &Path, harness: &str) -> Result<Option<Binding>> {
     Ok(effective_bindings(dir, &read(dir)?)?.remove(harness))
+}
+pub fn applied_route(dir: &Path, profile: &Profile, model: &str) -> Result<Connection> {
+    ensure!(
+        profile.curated && profile.models.iter().any(|entry| entry.id == model),
+        "Model not selected"
+    );
+    let store = read(dir)?;
+    let binding = store
+        .bindings
+        .get(&profile.harness)
+        .filter(|binding| binding.profile_id == profile.id)
+        .context("No active group")?;
+    let (source, _) = policy::route(model).context("Missing source")?;
+    let revision = binding.sources.get(source).context("Unknown source")?;
+    store
+        .routes
+        .get(&format!("{source}/{revision}"))
+        .cloned()
+        .context("Missing source revision")
 }
 fn set_binding(
     dir: &Path,
@@ -722,10 +771,26 @@ fn set_binding(
     if !s.migrated.contains(&binding.profile_id) {
         s.migrated.push(binding.profile_id.clone());
     }
+    for (id, revision) in &binding.sources {
+        let mut source = s
+            .connections
+            .iter()
+            .find(|source| source.id == *id && source.revision == *revision)
+            .context("Connection edit conflict")?
+            .clone();
+        source.harness_configs.clear();
+        source.model_inputs.clear();
+        source.model_policies.clear();
+        if let Some(catalog) = source.catalog.as_mut() {
+            catalog.models.clear();
+        }
+        s.routes.entry(format!("{id}/{revision}")).or_insert(source);
+    }
     s.applied
         .insert(binding.profile_id.clone(), binding.clone());
     s.bindings.insert(harness.into(), binding);
     s.backup_bindings.insert(backup.into(), previous);
+    s.prune_routes();
     write(dir, &s)
 }
 // Native backups retain an active profile ID, which can be reused across revisions.
@@ -743,6 +808,7 @@ pub(super) fn restore_binding(dir: &Path, backup: &str, harness: &str) -> Result
     } else {
         s.bindings.remove(harness);
     }
+    s.prune_routes();
     write(dir, &s)
 }
 pub fn import(dir: &Path, c: Connection, expected: Option<&str>) -> Result<Value> {
@@ -1156,6 +1222,8 @@ pub fn refresh_legacy(dir: &Path, id: &str) -> Result<()> {
     let mut s = read(dir)?;
     if let Some(c) = s.connections.iter_mut().find(|c| c.id == id) {
         let mut fresh = from_profile(&p);
+        fresh.model_policies = c.model_policies.clone();
+        fresh.model_inputs = c.model_inputs.clone();
         fresh.catalog = c.catalog.take().filter(|_| same_endpoint(&fresh, c));
         *c = fresh;
         write(dir, &s)?;
@@ -1178,6 +1246,7 @@ fn effective_bindings(dir: &Path, s: &Connections) -> Result<BTreeMap<String, Bi
             .or_else(|| s.applied.get(&id).cloned())
             .or_else(|| {
                 s.connections.iter().find(|c| c.id == id).map(|c| Binding {
+                    sources: BTreeMap::new(),
                     connection_id: c.id.clone(),
                     profile_id: id.clone(),
                     model: p.model.clone(),
@@ -1213,6 +1282,18 @@ pub fn apply_at_with_catalog(
     root: &Path,
     catalog: &Value,
 ) -> Result<Value> {
+    apply_selection(dir, c, harness, model, root, catalog, None)
+}
+
+pub fn apply_selection(
+    dir: &Path,
+    c: &Connection,
+    harness: &str,
+    model: &str,
+    root: &Path,
+    catalog: &Value,
+    group: Option<policy::Group>,
+) -> Result<Value> {
     c.validate_application(harness)?;
     let original = load(dir)?;
     let connections_before = read(dir)?;
@@ -1242,23 +1323,38 @@ pub fn apply_at_with_catalog(
             expected = Some(before);
         }
         provider_config::strip_basic_auth(&mut config);
+        if old.curated {
+            policy::remove_managed_settings(harness, &mut config, &old.settings_config);
+        }
         effective.harness_configs.insert(harness.into(), config);
         effective
             .context_windows
             .insert(harness.into(), old.context_window);
     }
+    let rules = c.model_policies.get(harness);
+    let model = if model.trim().is_empty() {
+        rules
+            .map(|rules| rules.default_model.as_str())
+            .unwrap_or(model)
+    } else {
+        model
+    };
     let mut p = effective.profile(harness, &id, model)?;
     if harness == "deepseek" {
         super::discovery::enrich_models(&mut p.models, &p.model, catalog);
         apply_model_inputs(&mut p.models, &effective.model_inputs);
     }
+    let sources = policy::project(&mut p, c, root, catalog, group)?;
     p.live_revision = expected;
     if let Some(old) = previous {
         p.sort_index = old.sort_index;
     }
     validate(&p, true)?;
     upsert_at(dir, p.clone(), root)?;
-    let backup = match activate_at(dir, &p, root) {
+    let replaced = previous
+        .filter(|old| original.active.get(harness) == Some(&old.id))
+        .cloned();
+    let backup = match activate_with_snapshot(dir, &p, root, replaced) {
         Ok(b) => b,
         Err(e) => {
             save(dir, &original)?;
@@ -1266,9 +1362,10 @@ pub fn apply_at_with_catalog(
         }
     };
     let binding = Binding {
+        sources,
         connection_id: c.id.clone(),
         profile_id: id.clone(),
-        model: p.model.clone(),
+        model: policy::wire_id(&p.model).to_owned(),
         revision: c.revision.clone(),
     };
     if let Err(e) = set_binding(dir, harness, binding, &backup, previous_binding) {
@@ -1285,6 +1382,7 @@ pub fn apply_at_with_catalog(
 pub(super) fn without_binding(dir: &Path, harness: &str) -> Result<String> {
     let mut s = read(dir)?;
     s.bindings.remove(harness);
+    s.prune_routes();
     Ok(serde_json::to_string_pretty(&s)?)
 }
 
@@ -1306,12 +1404,91 @@ mod tests {
             legacy_harness: None,
             context_windows: BTreeMap::new(),
             model_inputs: BTreeMap::new(),
+            model_policies: BTreeMap::new(),
             catalog: None,
         }
     }
     fn saved(dir: &Path, protocol: &str) -> Connection {
         let v = upsert(dir, fixture(protocol)).unwrap();
         get(dir, v["id"].as_str().unwrap()).unwrap()
+    }
+    #[test]
+    fn group_pins_credentials_and_restores_the_previous_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let root = dir.join("claude");
+        let create = || {
+            let mut source = fixture("anthropic");
+            source.model_policies.insert(
+                "claude".into(),
+                serde_json::from_value(
+                    json!({"modelIds":["shared"],"defaultModel":"shared","subagentModel":"shared"}),
+                )
+                .unwrap(),
+            );
+            let result = upsert(dir, source).unwrap();
+            get(dir, result["id"].as_str().unwrap()).unwrap()
+        };
+        let primary = create();
+        let mut member = create();
+        let group = |source: Connection| {
+            Some(policy::Group {
+                base_url: "http://127.0.0.1:1234/api/harness-models/claude".into(),
+                members: vec![source],
+            })
+        };
+        let first = apply_selection(
+            dir,
+            &primary,
+            "claude",
+            "",
+            &root,
+            &json!({}),
+            group(member.clone()),
+        )
+        .unwrap();
+        let original = active_profile(dir, "claude").unwrap().unwrap();
+        assert_eq!(
+            original.settings_config["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
+            original.model
+        );
+        let selected = policy::routed_id(&member.id, "shared");
+        assert_ne!(original.model, selected);
+        let previous = member.api_key.clone();
+        member.api_key = "replacement-secret".into();
+        upsert(dir, member.clone()).unwrap();
+        assert_eq!(
+            applied_route(dir, &original, &selected).unwrap().api_key,
+            previous
+        );
+        assert!(remove(dir, &member.id).is_err());
+        let second = apply_selection(
+            dir,
+            &primary,
+            "claude",
+            "",
+            &root,
+            &json!({}),
+            group(get(dir, &member.id).unwrap()),
+        )
+        .unwrap();
+        let current = active_profile(dir, "claude").unwrap().unwrap();
+        assert_eq!(
+            applied_route(dir, &current, &selected).unwrap().api_key,
+            member.api_key
+        );
+        assert_ne!(current.api_key, original.api_key);
+        restore(dir, second["backupId"].as_str().unwrap()).unwrap();
+        let restored = active_profile(dir, "claude").unwrap().unwrap();
+        assert_eq!(restored.api_key, original.api_key);
+        assert_eq!(
+            applied_route(dir, &restored, &selected).unwrap().api_key,
+            previous
+        );
+        let summary = serde_json::to_string(&binding(dir, "claude").unwrap()).unwrap();
+        assert!(!summary.contains(&previous) && !summary.contains(&original.api_key));
+        restore(dir, first["backupId"].as_str().unwrap()).unwrap();
+        assert!(read(dir).unwrap().routes.is_empty());
     }
     fn catalog(protocols: &[&str]) -> Catalog {
         Catalog {

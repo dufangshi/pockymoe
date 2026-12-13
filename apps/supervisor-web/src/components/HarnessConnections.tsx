@@ -14,6 +14,7 @@ import {
 import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
 import { button, iconButton } from './ConnectionCatalog';
 import { ConnectionModelField } from './ConnectionModelField';
+import { useModelText } from '../lib/upstreamI18n';
 import { FormDialog } from './FormDialog';
 import { SettingsSkeleton } from './SettingsSkeleton';
 import { UpstreamManagement } from './UpstreamManagement';
@@ -77,7 +78,9 @@ export function HarnessConnections({
           <h3 className="settings-section-title">
             {translate('settings.connHarnessesTitle')}
           </h3>
-          {error && visible.length > 0 && <ErrorMark message={error} onRetry={onRetry} />}
+          {error && visible.length > 0 && (
+            <ErrorMark message={error} onRetry={onRetry} />
+          )}
         </span>
         {managed.some((h) => !isInstalled(h)) && (
           <label className="flex w-fit items-center gap-2 text-xs text-[var(--theme-fg-muted)]">
@@ -94,7 +97,11 @@ export function HarnessConnections({
         {translate('settings.connHarnessesHint')}
       </p>
       {loading ? (
-        <SettingsSkeleton rows={2} label={translate('settings.loading')} className="mt-2.5" />
+        <SettingsSkeleton
+          rows={2}
+          label={translate('settings.loading')}
+          className="mt-2.5"
+        />
       ) : error && !visible.length ? (
         // Nothing could be read: an obvious Retry, with the reason on its mark.
         <div className="mt-2 flex items-center gap-1">
@@ -173,11 +180,27 @@ function HarnessRow({
   const [applyingNative, setApplyingNative] = useState(false);
   // Saving or syncing never changes a harness: it keeps the applied revision.
   const pending =
-    !!bound && !!binding?.revision && binding.revision !== bound.revision;
+    !!bound &&
+    !!binding?.revision &&
+    (binding.revision !== bound.revision ||
+      Object.entries(binding.sources ?? {}).some(
+        ([id, revision]) =>
+          local.find((source) => source.id === id)?.revision !== revision,
+      ));
   const [applying, setApplying] = useState<ConnectionSummary | null>(null);
   const [nativeOpen, setNativeOpen] = useState(false);
   const current = bound
-    ? [bound.name, binding?.model].filter(Boolean).join(' · ')
+    ? [
+        bound.name,
+        ...local
+          .filter(
+            (source) => source.id !== bound.id && binding?.sources?.[source.id],
+          )
+          .map((source) => source.name),
+        binding?.model,
+      ]
+        .filter(Boolean)
+        .join(' · ')
     : nativeActive
       ? nativeLabel
       : translate(
@@ -348,6 +371,11 @@ function HarnessRow({
         <ApplyDialog
           apiRoot={apiRoot}
           connection={applying}
+          alternatives={compatible.filter(
+            (source) =>
+              source.id !== applying.id && !!source.modelPolicies?.[harness.id],
+          )}
+          included={reapply ? Object.keys(binding?.sources ?? {}) : []}
           initialModel={
             (reapply ? binding?.model : null) || applying.model || ''
           }
@@ -372,6 +400,8 @@ function HarnessRow({
 }
 
 function ApplyDialog({
+  alternatives,
+  included,
   apiRoot,
   connection,
   initialModel,
@@ -381,13 +411,30 @@ function ApplyDialog({
 }: {
   apiRoot: string;
   connection: ConnectionSummary;
+  alternatives: ConnectionSummary[];
+  included: string[];
   initialModel: string;
   harness: { id: string; name: string };
   onClose: () => void;
   onApplied: (model: string) => void;
 }) {
   const api = useMemo(() => connectionsApi(apiRoot), [apiRoot]);
-  const [model, setModel] = useState(initialModel);
+  const text = useModelText();
+  const policy = connection.modelPolicies?.[harness.id];
+  const [model, setModel] = useState(policy?.defaultModel ?? initialModel);
+  const [members, setMembers] = useState(included);
+  const grouped = !!policy && ['codex', 'claude'].includes(harness.id);
+  const chosen = grouped
+    ? alternatives.filter((source) => members.includes(source.id))
+    : [];
+  const count =
+    (policy?.modelIds.length ?? 0) +
+    chosen.reduce(
+      (sum, source) =>
+        sum + (source.modelPolicies?.[harness.id]?.modelIds.length ?? 0),
+      0,
+    );
+  const overLimit = count > 200 || chosen.length > 16;
   const [discoveredModels, setDiscoveredModels] = useState<
     DiscoveredModel[] | null
   >(null);
@@ -405,6 +452,8 @@ function ApplyDialog({
     imageOverride !== undefined ? imageOverride : imageCap.accepts;
   return (
     <FormDialog
+      secondary
+      className="connection-apply"
       title={translate('settings.connApplyTitle', {
         name: connection.name,
         harness: harness.name,
@@ -417,11 +466,24 @@ function ApplyDialog({
         onSubmit={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (busy || !model.trim()) return;
+          if (busy || !model.trim() || overLimit) return;
           setBusy(true);
           setError('');
           api
-            .apply(connection.id, harness.id, model.trim(), imageOverride)
+            .apply(
+              connection.id,
+              harness.id,
+              model.trim(),
+              imageOverride,
+              policy
+                ? {
+                    revision: connection.revision,
+                    sources: Object.fromEntries(
+                      chosen.map((source) => [source.id, source.revision]),
+                    ),
+                  }
+                : undefined,
+            )
             .then(() => onApplied(model.trim()))
             .catch((err: unknown) =>
               setError(
@@ -434,20 +496,120 @@ function ApplyDialog({
             .finally(() => setBusy(false));
         }}
       >
-        <ConnectionModelField
-          value={model}
-          onChange={(next) => {
-            setModel(next);
-            setImageOverride(undefined);
-          }}
-          canDiscover
-          autoDiscover
-          discoverKey={connection.id + connection.revision}
-          discover={(signal) => api.models({ id: connection.id }, signal)}
-          onModelsLoaded={setDiscoveredModels}
-          disabled={busy}
-        />
-        {model.trim() && (
+        {policy ? (
+          <>
+            <label className="block text-xs">
+              {text('defaultModel')}
+              <Select
+                className="host-input mt-1 min-h-10 w-full rounded-lg border border-[var(--theme-border)] px-2"
+                value={model}
+                onValueChange={setModel}
+                disabled={busy}
+              >
+                {policy.modelIds.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            {grouped && (
+              <fieldset className="rounded-xl border border-[var(--theme-border)] p-3 text-xs">
+                <legend className="px-1 font-medium">
+                  {text('includeOthers')}
+                </legend>
+                {alternatives.map((source) => (
+                  <label
+                    key={source.id}
+                    className="flex min-h-11 items-center gap-2"
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={members.includes(source.id)}
+                      onChange={(event) =>
+                        setMembers(
+                          event.target.checked
+                            ? [...members, source.id]
+                            : members.filter((id) => id !== source.id),
+                        )
+                      }
+                    />
+                    {source.name} ·{' '}
+                    {source.modelPolicies?.[harness.id]?.modelIds.length}{' '}
+                    {text('models')}
+                  </label>
+                ))}
+                <p className="leading-5 text-[var(--theme-fg-muted)]">
+                  {alternatives.length
+                    ? text('shareHint')
+                    : text('includeHint')}
+                </p>
+              </fieldset>
+            )}
+            <div className="space-y-1 rounded-xl bg-[var(--theme-hover)] p-3 text-xs leading-5">
+              <strong>
+                {text('preview')} ·{' '}
+                {text('sources', { sources: chosen.length + 1, count: count })}
+              </strong>
+              {overLimit && <p role="alert">{text('limit')}</p>}
+              {[connection, ...chosen].map((source) => (
+                <div key={source.id}>
+                  <span className="font-medium">{source.name}</span>
+                  {source.modelPolicies?.[harness.id]?.modelIds.map((id) => {
+                    const override =
+                      source.modelPolicies?.[harness.id]?.overrides[id];
+                    const window =
+                      override?.contextWindow ??
+                      source.catalog?.models.find((entry) => entry.id === id)
+                        ?.contextWindow;
+                    return (
+                      <p
+                        className="break-all text-[var(--theme-fg-muted)]"
+                        key={id}
+                      >
+                        {id} {window ? `· ${window.toLocaleString()}` : ''}
+                        {override?.efforts && (
+                          <span>
+                            {' '}
+                            ·{' '}
+                            {override.efforts.length
+                              ? override.efforts
+                                  .map((level) =>
+                                    level ===
+                                    (override.defaultEffort ??
+                                      override.efforts?.[0])
+                                      ? `${level} (${text('defaultLabel')})`
+                                      : level,
+                                  )
+                                  .join(' / ')
+                              : text('noReasoning')}
+                          </span>
+                        )}
+                      </p>
+                    );
+                  })}
+                </div>
+              ))}
+              {harness.id === 'codex' && <p>{text('codexHint')}</p>}
+            </div>
+          </>
+        ) : (
+          <ConnectionModelField
+            value={model}
+            onChange={(next) => {
+              setModel(next);
+              setImageOverride(undefined);
+            }}
+            canDiscover
+            autoDiscover
+            discoverKey={connection.id + connection.revision}
+            discover={(signal) => api.models({ id: connection.id }, signal)}
+            onModelsLoaded={setDiscoveredModels}
+            disabled={busy}
+          />
+        )}
+        {!policy && model.trim() && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface,var(--theme-panel))] px-2.5 py-1.5">
             <label className="flex min-h-10 min-w-0 cursor-pointer items-center gap-2 text-xs text-[var(--theme-fg)] sm:min-h-8">
               <input
@@ -480,7 +642,7 @@ function ApplyDialog({
         <p className="text-xs leading-5 text-[var(--theme-fg-muted)]">
           {translate('settings.connApplyHint')}
         </p>
-        <div className="flex items-center justify-end gap-2">
+        <div className="form-dialog-actions">
           <button
             type="button"
             className="host-secondary-button min-h-10 rounded-lg border px-3 text-[13px] sm:min-h-9"
@@ -492,7 +654,7 @@ function ApplyDialog({
           <button
             type="submit"
             className="relay-button-primary !min-h-10 sm:!min-h-9"
-            disabled={busy || !model.trim()}
+            disabled={busy || !model.trim() || overLimit}
           >
             {busy
               ? translate('settings.connApplying')
@@ -529,6 +691,7 @@ function NativeApplyDialog({
   const [error, setError] = useState('');
   return (
     <FormDialog
+      secondary
       title={translate('settings.connApplyTitle', {
         name: label,
         harness: harness.name,
@@ -561,7 +724,7 @@ function NativeApplyDialog({
         <p className="text-xs leading-5 text-[var(--theme-fg-muted)]">
           {translate('settings.connApplyHint')}
         </p>
-        <div className="flex items-center justify-end gap-2">
+        <div className="form-dialog-actions">
           <button
             type="button"
             className="host-secondary-button min-h-10 rounded-lg border px-3 text-[13px] sm:min-h-9"

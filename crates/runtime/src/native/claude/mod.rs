@@ -739,6 +739,7 @@ fn parse_models(value: &Value) -> Vec<ModelOptionDto> {
                     .or(efforts.first())
                     .map(|e| e.reasoning_effort.clone()),
                 input: vec![],
+                context_window: None,
                 selection_kind: None,
                 acp_agent: None,
             })

@@ -27,7 +27,35 @@ export type ConnectionSource = {
   revision: string;
 };
 
+export type ModelOverride = {
+  contextWindow?: number | undefined;
+  displayName?: string | undefined;
+  acceptsImages?: boolean | undefined;
+  efforts?: string[] | undefined;
+  defaultEffort?: string | undefined;
+};
+
+export type ModelPolicy = {
+  modelIds: string[];
+  defaultModel: string;
+  overrides: Record<string, ModelOverride>;
+  subagentModel?: string | undefined;
+  reviewModel?: string | undefined;
+};
+
+export type RouteUsage = Record<
+  string,
+  {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    costUsd: number;
+    unpriced: number;
+  }
+>;
+
 export type ConnectionSummary = {
+  modelPolicies?: Record<string, ModelPolicy>;
   id: string;
   name: string;
   protocol: ConnectionProtocol;
@@ -61,6 +89,7 @@ export type UpstreamCatalog = {
 };
 
 export type HarnessBinding = {
+  sources?: Record<string, string>;
   connectionId?: string | null;
   profileId?: string | null;
   model?: string | null;
@@ -68,6 +97,8 @@ export type HarnessBinding = {
 };
 
 export type ConnectionCatalog = {
+  modelPoliciesSupported?: boolean;
+  routeUsage?: Record<string, RouteUsage>;
   connections: ConnectionSummary[];
   bindings: Record<string, HarnessBinding>;
   deviceId: string | null;
@@ -90,6 +121,7 @@ export type NativeUpstream = {
 };
 
 export type ConnectionDraft = {
+  modelPolicies?: Record<string, ModelPolicy>;
   id?: string;
   name: string;
   protocol: ConnectionProtocol;
@@ -109,6 +141,10 @@ export type DiscoveredModel = {
   contextWindow?: number;
   maxOutputTokens?: number;
   input?: string[];
+  reasoning?: {
+    efforts: { reasoningEffort: string }[];
+    default?: string | null;
+  };
 };
 
 type Discovery = {
@@ -142,6 +178,8 @@ export function connectionsApi(apiRoot: string) {
         throw Error(translate('settings.connUpdateSupervisor'));
       return {
         connections: value.connections,
+        modelPoliciesSupported: !!value.modelPoliciesSupported,
+        routeUsage: value.routeUsage ?? {},
         bindings: value.bindings ?? {},
         deviceId: value.deviceId ?? null,
         catalogAvailable: !!value.catalogAvailable,
@@ -194,11 +232,13 @@ export function connectionsApi(apiRoot: string) {
       harness: string,
       model?: string,
       acceptsImages?: boolean,
+      selection?: { revision: string; sources: Record<string, string> },
     ) =>
       post<{ ok: boolean; profileId?: string }>(
         `/${encodeURIComponent(id)}/apply`,
         {
           harness,
+          ...selection,
           ...(model ? { model } : {}),
           ...(acceptsImages !== undefined ? { acceptsImages } : {}),
         },
@@ -320,13 +360,19 @@ export function modelImageCapability(
   modelId: string,
   modelInputs?: Record<string, string[]>,
   catalogModels?: DiscoveredModel[],
-): { accepts: boolean; defaultAccepts: boolean; source: 'custom' | 'catalog' | 'unknown' } {
+): {
+  accepts: boolean;
+  defaultAccepts: boolean;
+  source: 'custom' | 'catalog' | 'unknown';
+} {
   const id = modelId.trim();
   if (!id) return { accepts: false, defaultAccepts: false, source: 'unknown' };
   const discovered = catalogModels?.find(
     (m) => m.id === id || m.aliases?.includes(id),
   );
-  const hasCatalogFact = Boolean(discovered?.input && discovered.input.length > 0);
+  const hasCatalogFact = Boolean(
+    discovered?.input && discovered.input.length > 0,
+  );
   const defaultAccepts = Boolean(
     discovered?.input?.some((kind) => kind.toLowerCase() === 'image'),
   );

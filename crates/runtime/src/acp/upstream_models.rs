@@ -74,6 +74,10 @@ impl UpstreamModels {
         let Some(profile) = upstreams::active_profile(&self.directory, harness)? else {
             return Ok(None);
         };
+        if harness != "deepseek" && !profile.models.is_empty() {
+            let models = profile.models.clone();
+            return Ok(Some((profile, models)));
+        }
         let fingerprint = Sha256::digest(serde_json::to_vec(&profile)?).to_vec();
         let mut cache = self.cache.lock().await;
         if let Some((key, time, models)) = cache.get(harness) {

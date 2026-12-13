@@ -270,6 +270,232 @@ pub(crate) async fn forward(
         Ok(prepared) => prepared,
         Err(error) => return refuse(&error),
     };
+    relay(found, target, headers, method, body, None, Some(requester)).await
+}
+
+pub(crate) fn usage(state: &Supervisor) -> Value {
+    state
+        .db
+        .get_kv("harness_route_usage")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+#[derive(Default)]
+struct Meter {
+    buffer: Vec<u8>,
+    skip: bool,
+    input: u64,
+    cached: u64,
+    writes: u64,
+    output: u64,
+}
+
+impl Meter {
+    fn consume(&mut self, chunk: &[u8]) {
+        for piece in chunk.split_inclusive(|byte| *byte == b'\n') {
+            if !self.skip && self.buffer.len() + piece.len() <= 2 * 1024 * 1024 {
+                self.buffer.extend_from_slice(piece)
+            } else {
+                self.skip = true;
+            }
+            if piece.ends_with(b"\n") {
+                if !self.skip {
+                    self.parse();
+                }
+                self.buffer.clear();
+                self.skip = false;
+            }
+        }
+    }
+    fn parse(&mut self) {
+        let line = self.buffer.strip_prefix(b"data:").unwrap_or(&self.buffer);
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        let Some(tokens) = event
+            .pointer("/response/usage")
+            .or_else(|| event.pointer("/message/usage"))
+            .or_else(|| event.get("usage"))
+        else {
+            return;
+        };
+        if let Some(value) = tokens["input_tokens"].as_u64() {
+            self.input = value;
+        }
+        if let Some(value) = tokens["output_tokens"].as_u64() {
+            self.output = value;
+        }
+        if let Some(value) = tokens["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| tokens["cache_read_input_tokens"].as_u64())
+        {
+            self.cached = value;
+        }
+        if let Some(value) = tokens["cache_creation_input_tokens"].as_u64() {
+            self.writes = value;
+        }
+    }
+}
+
+struct RouteUsage {
+    state: Arc<Supervisor>,
+    connection: String,
+    model: String,
+    anthropic: bool,
+    fast: bool,
+    meter: Meter,
+}
+
+impl RouteUsage {
+    async fn finish(mut self) {
+        self.meter.consume(b"\n");
+        let meter = self.meter;
+        let input = if self.anthropic {
+            meter
+                .input
+                .saturating_add(meter.cached)
+                .saturating_add(meter.writes)
+        } else {
+            meter.input
+        };
+        let total = json!({"inputTokens":input,"cachedInputTokens":meter.cached,"cacheWriteInputTokens":meter.writes,"outputTokens":meter.output,"totalTokens":input.saturating_add(meter.output)});
+        let cost = upstreams::policy::request_price(
+            &self.state.model_pricing(),
+            &self.model,
+            &total,
+            self.fast.then_some("fast"),
+        );
+        let _gate = self.state.upstream_gate.lock().await;
+        let mut summary = usage(&self.state);
+        let row = &mut summary[&self.connection][&self.model];
+        for (name, amount) in [
+            ("requests", 1),
+            ("inputTokens", input),
+            ("outputTokens", meter.output),
+            (
+                "unpriced",
+                u64::from(cost.is_none() || (input == 0 && meter.output == 0)),
+            ),
+        ] {
+            row[name] = json!(row[name].as_u64().unwrap_or(0).saturating_add(amount));
+        }
+        row["costUsd"] =
+            json!(row["costUsd"].as_f64().unwrap_or_default() + cost.unwrap_or_default());
+        if self
+            .state
+            .db
+            .set_kv("harness_route_usage", &summary.to_string())
+            .is_err()
+        {
+            tracing::warn!("Unable to store aggregated model usage");
+        }
+    }
+}
+
+pub(crate) async fn harness(
+    State(state): State<Arc<Supervisor>>,
+    Path((harness, path)): Path<(String, String)>,
+    forwarded: Option<Extension<crate::auth::TrustedRelayForward>>,
+    RawQuery(query): RawQuery,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use subtle::ConstantTimeEq;
+    let denied = || StatusCode::FORBIDDEN.into_response();
+    if forwarded.is_some() || !matches!(harness.as_str(), "codex" | "claude") {
+        return denied();
+    }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+        })
+        .unwrap_or("");
+    if !token.starts_with("pmg_") || token.len() != 68 {
+        return denied();
+    }
+    let root = dir(&state);
+    let gate = state.upstream_gate.lock().await;
+    let Ok(Some(profile)) = upstreams::active_profile(&root, &harness) else {
+        return denied();
+    };
+    if !bool::from(profile.api_key.as_bytes().ct_eq(token.as_bytes())) {
+        return denied();
+    }
+    if method == Method::GET && path == "v1/models" {
+        return Json(json!({"object":"list","data":profile.models.iter().map(|model|json!({"id":model.id,"display_name":model.name,"object":"model","context_window":model.context_window})).collect::<Vec<_>>() })).into_response();
+    }
+    if method != Method::POST
+        || !matches!(
+            (harness.as_str(), path.as_str()),
+            ("codex", "v1/responses") | ("claude", "v1/messages" | "v1/messages/count_tokens")
+        )
+    {
+        return denied();
+    }
+    let body = match headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+    {
+        None | Some("identity") => body,
+        Some("zstd") => match upstreams::policy::decode_body(&body, MAX_REQUEST_BYTES) {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        _ => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
+    };
+    let Ok(mut payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(model) = payload["model"].as_str() else {
+        return denied();
+    };
+    let Ok(found) = saved::applied_route(&root, &profile, model) else {
+        return denied();
+    };
+    drop(gate);
+    let wire = upstreams::policy::wire_id(model).to_owned();
+    payload["model"] = json!(wire);
+    let Ok(target) = agent_proxy::target(&found, "POST", &path, query.as_deref()) else {
+        return denied();
+    };
+    let meter = (!path.ends_with("count_tokens")).then(|| RouteUsage {
+        state,
+        connection: found.id.clone(),
+        model: wire,
+        anthropic: harness == "claude",
+        fast: payload["service_tier"] == "priority",
+        meter: Meter::default(),
+    });
+    relay(
+        found,
+        target,
+        headers,
+        method,
+        Bytes::from(payload.to_string()),
+        meter,
+        None,
+    )
+    .await
+}
+
+async fn relay(
+    found: Connection,
+    target: agent_proxy::Target,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+    meter: Option<RouteUsage>,
+    requester: Option<AgentRequester<'_>>,
+) -> Response {
     let sent: Vec<(String, String)> = headers
         .iter()
         .filter_map(|(name, value)| {
@@ -306,7 +532,9 @@ pub(crate) async fn forward(
     };
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    log(requester, &found, path.trim_matches('/'), status);
+    if let Some(requester) = requester {
+        log(requester, &found, target.protocol, status);
+    }
     let mut response = Response::builder().status(status);
     for (name, value) in upstream.headers() {
         if agent_proxy::returns_response_header(name.as_str()) {
@@ -323,8 +551,9 @@ pub(crate) async fn forward(
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-accel-buffering", "no");
     let scan = KeyScan::new(&found);
-    let stream = futures_util::stream::unfold(Some((upstream, scan)), |state| async move {
-        let (mut upstream, mut scan) = state?;
+    let meter = meter.filter(|_| status.is_success());
+    let stream = futures_util::stream::unfold(Some((upstream, scan, meter)), |state| async move {
+        let (mut upstream, mut scan, mut meter) = state?;
         match upstream.chunk().await {
             Ok(Some(chunk)) if scan.leaks(&chunk) => Some((
                 Err(std::io::Error::other(
@@ -332,8 +561,18 @@ pub(crate) async fn forward(
                 )),
                 None,
             )),
-            Ok(Some(chunk)) => Some((Ok(chunk), Some((upstream, scan)))),
-            Ok(None) => None,
+            Ok(Some(chunk)) => {
+                if let Some(current) = meter.as_mut() {
+                    current.meter.consume(&chunk);
+                }
+                Some((Ok(chunk), Some((upstream, scan, meter))))
+            }
+            Ok(None) => {
+                if let Some(current) = meter {
+                    current.finish().await;
+                }
+                None
+            }
             Err(_) => Some((
                 Err(std::io::Error::other("the upstream response ended early")),
                 None,
@@ -350,6 +589,21 @@ pub(crate) async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_handles_partial_events_and_cumulative_token_counts() {
+        let mut meter = Meter::default();
+        for part in b"data: {\"message\":{\"usage\":{\"input_tokens\":18,\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":5}}}\r\n\ndata: {\"usage\":{\"output_tokens\":1}}\n\ndata: {\"usage\":{\"output_tokens\":7}}\n".chunks(7) {
+            meter.consume(part);
+        }
+        assert_eq!(
+            (meter.input, meter.cached, meter.writes, meter.output),
+            (18, 5, 3, 7)
+        );
+        let mut meter = Meter::default();
+        meter.consume(b"event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":42,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":15}}}}\n");
+        assert_eq!((meter.input, meter.cached, meter.output), (42, 15, 2));
+    }
 
     #[tokio::test]
     async fn model_keys_name_their_thread_survive_restarts_and_end_with_the_thread() {
