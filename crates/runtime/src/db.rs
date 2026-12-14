@@ -527,6 +527,14 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 43,
+        name: "streaming_conversation_search",
+        apply: |conn| {
+            conn.execute_batch(include_str!("db/streaming_search.sql"))?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

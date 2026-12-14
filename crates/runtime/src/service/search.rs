@@ -4,6 +4,32 @@ use serde_json::{json, Value};
 
 use super::Supervisor;
 
+// A pending reply has an empty FTS document, so these candidates are
+// disjoint. Join before filtering, ordering and paging, in one SQLite snapshot.
+// Short queries have no trigrams and scan the conversational projection.
+fn search_documents(needle: &str) -> (&'static str, Option<String>) {
+    if needle.chars().count() < 3 {
+        ("search_documents d", None)
+    } else {
+        // CROSS JOIN makes SQLite look up candidate ids, even for thread
+        // search where it might otherwise read every document in the thread.
+        let documents = "(
+             SELECT rowid AS id FROM search_documents_fts WHERE search_documents_fts MATCH ?3
+             UNION ALL
+             SELECT id FROM search_documents WHERE folded='' AND text<>''
+         ) candidates CROSS JOIN search_documents d ON candidates.id=d.id";
+        (
+            documents,
+            Some(format!("\"{}\"", needle.replace('"', "\"\""))),
+        )
+    }
+}
+
+// Verify literal containment even for trigram hits. Only streaming replies
+// need Unicode folding at read time.
+const CONTAINS: &str =
+    "instr(CASE WHEN d.folded='' THEN search_fold(d.text) ELSE d.folded END, ?2)>0";
+
 /// Return only conversational excerpts. Searching must not hydrate tool output,
 /// pricing or harness sessions, or transfer entire history to the browser.
 impl Supervisor {
@@ -29,11 +55,7 @@ impl Supervisor {
             self.get_workspace(id)?;
         }
         let needle = query.to_lowercase();
-        // FTS5 trigram has no tokens below three Unicode characters. Such
-        // queries intentionally scan the compact conversational projection.
-        // Always verify literal containment: punctuation is data, not syntax.
-        let use_fts = needle.chars().count() >= 3;
-        let fts_query = format!("\"{}\"", needle.replace('"', "\"\""));
+        let (documents, fts_query) = search_documents(&needle);
         let visible = if self.thread_host.get().is_some() {
             Some(serde_json::to_string(
                 &self
@@ -46,21 +68,17 @@ impl Supervisor {
             None
         };
         self.db.with(|conn| {
-            let candidates = if use_fts {
-                "JOIN search_documents_fts f ON f.rowid=d.id"
-            } else { "" };
-            let predicate = if use_fts { "AND search_documents_fts MATCH ?5" } else { "AND ?5 IS NOT NULL" };
             let sql = format!(
                 "SELECT d.thread_id, t.title, t.workspace_id, w.label, w.abs_path,
                         d.turn_id, d.item_id, d.kind, d.text, d.created_at,
                         (SELECT provider FROM thread_turns WHERE id=d.turn_id),
                         (SELECT agent_id FROM thread_turns WHERE id=d.turn_id)
-                 FROM search_documents d {candidates}
+                 FROM {documents}
                  JOIN threads t ON t.id=d.thread_id
                  JOIN workspaces w ON w.id=t.workspace_id
                  WHERE (?1 IS NULL OR t.workspace_id=?1)
                    AND (?6 IS NULL OR t.id IN (SELECT value FROM json_each(?6)))
-                   AND instr(d.folded, ?2)>0 {predicate}
+                   AND {CONTAINS}
                    AND (d.kind='title' OR EXISTS (
                      SELECT 1 FROM thread_turns r WHERE r.id=d.turn_id AND r.thread_id=d.thread_id))
                    AND (t.source!='local_codex_import' OR d.kind='title' OR NOT EXISTS (
@@ -70,10 +88,10 @@ impl Supervisor {
                        AND (earlier.phase='commentary')=(d.phase='commentary')
                        AND (earlier.created_at<d.created_at OR
                          (earlier.created_at=d.created_at AND earlier.id<d.id))))
-                 ORDER BY d.created_at DESC, d.id DESC LIMIT ?3 OFFSET ?4"
+                 ORDER BY d.created_at DESC, d.id DESC LIMIT ?4 OFFSET ?5"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(params![workspace_id, needle, limit + 1, offset, fts_query, visible])?;
+            let mut rows = stmt.query(params![workspace_id, needle, fts_query, limit + 1, offset, visible])?;
             let mut matches = Vec::new();
             while let Some(row) = rows.next()? {
                 let kind: String = row.get(7)?;
@@ -104,8 +122,7 @@ impl Supervisor {
     }
 
     /// Same projection and literal matching as [`Self::search_conversations`],
-    /// scoped to one thread: no JSON decoding, and only matching documents
-    /// are read for queries of three or more characters.
+    /// scoped to one thread without decoding journal JSON.
     pub fn search_thread_messages(&self, id: &str, query: &str, limit: usize) -> Result<Value> {
         let imported = self.get_thread(id)?.source == "local_codex_import";
         let query = query.trim();
@@ -118,34 +135,24 @@ impl Supervisor {
             "bad_request: limit must be between 1 and 100"
         );
         let needle = query.to_lowercase();
-        let use_fts = needle.chars().count() >= 3;
-        let fts_query = format!("\"{}\"", needle.replace('"', "\"\""));
+        let (documents, fts_query) = search_documents(&needle);
         self.db.with(|conn| {
-            let candidates = if use_fts {
-                "JOIN search_documents_fts f ON f.rowid=d.id"
-            } else {
-                ""
-            };
-            let predicate = if use_fts {
-                "AND search_documents_fts MATCH ?3"
-            } else {
-                "AND ?3 IS NOT NULL"
-            };
-            // Joining the journal row keeps the transcript order (newest turn
-            // first, items in written order); the projection's id changes on
-            // every streaming update.
+            // Keep transcript order, including items with equal timestamps.
             let sql = format!(
                 "SELECT d.turn_id, d.item_id, d.kind, d.text, i.created_at, d.phase
-                 FROM search_documents d {candidates}
+                 FROM {documents}
                  JOIN thread_turns t ON t.id=d.turn_id AND t.thread_id=d.thread_id
                  JOIN thread_history_items i
                    ON i.thread_id=d.thread_id AND i.turn_id=d.turn_id AND i.item_id=d.item_id
                  WHERE d.thread_id=?1 AND d.kind IN ('userMessage', 'agentMessage')
-                   AND instr(d.folded, ?2)>0 {predicate}
+                   AND {CONTAINS}
                  ORDER BY t.ordinal DESC, i.created_at ASC, i.rowid ASC"
             );
             let mut statement = conn.prepare(&sql)?;
-            let mut rows = statement.query(params![id, needle, fts_query])?;
+            let mut rows = match fts_query {
+                Some(fts) => statement.query(params![id, needle, fts])?,
+                None => statement.query(params![id, needle])?,
+            };
             let mut matches = Vec::new();
             let mut has_more = false;
             let mut current_turn = String::new();

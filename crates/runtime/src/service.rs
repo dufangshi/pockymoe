@@ -770,7 +770,10 @@ impl Supervisor {
                     let Some(item) = event.payload.get("item").cloned() else {
                         return Ok(());
                     };
-                    let item = serde_json::from_value::<ThreadHistoryItemDto>(item)?;
+                    let mut item = serde_json::from_value::<ThreadHistoryItemDto>(item)?;
+                    if event.event_type == "thread.item.completed" && item.kind == "agentMessage" {
+                        item.status.get_or_insert_with(|| "completed".into());
+                    }
                     supervisor.upsert_history_item(&event.thread_id, turn_id, &item)?;
                     if event.event_type == "thread.item.completed" {
                         // Link only confirmed creation-command output. This is
@@ -898,6 +901,21 @@ impl Supervisor {
     ) -> Result<()> {
         let now = item.created_at.clone().unwrap_or_else(now_rfc3339);
         self.db.with(|conn| {
+            // A delayed running snapshot can outlive cancellation or recovery
+            // just like a delta. Only a final reply may correct a settled turn,
+            // and neither may recreate history after a rewind.
+            if item.kind == "agentMessage" {
+                let terminal = matches!(
+                    item.status.as_deref(),
+                    Some("completed" | "failed" | "interrupted")
+                );
+                if !conn.prepare_cached(
+                    "SELECT 1 FROM thread_turns WHERE thread_id=?1 AND id=?2
+                       AND (status='inProgress' OR ?3)",
+                )?.exists(params![thread_id, turn_id, terminal])? {
+                    return Ok(());
+                }
+            }
             conn.execute(
                 "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?6)
