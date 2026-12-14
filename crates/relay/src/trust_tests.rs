@@ -4,7 +4,7 @@ use super::*;
 async fn shared_encrypted_socket_events_keep_thread_terminal_and_revocation_boundaries() {
     let f = Fixture::new("shared-encrypted-events").await;
     let connection_id = Uuid::new_v4();
-    let (tx, mut received) = tokio::sync::mpsc::channel(8);
+    let (tx, mut received) = crate::socket_queue::test_channel(8);
     f.state.clients.write().await.insert(
         "viewer".into(),
         ClientSocket {
@@ -123,7 +123,7 @@ async fn a_profile_holder_reaches_only_the_terminal_they_attached_to_through_a_s
     let connection_id = Uuid::new_v4();
     let mut receivers = Vec::new();
     for user in ["workspace-guest", "device-guest"] {
-        let (tx, received) = tokio::sync::mpsc::channel(8);
+        let (tx, received) = crate::socket_queue::test_channel(8);
         f.state.clients.write().await.insert(
             user.into(),
             ClientSocket {
@@ -281,7 +281,7 @@ impl Fixture {
 #[tokio::test]
 async fn browser_device_and_compat_routes_forward_owner_session_headers() {
     let fixture = Fixture::new("owner-header-routing").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -334,7 +334,7 @@ async fn browser_device_and_compat_routes_forward_owner_session_headers() {
 #[tokio::test]
 async fn a_plain_secret_request_is_refused_before_it_is_forwarded() {
     let fixture = Fixture::new("sealed-token-route").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -767,7 +767,7 @@ async fn certificates_store_v2_interop_vectors_without_verifying_signatures() {
 #[tokio::test]
 async fn grantee_registration_routes_any_live_scope_without_resource_ids() {
     let fixture = Fixture::new("grantee-registration-routing").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -866,7 +866,7 @@ async fn grantee_registration_routes_any_live_scope_without_resource_ids() {
 #[tokio::test]
 async fn registration_exception_does_not_open_other_transport_routes_or_plaintext() {
     let fixture = Fixture::new("grantee-registration-boundaries").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -957,7 +957,7 @@ async fn registration_exception_does_not_open_other_transport_routes_or_plaintex
 #[tokio::test]
 async fn revoked_expired_disabled_and_other_device_rows_cannot_register() {
     let fixture = Fixture::new("grantee-registration-live-rows").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -1217,7 +1217,7 @@ async fn sharing_patch_can_restore_null_values_after_failed_device_edits() {
 #[tokio::test]
 async fn forwarded_requests_carry_the_authorized_account_and_whether_it_owns_the_device() {
     let fixture = Fixture::new("actor-headers").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -1260,7 +1260,7 @@ async fn forwarded_requests_carry_the_authorized_account_and_whether_it_owns_the
 
 async fn forwarded(
     fixture: &Fixture,
-    rx: &mut tokio::sync::mpsc::Receiver<String>,
+    rx: &mut crate::socket_queue::TestReceiver,
     method: Method,
     path: &str,
     user: &str,
@@ -1290,7 +1290,7 @@ async fn forwarded(
 #[tokio::test]
 async fn lineage_increments_extend_and_end_workspace_grant_access() {
     let fixture = Fixture::new("lineage-increments").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -1335,7 +1335,7 @@ async fn lineage_increments_extend_and_end_workspace_grant_access() {
 #[tokio::test]
 async fn workspace_grants_reach_threads_the_device_reports_in_that_workspace() {
     let fixture = Fixture::new("workspace-grant-threads").await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -1490,7 +1490,7 @@ async fn a_socket_closes_at_its_next_message_after_its_grant_ends() {
         &json!({"revision":1,"accountKeyId":"device-guest-key","accountPublicKey":"test-public"}),
     )
     .unwrap();
-    let (tx, mut device) = tokio::sync::mpsc::channel(16);
+    let (tx, mut device) = crate::socket_queue::test_channel(16);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -1517,7 +1517,7 @@ async fn a_socket_closes_at_its_next_message_after_its_grant_ends() {
             .unwrap(),
     );
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    async fn next_frame(device: &mut tokio::sync::mpsc::Receiver<String>) -> Value {
+    async fn next_frame(device: &mut crate::socket_queue::TestReceiver) -> Value {
         let raw = tokio::time::timeout(Duration::from_secs(5), device.recv())
             .await
             .unwrap()
@@ -1567,7 +1567,7 @@ async fn device_requests_are_refused_right_after_access_ends() {
         &json!({"revision":1,"accountKeyId":"device-guest-key","accountPublicKey":"test-public"}),
     )
     .unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -1619,7 +1619,7 @@ async fn device_requests_are_refused_right_after_access_ends() {
     assert_eq!(status("owner", path).await, StatusCode::UNAUTHORIZED);
     // A signed-out session is refused at once too.
     let thread = "/relay/devices/device/api/threads/thread";
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = crate::socket_queue::test_channel(4);
     fixture.state.sockets.write().await.insert(
         "device".into(),
         DeviceSocket {
@@ -1650,4 +1650,69 @@ async fn device_requests_are_refused_right_after_access_ends() {
         status("thread-guest", thread).await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn browser_backlog_is_isolated_and_queued_events_recheck_access_on_delivery() {
+    let f = Fixture::new("socket-browser-backlog").await;
+    let id = Uuid::new_v4();
+    let event = json!({"type":"thread.turn.updated","threadId":"shared-thread"});
+    let bytes = event.to_string().len();
+    let mut receivers = Vec::new();
+    for client in ["slow", "fast"] {
+        let (tx, rx) =
+            crate::socket_queue::bounded(8, bytes, f.state.metrics.browser_queues.clone());
+        f.state.clients.write().await.insert(
+            client.into(),
+            ClientSocket {
+                tx,
+                device_id: "device".into(),
+                supervisor_connection_id: id,
+                user_id: "share-guest".into(),
+                thread_id: Some("shared-thread".into()),
+                attached_shell_id: None,
+                session_token: f.tokens["share-guest"].clone(),
+            },
+        );
+        receivers.push(rx);
+        forward_server_message_to_client(&f.state, "device", id, client, &event).await;
+    }
+    forward_server_message_to_client(&f.state, "device", id, "slow", &event).await;
+    assert!(receivers[0].is_closed());
+    assert!(!receivers[1].is_closed());
+    let sample = {
+        let clients = f.state.clients.read().await;
+        assert_eq!(clients.len(), 1);
+        f.state
+            .metrics
+            .browser_queues
+            .sample(clients.values().map(|c| &c.tx))
+    };
+    assert_eq!(
+        (sample.bytes, sample.max_bytes, sample.peak, sample.full),
+        (bytes, bytes, bytes, 1)
+    );
+    let queued = receivers[1].try_recv().unwrap();
+    assert_eq!(queued.text, event.to_string());
+    let allowed = || {
+        queued.scope.as_ref().unwrap().allowed(
+            &f.state.store,
+            &f.tokens["share-guest"],
+            "share-guest",
+            "device",
+            Some("shared-thread"),
+        )
+    };
+    assert!(allowed().await);
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE relay_shares SET revoked_at='now' WHERE id='share'",
+            [],
+        )
+        .unwrap();
+    assert!(!allowed().await);
 }

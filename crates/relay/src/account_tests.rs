@@ -833,7 +833,7 @@ async fn revocations_broadcast_only_to_owners_devices_and_on_every_connect() {
     );
     let first = read(socket.next().await.unwrap().unwrap());
     assert_eq!(first, json!({"type":"relay.revocations","revocations":[]}));
-    let (tx, mut other_rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut other_rx) = crate::socket_queue::test_channel(4);
     f.state.sockets.write().await.insert(
         "protected".into(),
         DeviceSocket {

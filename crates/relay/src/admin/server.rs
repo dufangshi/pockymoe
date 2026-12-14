@@ -143,9 +143,11 @@ pub(super) async fn server(
             .or(load.map(|load| load.store.max_wait_ms));
         let loop_lag =
             recent(&conn, "loop_lag_ms", Agg::Peak).or(load.map(|load| load.loop_lag_ms));
-        let queue = load
-            .filter(|load| load.queue_capacity > 0)
-            .map(|load| load.tunnel_queue_max as f64 / load.queue_capacity as f64);
+        let queue = load.map(|load| {
+            let items = load.tunnel_queue_max as f64 / crate::socket_queue::ITEMS as f64;
+            let bytes = load.tunnel_bytes.peak as f64 / crate::socket_queue::BYTES as f64;
+            items.max(bytes)
+        });
         let checks = [
             Check {
                 key: "cpu",
@@ -236,6 +238,71 @@ pub(super) async fn server(
             .unwrap_or("unknown");
 
         let started_at = ms_from_rfc3339(&state.admin.started_at).unwrap_or(now);
+        let relay_json = json!({
+            "deviceTunnels": tunnels,
+            "browserSockets": browsers,
+            "pendingRequests": pending,
+            "previewStreams": load.map(|load| load.preview_streams),
+            "tunnelQueue": load.map(|load| load.tunnel_queue),
+            "tunnelQueueMax": load.map(|load| load.tunnel_queue_max),
+            "browserQueue": load.map(|load| load.browser_queue),
+            "queueCapacity": crate::socket_queue::ITEMS,
+            "queueByteCapacity": crate::socket_queue::BYTES,
+            "tunnelQueueBytes": load.map(|load| load.tunnel_bytes.bytes),
+            "browserQueueBytes": load.map(|load| load.browser_bytes.bytes),
+            "tunnelQueueMaxBytes": load.map(|load| load.tunnel_bytes.max_bytes),
+            "browserQueueMaxBytes": load.map(|load| load.browser_bytes.max_bytes),
+            "tunnelQueuePeakBytes": load.map(|load| load.tunnel_bytes.peak),
+            "browserQueuePeakBytes": load.map(|load| load.browser_bytes.peak),
+            "tunnelQueueFullPerMinute": load.map(|load| load.tunnel_bytes.full),
+            "browserQueueFullPerMinute": load.map(|load| load.browser_bytes.full),
+            "storeLocksPerMinute": load.map(|load| load.store.acquired),
+            "storeBusy": load.map(|load| (load.store.hold_ms / MINUTE_MS as f64).min(1.0)),
+            "storeWaitMaxMs": load.map(|load| load.store.max_wait_ms),
+            "storeHoldMaxMs": load.map(|load| load.store.max_hold_ms),
+            // The read pool next to the writer (`readConnections` 0: reads
+            // take the writer).
+            "readConnections": state.store.reads.size(),
+            "readLocksPerMinute": load.map(|load| load.reads.acquired),
+            "readBusy": load.and_then(|load| load.read_busy()),
+            "readWaitMaxMs": load.map(|load| load.reads.max_wait_ms),
+            "readHoldMaxMs": load.map(|load| load.reads.max_hold_ms),
+            "accessReusedPerMinute": load.map(|load| load.access_reused),
+            "accessComputedPerMinute": load.map(|load| load.access_computed),
+            "loopLagMs": load.map(|load| load.loop_lag_ms),
+        });
+        let series_json = json!({
+            "processCpu": json_series(&scaled(series("proc_cpu", Agg::Mean), capacity)),
+            "hostCpu": json_series(&series("host_cpu", Agg::Mean)),
+            "hostCpuPeak": json_series(&series("host_cpu", Agg::Peak)),
+            "load1": json_series(&series("host_load1", Agg::Mean)),
+            "processRss": json_series(&series("proc_rss", Agg::Mean)),
+            "hostMemoryUsed": json_series(&series("host_mem_used", Agg::Mean)),
+            "cgroupMemory": json_series(&series("cgroup_mem", Agg::Mean)),
+            "swapUsed": json_series(&series("host_swap_used", Agg::Mean)),
+            "diskUsed": json_series(&series("disk_used", Agg::Mean)),
+            "databaseBytes": json_series(&series("db_main_bytes", Agg::Mean)),
+            "walBytes": json_series(&series("db_wal_bytes", Agg::Peak)),
+            "netRx": json_series(&series("net_rx", Agg::Mean)),
+            "netTx": json_series(&series("net_tx", Agg::Mean)),
+            "tunnels": json_series(&series("online_devices", Agg::Mean)),
+            "browsers": json_series(&series("browser_sockets", Agg::Mean)),
+            "pending": json_series(&series("pending_requests", Agg::Peak)),
+            "tunnelQueue": json_series(&series("tunnel_queue_max", Agg::Peak)),
+            "tunnelQueueBytes": json_series(&series("tunnel_queue_bytes", Agg::Peak)),
+            "browserQueueBytes": json_series(&series("browser_queue_bytes", Agg::Peak)),
+            "tunnelQueuePeakBytes": json_series(&series("tunnel_queue_peak_bytes", Agg::Peak)),
+            "browserQueuePeakBytes": json_series(&series("browser_queue_peak_bytes", Agg::Peak)),
+            "tunnelQueueFull": json_series(&series("tunnel_queue_full", Agg::Sum)),
+            "browserQueueFull": json_series(&series("browser_queue_full", Agg::Sum)),
+            "storeBusy": json_series(&series("store_busy", Agg::Mean)),
+            "storeWaitMax": json_series(&series("store_wait_max_ms", Agg::Peak)),
+            "readBusy": json_series(&series("read_busy", Agg::Mean)),
+            "readWaitMax": json_series(&series("read_wait_max_ms", Agg::Peak)),
+            "loopLag": json_series(&series("loop_lag_ms", Agg::Peak)),
+            "openFiles": json_series(&series("proc_fds", Agg::Mean)),
+            "threads": json_series(&series("proc_threads", Agg::Mean)),
+        });
         let body = json!({
             "platform": std::env::consts::OS,
             "sampledAt": rfc3339_from_ms(sampled_at),
@@ -270,57 +337,9 @@ pub(super) async fn server(
                 "databaseBytes": main_bytes,
                 "walBytes": wal_bytes,
             },
-            "relay": {
-                "deviceTunnels": tunnels,
-                "browserSockets": browsers,
-                "pendingRequests": pending,
-                "previewStreams": load.map(|load| load.preview_streams),
-                "tunnelQueue": load.map(|load| load.tunnel_queue),
-                "tunnelQueueMax": load.map(|load| load.tunnel_queue_max),
-                "browserQueue": load.map(|load| load.browser_queue),
-                "queueCapacity": load.map(|load| load.queue_capacity),
-                "storeLocksPerMinute": load.map(|load| load.store.acquired),
-                "storeBusy": load.map(|load| (load.store.hold_ms / MINUTE_MS as f64).min(1.0)),
-                "storeWaitMaxMs": load.map(|load| load.store.max_wait_ms),
-                "storeHoldMaxMs": load.map(|load| load.store.max_hold_ms),
-                // The read pool next to the writer (`readConnections` 0: reads
-                // take the writer).
-                "readConnections": state.store.reads.size(),
-                "readLocksPerMinute": load.map(|load| load.reads.acquired),
-                "readBusy": load.and_then(|load| load.read_busy()),
-                "readWaitMaxMs": load.map(|load| load.reads.max_wait_ms),
-                "readHoldMaxMs": load.map(|load| load.reads.max_hold_ms),
-                "accessReusedPerMinute": load.map(|load| load.access_reused),
-                "accessComputedPerMinute": load.map(|load| load.access_computed),
-                "loopLagMs": load.map(|load| load.loop_lag_ms),
-            },
+            "relay": relay_json,
             "checks": checks.iter().map(Check::json).collect::<Vec<_>>(),
-            "series": {
-                "processCpu": json_series(&scaled(series("proc_cpu", Agg::Mean), capacity)),
-                "hostCpu": json_series(&series("host_cpu", Agg::Mean)),
-                "hostCpuPeak": json_series(&series("host_cpu", Agg::Peak)),
-                "load1": json_series(&series("host_load1", Agg::Mean)),
-                "processRss": json_series(&series("proc_rss", Agg::Mean)),
-                "hostMemoryUsed": json_series(&series("host_mem_used", Agg::Mean)),
-                "cgroupMemory": json_series(&series("cgroup_mem", Agg::Mean)),
-                "swapUsed": json_series(&series("host_swap_used", Agg::Mean)),
-                "diskUsed": json_series(&series("disk_used", Agg::Mean)),
-                "databaseBytes": json_series(&series("db_main_bytes", Agg::Mean)),
-                "walBytes": json_series(&series("db_wal_bytes", Agg::Peak)),
-                "netRx": json_series(&series("net_rx", Agg::Mean)),
-                "netTx": json_series(&series("net_tx", Agg::Mean)),
-                "tunnels": json_series(&series("online_devices", Agg::Mean)),
-                "browsers": json_series(&series("browser_sockets", Agg::Mean)),
-                "pending": json_series(&series("pending_requests", Agg::Peak)),
-                "tunnelQueue": json_series(&series("tunnel_queue_max", Agg::Peak)),
-                "storeBusy": json_series(&series("store_busy", Agg::Mean)),
-                "storeWaitMax": json_series(&series("store_wait_max_ms", Agg::Peak)),
-                "readBusy": json_series(&series("read_busy", Agg::Mean)),
-                "readWaitMax": json_series(&series("read_wait_max_ms", Agg::Peak)),
-                "loopLag": json_series(&series("loop_lag_ms", Agg::Peak)),
-                "openFiles": json_series(&series("proc_fds", Agg::Mean)),
-                "threads": json_series(&series("proc_threads", Agg::Mean)),
-            },
+            "series": series_json,
         });
         drop(conn);
         Json(body).into_response()

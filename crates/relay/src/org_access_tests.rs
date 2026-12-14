@@ -193,7 +193,7 @@ impl World {
     /// A connected device whose relay requests are answered `200`; every
     /// other frame (pushed org state) comes out of the returned receiver.
     async fn fake_device(&self) -> tokio::sync::mpsc::Receiver<Value> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let (tx, mut rx) = crate::socket_queue::test_channel(64);
         let (out, frames) = tokio::sync::mpsc::channel(64);
         self.f.state.sockets.write().await.insert(
             DEVICE.into(),
@@ -236,7 +236,7 @@ impl World {
             .await
             .expect("no org state for the request");
         let tx = self.f.state.sockets.read().await[DEVICE].tx.clone();
-        tx.send(frame).await.unwrap();
+        tx.try_send(frame).unwrap();
     }
 
     /// A request through the relay to the device, encrypted like a browser's
@@ -598,6 +598,7 @@ async fn approval_revocations_and_a_disabled_org_end_project_access_at_once() {
         &w.genesis,
     );
     assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    let portal = || f.ok(Method::GET, "/relay/portal", "member", None);
     // "New members need my approval": nothing until the owner approves.
     let (status, body) = w.access("member", "").await;
     assert_eq!(
@@ -665,6 +666,7 @@ async fn approval_revocations_and_a_disabled_org_end_project_access_at_once() {
     )
     .await;
     assert_eq!(w.access("member", "").await.1["threadAccess"], "control");
+    assert_eq!(portal().await["projectDevices"][0]["deviceId"], DEVICE);
     // A role change is a new certificate and needs a new approval.
     let lower = membership_revocation(&w.org, &w.project, "member", tick(), "founder", 1);
     let second = w
@@ -674,6 +676,10 @@ async fn approval_revocations_and_a_disabled_org_end_project_access_at_once() {
         code_of(&w.access("member", "").await.1),
         Some("owner_approval_pending")
     );
+    let listed = portal().await;
+    let waiting = &listed["projectDevices"][0];
+    assert_eq!(waiting["approvalPending"], true);
+    assert!(waiting.get("deviceId").is_none());
     f.ok(
         Method::PUT,
         &approve,
@@ -682,6 +688,8 @@ async fn approval_revocations_and_a_disabled_org_end_project_access_at_once() {
     )
     .await;
     assert_eq!(w.access("member", "").await.1["threadAccess"], "read");
+
+    assert_eq!(portal().await["projectDevices"][0]["threadAccess"], "read");
 
     // The relay operator disables the org: forwarding stops, and resumes.
     let org_path = format!("/relay/admin/orgs/{}", w.org);
@@ -702,6 +710,8 @@ async fn approval_revocations_and_a_disabled_org_end_project_access_at_once() {
     )
     .await;
     assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+
+    assert_eq!(portal().await["projectDevices"], json!([]));
 
     // An admin detaches someone else's device only with a signed revocation;
     // the batch route does the same.

@@ -1162,15 +1162,16 @@ async fn push(state: &AppState, devices: Vec<String>) {
             })
             .collect()
     };
-    let senders: Vec<_> = {
-        let sockets = state.sockets.read().await;
-        frames
-            .into_iter()
-            .filter_map(|(device, frame)| sockets.get(&device).map(|s| (s.tx.clone(), frame)))
-            .collect()
-    };
-    for (tx, frame) in senders {
-        let _ = tokio::time::timeout(Duration::from_secs(10), tx.send(frame)).await;
+    for (device, frame) in frames {
+        let connection = state
+            .sockets
+            .read()
+            .await
+            .get(&device)
+            .map(|s| s.connection_id);
+        if let Some(connection) = connection {
+            crate::send_required(state, &device, connection, frame).await;
+        }
     }
 }
 

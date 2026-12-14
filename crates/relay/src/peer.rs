@@ -606,9 +606,9 @@ mod tests {
             }
         }
 
-        async fn socket(&self, id: &str) -> (Uuid, tokio::sync::mpsc::Receiver<String>) {
+        async fn socket(&self, id: &str) -> (Uuid, crate::socket_queue::TestReceiver) {
             let connection_id = Uuid::new_v4();
-            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let (tx, rx) = crate::socket_queue::test_channel(64);
             self.state.sockets.write().await.insert(
                 id.to_string(),
                 DeviceSocket {
@@ -687,7 +687,7 @@ mod tests {
         assert!(body["message"].is_string());
     }
 
-    async fn receive(rx: &mut tokio::sync::mpsc::Receiver<String>) -> Value {
+    async fn receive(rx: &mut crate::socket_queue::TestReceiver) -> Value {
         let text = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()

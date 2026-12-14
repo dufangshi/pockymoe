@@ -559,7 +559,7 @@ async fn admin_endpoints_on_a_large_relay() {
     {
         let mut sockets = state.sockets.write().await;
         for index in 0..scale.online {
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let (tx, rx) = crate::socket_queue::test_channel(8);
             std::mem::forget(rx);
             sockets.insert(
                 device_id(index),
