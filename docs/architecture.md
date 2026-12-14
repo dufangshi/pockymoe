@@ -137,6 +137,13 @@ user messages only. A public link loads its selected turns and the turns after
 it was created, never the rest of the thread, and publishes their prose with
 operations as counts only ([public links](account-key-trust.md#public-links)).
 
+The local listener and outbound Relay tunnel share one Axum router for their
+Supervisor. The tunnel keeps the router across reconnects and uses
+`TCP_NODELAY` for small frames. Plain and encrypted HTTP requests each carry
+their own authorization context. A profile or peer revocation takes effect
+without replacing the router. In hosted mode, listeners on the same Supervisor
+share the live Treer hub through a weak reference in the host registry.
+
 HTTP responses are compressed (gzip or brotli, by `Accept-Encoding`) when the
 body is at least 1 KB of text, JSON, JavaScript, XML or SVG. SSE, WebSocket
 upgrades, images, archives, other binary types and range responses stay

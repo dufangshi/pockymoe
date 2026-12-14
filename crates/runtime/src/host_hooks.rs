@@ -23,7 +23,7 @@ pub enum ThreadOrigin {
 }
 
 #[async_trait::async_trait]
-pub trait ThreadHost: Send + Sync {
+pub trait ThreadHost: std::any::Any + Send + Sync {
     async fn created(&self, thread: &ThreadDto, origin: &ThreadOrigin) -> Result<()>;
     fn before_delete(&self, thread: &ThreadDto) -> Result<()>;
     fn before_close(&self, thread: &ThreadDto) -> Result<()>;

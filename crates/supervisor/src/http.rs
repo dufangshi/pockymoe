@@ -59,22 +59,68 @@ struct ExportTranscriptQuery {
     include_absolute_paths: Option<bool>,
 }
 
-pub fn router(state: AppState) -> Router {
-    let hub =
-        crate::treer::Hub::new(state.clone(), state.config.port).expect("initialize Treer hub");
-    router_with_treer(state, hub)
+/// Keep the authorization state and its routes together across reconnects.
+/// The listener and tunnel own this pair. Storing it on Supervisor would
+/// create a cycle through axum's state and middleware.
+#[derive(Clone)]
+pub(crate) struct HttpApp {
+    state: AppState,
+    router: Router,
 }
-pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::Hub>>) -> Router {
+
+impl HttpApp {
+    pub(crate) fn new(state: AppState, port: u16) -> anyhow::Result<Self> {
+        let hub = crate::treer::Hub::new(state.clone(), port)?;
+        start_services(&state);
+        let router = router_with_treer(state.clone(), hub);
+        Ok(Self { state, router })
+    }
+
+    /// A rebuilt router would bypass this layer, even if all handlers matched.
+    #[cfg(test)]
+    pub(crate) fn track_requests(&mut self) -> Arc<std::sync::atomic::AtomicUsize> {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = requests.clone();
+        self.router =
+            self.router
+                .clone()
+                .layer(middleware::map_request(move |request: Request| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    async move { request }
+                }));
+        requests
+    }
+
+    pub(crate) fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    pub(crate) fn router(&self) -> Router {
+        self.router.clone()
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    let port = state.config.port;
+    HttpApp::new(state, port)
+        .expect("initialize Treer hub")
+        .router
+}
+
+fn start_services(state: &AppState) {
     if state.set_profile_authority(Arc::new(crate::grants::GrantProfiles)) {
-        crate::profiles::start_release_watch(&state);
+        crate::profiles::start_release_watch(state);
     }
     state.start_interaction_worker();
-    crate::mcp::start(&state);
+    crate::mcp::start(state);
     state.start_source_control_worker();
-    crate::peer_send::start_outbox_worker(&state);
-    if let Err(error) = crate::sandboxes::install_pending(&state) {
+    crate::peer_send::start_outbox_worker(state);
+    if let Err(error) = crate::sandboxes::install_pending(state) {
         tracing::warn!(error = %format!("{error:#}"), "pending sandbox record not installed");
     }
+}
+
+pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::Hub>>) -> Router {
     let router = Router::new()
         .merge(crate::sandboxes::routes())
         .merge(crate::sandbox_friends::routes())

@@ -48,9 +48,11 @@ thread there. It does not change the caller's shell or harness directory.
 
 ## Watching a PR
 
-`pockymoe pr watch NUMBER` saves a watch for a root thread. The Supervisor polls
-active watches every two minutes and delivers changes through the existing
-thread queue. Watches survive restart and stop on PR merge/close, thread close or
+`pockymoe pr watch NUMBER` saves a watch for a root thread. Each Supervisor
+starts one worker that checks for active watches at startup and every two
+minutes, skipping missed intervals after a pause. Relay requests and reconnects
+share that worker. It delivers changes through the existing thread queue.
+Watches survive restart and stop on PR merge/close, thread close or
 delete, explicit unwatch, eight consecutive read failures, or ten consecutive
 comment-only wakes. Changes include failed checks, required checks passing, new
 comments/reviews from others, conflicts and merge-queue removal. GitHub reads

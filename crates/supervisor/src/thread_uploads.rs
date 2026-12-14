@@ -199,18 +199,16 @@ fn sweep(state: &Supervisor) -> Result<usize> {
 }
 
 /// Keeps expired partial files from waiting for the next upload to be noticed.
-pub(crate) fn spawn_sweeper(state: Arc<Supervisor>) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(SWEEP_INTERVAL);
-        loop {
-            interval.tick().await;
-            let state = state.clone();
-            let result = tokio::task::spawn_blocking(move || sweep(&state)).await;
-            if let Ok(Err(error)) = result {
-                tracing::warn!(%error, "prompt attachment upload sweep failed");
-            }
+pub(crate) async fn run_sweeper(state: Arc<Supervisor>) {
+    let mut interval = tokio::time::interval(SWEEP_INTERVAL);
+    loop {
+        interval.tick().await;
+        let state = state.clone();
+        let result = tokio::task::spawn_blocking(move || sweep(&state)).await;
+        if let Ok(Err(error)) = result {
+            tracing::warn!(%error, "prompt attachment upload sweep failed");
         }
-    });
+    }
 }
 
 pub(crate) async fn begin(

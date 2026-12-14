@@ -365,6 +365,7 @@ pub struct Supervisor {
     /// `None` is the Supervisor's own HOME and PATH.
     pub(crate) git_tools: std::sync::RwLock<Option<crate::source_control::git_state::GitTools>>,
     pub(crate) git_state: crate::source_control::git_state::GitStateCell,
+    pub(crate) source_control_worker: crate::source_control::SourceControlWorker,
     pub upstream_gate: Arc<tokio::sync::Mutex<()>>,
     pub harness_install_gate: Arc<tokio::sync::Mutex<()>>,
     pub interaction: crate::interaction::InteractionState,
@@ -420,6 +421,17 @@ impl Supervisor {
         self.thread_host
             .set(host)
             .map_err(|_| anyhow!("thread host already installed"))
+    }
+
+    /// Share a host's registration across listeners for the same Supervisor.
+    /// A different host must never take over an existing registration.
+    pub fn get_or_init_thread_host<T: crate::host_hooks::ThreadHost + Default>(
+        &self,
+    ) -> Result<&T> {
+        let host = self.thread_host.get_or_init(|| Arc::new(T::default()));
+        (host.as_ref() as &dyn std::any::Any)
+            .downcast_ref()
+            .ok_or_else(|| anyhow!("a different thread host is already installed"))
     }
 
     async fn host_thread_created(
@@ -537,6 +549,7 @@ impl Supervisor {
             upstream_homes: Default::default(),
             git_tools: Default::default(),
             git_state: Default::default(),
+            source_control_worker: Default::default(),
             upstream_gate: Default::default(),
             harness_install_gate: Default::default(),
             started_at: now_rfc3339(),

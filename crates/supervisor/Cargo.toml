@@ -53,5 +53,5 @@ pockymoe-runtime = { workspace = true, features = ["test-support"] }
 tracing-subscriber.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread", "test-util"] }
 zip.workspace = true

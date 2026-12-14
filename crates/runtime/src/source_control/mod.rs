@@ -13,7 +13,8 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-pub use watch::{WatchSnapshot, WatchState};
+pub(crate) use watch::SourceControlWorker;
+pub use watch::{SourceControlWorkerMetrics, WatchSnapshot, WatchState};
 pub(crate) fn migrate(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS thread_source_links (thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, url TEXT NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY(thread_id,url));")?;
     Ok(())

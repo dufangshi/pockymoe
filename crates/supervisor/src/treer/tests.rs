@@ -86,7 +86,7 @@ async fn fixture_with_provider(
     let hub = Hub::new_with_identity(state.clone(), port, None)
         .unwrap()
         .unwrap();
-    let app = crate::http::router_with_treer(state, Some(hub.clone()));
+    let app = crate::router(state);
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -1058,7 +1058,10 @@ async fn forwarding_headers_without_loopback_transport_never_grant_scope() {
     let f = fixture().await;
     let h = hello(&f, "ag-local");
     let (mut ws, _) = attach_client(&f, &h).await;
-    let app = crate::http::router_with_treer(f.hub.state.clone(), Some(f.hub.clone()));
+    let app = crate::router(f.hub.state.clone());
+    let again = Hub::new(f.hub.state.clone(), f.port).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&f.hub, &again));
+    assert_eq!(f.hub.state.source_control_worker_metrics().starts, 1);
     for peer in [None, Some("192.0.2.1:12345".parse::<SocketAddr>().unwrap())] {
         let mut req = axum::http::Request::builder()
             .uri("/v1/status")
