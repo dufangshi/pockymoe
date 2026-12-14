@@ -310,6 +310,32 @@ it('posts the existing browser certificate after OAuth login without reopening t
   expect(posts).toHaveLength(1); expect(JSON.parse(posts[0]![1].body).certificate).toEqual(browser!.certificate);
   expect(vault.isAccountUnlocked()).toBe(false); expect(await vault.currentBrowser()).toEqual(browser);
 });
+it('renews the signed-in browser with one fresh list and stops before POST if revoked', async () => {
+  await auth.startAccountLogin('user', 'local'); await auth.finishAccountLogin(v.userId);
+  const browser = (await vault.currentBrowser())!;
+  state.fetch.mockClear();
+  expect(await vault.registerSessionBrowser(browser)).toBe(true);
+  expect(state.fetch.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'POST']);
+  const [read, post] = state.fetch.mock.calls;
+  expect(new Headers(read![1].headers).has('content-type')).toBe(false);
+  expect(new Headers(post![1].headers).get('content-type')).toBe('application/json');
+  const fields = { accountKeyId: v.accountKeyId, kind: 'browser' as const, subjectId: browser.browserId, revokedAt: Date.now() };
+  const revoke = { version: 1, ...fields, signature: await c.sign(await c.importPrivate(vectors.account.accountPrivateKeyPkcs8), c.inputs.revocation(fields)) };
+  state.fetch.mockClear().mockResolvedValueOnce(Response.json({ revocations: [revoke] }));
+  expect(await vault.registerSessionBrowser(browser)).toBe(false);
+  expect(state.fetch).toHaveBeenCalledOnce();
+  expect(await vault.currentBrowser()).toBeNull();
+});
+it('never registers a different browser after a key change during the list request', async () => {
+  await auth.startAccountLogin('user', 'local'); await auth.finishAccountLogin(v.userId);
+  const browser = (await vault.currentBrowser())!;
+  state.fetch.mockClear().mockImplementationOnce(async () => {
+    await vault.clearBrowser(browser.browserId);
+    return Response.json({ revocations: [] });
+  });
+  await expect(vault.registerSessionBrowser(browser)).rejects.toMatchObject({ code: 'accountUnlockRequired' });
+  expect(state.fetch).toHaveBeenCalledOnce();
+});
 it('does not restore a browser key if sign-out happens during an idempotent certificate POST', async () => {
   await auth.startAccountLogin('user', 'local'); await auth.finishAccountLogin(v.userId);
   vault.closeUnlockWindow();

@@ -1,5 +1,4 @@
-import { PullRequestsPanel } from './git/pr/PullRequestsPanel';
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { AppWindow, CalendarClock, Code2, GitBranch, PanelRight, RotateCw } from 'lucide-react';
 import type { WebPanelContribution, WorkbenchInspector, WorkbenchToolPanel } from '@pockymoe/thread-ui';
@@ -8,13 +7,15 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto } from '@pockymoe/shared';
 import { environmentText as et } from '../lib/environmentI18n';
 import { useSchedulesAttention } from '../lib/schedules/data';
-import { SchedulesContent } from '../pages/SchedulesPage';
 import { DshConsoleEmbed } from './DshConsoleEmbed';
 import type { DshConsoleTarget } from './DshHarnessPanel';
-import { ThreadGitPanel } from './git/ThreadGitPanel';
 import { WebPanelView } from './WebPanelView';
 import { webPanelView } from './webPanels';
 import './thread-inspector.css';
+
+const ThreadGitPanel = lazy(() => import('./git/ThreadGitPanel').then(module => ({ default: module.ThreadGitPanel })));
+const SchedulesContent = lazy(() => import('../pages/SchedulesPage').then(module => ({ default: module.SchedulesContent })));
+const PullRequestsPanel = lazy(() => import('./git/pr/PullRequestsPanel').then(module => ({ default: module.PullRequestsPanel })));
 
 export type DockBuiltInView = 'git' | 'schedules';
 export type InspectorView = DockBuiltInView | 'dsh-console' | `panel:${string}`;
@@ -255,7 +256,8 @@ export function useThreadInspector({
         : undefined,
     // Keyed by device and thread: switching threads never shows the previous
     // thread's diff, request, schedules scope or decision target.
-    content: shown === 'git'
+    content: <Suspense fallback={<div className="product-skeleton h-24" aria-busy="true" />}>
+      {shown === 'git'
       ? <ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
       : shown === 'schedules'
         ? <SchedulesContent key={`schedules:${scope}`} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
@@ -272,7 +274,8 @@ export function useThreadInspector({
           )
           : panel && deviceId
             ? <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />
-            : null,
+            : null}
+    </Suspense>,
     onClose: () => setView(null),
   } : null;
 

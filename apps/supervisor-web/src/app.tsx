@@ -2,6 +2,8 @@ import { devicesHref } from './lib/devicesRoute';
 import { useHostSurface } from './desktop/surface';
 import { MobileHostBoundary, MobileActivity } from './mobile/MobileHost';
 import { useSessionRevision } from './lib/useSessionRevision';
+import { sessionRevision } from './lib/sessionActor';
+import { prioritizeThread } from './lib/relayStartup';
 import { BoundedThreadOutlet, RetainedDesktopRoute } from './desktop/RetainedRoute';
 import { useOpeningThread } from './lib/openingThread';
 import { HostScopeRouteGate } from './components/HostScopeRouteGate';
@@ -12,15 +14,13 @@ import {
 } from './lib/transcriptPreferences';
 import { appUrl, webBase } from './lib/webBase';
 import { HostCapabilitiesProvider, UnscopedOnly, useHostScope } from './lib/hostCapabilities';
-import { relayDeviceIdFromPath } from './lib/relayRoutes';
+import { relayDeviceIdFromPath, threadIdFromPath } from './lib/relayRoutes';
 import { AccountSessionGate } from './components/AccountSessionGate';
-import { SharedInvitePage } from './pages/SharedInvitePage';
 import { WorkspaceDocumentNavigationGuard } from "./components/WorkspaceDocumentNavigationGuard";
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { installNotificationRouteResponder } from './lib/relayPush';
 import { PortPreviewPage } from './pages/PortPreviewPage';
 import { AccountUnlockPrompt } from './components/AccountUnlockPrompt';
-import { PublicThreadPage } from './pages/PublicThreadPage';
 import {
   BrowserRouter,
   Navigate,
@@ -55,19 +55,11 @@ import { DeviceSettingsDialog } from './components/DeviceSettingsDialog';
 import { TourProvider } from './components/onboarding/TourProvider';
 import { ThreadMapProvider } from './components/ThreadMapHost';
 import { LoginPage } from './pages/LoginPage';
-import { RelayAccountPage } from './pages/RelayAccountPage';
-import { SchedulesPage } from './pages/SchedulesPage';
-import { OrgsPage } from './pages/orgs/OrgsPage';
-import { ProjectPage } from './pages/projects/ProjectPage';
 import { SharePendingPage } from './pages/SharePendingPage';
 import { onSharePending, SHARE_PENDING_PATH, sharePendingHref } from './lib/sharePending';
 import { DevicesEntryRoute } from './pages/DevicesEntryRoute';
-import { RelayGuidePage } from './pages/RelayGuidePage';
-import { HelpPage } from './pages/HelpPage';
 import { RelayPortalPage } from './pages/RelayPortalPage';
-import { RelaySettingsPage } from './pages/RelaySettingsPage';
-import { ThreadDetailPage } from './pages/ThreadDetailPage';
-import { ThreadImportPage } from './pages/ThreadImportPage';
+import { prepareDesktopThread, ThreadDetailPage } from './pages/ThreadDetailPage';
 import { CreateWindowsProvider } from './components/create/CreateWindows';
 import { NewThreadRoute, NewWorkspaceRoute } from './components/create/CreateRoutes';
 import { ThreadsPage } from './pages/ThreadsPage';
@@ -89,10 +81,21 @@ import { effectiveColorMode, themeChromeColor, useThemeRegistry } from './lib/th
 
 // The relay admin console is for the relay's administrator only.
 const RelayAdminPage = lazy(() => import('./pages/RelayAdminPage').then(module => ({ default: module.RelayAdminPage })));
+const SchedulesPage = lazy(() => import('./pages/SchedulesPage').then(module => ({ default: module.SchedulesPage })));
+const OrgsPage = lazy(() => import('./pages/orgs/OrgsPage').then(module => ({ default: module.OrgsPage })));
+const ProjectPage = lazy(() => import('./pages/projects/ProjectPage').then(module => ({ default: module.ProjectPage })));
+const HelpPage = lazy(() => import('./pages/HelpPage').then(module => ({ default: module.HelpPage })));
+const ThreadImportPage = lazy(() => import('./pages/ThreadImportPage').then(module => ({ default: module.ThreadImportPage })));
+const RelayGuidePage = lazy(() => import('./pages/RelayGuidePage').then(module => ({ default: module.RelayGuidePage })));
+const PublicThreadPage = lazy(() => import('./pages/PublicThreadPage').then(module => ({ default: module.PublicThreadPage })));
+const RelayAccountPage = lazy(() => import('./pages/RelayAccountPage').then(module => ({ default: module.RelayAccountPage })));
+const RelaySettingsPage = lazy(() => import('./pages/RelaySettingsPage').then(module => ({ default: module.RelaySettingsPage })));
+const SharedInvitePage = lazy(() => import('./pages/SharedInvitePage').then(module => ({ default: module.SharedInvitePage })));
 const DesktopWindowFrame = lazy(() => import('./desktop/DesktopWindowFrame'));
 const DesktopEntry = lazy(() => import('./desktop/DesktopEntry'));
 const DesktopDevicesRoute = lazy(() => import('./desktop/DevicesRoute'));
-const WebEntry = lazy(() => import('./desktop/WebEntry'));
+const loadWebEntry = () => import('./desktop/WebEntry');
+const WebEntry = lazy(loadWebEntry);
 const WebDevicesRoute = lazy(() => import('./desktop/WebDevicesRoute'));
 
 const PHONE_DOCK_STORAGE_KEY = 'pockymoe.phoneDock';
@@ -106,6 +109,18 @@ function RoutePluginProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
   const deviceId = relayDeviceIdFromPath(location.pathname) ?? (relayModeActive() ? readSelectedRelayDeviceId() ?? undefined : null);
   const adapter = useMemo(() => devicePluginAdapter(deviceId), [deviceId]);
+  // This provider first mounts after both relay gates. Subsequent navigations
+  // already have preparation and cancellation in BoundedThreadOutlet.
+  const initialPath = useRef(location.pathname);
+  const surface = useHostSurface();
+  useLayoutEffect(() => {
+    if (surface !== 'browser' || !relayModeActive() || !window.matchMedia('(min-width: 640px)').matches) return;
+    const device = relayDeviceIdFromPath(initialPath.current);
+    const thread = threadIdFromPath(initialPath.current);
+    if (device && thread && /^[0-9a-f-]{36}$/i.test(thread)) {
+      return prioritizeThread(prepareDesktopThread(thread, device));
+    }
+  }, [surface]);
 
   return (
     // The device's plugins swap in place: a key here remounted the whole app on a
@@ -655,12 +670,16 @@ export function RelayGate({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   const [state, setState] = useState<
     | { status: 'checking' }
-    | { status: 'authenticated'; session: RelaySessionDto }
+    | { status: 'authenticated'; session: RelaySessionDto; revision: number }
     | { status: 'loginRequired' }
   >({ status: 'checking' });
 
   useEffect(() => {
     let cancelled = false;
+    if (!window.pockymoeHost && threadIdFromPath(location.pathname) &&
+        window.matchMedia('(min-width: 640px)').matches) {
+      void loadWebEntry().catch(() => {});
+    }
     fetchRelaySession()
       .then((session) => {
         if (cancelled) {
@@ -668,7 +687,7 @@ export function RelayGate({ children }: { children: React.ReactNode }) {
         }
         setState(
           session.authenticated && session.user?.role !== 'admin'
-            ? { status: 'authenticated', session }
+            ? { status: 'authenticated', session, revision: sessionRevision() }
             : { status: 'loginRequired' },
         );
       })
@@ -700,7 +719,7 @@ export function RelayGate({ children }: { children: React.ReactNode }) {
     );
   }
 
-  return <AccountSessionGate>{children}</AccountSessionGate>;
+  return <AccountSessionGate initial={state}>{children}</AccountSessionGate>;
 }
 
 /** A new device's protection finishes by itself while the account is unlocked. */
@@ -763,23 +782,23 @@ function SupervisorRoutes({
         <Route path="/desktop/devices/:id/setup" element={<Suspense fallback={<DesktopOpening />}>{surface === 'desktop' ? <DesktopDevicesRoute /> : <WebDevicesRoute />}</Suspense>} />
         <Route path="/workspaces" element={<WorkspacesPage />} />
         <Route path="/workspaces/new" element={<NewWorkspaceRoute />} />
-        <Route path="/relay-account" element={<RelayAccountPage />} />
-        <Route path="/schedules" element={<SchedulesPage />} />
-        <Route path="/desktop/orgs" element={<OrgsPage />} />
-        <Route path="/desktop/orgs/:orgId" element={<OrgsPage />} />
-        <Route path="/desktop/orgs/:orgId/sandboxes/:sandboxId" element={<OrgsPage />} />
-        <Route path="/desktop/projects/:projectId" element={<ProjectPage />} />
+        <Route path="/relay-account" element={<Suspense fallback={<DesktopOpening />}><RelayAccountPage /></Suspense>} />
+        <Route path="/schedules" element={<Suspense fallback={<DesktopOpening />}><SchedulesPage /></Suspense>} />
+        <Route path="/desktop/orgs" element={<Suspense fallback={<DesktopOpening />}><OrgsPage /></Suspense>} />
+        <Route path="/desktop/orgs/:orgId" element={<Suspense fallback={<DesktopOpening />}><OrgsPage /></Suspense>} />
+        <Route path="/desktop/orgs/:orgId/sandboxes/:sandboxId" element={<Suspense fallback={<DesktopOpening />}><OrgsPage /></Suspense>} />
+        <Route path="/desktop/projects/:projectId" element={<Suspense fallback={<DesktopOpening />}><ProjectPage /></Suspense>} />
         <Route path="/relay-devices" element={<DevicesEntryRoute />} />
         <Route path={SHARE_PENDING_PATH} element={<SharePendingPage />} />
-        <Route path="/relay-settings" element={<RelaySettingsPage />} />
+        <Route path="/relay-settings" element={<Suspense fallback={<DesktopOpening />}><RelaySettingsPage /></Suspense>} />
         <Route path="/threads" element={<ThreadsPage />} />
-        <Route path="/threads/import" element={<ThreadImportPage />} />
+        <Route path="/threads/import" element={<Suspense fallback={<DesktopOpening />}><ThreadImportPage /></Suspense>} />
         <Route path="/threads/new" element={<NewThreadRoute />} />
         <Route path="/threads/:id" element={<ThreadRoutePluginScope><ThreadDetailPage /></ThreadRoutePluginScope>} />
         <Route path="/devices/:relayDeviceId/workspaces" element={<WorkspacesPage />} />
         <Route path="/devices/:relayDeviceId/workspaces/new" element={<NewWorkspaceRoute />} />
         <Route path="/devices/:relayDeviceId/threads" element={<ThreadsPage />} />
-        <Route path="/devices/:relayDeviceId/threads/import" element={<ThreadImportPage />} />
+        <Route path="/devices/:relayDeviceId/threads/import" element={<Suspense fallback={<DesktopOpening />}><ThreadImportPage /></Suspense>} />
         <Route path="/devices/:relayDeviceId/threads/new" element={<NewThreadRoute />} />
         <Route path="/devices/:relayDeviceId/threads/:id" element={<ThreadRoutePluginScope><ThreadDetailPage /></ThreadRoutePluginScope>} />
         <Route
@@ -873,12 +892,12 @@ export function App() {
         <QuietEnrollment />
         <SharePendingRedirect />
           <Routes>
-            <Route path="/shared" element={<SharedInvitePage />} />
+            <Route path="/shared" element={<Suspense fallback={<DesktopOpening />}><SharedInvitePage /></Suspense>} />
             <Route path="/devices/:deviceId/ports/:mappingId" element={<RelayGate><PortPreviewPage /></RelayGate>} />
-            <Route path="/s/:id" element={<PublicThreadPage />} />
-            <Route path="/relay-guide" element={<RelayGuidePage />} />
-            <Route path="/help" element={<HelpPage />} />
-            <Route path="/help/:topic" element={<HelpPage />} />
+            <Route path="/s/:id" element={<Suspense fallback={<DesktopOpening />}><PublicThreadPage /></Suspense>} />
+            <Route path="/relay-guide" element={<Suspense fallback={<DesktopOpening />}><RelayGuidePage /></Suspense>} />
+            <Route path="/help" element={<Suspense fallback={<DesktopOpening />}><HelpPage /></Suspense>} />
+            <Route path="/help/:topic" element={<Suspense fallback={<DesktopOpening />}><HelpPage /></Suspense>} />
             <Route path="/relay-portal" element={<RelayPortalPage />} />
             <Route path="/relay-admin" element={<Suspense fallback={null}><RelayAdminPage /></Suspense>} />
             <Route

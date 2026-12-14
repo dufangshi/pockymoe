@@ -1,4 +1,4 @@
-import { observeSessionActor } from './sessionActor';
+import { observeSessionActor, sessionRevision } from './sessionActor';
 import { translate } from '@pockymoe/thread-ui/i18n';
 import { unlockCause, type UnlockCause } from './unlockCause';
 import type { AccountKeyInfo, BoundDevice, BrowserIdentity, DeviceCertificate, Revocation, UnlockedAccount, UnlockReason } from './accountVault';
@@ -31,7 +31,10 @@ export class AccountTrustError extends Error {
 }
 export async function accountRequest<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch(relayUrl(path), { method, credentials: 'include', cache: 'no-store',
-    headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    // An empty GET needs no JSON content type. Keeping it a simple CORS read
+    // avoids a preflight on each signed browser-list refresh.
+    ...(method === 'GET' && body === undefined ? {} : { headers: { 'content-type': 'application/json' } }),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   if (!response.ok) {
     const data = await response.json().catch(() => null) as { code?: string } | null;
     throw new AccountTrustError(data?.code ?? 'accountRequestFailed');
@@ -262,6 +265,25 @@ export async function unlockAccount(secret: string, recovery = false) {
   const vault = await accountRequest<Vault>('relay/account/vault');
   return openVault(vault, secret, recovery, id);
 }
+/** Session startup can renew an existing certificate, never enroll a replacement.
+ * Use one fresh signed list for the removal decision and the registration. */
+export async function registerSessionBrowser(expected: BrowserIdentity) {
+  const revision = sessionRevision();
+  const revoked = await accountRevocations(true);
+  const browser = await currentBrowser();
+  if (revision !== sessionRevision() || !browser || browser.userId !== expected.userId ||
+      browser.accountKeyId !== expected.accountKeyId || browser.browserId !== expected.browserId) {
+    throw new AccountTrustError('accountUnlockRequired');
+  }
+  if (revoked.some(r => r.kind === 'browser' && r.subjectId === browser.browserId)) {
+    await clearBrowser(browser.browserId);
+    return false;
+  }
+  await publishBrowser(browser, browserLabel());
+  if (revision !== sessionRevision()) throw new AccountTrustError('accountUnlockRequired');
+  return true;
+}
+
 export async function registerBrowser(label = browserLabel(), source = 'registerBrowser') {
   let browser = await currentBrowser();
   const revoked = await accountRevocations(true);
@@ -279,6 +301,9 @@ export async function registerBrowser(label = browserLabel(), source = 'register
     browser = { userId: handle.userId, accountKeyId: handle.accountKeyId, accountPublicKey: handle.accountPublicKey,
       browserId: fields.browserId, privateKey: pair.privateKey, certificate: { version: 1, ...fields, signature: await handle.sign(c.inputs.browser(fields)) } };
   }
+  return publishBrowser(browser, label, w);
+}
+async function publishBrowser(browser: BrowserIdentity, label: string, w?: WindowState) {
   await accountRequest('relay/account/browsers', 'POST', { certificate: browser.certificate, label: label.slice(0, 80) });
   if (w) {
     if (windowState() !== w) throw new AccountTrustError('accountUnlockExpired');

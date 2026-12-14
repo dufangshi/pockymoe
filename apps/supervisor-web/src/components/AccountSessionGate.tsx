@@ -1,11 +1,12 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { KeyRound, LockKeyhole, ShieldAlert } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { currentSessionActor, sessionRevision } from '../lib/sessionActor';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { isOAuthAccount, setAccountSession, type AccountSessionState } from '../lib/accountAuth';
 import { currentBrowser } from '../lib/accountVault';
-import { ACCOUNT_CHANGED, AccountTrustError, accountRevocations, changeAccountPassword, clearBrowser, registerBrowser, startAccountOver, unlockAccount } from '../lib/accountVaultState';
+import { ACCOUNT_CHANGED, AccountTrustError, changeAccountPassword, registerBrowser, registerSessionBrowser, startAccountOver, unlockAccount } from '../lib/accountVaultState';
 import { fetchRelaySession, relayLogout } from '../lib/api';
 import { AccountSetupFlow } from './auth/AccountSetupFlow';
 import { AuthCard, AuthField, AuthLink, AuthLoading, AuthShell, AuthSubmit, SignedInFooter } from './auth/AuthUi';
@@ -26,7 +27,11 @@ const message = (caught: unknown) => caught instanceof Error ? caught.message : 
  * relay session what this browser still needs (set up the account, sign in again,
  * unlock, or finish a reset) and always offers a way to sign out.
  */
-export function AccountSessionGate({ children }: { children: ReactNode }) {
+export function AccountSessionGate({ children, initial }: {
+  children: ReactNode;
+  initial?: { session: Awaited<ReturnType<typeof fetchRelaySession>>; revision: number };
+}) {
+  const first = useRef(initial);
   useI18n();
   const navigate = useNavigate(), location = useLocation();
   const [gate, setGate] = useState<Gate>({ kind: 'loading' });
@@ -35,8 +40,12 @@ export function AccountSessionGate({ children }: { children: ReactNode }) {
 
   const evaluate = useCallback(async () => {
     try {
-      const session = await fetchRelaySession();
+      const entry = first.current;
+      first.current = undefined;
+      const session = entry?.session.user && entry.revision === sessionRevision() &&
+        currentSessionActor() === `relay:${entry.session.user.id}` ? entry.session : await fetchRelaySession();
       if (!session.authenticated || !session.user) { goToSignIn(); return; }
+      const revision = sessionRevision();
       setName(session.user.username || session.user.email || null);
       const account = (session as typeof session & { account?: AccountSessionState & { recentAuth?: boolean; browserBound?: boolean } }).account;
       setOAuth(account?.mode === 'oauth' || await isOAuthAccount());
@@ -49,9 +58,8 @@ export function AccountSessionGate({ children }: { children: ReactNode }) {
       if (!browser) { setGate(account?.browserBound ? { kind: 'reauth', keyLost: true } : { kind: 'unlock', removed: false }); return; }
       // A removed browser learns it from the account-signed list and must unlock
       // again; check first so registration never opens a second prompt.
-      const revoked = (await accountRevocations(true)).some(r => r.kind === 'browser' && r.subjectId === browser.browserId);
-      if (revoked) { await clearBrowser(browser.browserId); setGate({ kind: 'unlock', removed: true }); return; }
-      await registerBrowser(undefined, 'session-gate');
+      if (revision !== sessionRevision() || browser.userId !== session.user.id) throw new AccountTrustError('accountUnlockRequired');
+      if (!await registerSessionBrowser(browser)) { setGate({ kind: 'unlock', removed: true }); return; }
       setGate({ kind: 'ready' });
     } catch (caught) { setGate({ kind: 'error', message: message(caught) }); }
   }, []);

@@ -92,6 +92,7 @@ it('exposes one rail entry for Git and schedules, defaults to Git, and reopens t
   // First press opens default view (Git).
   fireEvent.click(dockBtn);
   expect(dockBtn).toHaveAttribute('aria-pressed', 'true');
+  await screen.findByText('git device-a:one');
   expect(screen.getByRole('complementary', { name: 'Git' })).toHaveTextContent('git device-a:one');
   expect(localStorage.getItem('pockymoe.workbench.inspector')).toBe('git');
   expect(localStorage.getItem('pockymoe.workbench.inspector.last')).toBe('git');
@@ -106,6 +107,7 @@ it('exposes one rail entry for Git and schedules, defaults to Git, and reopens t
 
   // Switch to Schedules: renders docked SchedulesContent scoped to this device & thread.
   fireEvent.click(schedBtn);
+  await screen.findByText('schedules dock=true device-a:one');
   expect(screen.getByRole('complementary', { name: 'Schedules' })).toHaveTextContent('schedules dock=true device-a:one');
   expect(schedBtn).toHaveAttribute('aria-pressed', 'true');
   expect(localStorage.getItem('pockymoe.workbench.inspector')).toBe('schedules');
@@ -120,6 +122,7 @@ it('exposes one rail entry for Git and schedules, defaults to Git, and reopens t
 
   // Pressing it once more reopens directly on Schedules.
   fireEvent.click(dockBtn);
+  await screen.findByText('schedules dock=true device-a:one');
   expect(screen.getByRole('complementary', { name: 'Schedules' })).toHaveTextContent('schedules dock=true device-a:one');
 });
 
@@ -167,11 +170,11 @@ it('never carries content across threads and falls back cleanly when last view i
   const view = render(<Harness schedulesAvailable={false} />);
   // Schedules unavailable -> falls back to Git.
   fireEvent.click(screen.getByRole('button', { name: 'Thread panel' }));
-  expect(screen.getByText('git device-a:one')).toBeVisible();
+  expect(await screen.findByText('git device-a:one')).toBeVisible();
   expect(JSON.stringify(localStorage)).not.toContain('device-a');
 
   view.rerender(<Harness id="two" device="device-b" schedulesAvailable />);
-  expect(screen.getByText('git device-b:two')).toBeVisible();
+  expect(await screen.findByText('git device-b:two')).toBeVisible();
   expect(screen.queryByText('git device-a:one')).toBeNull();
   expect(screen.getByText('Thread two')).toBeVisible();
   await waitFor(() => expect(screen.getByText('Thread two')).toBeVisible());
@@ -181,13 +184,13 @@ it('never carries content across threads and falls back cleanly when last view i
   expect(localStorage.getItem('pockymoe.workbench.inspector')).toBeNull();
 });
 
-it('shares the dock with Files: opening one closes the other', () => {
+it('shares the dock with Files: opening one closes the other', async () => {
   const closeFiles = vi.fn();
   const view = render(<Harness filesOpen closeFiles={closeFiles} />);
   fireEvent.click(screen.getByRole('button', { name: 'Thread panel' }));
   expect(closeFiles).toHaveBeenCalledOnce();
   view.rerender(<Harness closeFiles={closeFiles} />);
-  expect(screen.getByText('git device-a:one')).toBeVisible();
+  expect(await screen.findByText('git device-a:one')).toBeVisible();
   expect(localStorage.getItem('pockymoe.workbench.inspector')).toBe('git');
   view.rerender(<Harness filesOpen closeFiles={closeFiles} />);
   expect(screen.queryByRole('complementary')).toBeNull();
