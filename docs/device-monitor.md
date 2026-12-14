@@ -5,6 +5,15 @@ Supervisor collects CPU and memory locally, and the relay forwards the endpoint
 through normal authenticated transport. Owners and device-scoped grants may read
 it; thread/workspace-scoped grants cannot inspect the host.
 
+The response also carries a fresh `backend` object for this Supervisor.
+`sourceControlWorker` reports `starts`, `active` and `scans` for pull request
+monitoring. `database` includes `readerCount` and two groups, `readers` for
+history snapshots and `writer` for all access through the shared connection.
+Each reports `calls`, `active`, `waitUs`, `maxWaitUs`, `holdUs` and `maxHoldUs`.
+Reader wait includes blocking-pool scheduling. Totals and maxima accumulate
+since startup. Compare two samples for rates. No query text, names, paths or
+identifiers are included.
+
 CPU percentages use native counter differences through `sysinfo`, shared between
 readers. First use, and reopening after a pause longer than 15 seconds, warm the
 counter for one second. `sampleWindowMs` describes the averaging interval.

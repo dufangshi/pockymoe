@@ -1057,11 +1057,20 @@ async fn version() -> Json<VersionDto> {
 
 async fn device_metrics(State(state): State<AppState>) -> Response {
     match state.device_monitor.snapshot().await {
-        Ok(metrics) => (
-            [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(metrics),
-        )
-            .into_response(),
+        Ok(metrics) => {
+            // These are local cumulative counters. Sample at request time even
+            // when the slower hardware readings came from the monitor cache.
+            let mut response = json!(metrics);
+            response["backend"] = json!({
+                "database": state.db.access_metrics(),
+                "sourceControlWorker": state.source_control_worker_metrics(),
+            });
+            (
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(response),
+            )
+                .into_response()
+        }
         Err(error) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "metrics_unavailable",
