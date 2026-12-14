@@ -82,10 +82,11 @@ pub(super) fn shared_outside_projects(conn: &Connection, device_id: &str) -> boo
 }
 
 fn shared_for_control(conn: &Connection, device_id: &str, projects: bool) -> bool {
-    let base = conn
-        .query_row(
-            &format!(
-                "SELECT EXISTS(
+    // Cache the query plan only. Grants, expiry and the project scope
+    // are evaluated afresh on every invocation.
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT EXISTS(
                SELECT 1 FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
                WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
                  AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
@@ -97,15 +98,21 @@ fn shared_for_control(conn: &Connection, device_id: &str, projects: bool) -> boo
                  AND g.pending=0 AND g.acceptance_state='accepted' AND (g.thread_access='control' OR g.can_create_threads=1)
                UNION ALL
                SELECT 1 {PROJECT_CONTROL} AND ?4)"
-            ),
-            params![
-                device_id,
-                now_rfc3339(),
-                chrono::Utc::now().timestamp_millis(),
-                projects
-            ],
-            |row| row.get(0),
         )
+    });
+    let base = conn
+        .prepare_cached(&SQL)
+        .and_then(|mut stmt| {
+            stmt.query_row(
+                params![
+                    device_id,
+                    now_rfc3339(),
+                    chrono::Utc::now().timestamp_millis(),
+                    projects
+                ],
+                |row| row.get(0),
+            )
+        })
         // Fail closed: an unreadable answer must not open the owner's other devices.
         .unwrap_or(true);
     // Org-level device members are not a project either: they count for both
@@ -1174,6 +1181,8 @@ mod tests {
                  UPDATE relay_access_grants SET can_create_threads=0;",
             )
             .unwrap();
+        let devices = crate::list_user_devices(&fixture.state, "owner").await;
+        assert!(devices.iter().all(|d| d["sharedControl"] == false));
         let task = fixture.request("a", a, frame("restored", "b"), Duration::from_secs(10));
         let forwarded = receive(&mut b_rx).await;
         assert_eq!(forwarded["peer"]["sharedControl"], false);
@@ -1183,6 +1192,32 @@ mod tests {
         task.await.unwrap();
         assert_eq!(receive(&mut a_rx).await["requestId"], "restored");
         assert!(c_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn device_list_never_nests_socket_and_database_locks() {
+        let fixture = Fixture::new("device-list-locks").await;
+        let state = &fixture.state;
+        let mut readers = Vec::new();
+        for _ in 0..state.store.reads.size().max(1) {
+            readers.push(state.store.read().await);
+        }
+        let mut list = std::pin::pin!(crate::list_user_devices(state, "owner"));
+        assert!(futures_util::poll!(&mut list).is_pending());
+        let sockets = state
+            .sockets
+            .try_write()
+            .expect("waiting for DB held sockets");
+        readers.clear();
+        assert!(futures_util::poll!(&mut list).is_pending());
+        for _ in 0..state.store.reads.size().max(1) {
+            readers.push(
+                futures_util::FutureExt::now_or_never(state.store.read())
+                    .expect("waiting for sockets held a reader"),
+            );
+        }
+        drop(sockets);
+        assert_eq!(list.await.len(), 4);
     }
 
     #[tokio::test]

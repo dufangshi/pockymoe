@@ -998,18 +998,19 @@ pub(crate) fn is_sandbox_device(conn: &Connection, device: &str) -> bool {
 
 /// `{sandboxId, orgId, orgName}` for a sandbox device in the device list.
 pub(crate) fn device_label(conn: &Connection, device: &str) -> Option<Value> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT s.id,s.org_id,o.name FROM relay_org_sandboxes s JOIN relay_orgs o ON o.id=s.org_id
          WHERE s.device_id=?1",
-        [device],
-        |r| {
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([device], |r| {
             Ok(json!({
                 "sandboxId": r.get::<_, String>(0)?,
                 "orgId": r.get::<_, String>(1)?,
                 "orgName": r.get::<_, String>(2)?,
             }))
-        },
-    )
+        })
+    })
     .optional()
     .ok()
     .flatten()

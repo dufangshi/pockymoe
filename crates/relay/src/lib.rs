@@ -826,10 +826,6 @@ struct DeviceJsonInput<'a> {
     owner_user_id: &'a str,
     name: &'a str,
     created_at: &'a str,
-    connected: bool,
-    connected_at: Option<&'a str>,
-    last_seen_at: Option<&'a str>,
-    clock_skew_ms: Option<i64>,
     token: Option<&'a str>,
     token_preview: Option<&'a str>,
     shared_control: bool,
@@ -846,10 +842,10 @@ fn device_json(input: DeviceJsonInput<'_>) -> Value {
             .map(str::to_string)
             .or_else(|| input.token.map(preview_token))
             .unwrap_or_else(|| "••••".into()),
-        "connected": input.connected,
-        "connectedAt": input.connected_at,
-        "lastSeenAt": input.last_seen_at,
-        "clockSkewMs": input.clock_skew_ms,
+        "connected": false,
+        "connectedAt": null,
+        "lastSeenAt": null,
+        "clockSkewMs": null,
         "createdAt": input.created_at,
         "sharedControl": input.shared_control
     })
@@ -2248,42 +2244,43 @@ async fn update_account_password(
 }
 
 async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
-    let connected = state.sockets.read().await;
-    let conn = state.store.read().await;
+    let mut devices = owned_devices(&*state.store.read().await, user_id);
+    // Neither waiting for a reader nor evaluating ACLs should block socket
+    // registration, heartbeats or disconnects.
+    let sockets = state.sockets.read().await;
+    for device in &mut devices {
+        let id = device["id"].as_str().expect("device id");
+        if let Some(socket) = sockets.get(id) {
+            device["connected"] = json!(state.presence.online(&sockets, id));
+            device["connectedAt"] = json!(socket.connected_at);
+            device["lastSeenAt"] = json!(socket.last_seen_at);
+            device["clockSkewMs"] = json!(socket.clock_skew_ms);
+        }
+    }
+    devices
+}
+
+fn owned_devices(conn: &Connection, user_id: &str) -> Vec<Value> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id,owner_user_id,name,created_at,token,token_preview
+        .prepare_cached(
+            "SELECT id,name,created_at,token_preview
              FROM relay_devices
              WHERE owner_user_id=?1
              ORDER BY created_at ASC",
         )
         .expect("stmt");
-    stmt.query_map(params![user_id], |row| {
+    stmt.query_map([user_id], |row| {
         let id: String = row.get(0)?;
-        let owner: String = row.get(1)?;
-        let name: String = row.get(2)?;
-        let created_at: String = row.get(3)?;
-        let _token: Option<String> = row.get(4)?;
-        let token_preview: Option<String> = row.get(5)?;
-        let sandbox = sandboxes::device_label(&conn, &id);
         let mut value = device_json(DeviceJsonInput {
             id: &id,
-            owner_user_id: &owner,
-            name: &name,
-            created_at: &created_at,
-            connected: state.presence.online(&connected, &id),
-            connected_at: connected
-                .get(&id)
-                .map(|socket| socket.connected_at.as_str()),
-            last_seen_at: connected
-                .get(&id)
-                .map(|socket| socket.last_seen_at.as_str()),
-            clock_skew_ms: connected.get(&id).and_then(|socket| socket.clock_skew_ms),
+            owner_user_id: user_id,
+            name: &row.get::<_, String>(1)?,
+            created_at: &row.get::<_, String>(2)?,
             token: None,
-            token_preview: token_preview.as_deref(),
-            shared_control: peer::device_shared_for_control(&conn, &id),
+            token_preview: row.get::<_, Option<String>>(3)?.as_deref(),
+            shared_control: peer::device_shared_for_control(conn, &id),
         });
-        if let Some(sandbox) = sandbox {
+        if let Some(sandbox) = sandboxes::device_label(conn, &id) {
             value["sandbox"] = sandbox;
         }
         Ok(value)
@@ -3369,10 +3366,6 @@ async fn create_device(
             owner_user_id: &user.id,
             name,
             created_at: &created_at,
-            connected: false,
-            connected_at: None,
-            last_seen_at: None,
-            clock_skew_ms: None,
             token: Some(&token),
             token_preview: Some(&token_preview),
             shared_control: false,
