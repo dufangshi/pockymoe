@@ -44,7 +44,7 @@ impl Supervisor {
         self.observe_execution(id).await?;
         let thread = self.get_thread(id)?;
         let workspace = self.get_workspace(&thread.workspace_id)?;
-        let (numbers, mut turns) = self.load_selected_turns(id, selection)?;
+        let (numbers, mut turns) = self.load_selected_turns(id, selection).await?;
         self.hydrate_missing_harness_usage(&thread, &mut turns)
             .await?;
         self.hydrate_legacy_claude_reply_phases(&thread, &mut turns)
@@ -64,7 +64,7 @@ impl Supervisor {
         })
     }
 
-    fn load_selected_turns(
+    async fn load_selected_turns(
         &self,
         thread_id: &str,
         selection: TurnSelection<'_>,
@@ -74,7 +74,8 @@ impl Supervisor {
             TurnSelection::Latest(count) => (None, i64::from(count)),
             TurnSelection::Ids(ids) => (Some(serde_json::to_string(ids)?), -1),
         };
-        self.db.with(|conn| {
+        let thread_id = thread_id.to_owned();
+        self.db.read_snapshot(HistoryRead::Full, move |conn| {
             // Numbering reads only (id, ordinal) for the thread; the selected
             // rows alone are joined back for their metadata.
             let mut stmt = conn.prepare(&format!(
@@ -116,12 +117,12 @@ impl Supervisor {
             let mut turns = Vec::with_capacity(rows.len());
             for (number, mut turn) in rows {
                 turn.items = items.remove(&turn.id).unwrap_or_default();
-                peer_work::annotate(conn, thread_id, &turn.id, &mut turn.items, true)?;
+                peer_work::annotate(conn, &thread_id, &turn.id, &mut turn.items, true)?;
                 numbers.push(number);
                 turns.push(turn);
             }
             Ok((numbers, turns))
-        })
+        }).await
     }
 
     /// The export turn picker reads turn metadata and user messages only; it

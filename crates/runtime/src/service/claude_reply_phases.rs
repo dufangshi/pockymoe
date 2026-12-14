@@ -112,7 +112,8 @@ mod tests {
             assert_eq!(detail.items.last().unwrap().extra["responsePhase"], "final");
         }
         let raw = supervisor
-            .load_items_for_turn(&thread.id, "report")
+            .db
+            .with(|conn| Supervisor::read_items_for_turn(conn, &thread.id, "report"))
             .unwrap();
         assert!(
             !raw.last().unwrap().extra.contains_key("responsePhase"),

@@ -70,9 +70,13 @@ async fn history_details_survive_full_reads_export_fork_and_transcript_pages() -
     late.detail_text = None;
     late.status = Some("running".into());
     s.upsert_history_item(&id, "turn", &late)?;
+    let reads = || s.db.access_metrics()["readers"]["calls"].as_u64().unwrap();
+    let before = reads();
     let full = s.get_thread_turn_detail(&id, "turn").await?;
     let export = s.get_thread_turns(&id, TurnSelection::Latest(1)).await?;
     let mut snapshot = s.get_thread_detail(&id, None).await?;
+    // Each path must decode the frames on a single read-only snapshot.
+    assert_eq!(reads() - before, 3);
     let fork_session = |session: &str| crate::actor::StartSessionResult {
         provider_session_id: session.into(),
         model: None,

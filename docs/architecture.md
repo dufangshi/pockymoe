@@ -74,10 +74,14 @@ defers `commandExecution` and `fileChange` output: the item carries
 `GET /api/threads/{id}/items/{itemId}/detail` (`{id, kind, title, text}`) when
 the item is opened. WebSocket item events use the same deferral.
 
-Summary pages read the count, cursor, turn metadata and conversation items
-from one committed SQLite snapshot. Two read-only connections per database,
-each with a 4 MiB page-cache target, share that work. A request waits for a
-reader before starting a blocking job. The reader scans each turn once in
+Each history page reads the count, cursor, turn metadata and items from
+one committed SQLite snapshot. Full pages, expanded turns and selected-turn
+exports decode large details on the same bounded reader pool, leaving
+the writer available. Summaries prefer a reader with a 4 MiB page-cache
+target and can also use a second reader with a 16 MiB target. Only the
+second reader handles full reads, so concurrent exports leave capacity
+for summaries. SQLite grows these caches on demand. A request waits for a
+reader before starting a blocking job. A summary scans each turn once in
 display order, returning item JSON only for conversation and background
 entries. The WAL writer can commit new output throughout the read. A cancelled
 request leaves an already running read in charge of its slot and the database

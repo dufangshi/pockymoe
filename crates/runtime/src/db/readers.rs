@@ -10,6 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
 
+pub(crate) enum HistoryRead {
+    Summary,
+    Full,
+}
+
 pub(super) struct Connections {
     // Drop in this order so the final writer can checkpoint the WAL. A read
     // already executing on the blocking pool can outlive its HTTP request.
@@ -27,17 +32,20 @@ impl Connections {
         writer: Connection,
         owner: crate::owner_lock::OwnerLock,
     ) -> Result<Self> {
-        let open = || -> Result<_> {
+        let open = |cache_kib: i32| -> Result<_> {
             let reader = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            reader.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-4096;")?;
+            reader.pragma_update(None, "query_only", true)?;
+            reader.pragma_update(None, "cache_size", -cache_kib)?;
             register_search_functions(&reader)?;
             Ok(Arc::new(AsyncMutex::new(reader)))
         };
         Ok(Self {
-            readers: [open()?, open()?],
+            // Cache targets grow on demand. A separate working set keeps a
+            // full export from evicting the pages used for short summaries.
+            readers: [open(4 * 1024)?, open(16 * 1024)?],
             writer: Mutex::new(writer),
             reader_stats: Usage::default(),
             writer_stats: Usage::default(),
@@ -52,15 +60,20 @@ impl Database {
     /// pin a WAL snapshot across an await or queue unbounded blocking jobs.
     pub(crate) async fn read_snapshot<T: Send + 'static>(
         &self,
+        view: HistoryRead,
         query: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let pool = self.connections.clone();
         let start = Instant::now();
-        // Prefer a warm page cache in the common single-request case.
-        let reader = tokio::select! {
-            biased;
-            first = pool.readers[0].clone().lock_owned() => first,
-            second = pool.readers[1].clone().lock_owned() => second,
+        // Full turns and exports may expand very large frames. Allow only
+        // one such job at a time. Summaries can use either connection.
+        let reader = match view {
+            HistoryRead::Full => pool.readers[1].clone().lock_owned().await,
+            HistoryRead::Summary => tokio::select! {
+                biased;
+                first = pool.readers[0].clone().lock_owned() => first,
+                second = pool.readers[1].clone().lock_owned() => second,
+            },
         };
         tokio::task::spawn_blocking(move || {
             let _usage = pool.reader_stats.acquired(start);
@@ -133,6 +146,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::sync::oneshot;
+    use HistoryRead::{Full, Summary};
 
     fn value(conn: &Connection) -> Result<String> {
         Ok(conn.query_row("SELECT value FROM kv WHERE key='probe'", [], |r| r.get(0))?)
@@ -148,7 +162,7 @@ mod tests {
         let other = db.clone();
         let read = tokio::spawn(async move {
             other
-                .read_snapshot(move |c| {
+                .read_snapshot(Summary, move |c| {
                     assert_eq!(value(c)?, "before");
                     ready.send(()).unwrap();
                     proceed.recv_timeout(Duration::from_secs(10))?;
@@ -158,18 +172,36 @@ mod tests {
         });
         start.await.unwrap();
         db.set_kv("probe", "after").unwrap();
-        assert_eq!(db.read_snapshot(value).await.unwrap(), "after");
+        assert_eq!(db.read_snapshot(Summary, value).await.unwrap(), "after");
         done.send(()).unwrap();
         assert_eq!(read.await.unwrap().unwrap(), "before");
         assert!(db
-            .read_snapshot(|c| Ok(c.execute("DELETE FROM kv", [])?))
+            .read_snapshot(Summary, |c| Ok(c.execute("DELETE FROM kv", [])?))
             .await
             .is_err());
-        assert_eq!(db.read_snapshot(value).await.unwrap(), "after");
+        assert_eq!(db.read_snapshot(Summary, value).await.unwrap(), "after");
         let stats = db.access_metrics();
         assert_eq!(stats["readers"]["calls"], 4);
         assert_eq!(stats["readers"]["active"], 0);
         assert_eq!(stats["writer"]["active"], 0);
+    }
+
+    #[tokio::test]
+    async fn full_history_reads_leave_a_reader_available_for_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db.sqlite")).unwrap();
+        db.set_kv("probe", "live").unwrap();
+        let busy = db.connections.readers[1].lock().await;
+        let queued = db.read_snapshot(Full, value);
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("full read took the summary reader"),
+            result = db.read_snapshot(Summary, value) => assert_eq!(result.unwrap(), "live"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("summary blocked by export"),
+        }
+        drop(busy);
+        assert_eq!(queued.await.unwrap(), "live");
     }
 
     #[tokio::test]
@@ -184,7 +216,7 @@ mod tests {
             let (done, proceed) = std::sync::mpsc::channel();
             let read = tokio::spawn(async move {
                 other
-                    .read_snapshot(move |c| {
+                    .read_snapshot(Summary, move |c| {
                         c.query_row("SELECT count(*) FROM kv", [], |_| Ok(()))?;
                         ready.send(()).unwrap();
                         proceed.recv_timeout(Duration::from_secs(10))?;
@@ -198,7 +230,7 @@ mod tests {
             release.push(done);
         }
         assert_eq!(db.access_metrics()["readers"]["active"], 2);
-        let queued = db.read_snapshot(|_| -> Result<()> { panic!("pool saturation") });
+        let queued = db.read_snapshot(Summary, |_| -> Result<()> { panic!("pool saturation") });
         assert!(tokio::time::timeout(Duration::from_millis(30), queued)
             .await
             .is_err());

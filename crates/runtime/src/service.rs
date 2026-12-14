@@ -59,7 +59,7 @@ use crate::actor::{
 };
 use crate::config::RuntimeConfig;
 use crate::db::history_details::{StoredItem, Write as HistoryWrite};
-use crate::db::Database;
+use crate::db::{Database, HistoryRead};
 use crate::files;
 use crate::history::{summarize_completed_turn, turn_activity, ActivityRow};
 use crate::import_id::{
@@ -2704,7 +2704,7 @@ impl Supervisor {
             )
             .await?
         } else {
-            self.load_turns(id, limit, before_turn_id)?
+            self.load_turns(id, limit, before_turn_id).await?
         };
         self.hydrate_missing_harness_usage(&thread, &mut turns)
             .await?;
@@ -2880,39 +2880,50 @@ impl Supervisor {
         Ok(())
     }
 
-    fn load_turns(
+    async fn load_turns(
         &self,
         thread_id: &str,
         limit: Option<u32>,
         before_turn_id: Option<&str>,
     ) -> Result<(Vec<ThreadTurnDto>, u32)> {
-        let (mut turns, total) = self.load_turns_meta_page(thread_id, limit, before_turn_id)?;
-        for turn in &mut turns {
-            turn.items = self.load_items_for_turn(thread_id, &turn.id)?;
-        }
-        Ok((turns, total))
+        let catalog = self.model_pricing();
+        let thread_id = thread_id.to_owned();
+        let before = before_turn_id.map(str::to_owned);
+        self.db
+            .read_snapshot(HistoryRead::Full, move |conn| {
+                let (mut turns, total) = Self::read_turns_meta_page(
+                    conn,
+                    &catalog,
+                    &thread_id,
+                    limit,
+                    before.as_deref(),
+                )?;
+                for turn in &mut turns {
+                    turn.items = Self::read_items_for_turn(conn, &thread_id, &turn.id)?;
+                }
+                Ok((turns, total))
+            })
+            .await
     }
 
-    fn load_items_for_turn(
-        &self,
+    fn read_items_for_turn(
+        conn: &Connection,
         thread_id: &str,
         turn_id: &str,
     ) -> Result<Vec<ThreadHistoryItemDto>> {
-        self.db.with(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT item_json, detail_zstd FROM thread_history_items
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_json, detail_zstd FROM thread_history_items
                  WHERE thread_id=?1 AND turn_id=?2
                  ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let mut items = Vec::new();
-            for row in stmt.query_map(params![thread_id, turn_id], StoredItem::read)? {
-                if let Some(item) = row?.item()? {
-                    items.push(item);
-                }
+        )?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(params![thread_id, turn_id], StoredItem::read)? {
+            if let Some(item) = row?.item()? {
+                items.push(item);
             }
-            peer_work::annotate(conn, thread_id, turn_id, &mut items, true)?;
-            Ok(items)
-        })
+        }
+        peer_work::annotate(conn, thread_id, turn_id, &mut items, true)?;
+        Ok(items)
     }
 
     async fn load_turn_summaries(
@@ -2927,7 +2938,7 @@ impl Supervisor {
         let thread_id = thread_id.to_owned();
         let before = before_turn_id.map(str::to_owned);
         self.db
-            .read_snapshot(move |conn| {
+            .read_snapshot(HistoryRead::Summary, move |conn| {
                 let (turns, total_turn_count) = Self::read_turns_meta_page(
                     conn,
                     &catalog,
@@ -3087,23 +3098,6 @@ impl Supervisor {
         Ok((turns, u32::try_from(total).unwrap_or(u32::MAX)))
     }
 
-    fn load_turn_meta(&self, thread_id: &str, turn_id: &str) -> Result<Option<ThreadTurnDto>> {
-        let catalog = self.model_pricing();
-        self.db.with(|conn| {
-            conn.query_row(
-                &format!(
-                    "SELECT {TURN_META_COLUMNS}
-                     FROM thread_turns
-                     WHERE thread_id=?1 AND id=?2 LIMIT 1"
-                ),
-                params![thread_id, turn_id],
-                |row| turn_meta_row(row, &catalog),
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
     pub async fn get_thread_turn_detail(&self, id: &str, turn_id: &str) -> Result<ThreadTurnDto> {
         self.get_thread_turn_detail_tail(id, turn_id, None).await
     }
@@ -3114,10 +3108,20 @@ impl Supervisor {
         turn_id: &str,
         tail: Option<usize>,
     ) -> Result<ThreadTurnDto> {
-        let mut turn = self
-            .load_turn_meta(id, turn_id)?
+        let catalog = self.model_pricing();
+        let thread_id = id.to_owned();
+        let turn_id = turn_id.to_owned();
+        let mut turn = self.db.read_snapshot(HistoryRead::Full, move |conn| {
+            let mut turn = conn.query_row(
+                &format!("SELECT {TURN_META_COLUMNS} FROM thread_turns WHERE thread_id=?1 AND id=?2 LIMIT 1"),
+                params![thread_id, turn_id],
+                |row| turn_meta_row(row, &catalog),
+            )
+            .optional()?
             .ok_or_else(|| anyhow!("turn not found"))?;
-        turn.items = self.load_items_for_turn(id, turn_id)?;
+            turn.items = Self::read_items_for_turn(conn, &thread_id, &turn_id)?;
+            Ok(turn)
+        }).await?;
         let thread = self.get_thread(id)?;
         if thread.source == "local_codex_import" {
             normalize_imported_turns(std::slice::from_mut(&mut turn));

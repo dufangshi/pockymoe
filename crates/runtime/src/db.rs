@@ -1,6 +1,7 @@
 pub(crate) mod history_details;
 pub(crate) mod maintenance;
 mod readers;
+pub(crate) use readers::HistoryRead;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
