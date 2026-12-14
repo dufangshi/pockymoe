@@ -58,6 +58,7 @@ use crate::actor::{
     StartSessionInput, StartTurnInput,
 };
 use crate::config::RuntimeConfig;
+use crate::db::history_details::{StoredItem, Write as HistoryWrite};
 use crate::db::Database;
 use crate::files;
 use crate::history::{summarize_completed_turn, turn_activity, ActivityRow};
@@ -845,16 +846,16 @@ impl Supervisor {
             if !running {
                 return Ok(None);
             }
-            let existing: Option<String> = conn
+            let existing = conn
                 .query_row(
-                    "SELECT item_json FROM thread_history_items
+                    "SELECT item_json, detail_zstd FROM thread_history_items
                      WHERE thread_id=?1 AND turn_id=?2 AND item_id=?3",
                     params![event.thread_id, turn_id, item_id],
-                    |row| row.get(0),
+                    StoredItem::read,
                 )
                 .optional()?;
-            let mut item = if let Some(raw) = existing {
-                serde_json::from_str::<ThreadHistoryItemDto>(&raw)?
+            let mut item = if let Some(stored) = existing {
+                serde_json::from_str::<ThreadHistoryItemDto>(&stored.restore()?)?
             } else {
                 ThreadHistoryItemDto {
                     id: item_id.into(),
@@ -884,16 +885,13 @@ impl Supervisor {
                 return Ok(None);
             }
             item.text.push_str(delta);
-            conn.execute(
-                "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                    item_json=excluded.item_json,
-                    updated_at=excluded.updated_at",
-                params![
-                    Uuid::new_v4().to_string(), event.thread_id, turn_id, item_id,
-                    serde_json::to_string(&item)?, item.created_at, event.timestamp,
-                ],
+            HistoryWrite::Replace.save(
+                conn,
+                &event.thread_id,
+                turn_id,
+                &item,
+                item.created_at.as_deref().unwrap_or(&event.timestamp),
+                &event.timestamp,
             )?;
             Ok(Some(item.text))
         })?;
@@ -913,6 +911,9 @@ impl Supervisor {
         item: &ThreadHistoryItemDto,
     ) -> Result<()> {
         let now = item.created_at.clone().unwrap_or_else(now_rfc3339);
+        // The stream can carry multi-megabyte snapshots. Keep compression
+        // outside the writer lock so unrelated turns can make progress.
+        let stored = StoredItem::encode(serde_json::to_string(item)?)?;
         self.db.with(|conn| {
             // A delayed running snapshot can outlive cancellation or recovery
             // just like a delta. Only a final reply may correct a settled turn,
@@ -922,36 +923,24 @@ impl Supervisor {
                     item.status.as_deref(),
                     Some("completed" | "failed" | "interrupted")
                 );
-                if !conn.prepare_cached(
-                    "SELECT 1 FROM thread_turns WHERE thread_id=?1 AND id=?2
+                if !conn
+                    .prepare_cached(
+                        "SELECT 1 FROM thread_turns WHERE thread_id=?1 AND id=?2
                        AND (status='inProgress' OR ?3)",
-                )?.exists(params![thread_id, turn_id, terminal])? {
+                    )?
+                    .exists(params![thread_id, turn_id, terminal])?
+                {
                     return Ok(());
                 }
             }
-            conn.execute(
-                "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?6)
-                 ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                    item_json=CASE WHEN json_extract(thread_history_items.item_json,'$.kind') IN ('userMessage','agentMessage')
-                      AND json_type(thread_history_items.item_json,'$.createdAt')='text'
-                      THEN json_set(excluded.item_json,'$.createdAt',json_extract(thread_history_items.item_json,'$.createdAt'))
-                      ELSE excluded.item_json END,
-                    updated_at=excluded.updated_at
-                 WHERE COALESCE(json_extract(thread_history_items.item_json, '$.status'), '')
-                           NOT IN ('completed', 'failed', 'interrupted')
-                    OR json_extract(excluded.item_json, '$.status')
-                           IN ('completed', 'failed', 'interrupted')",
-                params![
-                    Uuid::new_v4().to_string(),
-                    thread_id,
-                    turn_id,
-                    item.id,
-                    serde_json::to_string(item)?,
-                    now
-                ],
-            )?;
-            Ok(())
+            HistoryWrite::Event.save_encoded(
+                conn,
+                thread_id,
+                turn_id,
+                &item.id,
+                &stored,
+                (&now, &now),
+            )
         })
     }
 
@@ -2429,21 +2418,8 @@ impl Supervisor {
                     &now,
                 )?;
                 for item in &turn.items {
-                    transaction.execute(
-                        "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                         VALUES (?1,?2,?3,?4,?5,?6,?6)
-                         ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                            item_json=excluded.item_json,
-                            updated_at=excluded.updated_at",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            thread_id,
-                            turn_id,
-                            item.id,
-                            serde_json::to_string(item)?,
-                            item.created_at.clone().unwrap_or_else(|| now.clone())
-                        ],
-                    )?;
+                    let at = item.created_at.as_deref().unwrap_or(&now);
+                    HistoryWrite::Replace.save(&transaction, thread_id, &turn_id, item, at, at)?;
                 }
             }
             transaction.commit()?;
@@ -2924,19 +2900,16 @@ impl Supervisor {
     ) -> Result<Vec<ThreadHistoryItemDto>> {
         self.db.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT item_json FROM thread_history_items
+                "SELECT item_json, detail_zstd FROM thread_history_items
                  WHERE thread_id=?1 AND turn_id=?2
                  ORDER BY created_at ASC, rowid ASC",
             )?;
-            let mut items = stmt
-                .query_map(params![thread_id, turn_id], |row| row.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .filter_map(|raw| serde_json::from_str::<ThreadHistoryItemDto>(&raw).ok())
-                .map(|mut item| {
-                    crate::history::normalize_legacy_file_change(&mut item);
-                    item
-                })
-                .collect::<Vec<_>>();
+            let mut items = Vec::new();
+            for row in stmt.query_map(params![thread_id, turn_id], StoredItem::read)? {
+                if let Some(item) = row?.item()? {
+                    items.push(item);
+                }
+            }
             peer_work::annotate(conn, thread_id, turn_id, &mut items, true)?;
             Ok(items)
         })
@@ -3164,19 +3137,19 @@ impl Supervisor {
     }
 
     pub fn get_history_item_detail(&self, id: &str, item_id: &str) -> Result<serde_json::Value> {
-        let raw: Option<String> = self.db.with(|conn| {
+        let stored = self.db.with(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT item_json FROM thread_history_items WHERE thread_id=?1 AND item_id=?2 LIMIT 1",
+                    "SELECT item_json, detail_zstd FROM thread_history_items WHERE thread_id=?1 AND item_id=?2 LIMIT 1",
                     params![id, item_id],
-                    |row| row.get(0),
+                    StoredItem::read,
                 )
                 .optional()?)
         })?;
-        let Some(raw) = raw else {
+        let Some(stored) = stored else {
             bail!("history item not found");
         };
-        let mut item: ThreadHistoryItemDto = serde_json::from_str(&raw)?;
+        let mut item: ThreadHistoryItemDto = serde_json::from_str(&stored.restore()?)?;
         crate::history::normalize_legacy_file_change(&mut item);
         Ok(json!({
             "id": item.id,
@@ -3649,24 +3622,7 @@ impl Supervisor {
             // A failed start may never have delivered the history; keep it pending for retry.
             if matches!(status,"completed"|"interrupted") {handoff::record_seen(conn, thread_id, now)?;}
             for item in items {
-                conn.execute(
-                    "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?6)
-                     ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                        item_json=CASE WHEN json_extract(thread_history_items.item_json,'$.kind') IN ('userMessage','agentMessage')
-                          AND json_type(thread_history_items.item_json,'$.createdAt')='text'
-                          THEN json_set(excluded.item_json,'$.createdAt',json_extract(thread_history_items.item_json,'$.createdAt'))
-                          ELSE excluded.item_json END,
-                        updated_at=excluded.updated_at",
-                    params![
-                        Uuid::new_v4().to_string(),
-                        thread_id,
-                        turn_id,
-                        item.id,
-                        serde_json::to_string(item)?,
-                        now
-                    ],
-                )?;
+                HistoryWrite::Final.save(conn, thread_id, turn_id, item, now, now)?;
             }
             let thread_status = if status == "completed" { "idle" } else { status };
             conn.execute(
@@ -4453,6 +4409,8 @@ impl Supervisor {
             self.copy_fork_attachments(detail, &detail.turns[..copied_turn_count], &new_id);
         let rename = |text: &str| attachment_lineage::rewrite_attachment_refs(text, &renamed);
         let saved = self.db.with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             conn.execute(
                 "INSERT INTO threads(id, workspace_id, provider, agent_id, provider_session_id, source, title, model,
                     reasoning_effort, collaboration_mode, approval_mode, status, created_at, updated_at, sandbox_mode, fast_mode,
@@ -4557,21 +4515,11 @@ impl Supervisor {
                         copied.preview_text = copied.preview_text.as_deref().map(rename);
                         copied.detail_text = copied.detail_text.as_deref().map(rename);
                     }
-                    conn.execute(
-                        "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                         VALUES (?1,?2,?3,?4,?5,?6,?6)",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            new_id,
-                            new_turn_id,
-                            copied.id,
-                            serde_json::to_string(&copied)?,
-                            now
-                        ],
-                    )?;
+                    HistoryWrite::Insert.save(conn, &new_id, &new_turn_id, &copied, &now, &now)?;
                 }
             }
             handoff::copy_switch_entries(conn, detail, &new_id, &copied_turns, selected_turn_id.as_deref())?;
+            tx.commit()?;
             Ok(())
         });
         if let Err(error) = saved {

@@ -43,16 +43,35 @@ impl Supervisor {
             view != "turn" || q.turn_id.is_some(),
             "turn view requires turnId"
         );
+        if let Some(item) = &q.item_id {
+            let offset = q.text_offset.unwrap_or(0);
+            let (stored, updated): (_, String) = self.db.with(|c| {
+                c.query_row(
+                    "SELECT item_json, detail_zstd, updated_at FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2 AND item_id=?3",
+                    params![id,q.turn_id,item],
+                    |r| Ok((crate::db::history_details::StoredItem::read(r)?, r.get(2)?)),
+                ).optional()?.context("history item not found")
+            })?;
+            let raw = stored.restore()?;
+            let value: Value;
+            let content = if q.raw {
+                raw.as_str()
+            } else {
+                value = serde_json::from_str(&raw)?;
+                value["detailText"]
+                    .as_str()
+                    .or_else(|| value["text"].as_str())
+                    .unwrap_or_default()
+            };
+            let length = content.chars().count() as u32;
+            ensure!(offset <= length, "textOffset is beyond the content");
+            let text: String = content.chars().skip(offset as usize).take(8192).collect();
+            let end = offset + text.chars().count() as u32;
+            return Ok(
+                json!({"threadId":id,"turnId":q.turn_id,"itemId":item,"raw":q.raw,"text":text,"textOffset":offset,"textLength":length,"nextTextOffset":(end<length).then_some(end),"updatedAt":updated,"observedAt":now_rfc3339(),"next":(end<length).then(||format!("pockymoe transcript {id} --turn {} --item {} {} --text-offset {end}",q.turn_id.as_deref().unwrap(),shell_words::quote(item),if q.raw {"--raw"} else {""}))}),
+            );
+        }
         self.db.with(|c| {
-            if let Some(item) = &q.item_id {
-                let offset = q.text_offset.unwrap_or(0);
-                let expr = if q.raw { "item_json" } else { "COALESCE(json_extract(item_json,'$.detailText'),json_extract(item_json,'$.text'),'')" };
-                let sql = format!("SELECT substr({expr},?4+1,8192),length({expr}),updated_at FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2 AND item_id=?3");
-                let (text,length,updated): (String,u32,String) = c.query_row(&sql,params![id,q.turn_id,item,offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context("history item not found")?;
-                ensure!(offset<=length,"textOffset is beyond the content");
-                let end=offset+text.chars().count() as u32;
-                return Ok(json!({"threadId":id,"turnId":q.turn_id,"itemId":item,"raw":q.raw,"text":text,"textOffset":offset,"textLength":length,"nextTextOffset":(end<length).then_some(end),"updatedAt":updated,"observedAt":now_rfc3339(),"next":(end<length).then(||format!("pockymoe transcript {id} --turn {} --item {} {} --text-offset {end}",q.turn_id.as_deref().unwrap(),shell_words::quote(item),if q.raw {"--raw"} else {""}))}));
-            }
             let before: Option<i64> = if let Some(turn) = &q.before_turn_id { Some(c.query_row("SELECT ordinal FROM thread_turns WHERE thread_id=?1 AND id=?2",params![id,turn],|r|r.get(0)).optional()?.context("before turn not found")?) } else { None };
             let mut stmt = c.prepare("SELECT id,status,started_at,completed_at,ordinal FROM thread_turns WHERE thread_id=?1 AND (?2 IS NULL OR ordinal<?2) AND (?3 IS NULL OR id=?3) ORDER BY ordinal DESC LIMIT ?4")?;
             let mut turns = stmt.query_map(params![id,before,q.turn_id,limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;

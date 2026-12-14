@@ -15,8 +15,8 @@ use std::time::Duration;
 use crate::acp::mapper::{pretty_json, split_command_input};
 use chrono::{SecondsFormat, Utc};
 use pockymoe_protocol::{
-    CommandTextCleanup, StorageCleanupDto, StorageJobDto, StorageOverviewDto, StorageScanDto,
-    StorageSettingsDto, StorageThreadDto,
+    CommandTextCleanup, StorageCleanupDto, StorageCleanupEstimateDto, StorageJobDto,
+    StorageOverviewDto, StorageScanDto, StorageSettingsDto, StorageThreadDto,
 };
 use rusqlite::OpenFlags;
 
@@ -218,10 +218,38 @@ impl Supervisor {
                 })
                 .await;
                 state.start_saved_cleanup();
+                if let Err(error) = state.compress_legacy_history().await {
+                    tracing::warn!(%error, "history detail migration paused");
+                }
                 drop(state);
                 tokio::time::sleep(RETENTION_INTERVAL).await;
             }
         });
+    }
+
+    async fn compress_legacy_history(self: &Arc<Self>) -> Result<()> {
+        let path = self.database_path()?;
+        let mut reader = tokio::task::spawn_blocking(move || {
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        })
+        .await??;
+        loop {
+            let state = self.clone();
+            // Yield to manual jobs, scans and compaction between slices.
+            let done;
+            {
+                let _gate = self.storage.gate.lock().await;
+                (reader, done) = tokio::task::spawn_blocking(move || {
+                    let done = crate::db::history_details::backfill_slice(&state.db, &reader)?;
+                    Ok::<_, anyhow::Error>((reader, done))
+                })
+                .await??;
+            }
+            if done {
+                return Ok(());
+            }
+            tokio::time::sleep(PRUNE_PAUSE).await;
+        }
     }
 
     async fn maintain_database(self: &Arc<Self>) -> Result<()> {
@@ -330,8 +358,10 @@ impl Supervisor {
             .with(|conn| Ok(conn.path().map(PathBuf::from)))?
             .ok_or_else(|| anyhow!("The database has no file to measure"))?;
         let host = self.db.host_id.clone();
-        let scan =
-            Arc::new(tokio::task::spawn_blocking(move || scan_database(&path, &host)).await??);
+        let settings = self.storage_settings()?;
+        let scan = Arc::new(
+            tokio::task::spawn_blocking(move || scan_database(&path, &host, settings)).await??,
+        );
         *self.storage.scan.lock().unwrap() = Some(scan.clone());
         Ok(page(&scan, 0, STORAGE_PAGE_LIMIT))
     }
@@ -523,6 +553,7 @@ impl Supervisor {
         // commits; the side checkpoints below do it outside its lock.
         let _autocheckpoint = AutocheckpointPause::new(self.clone())?;
         let mut done = 0_usize;
+        let mut saved = 0_i64;
         let mut checkpointed = std::time::Instant::now();
         while done < rows.len() {
             let state = self.clone();
@@ -542,10 +573,11 @@ impl Supervisor {
                 );
             }
             done += slice.processed;
+            saved += slice.saved;
             self.update_job(|job| {
                 job.processed = done as u64;
                 job.items += slice.items;
-                job.bytes += slice.bytes;
+                job.bytes = saved.max(0) as u64;
             });
             if checkpointed.elapsed() >= CHECKPOINT_INTERVAL || done == rows.len() {
                 let checkpoint_path = path.clone();
@@ -601,12 +633,17 @@ struct ThreadRow {
     updated_at: Option<String>,
 }
 
-fn scan_database(path: &Path, host_id: &str) -> Result<StorageScanDto> {
+fn scan_database(
+    path: &Path,
+    host_id: &str,
+    settings: StorageSettingsDto,
+) -> Result<StorageScanDto> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(10))?;
+    let conn = conn.unchecked_transaction()?;
     let pragma = |name: &str| -> Result<u64> {
         Ok(conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))? as u64)
     };
@@ -643,14 +680,14 @@ fn scan_database(path: &Path, host_id: &str) -> Result<StorageScanDto> {
     {
         let mut statement = conn.prepare(
             "SELECT thread_id,
-               SUM(length(CAST(item_json AS BLOB))),
+               SUM(octet_length(item_json) + COALESCE(length(detail_zstd), 0)),
                SUM(CASE WHEN json_extract(item_json, '$.kind') = 'commandExecution'
-                   THEN length(CAST(item_json AS BLOB)) ELSE 0 END),
+                   THEN octet_length(item_json) + COALESCE(length(detail_zstd), 0) ELSE 0 END),
                COUNT(*),
                SUM(json_extract(item_json, '$.outputPrunedAt') IS NOT NULL),
                SUM(COALESCE(json_extract(item_json, '$.outputPrunedBytes'), 0)),
                SUM(CASE WHEN json_extract(item_json, '$.kind') = 'fileChange'
-                   THEN length(CAST(item_json AS BLOB)) ELSE 0 END)
+                   THEN octet_length(item_json) + COALESCE(length(detail_zstd), 0) ELSE 0 END)
              FROM thread_history_items GROUP BY thread_id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -724,6 +761,7 @@ fn scan_database(path: &Path, host_id: &str) -> Result<StorageScanDto> {
         database_bytes: database_file_bytes(path),
         free_bytes,
         history_bytes: totals[0],
+        cleanup_estimate: Some(estimate_cleanup(&conn, settings)?),
         command_bytes: totals[1],
         file_change_bytes: totals[5],
         pruned_items: totals[3],
@@ -755,50 +793,102 @@ fn prune_candidates(path: &Path, cleanup: &Cleanup) -> Result<Vec<i64>> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(10))?;
+    let mut rows = Vec::new();
+    visit_candidates(&conn, cleanup, "h.rowid", |row| {
+        rows.push(row.get(0)?);
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+fn estimate_cleanup(
+    conn: &Connection,
+    settings: StorageSettingsDto,
+) -> Result<StorageCleanupEstimateDto> {
+    let days = settings.retention_days.unwrap_or(30);
+    let cutoff = cutoff(days);
+    let cleanup = Cleanup {
+        cutoff: Some(cutoff.clone()),
+        thread: None,
+        options: settings.cleanup,
+        dedupe: false,
+    };
+    let at = now_rfc3339();
+    let (mut items, mut before, mut after) = (0, 0_u64, 0_u64);
+    visit_candidates(conn, &cleanup, "h.item_json, h.detail_zstd", |row| {
+        let stored = StoredItem::read(row)?;
+        let bytes = stored.bytes();
+        if let Some(pruned) = prune_stored(stored, &at, &cleanup.options)? {
+            items += 1;
+            before += bytes;
+            after += pruned.bytes();
+        }
+        Ok(())
+    })?;
+    Ok(StorageCleanupEstimateDto {
+        retention_enabled: settings.retention_days.is_some(),
+        days,
+        cutoff,
+        options: cleanup.options,
+        items,
+        bytes: before.saturating_sub(after),
+    })
+}
+
+// Recheck scope inside each write transaction. A turn can have resumed,
+// or a deleted rowid can have been reused since the read-only scan.
+const ENDED_IN_SCOPE: &str = "FROM thread_history_items h
+         JOIN thread_turns t ON t.id = h.turn_id AND t.thread_id = h.thread_id
+         WHERE t.status NOT IN ('inProgress', 'running', 'recovering')
+           AND (?1 IS NULL OR COALESCE(t.completed_at, t.started_at) < ?1)
+           AND (?2 IS NULL OR h.thread_id IN (SELECT id FROM threads WHERE id = ?2 OR root_thread_id = ?2))";
+
+fn visit_candidates(
+    conn: &Connection,
+    cleanup: &Cleanup,
+    columns: &str,
+    mut visit: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
+) -> Result<()> {
     let text_mode = match cleanup.options.command_text {
         CommandTextCleanup::Keep => "keep",
         CommandTextCleanup::Truncate => "truncate",
         CommandTextCleanup::Remove => "remove",
     };
-    let mut statement = conn.prepare(
-        "SELECT h.rowid FROM thread_history_items h
-         JOIN thread_turns t ON t.id = h.turn_id
-         WHERE t.status NOT IN ('inProgress', 'running')
-           AND (?1 IS NULL OR COALESCE(t.completed_at, t.started_at) < ?1)
-           AND (?2 IS NULL OR h.thread_id IN (SELECT id FROM threads WHERE id = ?2 OR root_thread_id = ?2))
+    let mut statement = conn.prepare(&format!(
+        "SELECT {columns} {ENDED_IN_SCOPE}
            AND CASE json_extract(h.item_json, '$.kind')
              WHEN 'commandExecution' THEN
-               (?3 AND ((json_extract(h.item_json, '$.outputPrunedAt') IS NULL
+               (?3 AND (h.detail_zstd IS NOT NULL OR (json_extract(h.item_json, '$.outputPrunedAt') IS NULL
                          AND length(COALESCE(json_extract(h.item_json, '$.detailText'), '')) > 0)
                         OR instr(COALESCE(json_extract(h.item_json, '$.detailText'), ''), 'Input:' || char(10)) > 0))
                OR (?4 = 'truncate' AND json_extract(h.item_json, '$.textPruned') IS NULL
                    AND length(COALESCE(json_extract(h.item_json, '$.text'), '')) > ?5)
                OR (?4 = 'remove' AND COALESCE(json_extract(h.item_json, '$.textPruned'), '') != 'removed'
                    AND length(COALESCE(json_extract(h.item_json, '$.text'), '')) > 0)
-               OR (?6 AND (instr(COALESCE(json_extract(h.item_json, '$.detailText'), ''), 'Input:' || char(10)) > 0
+               OR (?6 AND (h.detail_zstd IS NOT NULL OR instr(COALESCE(json_extract(h.item_json, '$.detailText'), ''), 'Input:' || char(10)) > 0
                    OR json_extract(h.item_json, '$.previewText') = json_extract(h.item_json, '$.text')
                    OR substr(COALESCE(json_extract(h.item_json, '$.detailText'), ''), 1,
                              length(json_extract(h.item_json, '$.text')) + 2)
                       = json_extract(h.item_json, '$.text') || char(10) || char(10)))
              WHEN 'fileChange' THEN
                ?7 AND json_extract(h.item_json, '$.outputPrunedAt') IS NULL
-               AND length(COALESCE(json_extract(h.item_json, '$.detailText'), '')) > 0
+               AND (h.detail_zstd IS NOT NULL OR length(COALESCE(json_extract(h.item_json, '$.detailText'), '')) > 0)
              ELSE 0 END
          ORDER BY h.rowid",
-    )?;
-    let rows = statement.query_map(
-        params![
-            cleanup.cutoff,
-            cleanup.thread,
-            cleanup.options.command_output,
-            text_mode,
-            cleanup.options.command_text_chars,
-            cleanup.dedupe,
-            cleanup.options.file_diffs
-        ],
-        |row| row.get::<_, i64>(0),
-    )?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    ))?;
+    let mut rows = statement.query(params![
+        cleanup.cutoff,
+        cleanup.thread,
+        cleanup.options.command_output,
+        text_mode,
+        cleanup.options.command_text_chars,
+        cleanup.dedupe,
+        cleanup.options.file_diffs
+    ])?;
+    while let Some(row) = rows.next()? {
+        visit(row)?;
+    }
+    Ok(())
 }
 
 /// Turns the shared connection's automatic checkpoint off until dropped.
@@ -851,7 +941,7 @@ fn side_checkpoint(path: &Path) -> Result<()> {
 struct PruneSlice {
     processed: usize,
     items: u64,
-    bytes: u64,
+    saved: i64,
 }
 
 /// Rewrite rows from the front of `rows` for at most [`PRUNE_SLICE`].
@@ -866,36 +956,52 @@ fn prune_rows(
     let mut slice = PruneSlice {
         processed: 0,
         items: 0,
-        bytes: 0,
+        saved: 0,
     };
+    let mut fetch = tx.prepare_cached(&format!(
+        "SELECT h.item_json, h.detail_zstd {ENDED_IN_SCOPE} AND h.rowid=?3"
+    ))?;
+    let mut update = tx.prepare_cached(
+        "UPDATE thread_history_items SET item_json=?1, detail_zstd=?2 WHERE rowid=?3",
+    )?;
     for rowid in rows {
         if slice.processed > 0 && started.elapsed() >= PRUNE_SLICE {
             break;
         }
         slice.processed += 1;
         // The row may have changed or gone since the candidates were read.
-        let Some(json) = tx
+        let Some(stored) = fetch
             .query_row(
-                "SELECT item_json FROM thread_history_items WHERE rowid=?1",
-                [rowid],
-                |row| row.get::<_, String>(0),
+                params![cleanup.cutoff, cleanup.thread, rowid],
+                StoredItem::read,
             )
             .optional()?
         else {
             continue;
         };
-        let Some(pruned) = prune_item(&json, pruned_at, &cleanup.options) else {
+        let before = stored.bytes();
+        let Some(pruned) = prune_stored(stored, pruned_at, &cleanup.options)? else {
             continue;
         };
-        tx.execute(
-            "UPDATE thread_history_items SET item_json=?1 WHERE rowid=?2",
-            params![pruned, rowid],
-        )?;
+        update.execute(params![pruned.json, pruned.frame, rowid])?;
         slice.items += 1;
-        slice.bytes += json.len().saturating_sub(pruned.len()) as u64;
+        slice.saved += before as i64 - pruned.bytes() as i64;
     }
+    drop(fetch);
+    drop(update);
     tx.commit()?;
     Ok(slice)
+}
+
+fn prune_stored(
+    stored: StoredItem,
+    at: &str,
+    options: &StorageCleanupDto,
+) -> Result<Option<StoredItem>> {
+    let raw = stored.restore()?;
+    prune_item(&raw, at, options)
+        .map(StoredItem::encode)
+        .transpose()
 }
 
 /// The item after this cleanup; `None` when it would not change.
@@ -1278,7 +1384,10 @@ mod tests {
     #[test]
     fn prune_rows_stops_after_its_slice_and_skips_missing_rows() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE thread_history_items(item_json TEXT NOT NULL);")
+        conn.execute_batch("CREATE TABLE thread_history_items(item_json TEXT NOT NULL, detail_zstd BLOB, thread_id TEXT DEFAULT 't', turn_id TEXT DEFAULT 'r');
+            CREATE TABLE threads(id TEXT, root_thread_id TEXT);
+            CREATE TABLE thread_turns(id TEXT, thread_id TEXT, status TEXT, started_at TEXT, completed_at TEXT);
+            INSERT INTO thread_turns VALUES ('r','t','completed','t','t');")
             .unwrap();
         let item = json!({"kind": "commandExecution", "text": "ls", "detailText": "Tool: t\n\nOutput:\nx"}).to_string();
         for _ in 0..3 {
@@ -1306,3 +1415,6 @@ mod tests {
         assert_eq!(left, 0);
     }
 }
+
+#[cfg(test)]
+mod history_tests;

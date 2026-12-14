@@ -1,3 +1,4 @@
+pub(crate) mod history_details;
 pub(crate) mod maintenance;
 mod readers;
 
@@ -529,6 +530,11 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 43,
+        name: "history_detail_zstd",
+        apply: history_details::migrate,
+    },
+    Migration {
+        version: 44,
         name: "streaming_conversation_search",
         apply: |conn| {
             conn.execute_batch(include_str!("db/streaming_search.sql"))?;
@@ -1252,6 +1258,7 @@ fn validate_runtime_schema(conn: &Connection) -> Result<()> {
                 "turn_id",
                 "item_id",
                 "item_json",
+                "detail_zstd",
                 "created_at",
                 "updated_at",
             ][..],

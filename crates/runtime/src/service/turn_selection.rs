@@ -98,19 +98,17 @@ impl Supervisor {
             let turn_ids = rows.iter().map(|(_, turn)| &turn.id).collect::<Vec<_>>();
             let mut items: HashMap<String, Vec<ThreadHistoryItemDto>> = HashMap::new();
             let mut stmt = conn.prepare(
-                "SELECT turn_id, item_json FROM thread_history_items
+                "SELECT turn_id, item_json, detail_zstd FROM thread_history_items
                  WHERE thread_id=?1 AND turn_id IN (SELECT value FROM json_each(?2))
                  ORDER BY turn_id, created_at ASC, rowid ASC",
             )?;
             let found = stmt.query_map(
                 params![thread_id, serde_json::to_string(&turn_ids)?],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| Ok((row.get::<_, String>(0)?, StoredItem::read(row)?)),
             )?;
-            for (turn_id, raw) in found.filter_map(|row| row.ok()) {
-                let Ok(mut item) = serde_json::from_str::<ThreadHistoryItemDto>(&raw) else {
-                    continue;
-                };
-                crate::history::normalize_legacy_file_change(&mut item);
+            for row in found {
+                let (turn_id, stored) = row?;
+                let Some(item) = stored.item()? else { continue };
                 items.entry(turn_id).or_default().push(item);
             }
             drop(stmt);

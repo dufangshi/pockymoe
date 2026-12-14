@@ -11,23 +11,70 @@ cache) are cleaned automatically; see [disk cleanup](github-runtime.md#disk-clea
 
 ## What takes the space
 
-Thread history lives in `thread_history_items`, one JSON item per transcript
-entry. Command executions dominate: on a measured device (640 MB database,
-449 MB of history) they were 83% of history. Most of that is their output in
+Thread history lives in `thread_history_items`, one row per transcript entry.
+On a measured device before compression (640 MB database,
+449 MB of history) commands made up 83% of history. Most of that was output in
 `detailText` (`Tool/Kind/Status/Input` sections, then `Output:` or `Result:`).
 File changes are the next largest part: their `detailText` holds the diff.
 Opening a thread does not read it: the summary view loads the last turns in
 compact form and fetches a tool's detail only when it is opened.
 
+## Lossless storage of large tool details
+
+Schema 43 adds a nullable `detail_zstd` column at the end of each history row.
+For `commandExecution` and `fileChange`, the Supervisor compresses the exact
+`detailText` JSON string token (including its quotes and escapes) with
+checksummed Zstandard when the token is 64 KiB through 64 MiB and the result
+saves space. The upper limit bounds decompression allocations. Other details
+stay inline. Compressed rows keep `detailText` set to JSON null in `item_json`
+so the thread summary can read the remaining fields directly. The full item,
+detail, raw transcript and export readers restore the token before use.
+A damaged frame fails the read. A fork stores its own copy. Cleanup, rewind
+and deletion change the frame and the rest of the row together. Search still
+indexes only conversation messages.
+
+Opening a database adds the column without a data rewrite. Background
+maintenance starts after three minutes and converts older rows in slices of up
+to 1,024 headers or one large item. Compression runs outside the shared lock.
+Each transaction checks the source row is unchanged and saves the cursor
+(`storage.historyDetailZstd.v1`) with the update. Interrupted passes resume
+from that cursor. This migration leaves automatic cleanup settings unchanged.
+
+### Returning to a schema 42 runtime
+
+This version uses schema 44 with deferred full-text indexing. Older Supervisors reject the new schema. Keep the update backup for rollback.
+To include changes made after the upgrade, use this version of the source tree
+to make a separate schema 42 copy of an offline schema 44 database. Allow
+space for the expanded copy and its temporary journal. Use a private directory
+and a fresh destination name.
+
+```sh
+cargo run --locked -p pockymoe-runtime --example history-v42 -- SOURCE.sqlite NEW.sqlite
+```
+
+The tool opens the source read-only, takes a SQLite backup, restores all frames
+in the copy and checks the database before publishing the destination. It
+refuses other schema versions and existing destinations. Keep the source
+intact. A snapshot excludes later writes. Never remove migration records by
+hand or point two Supervisors at the same device identity.
+
 ## Scan
 
-A scan runs only on request (**Scan**), on its own read-only SQLite connection,
-so the shared connection stays free; it takes about a second for 450 MB of
-history. It reports the database file with its WAL, free pages inside the file,
-history, command and file-change bytes, output and diffs already cleaned up, thread and conversation
-counts, and conversations ordered by size. A conversation is a root thread with
-its agent threads (UI principle 7). The result is kept in memory and read in
-pages of up to 100.
+A scan runs only on request (**Scan**), on its own read-only SQLite connection.
+It reports the database file with its WAL, free pages inside the file,
+history, command and file-change bytes, output and diffs already cleaned up,
+thread and conversation counts, and conversations ordered by size. A conversation
+is a root thread with its agent threads (UI principle 7). The result is kept
+in memory and read in pages of up to 100.
+
+The scan API counts stored JSON plus frame bytes. Its `cleanupEstimate` includes
+`retentionEnabled`, `days`, `cutoff`, `options`, `items` and `bytes`. It applies the
+saved options in memory to eligible items from the same snapshot, including
+the cost of retained headers, cleanup markers and recompression. With retention
+off it models a 30-day cutoff and leaves cleanup off. `bytes` is the net
+reduction in stored history payload, floored at zero. SQLite page overhead,
+free-page reuse, the WAL and later writes affect actual disk savings.
+`prunedBytes` records the original uncompressed output and diff bytes removed.
 
 ## Each command is stored once
 
@@ -64,7 +111,8 @@ command output, diffs, commands shortened to the saved length, or commands
 removed (`POST /api/storage/threads/{id}/clean` with a `StorageCleanupDto`).
 
 A cleanup changes items whose turn ended (or, for turns that never recorded an
-end, started) before the cutoff and is no longer running:
+end, started) before the cutoff. Running and recovering turns are excluded, with a second
+check in the write transaction.
 
 - **Command output.** It keeps the detail header (tool, kind, status) and
   removes the input and output, recording `outputPrunedAt` and

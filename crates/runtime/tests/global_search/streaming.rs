@@ -127,6 +127,39 @@ async fn durable_deltas_only_tokenize_the_final_text() {
 }
 
 #[tokio::test]
+async fn rollback_indexes_incomplete_replies_without_settling_the_original() {
+    let (dir, s) = setup();
+    let thread = spawn(&s, &workspace(&s), None).await.id;
+    start(&s, &thread);
+    append(&s, &thread, "persisted");
+    append(&s, &thread, "prefix");
+    assert_eq!(indexed(&s, "persistedprefix"), 0);
+    let path = dir.path().join("rollback.sqlite");
+    Database::export_history_v42(&s.config.database_url, &path).unwrap();
+    let copy =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    // A v42 reader searches exclusively via FTS, including unfinished replies.
+    let text: String = copy
+        .query_row(
+            "SELECT d.text FROM search_documents_fts f JOIN search_documents d ON d.id=f.rowid
+             WHERE search_documents_fts MATCH 'persistedprefix' AND d.item_id='reply'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(text, "persistedprefix");
+    assert_eq!(indexed(&s, "persistedprefix"), 0);
+    append(&s, &thread, "afterexport");
+    assert_eq!(
+        s.search_thread_messages(&thread, "prefixafterexport", 1)
+            .unwrap()["matches"][0]["text"],
+        "persistedprefixafterexport"
+    );
+    check_index(&s);
+}
+
+#[tokio::test]
 async fn live_and_indexed_hits_share_scope_order_and_pages() {
     let (dir, s) = setup();
     let ws = workspace(&s);
