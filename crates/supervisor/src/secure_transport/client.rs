@@ -958,7 +958,7 @@ mod tests {
         let (_target_dir, target) = state_with_relay_url("http://127.0.0.1:1");
         caller.set_peer_access(true).unwrap();
         target.set_peer_access(true).unwrap();
-        let size = 2 * 1024 * 1024 + 19;
+        let size = 4 * 1024 * 1024 + 19;
         let (task, frames) = serve(
             &caller,
             target,
@@ -984,6 +984,8 @@ mod tests {
             assert_eq!(*byte, (i % (1024 * 1024) % 251) as u8);
         }
         let frames = frames.lock().unwrap();
+        // One descriptor and three data requests for a body that would
+        // require five data requests at a fixed 1 MiB.
         assert_eq!(frames.len(), 4);
         for frame in &frames[1..] {
             assert!(frame["headers"]["x-rcd-key"].is_string());
@@ -1005,7 +1007,7 @@ mod tests {
         target.set_peer_access(true).unwrap();
         // Streaming 64 MiB through encryption takes most of a debug test run.
         // The same continuation path enforces a 4 MiB total here: one byte over
-        // it fails after four full 1 MiB chunks.
+        // it fails even when the last chunk spans the limit.
         let limit = 4 * 1024 * 1024;
         let (task, _) = serve(
             &caller,

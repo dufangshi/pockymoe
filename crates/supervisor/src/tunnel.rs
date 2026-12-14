@@ -234,7 +234,7 @@ async fn run_connected_tunnel_with_deadline(
     let mut last_pricing_sync = tokio::time::Instant::now();
     let mut relay_ready = false;
     let mut last_tick = (SystemTime::now(), std::time::Instant::now());
-    let (outgoing, mut outbound) = mpsc::channel::<Value>();
+    let (outgoing, mut outbound) = mpsc::tunnel_channel();
     let peer_connection = crate::peer_link::TunnelConnection::new(&state, outgoing.clone());
     let mut clients = HashMap::<String, RelayClientSession>::new();
     let mut tick = tokio::time::interval(RELAY_TICK_INTERVAL);
@@ -253,9 +253,7 @@ async fn run_connected_tunnel_with_deadline(
     let mut outbox = Outbox::new();
 
     let first = mirror.collect(&state, Fields::ALL, true).await;
-    outgoing
-        .send(first)
-        .map_err(|_| anyhow!("relay tunnel writer closed"))?;
+    outgoing.send(first).map_err(|_| writer_closed(&outbound))?;
     // Consume the intervals' immediate first ticks: the snapshot went above.
     tick.tick().await;
     ping.tick().await;
@@ -486,11 +484,8 @@ async fn run_connected_tunnel_with_deadline(
 
 /// Why the outgoing queue ended: its bound reached, or every sender gone.
 fn writer_closed(outbound: &mpsc::Receiver<Value>) -> anyhow::Error {
-    if outbound.overflowed() {
-        anyhow!(
-            "relay tunnel queue overflowed ({} messages waiting)",
-            crate::bounded_channel::CAPACITY
-        )
+    if let Some(reason) = outbound.overflow() {
+        anyhow!("relay tunnel queue overflowed ({reason})")
     } else {
         anyhow!("relay tunnel writer closed")
     }
