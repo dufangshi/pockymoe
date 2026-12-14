@@ -1478,10 +1478,29 @@ async fn transcript_summary_activity_counts_only_deferred_operations() {
     }).unwrap();
 
     // This is the same summary path selected by HTTP ?view=summary.
+    let reads = || {
+        supervisor.db.access_metrics()["readers"]["calls"]
+            .as_u64()
+            .unwrap()
+    };
+    let initial = reads();
     let summary = supervisor
         .get_thread_detail_page(&thread_id, Some(3), None, true)
         .await
         .unwrap();
+    assert_eq!(reads(), initial + 1, "one snapshot per page");
+    let previous = supervisor
+        .get_thread_detail_page(&thread_id, Some(1), Some("zero-keys"), true)
+        .await
+        .unwrap();
+    assert_eq!(previous.total_turn_count, Some(3));
+    assert_eq!(previous.turns.len(), 1);
+    assert_eq!(previous.turns[0].id, "conversation-only");
+    let error = supervisor
+        .get_thread_detail_page(&thread_id, Some(1), Some("removed-turn"), true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("beforeTurnId"));
     let folded = summary
         .turns
         .iter()

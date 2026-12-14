@@ -74,6 +74,15 @@ defers `commandExecution` and `fileChange` output: the item carries
 `GET /api/threads/{id}/items/{itemId}/detail` (`{id, kind, title, text}`) when
 the item is opened. WebSocket item events use the same deferral.
 
+Summary pages read the count, cursor, turn metadata and conversation items
+from one committed SQLite snapshot. Two read-only connections per database,
+each with a 4 MiB page-cache target, share that work. A request waits for a
+reader before starting a blocking job. The reader scans each turn once in
+display order, returning item JSON only for conversation and background
+entries. The WAL writer can commit new output throughout the read. A cancelled
+request leaves an already running read in charge of its slot and the database
+owner lock until the job ends.
+
 A summary turn whose operations are deferred also carries `activity`: counts of
 `commands`, `fileChanges`, `changedFiles`, `addedLines`, `removedLines`, `reads`,
 `searches`, `tools`, `agents`, `reasoning` and `failed` (zero counts omitted), and

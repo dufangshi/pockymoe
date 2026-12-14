@@ -2694,7 +2694,8 @@ impl Supervisor {
                 before_turn_id,
                 thread.source == "local_codex_import",
                 narration,
-            )?
+            )
+            .await?
         } else {
             self.load_turns(id, limit, before_turn_id)?
         };
@@ -2910,7 +2911,7 @@ impl Supervisor {
         })
     }
 
-    fn load_turn_summaries(
+    async fn load_turn_summaries(
         &self,
         thread_id: &str,
         limit: Option<u32>,
@@ -2918,99 +2919,104 @@ impl Supervisor {
         normalize_imported: bool,
         narration: bool,
     ) -> Result<(Vec<ThreadTurnDto>, u32)> {
-        let (mut turns, total_turn_count) =
-            self.load_turns_meta_page(thread_id, limit, before_turn_id)?;
-        for turn in &mut turns {
-            let (items, total_item_count, activity) =
-                self.load_turn_conversation(thread_id, &turn.id)?;
-            let conversation_item_count = items.len();
-            turn.items = items;
-            if normalize_imported {
-                normalize_imported_turns(std::slice::from_mut(turn));
-            }
-            let removed_item_count = conversation_item_count.saturating_sub(turn.items.len());
-            let summarized = if turn.status == "inProgress" {
-                crate::history::summarize_running_turn(
-                    turn.clone(),
-                    crate::history::RUNNING_TURN_SUMMARY_TAIL_ITEMS,
-                )
-            } else {
-                summarize_completed_turn(turn.clone(), narration)
-            };
-            let deferred = total_item_count
-                .saturating_sub(removed_item_count)
-                .saturating_sub(summarized.items.len());
-            turn.items = summarized.items;
-            if deferred > 0 {
-                turn.has_deferred_items = Some(true);
-                turn.deferred_item_count = Some(deferred as u32);
-                turn.activity = Some(activity);
-            }
-        }
-        Ok((turns, total_turn_count))
+        let catalog = self.model_pricing();
+        let thread_id = thread_id.to_owned();
+        let before = before_turn_id.map(str::to_owned);
+        self.db
+            .read_snapshot(move |conn| {
+                let (turns, total_turn_count) = Self::read_turns_meta_page(
+                    conn,
+                    &catalog,
+                    &thread_id,
+                    limit,
+                    before.as_deref(),
+                )?;
+                let mut page = Vec::with_capacity(turns.len());
+                for mut turn in turns {
+                    let (items, total_item_count, activity) =
+                        Self::load_turn_conversation(conn, &thread_id, &turn.id)?;
+                    let conversation_item_count = items.len();
+                    turn.items = items;
+                    if normalize_imported {
+                        normalize_imported_turns(std::slice::from_mut(&mut turn));
+                    }
+                    let removed_item_count =
+                        conversation_item_count.saturating_sub(turn.items.len());
+                    let mut summarized = if turn.status == "inProgress" {
+                        crate::history::summarize_running_turn(
+                            turn,
+                            crate::history::RUNNING_TURN_SUMMARY_TAIL_ITEMS,
+                        )
+                    } else {
+                        summarize_completed_turn(turn, narration)
+                    };
+                    let deferred = total_item_count
+                        .saturating_sub(removed_item_count)
+                        .saturating_sub(summarized.items.len());
+                    if deferred > 0 {
+                        summarized.has_deferred_items = Some(true);
+                        summarized.deferred_item_count = Some(deferred as u32);
+                        summarized.activity = Some(activity);
+                    }
+                    page.push(summarized);
+                }
+                Ok((page, total_turn_count))
+            })
+            .await
     }
 
     fn load_turn_conversation(
-        &self,
+        conn: &Connection,
         thread_id: &str,
         turn_id: &str,
     ) -> Result<(Vec<ThreadHistoryItemDto>, usize, Value)> {
-        self.db.with(|conn| {
-            // One ordered pass over the turn: the item total and what a folded
-            // summary reports (docs/architecture.md, History payloads).
-            let mut stmt = conn.prepare(
-                "SELECT item_id, json_extract(item_json, '$.kind'),
-                   lower(COALESCE(json_extract(item_json, '$.status'), '')),
-                   json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
-                     OR json_extract(item_json, '$.kind') = 'userMessage'
-                     OR (json_extract(item_json, '$.kind') = 'agentMessage' AND length(trim(COALESCE(json_extract(item_json, '$.text'), ''))) > 0),
-                   CASE WHEN json_extract(item_json, '$.kind') = 'fileChange' THEN json_extract(item_json, '$.text') END,
-                   COALESCE(json_extract(item_json, '$.changedFiles'), 0),
-                   COALESCE(json_extract(item_json, '$.addedLines'), 0),
-                   COALESCE(json_extract(item_json, '$.removedLines'), 0),
-                   COALESCE(json_extract(item_json, '$.createdAt'), created_at),
-                   COALESCE(json_extract(item_json, '$.updatedAt'), json_extract(item_json, '$.createdAt'), created_at)
-                 FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2
-                 ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let rows = stmt
-                .query_map(params![thread_id, turn_id], |row| {
-                    Ok(ActivityRow {
-                        item_id: row.get(0)?,
-                        kind: row.get(1)?,
-                        status: row.get(2)?,
-                        anchor: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
-                        paths: row.get(4)?,
-                        changed_files: row.get(5)?,
-                        added: row.get(6)?,
-                        removed: row.get(7)?,
-                        started_at: row.get(8)?,
-                        ended_at: row.get(9)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(stmt);
-            let total_item_count = rows.len();
-            let activity = turn_activity(&rows);
-            let mut stmt = conn.prepare(
-                "SELECT item_json FROM thread_history_items
-                 WHERE thread_id=?1 AND turn_id=?2
-                   AND (json_extract(item_json, '$.kind') IN ('userMessage', 'agentMessage')
-                     OR json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification'))
-                 ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let mut items = stmt
-                .query_map(params![thread_id, turn_id], |row| row.get::<_, String>(0))?
-                .filter_map(|row| row.ok())
-                .filter_map(|raw| serde_json::from_str::<ThreadHistoryItemDto>(&raw).ok())
-                .collect::<Vec<_>>();
-            peer_work::annotate(conn, thread_id, turn_id, &mut items, false)?;
-            Ok((
-                items,
-                total_item_count,
-                Value::Object(activity),
-            ))
-        })
+        // One ordered pass over the turn: the item total and what a folded
+        // summary reports (docs/architecture.md, History payloads).
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_id, json_extract(item_json, '$.kind'),
+               lower(COALESCE(json_extract(item_json, '$.status'), '')),
+               json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
+                 OR json_extract(item_json, '$.kind') = 'userMessage'
+                 OR (json_extract(item_json, '$.kind') = 'agentMessage' AND length(trim(COALESCE(json_extract(item_json, '$.text'), ''))) > 0),
+               CASE WHEN json_extract(item_json, '$.kind') = 'fileChange' THEN json_extract(item_json, '$.text') END,
+               COALESCE(json_extract(item_json, '$.changedFiles'), 0),
+               COALESCE(json_extract(item_json, '$.addedLines'), 0),
+               COALESCE(json_extract(item_json, '$.removedLines'), 0),
+               COALESCE(json_extract(item_json, '$.createdAt'), created_at),
+               COALESCE(json_extract(item_json, '$.updatedAt'), json_extract(item_json, '$.createdAt'), created_at),
+               CASE WHEN json_extract(item_json, '$.kind') IN ('userMessage', 'agentMessage')
+                    OR json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
+                 THEN item_json END
+             FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let mut rows = Vec::new();
+        let mut items = Vec::new();
+        let mut cursor = stmt.query(params![thread_id, turn_id])?;
+        while let Some(row) = cursor.next()? {
+            rows.push(ActivityRow {
+                item_id: row.get(0)?,
+                kind: row.get(1)?,
+                status: row.get(2)?,
+                anchor: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
+                paths: row.get(4)?,
+                changed_files: row.get(5)?,
+                added: row.get(6)?,
+                removed: row.get(7)?,
+                started_at: row.get(8)?,
+                ended_at: row.get(9)?,
+            });
+            if let Some(raw) = row.get::<_, Option<String>>(10)? {
+                if let Ok(item) = serde_json::from_str::<ThreadHistoryItemDto>(&raw) {
+                    items.push(item);
+                }
+            }
+        }
+        drop(cursor);
+        let total_item_count = rows.len();
+        let activity = turn_activity(&rows);
+        peer_work::annotate(conn, thread_id, turn_id, &mut items, false)?;
+        Ok((items, total_item_count, Value::Object(activity)))
     }
 
     fn load_turns_meta(&self, thread_id: &str) -> Result<Vec<ThreadTurnDto>> {
@@ -3026,14 +3032,25 @@ impl Supervisor {
     ) -> Result<(Vec<ThreadTurnDto>, u32)> {
         let catalog = self.model_pricing();
         self.db.with(|conn| {
-            let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM thread_turns WHERE thread_id=?1",
-                params![thread_id],
-                |row| row.get(0),
-            )?;
-            // A cursor that is no longer a turn of this thread (deleted, or
-            // from another thread) must not fall back to the newest page.
-            let before_ordinal = before_turn_id
+            Self::read_turns_meta_page(conn, &catalog, thread_id, limit, before_turn_id)
+        })
+    }
+
+    fn read_turns_meta_page(
+        conn: &Connection,
+        catalog: &Value,
+        thread_id: &str,
+        limit: Option<u32>,
+        before_turn_id: Option<&str>,
+    ) -> Result<(Vec<ThreadTurnDto>, u32)> {
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM thread_turns WHERE thread_id=?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        // A cursor that is no longer a turn of this thread (deleted, or
+        // from another thread) must not fall back to the newest page.
+        let before_ordinal = before_turn_id
                 .map(|turn_id| {
                     conn.query_row(
                         "SELECT ordinal FROM thread_turns WHERE thread_id=?1 AND id=?2",
@@ -3046,25 +3063,24 @@ impl Supervisor {
                     })
                 })
                 .transpose()?;
-            let page_limit = limit
-                .map(i64::from)
-                .or_else(|| before_turn_id.map(|_| 10))
-                .unwrap_or(i64::MAX);
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {TURN_META_COLUMNS}
+        let page_limit = limit
+            .map(i64::from)
+            .or_else(|| before_turn_id.map(|_| 10))
+            .unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TURN_META_COLUMNS}
                  FROM thread_turns
                  WHERE thread_id=?1 AND (?2 IS NULL OR ordinal < ?2)
                  ORDER BY ordinal DESC, rowid DESC LIMIT ?3"
-            ))?;
-            let mut turns = stmt
-                .query_map(params![thread_id, before_ordinal, page_limit], |row| {
-                    turn_meta_row(row, &catalog)
-                })?
-                .filter_map(|r| r.ok())
-                .collect::<Vec<_>>();
-            turns.reverse();
-            Ok((turns, u32::try_from(total).unwrap_or(u32::MAX)))
-        })
+        ))?;
+        let mut turns = stmt
+            .query_map(params![thread_id, before_ordinal, page_limit], |row| {
+                turn_meta_row(row, catalog)
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        turns.reverse();
+        Ok((turns, u32::try_from(total).unwrap_or(u32::MAX)))
     }
 
     fn load_turn_meta(&self, thread_id: &str, turn_id: &str) -> Result<Option<ThreadTurnDto>> {

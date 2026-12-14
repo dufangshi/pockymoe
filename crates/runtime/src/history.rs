@@ -390,27 +390,23 @@ pub fn summarize_completed_turn(mut turn: ThreadTurnDto, keep_narration: bool) -
         )
     };
     let has_background = turn.items.iter().any(background_anchor);
-    let items: Vec<ThreadHistoryItemDto> = turn
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(index, item)| {
-            item.kind == "userMessage"
-                || Some(*index) == final_agent_index
-                || background_anchor(item)
-                || ((has_background || keep_narration)
-                    && item.kind == "agentMessage"
-                    && !item.text.trim().is_empty())
-                || is_substantive_answer(item)
-        })
-        .map(|(_, item)| item.clone())
-        .collect();
-    let deferred = turn.items.len().saturating_sub(items.len());
+    let original = turn.items.len();
+    let mut index = 0;
+    turn.items.retain(|item| {
+        let keep = item.kind == "userMessage"
+            || Some(index) == final_agent_index
+            || background_anchor(item)
+            || ((has_background || keep_narration)
+                && item.kind == "agentMessage"
+                && !item.text.trim().is_empty())
+            || is_substantive_answer(item);
+        index += 1;
+        keep
+    });
+    let deferred = original - turn.items.len();
     if deferred == 0 {
         return turn;
     }
-
-    turn.items = items;
     turn.has_deferred_items = Some(true);
     turn.deferred_item_count = Some(deferred as u32);
     turn

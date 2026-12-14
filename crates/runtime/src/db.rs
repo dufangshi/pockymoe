@@ -1,8 +1,8 @@
 pub(crate) mod maintenance;
+mod readers;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -625,10 +625,8 @@ const NODE_0030_MIGRATIONS: &[(&str, &str)] = &[
 ];
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    connections: std::sync::Arc<readers::Connections>,
     pub host_id: String,
-    // Keep the OS lock until all SQLite use has ended; never unlink its inode.
-    _owner: crate::owner_lock::OwnerLock,
 }
 
 pub fn validate_database_path(path: &Path) -> Result<()> {
@@ -815,14 +813,15 @@ impl Database {
             }
         };
         Ok(Some(Self {
-            conn: Mutex::new(conn),
-            _owner: owner,
+            connections: std::sync::Arc::new(readers::Connections::open(&absolute, conn, owner)?),
             host_id,
         }))
     }
 
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.conn.lock().expect("db mutex");
+        let start = std::time::Instant::now();
+        let conn = self.connections.writer.lock().expect("db mutex");
+        let _usage = self.connections.writer_stats.acquired(start);
         f(&conn)
     }
 
@@ -865,7 +864,7 @@ impl Database {
         let counter = std::sync::Arc::new(AtomicU64::new(0));
         // Leaked on purpose: the connection may call back for as long as it lives.
         let context = std::sync::Arc::into_raw(counter.clone()) as *mut c_void;
-        let conn = self.conn.lock().expect("db mutex");
+        let conn = self.connections.writer.lock().expect("db mutex");
         // SAFETY: the handle belongs to this open connection, and `context`
         // points to an `AtomicU64` that is never freed.
         unsafe {
