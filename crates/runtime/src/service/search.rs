@@ -90,7 +90,7 @@ impl Supervisor {
                          (earlier.created_at=d.created_at AND earlier.id<d.id))))
                  ORDER BY d.created_at DESC, d.id DESC LIMIT ?4 OFFSET ?5"
             );
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut rows = stmt.query(params![workspace_id, needle, fts_query, limit + 1, offset, visible])?;
             let mut matches = Vec::new();
             while let Some(row) = rows.next()? {
@@ -148,7 +148,7 @@ impl Supervisor {
                    AND {CONTAINS}
                  ORDER BY t.ordinal DESC, i.created_at ASC, i.rowid ASC"
             );
-            let mut statement = conn.prepare(&sql)?;
+            let mut statement = conn.prepare_cached(&sql)?;
             let mut rows = match fts_query {
                 Some(fts) => statement.query(params![id, needle, fts])?,
                 None => statement.query(params![id, needle])?,
@@ -202,36 +202,62 @@ fn search_excerpt(text: &str, needle: &str) -> Option<String> {
     let end = start + needle.len();
     // Lowercasing can expand a Unicode character. Map the folded match back to
     // original characters before slicing, retaining emoji and non-ASCII case.
-    let chars: Vec<char> = text.chars().collect();
-    let mut folded = 0;
-    let mut first = None;
-    let mut last = 0;
-    for (index, ch) in chars.iter().enumerate() {
-        let next = folded + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        if next > start && first.is_none() {
-            first = Some(index);
+    // Stop at the end of the match. Avoid allocating a character array
+    // for every entire reply when only a small excerpt is returned.
+    let (first, last) = if text.is_ascii() {
+        (start, end)
+    } else {
+        let mut folded = 0;
+        let mut first = None;
+        let mut last = 0;
+        for (offset, ch) in text.char_indices() {
+            folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if folded > start && first.is_none() {
+                first = Some(offset);
+            }
+            if folded >= end {
+                last = offset + ch.len_utf8();
+                break;
+            }
         }
-        if folded < end {
-            last = index + 1;
-        }
-        folded = next;
-        if folded >= end {
-            break;
-        }
-    }
-    let begin = first.unwrap_or(0).saturating_sub(100);
-    let finish = (last + 240).min(chars.len());
+        (first?, last)
+    };
+    let begin = text[..first]
+        .char_indices()
+        .rev()
+        .nth(99)
+        .map_or(0, |(i, _)| i);
+    let finish = text[last..]
+        .char_indices()
+        .nth(240)
+        .map_or(text.len(), |(i, _)| last + i);
     Some(format!(
         "{}{}{}",
         if begin > 0 { "…" } else { "" },
-        chars[begin..finish].iter().collect::<String>(),
-        if finish < chars.len() { "…" } else { "" }
+        &text[begin..finish],
+        if finish < text.len() { "…" } else { "" }
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::search_excerpt;
+
+    #[test]
+    fn clipping_counts_original_characters_around_case_expansions() {
+        for (before, term, after, needle) in [
+            ("B", "Term", "c", "term"),
+            ("界", "İ", "😀", "i\u{307}"),
+            ("İ", "中", "Σ", "中"),
+            ("界", "İ", "🦀", "\u{307}"),
+        ] {
+            let text = format!("{}{term}{}", before.repeat(101), after.repeat(241));
+            let expected = format!("…{}{term}{}…", before.repeat(100), after.repeat(240));
+            assert_eq!(search_excerpt(&text, needle).unwrap(), expected);
+            let exact = format!("{}{term}{}", before.repeat(100), after.repeat(240));
+            assert_eq!(search_excerpt(&exact, needle).unwrap(), exact);
+        }
+    }
 
     #[test]
     fn excerpts_keep_literal_unicode_matches_bounded() {

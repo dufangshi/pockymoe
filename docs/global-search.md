@@ -26,6 +26,10 @@ The `streaming_conversation_search` migration replaces the write triggers and ad
 
 Queries of at least three Unicode characters combine quoted trigram hits with pending document IDs before scope filtering, ordering and pagination. Shorter queries scan the conversational projection. Both paths verify literal substrings, folding live replies at query time. This keeps persisted prefixes searchable without decoding tool payloads or transferring full histories. SQLite FTS5 `integrity-check` and `rebuild` work against the external content even during a stream. The journal remains authoritative.
 
+The Supervisor reuses prepared search statements with fresh parameters
+for each request. Excerpts keep at most 100 characters before and 240
+after a match without building a character array for the entire reply.
+
 ## UI integration
 
 Shared UI exports `ConversationSearchScopePicker` and `ConversationSearchExcerpt`. Search copy lives in paired `src/i18n/search.en.ts` / `search.zh-CN.ts` resources, consumed through the unified `useI18n` store. Rebuild the shared UI source repository and refresh the Web file dependency before checking or publishing a combined version. The public Web is deployed to GitHub Pages from `main` with the shared UI commit pinned in `thread-ui.sha`.
