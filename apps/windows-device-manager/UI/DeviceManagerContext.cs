@@ -317,6 +317,6 @@ internal sealed class DeviceManagerContext : ApplicationContext
 
     private void OpenRelayPortal()
     {
-        Process.Start(new ProcessStartInfo { FileName = ProductManifest.RelayPortalUri.AbsoluteUri, UseShellExecute = true });
+        Process.Start(new ProcessStartInfo { FileName = ManagerRelease.Devices.AbsoluteUri, UseShellExecute = true });
     }
 }

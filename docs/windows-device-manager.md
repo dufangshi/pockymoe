@@ -3,12 +3,15 @@
 The independently versioned Windows x64 tray app lives in
 `apps/windows-device-manager`. Download its self-contained EXE and checksum from
 the `windows-device-manager-vVERSION` GitHub release. Manager releases use
-`--latest=false`; `/releases/latest` always remains the runtime release.
+`--latest=false` so `/releases/latest` remains the runtime release. The
+[Manager release list](https://github.com/dufangshi/pockymoe/releases?q=windows-device-manager-v0.)
+filters the repository's releases to the Windows tray app.
 
 ## Install and connect
 
-Open the EXE, copy a Windows setup command from the public Web Devices page,
-and paste it in the Manager. The app parses the command; it never evaluates
+Open the EXE. **Connection** opens on first use. Choose **Manage devices**,
+copy a Windows setup command, paste it into the Manager, review the workspace
+and Relay, then select **Connect**. The app parses the command without evaluating
 pasted PowerShell. Both current account-bound commands (including enrollment
 secrets and setup codes) and legacy environment assignments are accepted.
 Secrets remain masked and are not written to Manager settings or logs.
@@ -16,14 +19,17 @@ Secrets remain masked and are not written to Manager settings or logs.
 The Manager downloads the latest versioned native Rust runtime from GitHub,
 verifies its checksum and reported version, and calls native setup to install
 the matching Web bundle and establish account trust. A runtime release may have no
-Windows build ([Windows builds](github-runtime.md#windows-builds)); while the latest
-one has none, connecting a new device or migrating an old runtime in the Manager
-fails, and the PowerShell setup command, which falls back to the newest release
-with a Windows build, works instead. Fixing this needs a Manager release. It does not install Node,
+Windows build ([Windows builds](github-runtime.md#windows-builds)). From Manager
+0.3.0, setup and migration then look for the newest supported stable release with
+the Windows x64 binary, Web bundle and checksums. Setup refuses downgrades and
+fails closed on ambiguous checksums or verification errors. It does not install Node,
 the retired Pockymoe npm package, or a specific Agent. Install/configure Agents
 in Web Settings. Classic and Plum themes each have light/dark variants; the
 selection is saved per Windows user.
 
+Registered computers open on **Overview**. Disconnect before editing **Connection**.
+In **Updates**, Check and Update apply to the Supervisor. **Manager releases**
+opens the dedicated download list. Run the downloaded EXE to replace the tray app.
 Closing the window hides it to the tray. Windows sign-in startup is optional.
 Disconnect or the tray's offline/exit action stops this device. Check/Update
 requires a running native device and uses its authenticated loopback management
@@ -73,7 +79,7 @@ avoiding the legacy Windows PowerShell JSON parser during native restarts.
 `dotnet build apps/windows-device-manager/RemoteCodex.DeviceManager.csproj`
 can cross-compile on Linux. Windows validation is
 `scripts/windows/build-device-manager.ps1`: self-contained publish, isolated
-parser/checksum/auth/state tests, plus rendered screenshots for the four themes
+parser/checksum/release selection/auth/state tests, plus screenshots of each page in four themes
 at 100%, 150%, and 200% scale. `--native-self-test PATH_TO_VERIFIED_RUNTIME`
 adds a real, isolated local Relay, account-bound native setup, authenticated
 Check, maintenance restart, reconnect following current.json, and preservation

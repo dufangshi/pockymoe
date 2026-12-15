@@ -1,12 +1,10 @@
-Pockymoe Windows Device Manager 0.2.1 fixes connections stuck at “Installing the verified runtime and Web UI…”.
+**Windows tray app · x64 · Manager 0.3.0**
 
-- Connect starts the hidden Supervisor launcher directly and detaches it from the caller's Windows Job, avoiding WMI/CIM process creation.
-- First-time setup detects an unconsumed launcher after five seconds and starts it after validating the activated runtime, device configuration and log paths. Registration is not repeated.
-- Manager-initiated restart/update can also recover an unconsumed native worker after verifying its plan and executable checksum. The native worker continues to own task draining and restart verification.
-- Recovery handles native restart payloads with System.Text.Json instead of Windows PowerShell's legacy JSON parser.
-- Setup reports connection progress and has a three-minute deadline instead of waiting ten minutes at the installation stage.
-- Device configuration, database history, account binding and transport identity remain in place. Runtime downloads retain GitHub release checksum and version verification.
+Download `RemoteCodex.DeviceManager.exe` and run it to install or replace the Manager. Existing registrations and workspaces stay in place. This self-contained EXE is unsigned. Verify it using the accompanying SHA-256 file.
 
-Validation includes Windows builds, isolated parser/auth/checksum tests, real native setup with a local Relay and account binding, maintenance restart, tray reconnect and identity preservation, plus screenshots of four themes at 100%, 150% and 200% scale.
+- **Overview** shows connection status, the computer, Relay, workspace and installed versions. Connect or disconnect from any page.
+- **Connection** opens on first use. Choose **Manage devices**, copy the Windows setup command, paste it and check the workspace before connecting. The Manager reads the command locally without executing PowerShell.
+- **Updates** keeps Supervisor maintenance separate from Manager downloads. The [Manager release list](https://github.com/dufangshi/pockymoe/releases?q=windows-device-manager-v0.) filters out runtime releases.
+- Setup and migration now select a verified Windows build when the latest runtime only ships other platforms.
 
-This independently versioned, self-contained Windows x64 executable is unsigned. Verify the accompanying SHA-256 checksum. This release does not change the runtime latest alias or update other devices.
+This release contains only the Windows Manager. The [latest Supervisor release](https://github.com/dufangshi/pockymoe/releases/latest) keeps its own version and update channel.

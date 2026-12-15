@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using RemoteCodex.DeviceManager.Infrastructure;
 using RemoteCodex.DeviceManager.Models;
@@ -11,17 +12,45 @@ internal sealed class RuntimeProvisioner(AppLogger logger, ProcessRunner runner)
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Pockymoe-DeviceManager/0.2.1");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"Pockymoe-DeviceManager/{ManagerRelease.Version}");
         return client;
     }
-    public async Task<string> GetLatestRemoteCodexVersionAsync(CancellationToken cancellationToken)
+    private const string WindowsAsset = "remote-codex-win32-x64-msvc-cli.exe";
+
+    internal static string? SelectWindowsRelease(JsonElement releases, Version ceiling)
+    {
+        Version? selected = null;
+        foreach (var release in releases.EnumerateArray())
+        {
+            if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean()) continue;
+            var tag = release.GetProperty("tag_name").GetString() ?? "";
+            if (!Regex.IsMatch(tag, @"^v[0-9]+\.[0-9]+\.[0-9]+\z") || !Version.TryParse(tag[1..], out var version)
+                || version > ceiling || version <= selected || !SupportsNativeMaintenance(tag[1..])) continue;
+            var names = release.GetProperty("assets").EnumerateArray().Select(asset => asset.GetProperty("name").GetString()).ToHashSet();
+            if (names.Contains(WindowsAsset) && names.Contains("SHA256SUMS") && names.Contains("remote-codex-web.zip")) selected = version;
+        }
+        return selected?.ToString();
+    }
+
+    private static async Task<(string Version, string Checksum)> ResolveWindowsAsync(CancellationToken cancellationToken)
     {
         var raw = (await Client.GetStringAsync($"{ProductManifest.ReleaseRepository}/releases/latest/download/runtime-version.txt", cancellationToken)).Trim();
         if (!Regex.IsMatch(raw, @"^[0-9]+\.[0-9]+\.[0-9]+$") || !Version.TryParse(raw, out _))
             throw new InvalidOperationException("GitHub returned an invalid runtime version.");
         if (!SupportsNativeMaintenance(raw))
             throw new InvalidOperationException($"Windows requires Pockymoe {ProductManifest.MinimumNativeRuntimeVersion} or newer. Retry after GitHub latest has refreshed.");
-        return raw;
+        Task<string> ReadSums(string version) => Client.GetStringAsync($"{ProductManifest.ReleaseRepository}/releases/download/v{version}/SHA256SUMS", cancellationToken);
+        var sums = await ReadSums(raw);
+        if (sums.Contains(WindowsAsset, StringComparison.Ordinal)) return (raw, Checksum(sums, WindowsAsset));
+        for (var page = 1; page <= 5; page++)
+        {
+            var url = $"https://api.github.com/repos/dufangshi/pockymoe/releases?per_page=20&page={page}";
+            using var releases = JsonDocument.Parse(await Client.GetStringAsync(url, cancellationToken));
+            var version = SelectWindowsRelease(releases.RootElement, Version.Parse(raw));
+            if (version != null) return (version, Checksum(await ReadSums(version), WindowsAsset));
+            if (releases.RootElement.GetArrayLength() < 20) break;
+        }
+        throw new InvalidOperationException($"No supported Windows x64 build found up to Pockymoe {raw}.");
     }
     public Task<RuntimeState?> TryRecoverBundledRuntimeAsync(CancellationToken cancellationToken) => Task.FromResult(RuntimeState.FromNative());
     public static bool IsNewerVersion(string candidate, string current) => Version.TryParse(candidate, out var a) && Version.TryParse(current, out var b) && a > b;
@@ -40,20 +69,18 @@ internal sealed class RuntimeProvisioner(AppLogger logger, ProcessRunner runner)
     {
         AppPaths.EnsureDirectories();
         progress.Report(new("GitHub", "Checking the current native release…", ProvisioningStepState.Running, 8));
-        var version = await GetLatestRemoteCodexVersionAsync(cancellationToken);
+        var (version, sum) = await ResolveWindowsAsync(cancellationToken);
         var installed = RuntimeState.ResolveNative();
         if (installed is not null && IsNewerVersion(installed.Version, version))
-            throw new InvalidOperationException("The installed runtime is newer than GitHub latest. Automatic downgrade is disabled.");
-        const string asset = "remote-codex-win32-x64-msvc-cli.exe";
+            throw new InvalidOperationException("The installed runtime is newer than the available Windows build. Automatic downgrade is disabled.");
         var baseUrl = $"{ProductManifest.ReleaseRepository}/releases/download/v{version}";
-        var sum = Checksum(await Client.GetStringAsync($"{baseUrl}/SHA256SUMS", cancellationToken), asset);
         var stage = Path.Combine(AppPaths.DownloadsRoot, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         try
         {
             var binary = Path.Combine(stage, "pockymoe.exe");
             progress.Report(new("Download", $"Downloading Pockymoe {version}…", ProvisioningStepState.Running, 25));
-            using (var response = await Client.GetAsync($"{baseUrl}/{asset}", HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+            using (var response = await Client.GetAsync($"{baseUrl}/{WindowsAsset}", HttpCompletionOption.ResponseHeadersRead, cancellationToken))
             {
                 response.EnsureSuccessStatusCode();
                 await using var stream = File.Create(binary);
