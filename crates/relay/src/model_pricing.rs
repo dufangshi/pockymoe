@@ -632,7 +632,7 @@ mod tests {
         };
         let mut channels = Vec::new();
         for id in ["a", "b", "c"] {
-            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let (tx, rx) = crate::socket_queue::test_channel(16);
             let connection = Uuid::new_v4();
             state.sockets.write().await.insert(
                 id.into(),

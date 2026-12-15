@@ -24,11 +24,11 @@ const LEGACY_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Run disk cleanup shortly after startup and then daily. Only a Supervisor
 /// started from an installed native release cleans: a source or npm build
 /// does not own `native/`.
-pub fn spawn(state: Arc<Supervisor>) {
+pub fn spawn(state: Arc<Supervisor>) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
     if !pockymoe_runtime::config::installed_release() {
-        return;
+        return None;
     }
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         tokio::time::sleep(FIRST_RUN).await;
         loop {
             // An update in progress postpones the run, not the whole day.
@@ -40,6 +40,7 @@ pub fn spawn(state: Arc<Supervisor>) {
             tokio::time::sleep(wait).await;
         }
     });
+    Some(tokio_util::task::AbortOnDropHandle::new(task))
 }
 
 /// False when an update was in progress and nothing ran.

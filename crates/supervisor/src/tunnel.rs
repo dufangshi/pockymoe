@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::auth::PeerCaller;
 use crate::bounded_channel as mpsc;
+use crate::http::HttpApp;
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -17,6 +18,8 @@ use tokio_tungstenite::tungstenite::{
 use tower::ServiceExt;
 use url::Url;
 
+#[cfg(test)]
+mod lifecycle_tests;
 mod mirror;
 
 use mirror::{may_write_notice, stamp, Fields, Mirror, Outbox};
@@ -97,6 +100,20 @@ impl RelayTimers {
     };
 }
 
+type RelaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_tunnel(
+    handshake: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<RelaySocket, tokio_tungstenite::tungstenite::Error> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(TUNNEL_MESSAGE_LIMIT))
+        .max_frame_size(Some(TUNNEL_MESSAGE_LIMIT));
+    // Send small request/response frames without waiting for a TCP ACK.
+    let (socket, _) = connect_async_with_config(handshake, Some(config), true).await?;
+    Ok(socket)
+}
+
 pub async fn run_relay_tunnel(state: Arc<Supervisor>) -> Result<()> {
     run_relay_tunnel_with(state, RelayTimers::PRODUCTION).await
 }
@@ -106,6 +123,12 @@ pub(crate) async fn run_relay_tunnel_with(
     timers: RelayTimers,
 ) -> Result<()> {
     pockymoe_runtime::host_mode::require_feature(state.host_capabilities.relay, "relay")?;
+    let port = state.config.port;
+    run_with_app(HttpApp::new(state, port)?, timers).await
+}
+
+pub(crate) async fn run_with_app(app: HttpApp, timers: RelayTimers) -> Result<()> {
+    let state = app.state();
     let server_url = state
         .config
         .relay_server_url
@@ -127,27 +150,17 @@ pub(crate) async fn run_relay_tunnel_with(
         handshake
             .headers_mut()
             .insert("authorization", format!("Bearer {token}").parse()?);
-        let socket_config = WebSocketConfig::default()
-            .max_message_size(Some(TUNNEL_MESSAGE_LIMIT))
-            .max_frame_size(Some(TUNNEL_MESSAGE_LIMIT));
         let mut refused = false;
-        match tokio::time::timeout(
-            RELAY_CONNECT_TIMEOUT,
-            connect_async_with_config(handshake, Some(socket_config), false),
-        )
-        .await
-        {
-            Ok(Ok((socket, _))) => {
+        match tokio::time::timeout(RELAY_CONNECT_TIMEOUT, connect_tunnel(handshake)).await {
+            Ok(Ok(socket)) => {
                 tracing::info!(relay_origin = %tunnel_url.origin().ascii_serialization(), "relay tunnel connected");
                 reconnect_delay = timers.retry_delay;
                 let connected_at = tokio::time::Instant::now();
-                if let Err(error) =
-                    run_connected_tunnel_with_deadline(state.clone(), socket, timers).await
-                {
+                if let Err(error) = run_connected_tunnel_with_deadline(&app, socket, timers).await {
                     tracing::warn!(%error, "relay tunnel connection ended");
                     if error.is::<crate::owner_trust::DeviceIdMismatch>() {
                         if let Err(error) =
-                            crate::owner_trust::mismatch_retry(&state, mismatch_delay)
+                            crate::owner_trust::mismatch_retry(state, mismatch_delay)
                         {
                             tracing::warn!(%error, "could not persist device-id mismatch retry status");
                         }
@@ -182,7 +195,7 @@ pub(crate) async fn run_relay_tunnel_with(
                 if refused {
                     // The device was removed at the relay, or its token replaced.
                     tracing::warn!("relay refused this device's token");
-                    if let Err(error) = crate::owner_trust::relay_refused(&state) {
+                    if let Err(error) = crate::owner_trust::relay_refused(state) {
                         tracing::warn!(%error, "could not persist the relay's refusal");
                     }
                 } else {
@@ -221,12 +234,11 @@ fn relay_tunnel_url(server_url: &str) -> Result<Url> {
 }
 
 async fn run_connected_tunnel_with_deadline(
-    state: Arc<Supervisor>,
-    socket: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    app: &HttpApp,
+    socket: RelaySocket,
     timers: RelayTimers,
 ) -> Result<()> {
+    let state = app.state().clone();
     let receive_timeout = timers.receive_timeout;
     let (mut sink, mut stream) = socket.split();
     let _readiness = RelayReadiness(state.clone());
@@ -234,7 +246,7 @@ async fn run_connected_tunnel_with_deadline(
     let mut last_pricing_sync = tokio::time::Instant::now();
     let mut relay_ready = false;
     let mut last_tick = (SystemTime::now(), std::time::Instant::now());
-    let (outgoing, mut outbound) = mpsc::channel::<Value>();
+    let (outgoing, mut outbound) = mpsc::tunnel_channel();
     let peer_connection = crate::peer_link::TunnelConnection::new(&state, outgoing.clone());
     let mut clients = HashMap::<String, RelayClientSession>::new();
     let mut tick = tokio::time::interval(RELAY_TICK_INTERVAL);
@@ -253,9 +265,7 @@ async fn run_connected_tunnel_with_deadline(
     let mut outbox = Outbox::new();
 
     let first = mirror.collect(&state, Fields::ALL, true).await;
-    outgoing
-        .send(first)
-        .map_err(|_| anyhow!("relay tunnel writer closed"))?;
+    outgoing.send(first).map_err(|_| writer_closed(&outbound))?;
     // Consume the intervals' immediate first ticks: the snapshot went above.
     tick.tick().await;
     ping.tick().await;
@@ -362,8 +372,8 @@ async fn run_connected_tunnel_with_deadline(
                             peer_connection.receive(&message);
                             continue;
                         }
-                        handle_relay_message(
-                            state.clone(),
+                        handle_message(
+                            app,
                             &mut clients,
                             &outgoing,
                             message,
@@ -486,11 +496,8 @@ async fn run_connected_tunnel_with_deadline(
 
 /// Why the outgoing queue ended: its bound reached, or every sender gone.
 fn writer_closed(outbound: &mpsc::Receiver<Value>) -> anyhow::Error {
-    if outbound.overflowed() {
-        anyhow!(
-            "relay tunnel queue overflowed ({} messages waiting)",
-            crate::bounded_channel::CAPACITY
-        )
+    if let Some(reason) = outbound.overflow() {
+        anyhow!("relay tunnel queue overflowed ({reason})")
     } else {
         anyhow!("relay tunnel writer closed")
     }
@@ -512,12 +519,13 @@ fn resumed_after_pause(
     wall.saturating_sub(awake) > RELAY_TICK_INTERVAL + RELAY_RECEIVE_TIMEOUT
 }
 
-pub(crate) fn handle_relay_message(
-    state: Arc<Supervisor>,
+fn handle_message(
+    app: &HttpApp,
     clients: &mut HashMap<String, RelayClientSession>,
     outgoing: &mpsc::Sender<Value>,
     message: Value,
 ) {
+    let state = app.state().clone();
     match message.get("type").and_then(Value::as_str) {
         Some("relay.revocations") => {
             if let Ok(entries) = serde_json::from_value::<crate::owner_trust::Revocations>(message)
@@ -622,6 +630,7 @@ pub(crate) fn handle_relay_message(
                 return;
             };
             let outgoing = outgoing.clone();
+            let app = app.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let mappings_changed = payload["path"]
@@ -637,7 +646,7 @@ pub(crate) fn handle_relay_message(
                     }
                     None => {
                         bounded_forward(
-                            forward_local(&state, payload, peer),
+                            forward_request(&app, payload, peer),
                             Duration::from_secs(60),
                         )
                         .await
@@ -891,11 +900,12 @@ async fn bounded_forward(
         })
 }
 
-pub(crate) async fn forward_local(
-    state: &Arc<Supervisor>,
+pub(crate) async fn forward_request(
+    app: &HttpApp,
     payload: Value,
     peer: Option<PeerCaller>,
 ) -> Value {
+    let state = app.state();
     let path = payload["path"]
         .as_str()
         .unwrap_or("")
@@ -1144,7 +1154,7 @@ pub(crate) async fn forward_local(
             }
         } else {
             dispatch_streaming(
-                state,
+                app.router(),
                 opened.request.clone(),
                 &transport,
                 peer.clone(),
@@ -1160,7 +1170,7 @@ pub(crate) async fn forward_local(
     let mut payload = payload;
     payload["fileActor"] = payload["headers"]["x-rcd-file-actor"].clone();
     payload["relayActor"] = relay_actor_headers(&payload["headers"]);
-    dispatch_local(state, payload, peer).await
+    dispatch_local(app.router(), payload, peer).await
 }
 /// The relay's account headers, kept apart from the request's own headers.
 fn relay_actor_headers(headers: &Value) -> Value {
@@ -1176,7 +1186,7 @@ fn json_response(value: Value) -> Value {
     json!({"statusCode":200,"headers":{"content-type":"application/json","cache-control":"no-store"},"body":value.to_string()})
 }
 async fn dispatch_raw(
-    state: &Arc<Supervisor>,
+    router: axum::Router,
     payload: Value,
     peer: Option<PeerCaller>,
     encrypted: bool,
@@ -1234,13 +1244,13 @@ async fn dispatch_raw(
         Err(_) => return Err(relay_error_response(400, "Invalid relay request headers.")),
     };
     // In-process dispatch avoids both a forgeable authorization header and a loopback hop.
-    crate::http::router(state.clone())
+    router
         .oneshot(request)
         .await
         .map_err(|_| relay_error_response(502, "Device request failed"))
 }
 async fn dispatch_streaming(
-    state: &Arc<Supervisor>,
+    router: axum::Router,
     payload: Value,
     transport: &crate::secure_transport::Transport,
     peer: Option<PeerCaller>,
@@ -1250,7 +1260,8 @@ async fn dispatch_streaming(
     let path = payload["path"].as_str().unwrap_or("").to_string();
     let stream_principal =
         crate::secure_transport::StreamPrincipal::new(principal.as_ref(), peer_principal.as_ref());
-    let response = match dispatch_raw(state, payload, peer, true, principal, peer_principal).await {
+    let response = match dispatch_raw(router, payload, peer, true, principal, peer_principal).await
+    {
         Ok(response) => response,
         Err(error) => return error,
     };
@@ -1286,12 +1297,8 @@ async fn dispatch_streaming(
         Err(_) => relay_error_response(502, "Device download could not continue"),
     }
 }
-async fn dispatch_local(
-    state: &Arc<Supervisor>,
-    payload: Value,
-    peer: Option<PeerCaller>,
-) -> Value {
-    match dispatch_raw(state, payload, peer, false, None, None).await {
+async fn dispatch_local(router: axum::Router, payload: Value, peer: Option<PeerCaller>) -> Value {
+    match dispatch_raw(router, payload, peer, false, None, None).await {
         Ok(response) => {
             let status = response.status().as_u16();
             let headers = response
@@ -1382,6 +1389,28 @@ fn relay_error_response(status_code: u16, message: &str) -> Value {
             "message": message
         }).to_string()
     })
+}
+
+// Single-message fixtures outside this module have no running listener or tunnel.
+#[cfg(test)]
+pub(crate) async fn forward_local(
+    state: &Arc<Supervisor>,
+    payload: Value,
+    peer: Option<PeerCaller>,
+) -> Value {
+    let app = HttpApp::new(state.clone(), state.config.port).unwrap();
+    forward_request(&app, payload, peer).await
+}
+
+#[cfg(test)]
+pub(crate) fn handle_relay_message(
+    state: Arc<Supervisor>,
+    clients: &mut HashMap<String, RelayClientSession>,
+    outgoing: &mpsc::Sender<Value>,
+    message: Value,
+) {
+    let app = HttpApp::new(state.clone(), state.config.port).unwrap();
+    handle_message(&app, clients, outgoing, message);
 }
 
 #[cfg(test)]
@@ -2098,7 +2127,9 @@ pub(crate) mod tests {
             receive_timeout: Duration::from_millis(500),
             ..RelayTimers::PRODUCTION
         };
-        let tunnel = tokio::spawn(run_relay_tunnel_with(state.clone(), timers));
+        let mut app = HttpApp::new(state.clone(), 0).unwrap();
+        let requests = app.track_requests();
+        let tunnel = tokio::spawn(run_with_app(app, timers));
         let (tcp, _) = listener.accept().await.unwrap();
         let _silent = tokio_tungstenite::accept_async(tcp).await.unwrap();
         let silent_since = tokio::time::Instant::now();
@@ -2146,6 +2177,8 @@ pub(crate) mod tests {
             serde_json::from_str(response["payload"]["body"].as_str().unwrap()).unwrap();
         assert_eq!(body["processId"], std::process::id());
         assert_eq!(body["relayConnected"], true);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(state.source_control_worker_metrics().starts, 1);
         assert!(!tunnel.is_finished());
         tunnel.abort();
         let _ = tunnel.await;

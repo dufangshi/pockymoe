@@ -596,7 +596,7 @@ pub(crate) fn device_shared_for_control(conn: &Connection, device: &str) -> bool
     // org member counts, unless an active policy explicitly limits to read-only
     // with no control override.
     let rows: Vec<(String, String, Option<String>)> = conn
-        .prepare(
+        .prepare_cached(
             "SELECT od.org_id, od.owner_user_id, p.policy_json
              FROM relay_org_devices od
              JOIN relay_devices d ON d.id=od.device_id AND d.owner_user_id=od.owner_user_id

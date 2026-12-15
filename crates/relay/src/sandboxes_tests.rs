@@ -328,7 +328,7 @@ async fn fake_device(
     state: &Arc<AppState>,
     id: &str,
 ) -> (Uuid, tokio::sync::mpsc::Receiver<Value>) {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    let (tx, mut rx) = crate::socket_queue::test_channel(64);
     let (out, frames) = tokio::sync::mpsc::channel(64);
     let connection_id = Uuid::new_v4();
     state.sockets.write().await.insert(

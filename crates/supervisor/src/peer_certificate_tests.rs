@@ -201,6 +201,7 @@ async fn registered_peer_requests_reject_forged_headers_replays_and_revocations(
     bound_peer(&target, "target");
     target.set_peer_access(true).unwrap();
     assert_eq!(register(&target, json!(certificate), "caller").await.0, 200);
+    let app = crate::http::HttpApp::new(target.clone(), 0).unwrap();
     for variant in 0..5 {
         let (mut request, key, aad) = signed(&target, &source, "caller");
         match variant {
@@ -222,7 +223,7 @@ async fn registered_peer_requests_reject_forged_headers_replays_and_revocations(
             _ => {}
         }
         let (status, body) = decoded(
-            forward_local(&target, request.clone(), Some(caller("caller"))).await,
+            crate::tunnel::forward_request(&app, request.clone(), Some(caller("caller"))).await,
             &key,
             &aad,
         );
@@ -231,7 +232,8 @@ async fn registered_peer_requests_reject_forged_headers_replays_and_revocations(
             assert_eq!(body["code"], "peer_certificate_required");
         }
         assert_eq!(
-            forward_local(&target, request, Some(caller("caller"))).await["statusCode"],
+            crate::tunnel::forward_request(&app, request, Some(caller("caller"))).await
+                ["statusCode"],
             400
         );
     }
@@ -247,7 +249,7 @@ async fn registered_peer_requests_reject_forged_headers_replays_and_revocations(
     );
     assert_eq!(
         decoded(
-            forward_local(&target, revoke, None).await,
+            crate::tunnel::forward_request(&app, revoke, None).await,
             &revoke_key,
             &revoke_aad
         )
@@ -257,7 +259,7 @@ async fn registered_peer_requests_reject_forged_headers_replays_and_revocations(
     assert_eq!(registrations(&target), 0);
     assert_eq!(
         decoded(
-            forward_local(&target, request, Some(caller("caller"))).await,
+            crate::tunnel::forward_request(&app, request, Some(caller("caller"))).await,
             &key,
             &aad
         )

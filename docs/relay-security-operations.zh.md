@@ -52,13 +52,17 @@ pockymoe relay-fingerprint --database /path/to/supervisor.sqlite
 
 采用 [RFC 9180 HPKE](https://www.rfc-editor.org/rfc/rfc9180)：P-256 DHKEM、HKDF-SHA256、AES-256-GCM；Rust `hpke` 与浏览器 `@hpke/core`／WebCrypto 互操作。身份签名绑定浏览器随机挑战、公钥、key ID、服务端时间和期限，防止重放旧公钥描述。
 
-HTTP 方法、授权路径和资源 ID 是可见且经过 AEAD 绑定的路由元数据；query、私有正文和响应内容加密。HTTP 每请求独立 HPKE 上下文，响应密钥通过 exporter 派生，只用一次；真实 HTTP status 与响应头在认证后的加密包内。请求时间窗和有界 request ID 集合拒绝重放。
+HTTP 方法、授权路径和资源 ID 是可见且经过 AEAD 绑定的路由元数据；query、私有正文和响应内容加密。HTTP 每请求独立 HPKE 上下文，响应密钥通过 exporter 派生，只用一次；真实 HTTP status 与响应头在认证后的加密包内。Supervisor 只接受时间戳与本机相差最多 120 秒的请求。通过认证的 request ID 按接收时间保留 180 秒，按到期顺序清理。达到 16,384 条上限后拒绝新请求，直到有记录到期。
 
 WebSocket 一次握手后复用分方向 AES-GCM 密钥，以单调序号构造 nonce，认证 type／thread／shell 路由字段；terminal 按键和 agent 流式事件不重复执行非对称运算。Service Worker 覆盖图片、raw 文件和下载，普通 API fetch 和 WebSocket 使用同一协议。
 
 密文无法被 relay 或 CDN 压缩，因此在加密前协商压缩：浏览器支持 `DecompressionStream` 时在加密 metadata 内声明 `accept-encoding: gzip`；Supervisor 对至少 1 KB 的文本／JSON 响应先 gzip 再加密，并在加密 metadata 中标 `"encoding":"gzip"`，图片、压缩包等二进制类型、分片下载（`streamNext`）和 204／304 不压缩。建立 WebSocket 会话的加密请求同样携带声明；该会话内至少 1 KB 的服务端事件先 gzip，外层 `encrypted.encoding` 设为 `gzip`，并改用 AAD 标签 `rcd-ws-gzip-v1`，relay 去掉或添加该标记都会导致认证失败。旧浏览器不声明、旧 Supervisor 不标记，双方都退回未压缩，互相兼容。
 
-大响应按 1 MiB 拉取分片，最多 16 个活动流；每流最多缓存一个可重试分片，120 秒空闲后释放，文件通过流读取，避免将整个下载读进内存。继续下载 URL 绑定原 thread／workspace 权限，分片同样加密。单连接消息队列 64 条，单设备并行转发 32 个，relay 待响应请求总数有界；超载明确断连／报错，不静默丢消息。AES-GCM 每加密包附 16 字节认证标签；HTTP HPKE encapsulated key 为 65 字节，另有固定头／metadata。内部 JSON 隧道仍有原本的 Base64 编码开销，不能把本机 CPU 测试当成公网吞吐保证。
+大响应的首片最多 1 MiB。客户端逐次按 `streamNext` 拉取，后续分片可增长到 2 MiB、4 MiB。最多 16 个活动流，每流缓存一个可重试分片。所有流共享 12 MiB 的额外分片额度，额度不足时退回较小的分片。续读仍须通过加密请求授权，并匹配发起下载的身份和原路径范围。读完、读取失败或读取中断会释放续读状态，客户端停止拉取后空闲 120 秒也会回收。
+
+Supervisor 发往 relay 的隧道队列最多容纳 8,192 条消息，按 JSON 字符串、数组容量和字段大小计量的上限为 128 MiB。超过任一上限会记录原因并断开重连。队列字节数和防重放记录数达到各自上限的 75% 时会记录预警。单设备并行转发 32 个，relay 待响应请求总数有界。
+
+AES-GCM 每加密包附 16 字节认证标签；HTTP HPKE encapsulated key 为 65 字节，另有固定头／metadata。内部 JSON 隧道仍有原本的 Base64 编码开销，不能把本机 CPU 测试当成公网吞吐保证。
 
 ## 兼容和真实安全边界
 

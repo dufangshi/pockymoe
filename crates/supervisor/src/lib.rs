@@ -62,6 +62,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use pockymoe_runtime::Supervisor;
 use tokio::net::TcpListener;
+use tokio_util::task::AbortOnDropHandle;
 
 pub use http::router;
 pub use owner_trust::{
@@ -95,15 +96,18 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
         serde_json::to_string(&serde_json::json!({"url":cli.url,"token":cli.token,"hostMode":state.config.host_mode,"hostCapabilities":state.host_capabilities}))?.as_bytes(),
     )?;
     tracing::info!("supervisor listening on {addr}");
-    if state.host_capabilities.relay && state.config.mode == pockymoe_protocol::Mode::Relay {
-        let tunnel_state = state.clone();
-        tokio::spawn(async move {
-            if let Err(err) = run_relay_tunnel(tunnel_state).await {
-                tracing::error!(error = %err, "relay tunnel exited");
-            }
+    let app = http::HttpApp::new(state.clone(), listener.local_addr()?.port())?;
+    let _tunnel = (state.host_capabilities.relay
+        && state.config.mode == pockymoe_protocol::Mode::Relay)
+        .then(|| {
+            let app = app.clone();
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                if let Err(err) = tunnel::run_with_app(app, tunnel::RelayTimers::PRODUCTION).await {
+                    tracing::error!(error = %err, "relay tunnel exited");
+                }
+            }))
         });
-    }
-    thread_uploads::spawn_sweeper(state.clone());
+    let _sweeper = AbortOnDropHandle::new(tokio::spawn(thread_uploads::run_sweeper(state.clone())));
     // SSH key staging directories a crash left behind (docs/source-control.md).
     {
         let state = state.clone();
@@ -112,8 +116,7 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
     // A tunnel the owner left on starts again with the Supervisor (docs/vscode.md).
     pockymoe_runtime::vscode_tunnel::spawn_autostart(state.clone());
     web_panels::spawn_reaper(&state);
-    distribution::spawn_disk_cleanup(state.clone());
-    let hub = treer::Hub::new(state.clone(), listener.local_addr()?.port())?;
+    let _cleanup = distribution::spawn_disk_cleanup(state.clone());
     // A restart with no active turns still needs its startup outcome recorded.
     if state.defer_update_recovery() || distribution::host_managed_pending(&state) {
         tokio::spawn(management::recover_after_update(state.clone()));
@@ -122,7 +125,8 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
     }
     axum::serve(
         listener,
-        http::router_with_treer(state, hub).into_make_service_with_connect_info::<SocketAddr>(),
+        app.router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
     Ok(())

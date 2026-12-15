@@ -1,5 +1,25 @@
 use super::*;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock, Weak,
+};
+use tokio_util::task::AbortOnDropHandle;
+
+#[derive(Default)]
+pub(crate) struct SourceControlWorker {
+    task: OnceLock<AbortOnDropHandle<()>>,
+    starts: AtomicU64,
+    scans: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceControlWorkerMetrics {
+    pub starts: u64,
+    pub scans: u64,
+    pub active: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchSnapshot {
@@ -265,35 +285,111 @@ impl Supervisor {
         }
         Ok(json!({"reasons":reasons,"state":watch.state}))
     }
+    /// The listener and standalone tunnels can start independently. Serialize
+    /// spawning, and cancel the sleeping task when this Supervisor goes away.
     pub fn start_source_control_worker(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
-            loop {
-                interval.tick().await;
-                let Some(s) = weak.upgrade() else { break };
-                let keys: Vec<String> =
-                    s.db.with(|c| {
-                        let mut q = c.prepare("SELECT key FROM kv WHERE key LIKE 'pr-watch:%'")?;
-                        let rows = q
-                            .query_map([], |r| r.get(0))?
-                            .collect::<std::result::Result<Vec<_>, _>>()?;
-                        Ok(rows)
-                    })
-                    .unwrap_or_default();
-                for key in keys {
-                    let _ = s
-                        .poll_source_watch(key.trim_start_matches("pr-watch:"))
-                        .await;
-                }
-            }
+        let worker = &self.source_control_worker;
+        worker.task.get_or_init(|| {
+            let task = tokio::spawn(run_worker(Arc::downgrade(self)));
+            worker.starts.fetch_add(1, Ordering::Relaxed);
+            AbortOnDropHandle::new(task)
         });
+    }
+
+    pub fn source_control_worker_metrics(&self) -> SourceControlWorkerMetrics {
+        let worker = &self.source_control_worker;
+        SourceControlWorkerMetrics {
+            starts: worker.starts.load(Ordering::Relaxed),
+            scans: worker.scans.load(Ordering::Relaxed),
+            active: u64::from(worker.task.get().is_some_and(|task| !task.is_finished())),
+        }
+    }
+
+    fn source_watch_keys(&self) -> Result<Vec<String>> {
+        self.source_control_worker
+            .scans
+            .fetch_add(1, Ordering::Relaxed);
+        self.db.with(|c| {
+            let mut q = c.prepare("SELECT key FROM kv WHERE key LIKE 'pr-watch:%'")?;
+            let rows = q
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+}
+
+async fn run_worker(weak: Weak<Supervisor>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some(state) = weak.upgrade() else { break };
+        let keys = state.source_watch_keys().unwrap_or_default();
+        drop(state);
+        for key in keys {
+            let Some(state) = weak.upgrade() else { return };
+            let _ = state
+                .poll_source_watch(key.trim_start_matches("pr-watch:"))
+                .await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn concurrent_starts_share_one_task_and_drop_cancels_the_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::service::automation::tests::supervisor(dir.path());
+        assert_eq!(state.source_control_worker_metrics(), Default::default());
+        std::thread::scope(|scope| {
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            for _ in 0..4 {
+                let state = state.clone();
+                let runtime = tokio::runtime::Handle::current();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let _guard = runtime.enter();
+                    barrier.wait();
+                    state.start_source_control_worker();
+                });
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.source_control_worker_metrics().scans == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let task = state
+            .source_control_worker
+            .task
+            .get()
+            .unwrap()
+            .abort_handle();
+        assert_eq!(
+            state.source_control_worker_metrics(),
+            SourceControlWorkerMetrics {
+                starts: 1,
+                active: 1,
+                scans: 1,
+            }
+        );
+        let weak = Arc::downgrade(&state);
+        drop(state);
+        assert!(weak.upgrade().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker must not sleep until the next poll");
+    }
+
     fn snap() -> WatchSnapshot {
         WatchSnapshot {
             state: "open".into(),

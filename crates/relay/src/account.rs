@@ -1259,15 +1259,11 @@ async fn revoke(
             .map_err(internal)?;
         (frame, ids)
     };
-    let senders: Vec<_> = {
-        let sockets = state.sockets.read().await;
-        ids.iter()
-            .filter_map(|id| sockets.get(id).map(|s| s.tx.clone()))
-            .collect()
-    };
-    for tx in senders {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(10), tx.send(frame.clone())).await;
+    for id in ids {
+        let connection = state.sockets.read().await.get(&id).map(|s| s.connection_id);
+        if let Some(connection) = connection {
+            crate::send_required(&state, &id, connection, frame.clone()).await;
+        }
     }
     Ok(Json(json!({})))
 }

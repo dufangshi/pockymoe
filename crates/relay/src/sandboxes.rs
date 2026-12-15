@@ -652,13 +652,13 @@ pub(crate) fn schedule_device_tokens(state: &Arc<AppState>, device: &str) {
     let state = state.clone();
     let device = device.to_string();
     tokio::spawn(async move {
-        let tx = state
+        let connection = state
             .sockets
             .read()
             .await
             .get(&device)
-            .map(|s| s.tx.clone());
-        let Some(tx) = tx else {
+            .map(|s| s.connection_id);
+        let Some(connection) = connection else {
             return;
         };
         let frames = pending_tokens(
@@ -668,7 +668,7 @@ pub(crate) fn schedule_device_tokens(state: &Arc<AppState>, device: &str) {
             None,
         );
         for frame in frames {
-            let _ = tokio::time::timeout(Duration::from_secs(10), tx.send(frame)).await;
+            crate::send_required(&state, &device, connection, frame).await;
         }
     });
 }
@@ -998,18 +998,19 @@ pub(crate) fn is_sandbox_device(conn: &Connection, device: &str) -> bool {
 
 /// `{sandboxId, orgId, orgName}` for a sandbox device in the device list.
 pub(crate) fn device_label(conn: &Connection, device: &str) -> Option<Value> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT s.id,s.org_id,o.name FROM relay_org_sandboxes s JOIN relay_orgs o ON o.id=s.org_id
          WHERE s.device_id=?1",
-        [device],
-        |r| {
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([device], |r| {
             Ok(json!({
                 "sandboxId": r.get::<_, String>(0)?,
                 "orgId": r.get::<_, String>(1)?,
                 "orgName": r.get::<_, String>(2)?,
             }))
-        },
-    )
+        })
+    })
     .optional()
     .ok()
     .flatten()
@@ -1193,14 +1194,14 @@ fn push_to_former(state: &Arc<AppState>, device: String, org: String) {
                 Err(_) => return,
             }
         };
-        let tx = state
+        let connection = state
             .sockets
             .read()
             .await
             .get(&device)
-            .map(|s| s.tx.clone());
-        if let Some(tx) = tx {
-            let _ = tokio::time::timeout(Duration::from_secs(10), tx.send(frame)).await;
+            .map(|s| s.connection_id);
+        if let Some(connection) = connection {
+            crate::send_required(&state, &device, connection, frame).await;
         }
     });
 }

@@ -44,7 +44,7 @@ impl Supervisor {
         self.observe_execution(id).await?;
         let thread = self.get_thread(id)?;
         let workspace = self.get_workspace(&thread.workspace_id)?;
-        let (numbers, mut turns) = self.load_selected_turns(id, selection)?;
+        let (numbers, mut turns) = self.load_selected_turns(id, selection).await?;
         self.hydrate_missing_harness_usage(&thread, &mut turns)
             .await?;
         self.hydrate_legacy_claude_reply_phases(&thread, &mut turns)
@@ -64,7 +64,7 @@ impl Supervisor {
         })
     }
 
-    fn load_selected_turns(
+    async fn load_selected_turns(
         &self,
         thread_id: &str,
         selection: TurnSelection<'_>,
@@ -74,7 +74,8 @@ impl Supervisor {
             TurnSelection::Latest(count) => (None, i64::from(count)),
             TurnSelection::Ids(ids) => (Some(serde_json::to_string(ids)?), -1),
         };
-        self.db.with(|conn| {
+        let thread_id = thread_id.to_owned();
+        self.db.read_snapshot(HistoryRead::Full, move |conn| {
             // Numbering reads only (id, ordinal) for the thread; the selected
             // rows alone are joined back for their metadata.
             let mut stmt = conn.prepare(&format!(
@@ -98,19 +99,17 @@ impl Supervisor {
             let turn_ids = rows.iter().map(|(_, turn)| &turn.id).collect::<Vec<_>>();
             let mut items: HashMap<String, Vec<ThreadHistoryItemDto>> = HashMap::new();
             let mut stmt = conn.prepare(
-                "SELECT turn_id, item_json FROM thread_history_items
+                "SELECT turn_id, item_json, detail_zstd FROM thread_history_items
                  WHERE thread_id=?1 AND turn_id IN (SELECT value FROM json_each(?2))
                  ORDER BY turn_id, created_at ASC, rowid ASC",
             )?;
             let found = stmt.query_map(
                 params![thread_id, serde_json::to_string(&turn_ids)?],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| Ok((row.get::<_, String>(0)?, StoredItem::read(row)?)),
             )?;
-            for (turn_id, raw) in found.filter_map(|row| row.ok()) {
-                let Ok(mut item) = serde_json::from_str::<ThreadHistoryItemDto>(&raw) else {
-                    continue;
-                };
-                crate::history::normalize_legacy_file_change(&mut item);
+            for row in found {
+                let (turn_id, stored) = row?;
+                let Some(item) = stored.item()? else { continue };
                 items.entry(turn_id).or_default().push(item);
             }
             drop(stmt);
@@ -118,12 +117,12 @@ impl Supervisor {
             let mut turns = Vec::with_capacity(rows.len());
             for (number, mut turn) in rows {
                 turn.items = items.remove(&turn.id).unwrap_or_default();
-                peer_work::annotate(conn, thread_id, &turn.id, &mut turn.items, true)?;
+                peer_work::annotate(conn, &thread_id, &turn.id, &mut turn.items, true)?;
                 numbers.push(number);
                 turns.push(turn);
             }
             Ok((numbers, turns))
-        })
+        }).await
     }
 
     /// The export turn picker reads turn metadata and user messages only; it

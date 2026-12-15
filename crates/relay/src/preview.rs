@@ -2160,7 +2160,7 @@ mod tests {
         Arc<AppState>,
         PathBuf,
         HeaderMap,
-        tokio::sync::mpsc::Receiver<String>,
+        crate::socket_queue::TestReceiver,
         String,
     ) {
         lease_fixture_with(name, None).await
@@ -2172,7 +2172,7 @@ mod tests {
         Arc<AppState>,
         PathBuf,
         HeaderMap,
-        tokio::sync::mpsc::Receiver<String>,
+        crate::socket_queue::TestReceiver,
         String,
     ) {
         let (mut state, dir) = crate::tests::test_app_state(name);
@@ -2188,7 +2188,7 @@ mod tests {
         let connection = Uuid::new_v4();
         // Allow a browser-sized burst without the fake control channel being
         // smaller than the production data-connection budget.
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let (tx, rx) = crate::socket_queue::test_channel(32);
         state.sockets.write().await.insert(
             "device".into(),
             DeviceSocket {

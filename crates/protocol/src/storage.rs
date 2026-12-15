@@ -82,6 +82,20 @@ pub struct StorageThreadDto {
     pub last_activity_at: Option<String>,
 }
 
+/// Dry run using the saved options and the indicated age. When retention
+/// is off, the age is illustrative only and the settings stay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupEstimateDto {
+    pub retention_enabled: bool,
+    pub days: u32,
+    pub cutoff: String,
+    pub options: StorageCleanupDto,
+    pub items: u64,
+    /// Net reduction in JSON and compressed payload bytes, excluding SQLite overhead.
+    pub bytes: u64,
+}
+
 /// A scan computed on request; pages read from the same result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +107,8 @@ pub struct StorageScanDto {
     /// Free pages inside the file: reused by new data, returned by compacting.
     pub free_bytes: u64,
     pub history_bytes: u64,
+    #[serde(default)]
+    pub cleanup_estimate: Option<StorageCleanupEstimateDto>,
     pub command_bytes: u64,
     #[serde(default)]
     pub file_change_bytes: u64,

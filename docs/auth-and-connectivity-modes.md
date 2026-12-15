@@ -397,9 +397,12 @@ Tunnel liveness and queues:
   code).
 - the supervisor writes queued frames in batches with one flush.
 - each socket queue (supervisor outbound, relay per device, relay per browser
-  client) holds 8192 messages. A burst waits in the queue; only a peer that has
-  stopped reading fills it. The supervisor logs "relay tunnel queue overflowed"
-  in that case.
+  client) holds up to 8192 messages. The supervisor's outbound relay tunnel
+  also limits queued JSON to 128 MiB, counting string and array capacities
+  and object fields before serialization. This excludes allocator and map
+  node overhead. At 75% of the byte limit the supervisor warns. A send that
+  would exceed either limit triggers a reconnect and logs
+  "relay tunnel queue overflowed" with the reason.
 - a request that finds the device's relay queue full gets `429` (busy), not
   `503` "device is offline".
 - the Web UI asks once more for a read (`GET`/`HEAD`) that meets `429` or

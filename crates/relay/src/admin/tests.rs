@@ -35,7 +35,7 @@ async fn legacy_summary_reports_tunnel_times_lineage_and_no_thread_titles() {
         .unwrap();
         create_session(&conn, &state.store.session_secret, "admin").unwrap()
     };
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (tx, _rx) = crate::socket_queue::test_channel(1);
     state.sockets.write().await.insert(
         "dev".into(),
         DeviceSocket {
@@ -315,7 +315,7 @@ impl Console {
         value
     }
     async fn go_online(&self, device: &str) {
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (tx, rx) = crate::socket_queue::test_channel(8);
         std::mem::forget(rx);
         self.state.sockets.write().await.insert(
             device.into(),
@@ -965,11 +965,35 @@ async fn server_section_reports_the_process_host_disk_and_relay_load() {
     // Rates (CPU, network) need two readings.
     crate::metrics::sample(&state, minute - common::MINUTE_MS).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
+    // A burst that drains and disconnects between samples must still
+    // contribute its high water and rejection count to the minute.
+    let (tx, rx) = crate::socket_queue::bounded(2, 4096, state.metrics.browser_queues.clone());
+    tx.try_send("b".repeat(4096)).unwrap();
+    assert!(tx.try_send("!".into()).is_err());
+    drop(rx);
+    drop(tx);
     crate::metrics::sample(&state, minute).await;
     let server = console.get("/relay/admin/server?range=24h").await;
     assert_eq!(server["platform"], std::env::consts::OS);
     assert_eq!(server["relay"]["deviceTunnels"], 1);
     assert!(server["disk"]["databaseBytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        server["relay"]["queueByteCapacity"],
+        crate::socket_queue::BYTES
+    );
+    assert_eq!(server["relay"]["browserQueueBytes"], 0);
+    assert_eq!(server["relay"]["browserQueuePeakBytes"], 4096);
+    assert_eq!(server["relay"]["browserQueueFullPerMinute"], 1);
+    for (name, expected) in [("browserQueuePeakBytes", 4096.0), ("browserQueueFull", 1.0)] {
+        assert!(
+            server["series"][name]["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p[1].as_f64() == Some(expected)),
+            "{name}"
+        );
+    }
     let check = |key: &str| {
         server["checks"]
             .as_array()
@@ -1083,7 +1107,7 @@ async fn replaced_and_flapping_tunnels_are_recorded_and_flagged() {
     let console = Console::new("admin-console-flapping").await;
     let state = console.state.clone();
     for _ in 0..crate::metrics::UNSTABLE_CONNECTS {
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = crate::socket_queue::test_channel(1);
         let connection = Uuid::new_v4();
         if let Some(previous) = state.sockets.write().await.insert(
             "d-alice-1".into(),

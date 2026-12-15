@@ -74,6 +74,19 @@ defers `commandExecution` and `fileChange` output: the item carries
 `GET /api/threads/{id}/items/{itemId}/detail` (`{id, kind, title, text}`) when
 the item is opened. WebSocket item events use the same deferral.
 
+Each history page reads the count, cursor, turn metadata and items from
+one committed SQLite snapshot. Full pages, expanded turns and selected-turn
+exports decode large details on the same bounded reader pool, leaving
+the writer available. Summaries prefer a reader with a 4 MiB page-cache
+target and can also use a second reader with a 16 MiB target. Only the
+second reader handles full reads, so concurrent exports leave capacity
+for summaries. SQLite grows these caches on demand. A request waits for a
+reader before starting a blocking job. A summary scans each turn once in
+display order, returning item JSON only for conversation and background
+entries. The WAL writer can commit new output throughout the read. A cancelled
+request leaves an already running read in charge of its slot and the database
+owner lock until the job ends.
+
 A summary turn whose operations are deferred also carries `activity`: counts of
 `commands`, `fileChanges`, `changedFiles`, `addedLines`, `removedLines`, `reads`,
 `searches`, `tools`, `agents`, `reasoning` and `failed` (zero counts omitted), and
@@ -127,6 +140,13 @@ then loads those turns' items in one query; the picker reads turn metadata and
 user messages only. A public link loads its selected turns and the turns after
 it was created, never the rest of the thread, and publishes their prose with
 operations as counts only ([public links](account-key-trust.md#public-links)).
+
+The local listener and outbound Relay tunnel share one Axum router for their
+Supervisor. The tunnel keeps the router across reconnects and uses
+`TCP_NODELAY` for small frames. Plain and encrypted HTTP requests each carry
+their own authorization context. A profile or peer revocation takes effect
+without replacing the router. In hosted mode, listeners on the same Supervisor
+share the live Treer hub through a weak reference in the host registry.
 
 HTTP responses are compressed (gzip or brotli, by `Accept-Encoding`) when the
 body is at least 1 KB of text, JSON, JavaScript, XML or SVG. SSE, WebSocket

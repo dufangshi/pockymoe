@@ -418,4 +418,11 @@ async fn thread_search_hides_injected_context_and_imported_duplicates() {
     );
     let first: Value = s.search_thread_messages(&a, "request", 100).unwrap();
     assert_eq!(first["matches"][0]["text"], "visible request");
+    // Two copies of the first hit precede the distinct reply. The database
+    // must not cut the result set off before imported duplicates are removed.
+    for query in ["visible", "vi"] {
+        let page = s.search_thread_messages(&a, query, 1).unwrap();
+        assert_eq!(page["matches"][0]["itemId"], "request-first");
+        assert_eq!(page["hasMore"], true);
+    }
 }

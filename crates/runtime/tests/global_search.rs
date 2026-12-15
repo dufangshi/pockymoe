@@ -4,6 +4,9 @@ use pockymoe_runtime::{fake::FakeRuntime, Database, RuntimeConfig, Supervisor};
 use serde_json::json;
 use std::sync::Arc;
 
+#[path = "global_search/streaming.rs"]
+mod streaming;
+
 fn setup() -> (tempfile::TempDir, Arc<Supervisor>) {
     let dir = tempfile::tempdir().unwrap();
     let config = RuntimeConfig {
@@ -30,13 +33,16 @@ fn setup() -> (tempfile::TempDir, Arc<Supervisor>) {
         fake_runtime: true,
         supervisor_restart_strategy: Default::default(),
     };
+    (dir, open(config))
+}
+
+fn open(config: RuntimeConfig) -> Arc<Supervisor> {
     let db = Database::open(&config.database_url).unwrap();
-    let state = Arc::new(Supervisor::new(
+    Arc::new(Supervisor::new(
         config,
         db,
         vec![Arc::new(FakeRuntime::new(Provider::Claude))],
-    ));
-    (dir, state)
+    ))
 }
 
 fn workspace(s: &Supervisor) -> String {

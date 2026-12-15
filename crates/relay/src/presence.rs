@@ -277,8 +277,8 @@ mod tests {
     /// relay writes to it.
     async fn connect(
         state: &AppState,
-    ) -> (Uuid, Arc<FrameClock>, tokio::sync::mpsc::Receiver<String>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
+    ) -> (Uuid, Arc<FrameClock>, crate::socket_queue::TestReceiver) {
+        let (tx, rx) = crate::socket_queue::test_channel(16);
         let connection_id = Uuid::new_v4();
         state.sockets.write().await.insert(
             "device".into(),
@@ -322,7 +322,7 @@ mod tests {
     /// or (with `None`) lets the device vanish before it answers.
     async fn reply(
         state: &AppState,
-        rx: &mut tokio::sync::mpsc::Receiver<String>,
+        rx: &mut crate::socket_queue::TestReceiver,
         answer: Option<Value>,
     ) {
         let frame: Value = serde_json::from_str(

@@ -37,6 +37,7 @@ mod share_input;
 mod share_presence;
 mod share_verification;
 mod site_inbox;
+mod socket_queue;
 mod store;
 mod thread_groups;
 #[cfg(test)]
@@ -87,7 +88,7 @@ use uuid::Uuid;
 use oauth::{ExternalIdentity, OAuthConfig, OAuthProvider};
 
 struct DeviceSocket {
-    tx: tokio::sync::mpsc::Sender<String>,
+    tx: Arc<socket_queue::Sender>,
     connection_id: Uuid,
     connected_at: String,
     /// When the relay last received a frame of any kind on this connection
@@ -106,7 +107,7 @@ struct PendingDeviceRequest {
 }
 
 struct ClientSocket {
-    tx: tokio::sync::mpsc::Sender<String>,
+    tx: Arc<socket_queue::Sender>,
     device_id: String,
     supervisor_connection_id: Uuid,
     user_id: String,
@@ -826,10 +827,6 @@ struct DeviceJsonInput<'a> {
     owner_user_id: &'a str,
     name: &'a str,
     created_at: &'a str,
-    connected: bool,
-    connected_at: Option<&'a str>,
-    last_seen_at: Option<&'a str>,
-    clock_skew_ms: Option<i64>,
     token: Option<&'a str>,
     token_preview: Option<&'a str>,
     shared_control: bool,
@@ -846,10 +843,10 @@ fn device_json(input: DeviceJsonInput<'_>) -> Value {
             .map(str::to_string)
             .or_else(|| input.token.map(preview_token))
             .unwrap_or_else(|| "••••".into()),
-        "connected": input.connected,
-        "connectedAt": input.connected_at,
-        "lastSeenAt": input.last_seen_at,
-        "clockSkewMs": input.clock_skew_ms,
+        "connected": false,
+        "connectedAt": null,
+        "lastSeenAt": null,
+        "clockSkewMs": null,
         "createdAt": input.created_at,
         "sharedControl": input.shared_control
     })
@@ -2248,42 +2245,43 @@ async fn update_account_password(
 }
 
 async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
-    let connected = state.sockets.read().await;
-    let conn = state.store.read().await;
+    let mut devices = owned_devices(&*state.store.read().await, user_id);
+    // Neither waiting for a reader nor evaluating ACLs should block socket
+    // registration, heartbeats or disconnects.
+    let sockets = state.sockets.read().await;
+    for device in &mut devices {
+        let id = device["id"].as_str().expect("device id");
+        if let Some(socket) = sockets.get(id) {
+            device["connected"] = json!(state.presence.online(&sockets, id));
+            device["connectedAt"] = json!(socket.connected_at);
+            device["lastSeenAt"] = json!(socket.last_seen_at);
+            device["clockSkewMs"] = json!(socket.clock_skew_ms);
+        }
+    }
+    devices
+}
+
+fn owned_devices(conn: &Connection, user_id: &str) -> Vec<Value> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id,owner_user_id,name,created_at,token,token_preview
+        .prepare_cached(
+            "SELECT id,name,created_at,token_preview
              FROM relay_devices
              WHERE owner_user_id=?1
              ORDER BY created_at ASC",
         )
         .expect("stmt");
-    stmt.query_map(params![user_id], |row| {
+    stmt.query_map([user_id], |row| {
         let id: String = row.get(0)?;
-        let owner: String = row.get(1)?;
-        let name: String = row.get(2)?;
-        let created_at: String = row.get(3)?;
-        let _token: Option<String> = row.get(4)?;
-        let token_preview: Option<String> = row.get(5)?;
-        let sandbox = sandboxes::device_label(&conn, &id);
         let mut value = device_json(DeviceJsonInput {
             id: &id,
-            owner_user_id: &owner,
-            name: &name,
-            created_at: &created_at,
-            connected: state.presence.online(&connected, &id),
-            connected_at: connected
-                .get(&id)
-                .map(|socket| socket.connected_at.as_str()),
-            last_seen_at: connected
-                .get(&id)
-                .map(|socket| socket.last_seen_at.as_str()),
-            clock_skew_ms: connected.get(&id).and_then(|socket| socket.clock_skew_ms),
+            owner_user_id: user_id,
+            name: &row.get::<_, String>(1)?,
+            created_at: &row.get::<_, String>(2)?,
             token: None,
-            token_preview: token_preview.as_deref(),
-            shared_control: peer::device_shared_for_control(&conn, &id),
+            token_preview: row.get::<_, Option<String>>(3)?.as_deref(),
+            shared_control: peer::device_shared_for_control(conn, &id),
         });
-        if let Some(sandbox) = sandbox {
+        if let Some(sandbox) = sandboxes::device_label(conn, &id) {
             value["sandbox"] = sandbox;
         }
         Ok(value)
@@ -3369,10 +3367,6 @@ async fn create_device(
             owner_user_id: &user.id,
             name,
             created_at: &created_at,
-            connected: false,
-            connected_at: None,
-            last_seen_at: None,
-            clock_skew_ms: None,
             token: Some(&token),
             token_preview: Some(&token_preview),
             shared_control: false,
@@ -5002,8 +4996,8 @@ async fn supervisor_tunnel(
             tracing::warn!(%error, "Could not retain authenticated device setup credential");
         }
     }
-    ws.max_message_size(128 * 1024 * 1024)
-        .max_frame_size(128 * 1024 * 1024)
+    ws.max_message_size(socket_queue::MESSAGE_LIMIT)
+        .max_frame_size(socket_queue::MESSAGE_LIMIT)
         .on_upgrade(move |socket| handle_supervisor(socket, state, device_id))
         .into_response()
 }
@@ -5033,11 +5027,6 @@ async fn handle_supervisor(socket: WebSocket, state: Arc<AppState>, device_id: S
     handle_supervisor_with_timeout(socket, state, device_id, Duration::from_secs(90)).await;
 }
 
-/// Messages waiting for one socket. A loose bound: a burst (a long reply, many
-/// open tabs) must queue, not cost the device its connection; only a socket that
-/// stops draining reaches it.
-const SOCKET_QUEUE: usize = 8192;
-
 async fn handle_supervisor_with_timeout(
     socket: WebSocket,
     state: Arc<AppState>,
@@ -5046,11 +5035,11 @@ async fn handle_supervisor_with_timeout(
 ) {
     let connection_id = Uuid::new_v4();
     let connected_at = now_rfc3339();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
+    let (tx, mut rx) = socket_queue::channel(&state.metrics.tunnel_queues);
     // The map holds the only lasting sender, so removing this connection there
     // (admin disconnect, deleted device, changed token, a newer connection)
     // ends the loop below at once instead of at the device's next message.
-    let ack = tx.downgrade();
+    let ack = Arc::downgrade(&tx);
     let replaced = state.sockets.write().await.insert(
         device_id.clone(),
         DeviceSocket {
@@ -5235,8 +5224,8 @@ async fn handle_supervisor_with_timeout(
                                 }
                                 Some("relay.org-state.request") => {
                                     // A device that installed an attachment asks for its org's state.
-                                    if let (Some(frame), Some(tx)) = (org_access::org_state_request(&state, &device_id, &msg).await, ack.upgrade()) {
-                                        let _ = tx.try_send(frame);
+                                    if let Some(frame) = org_access::org_state_request(&state, &device_id, &msg).await {
+                                        send_required(&state, &device_id, connection_id, frame).await;
                                     }
                                 }
                                 Some("relay.sandbox-token.ack") => {
@@ -5276,13 +5265,14 @@ async fn handle_supervisor_with_timeout(
             }
             outgoing = rx.recv() => {
                 match outgoing {
-                    Some(text) => {
-                        if !matches!(tokio::time::timeout(Duration::from_secs(10),sink.send(Message::Text(text.into()))).await,Ok(Ok(()))) {
+                    Some(frame) if !rx.is_closed() => {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10),sink.send(Message::Text(frame.text.into()))).await,Ok(Ok(()))) {
                             end_reason = metrics::EndReason::SendFailed;
                             break;
                         }
                     }
-                    None => {
+                    _ => {
+                        // Never drain stale work after removal or replacement.
                         // Removed by the relay: tell the device, which reconnects.
                         let _ = tokio::time::timeout(Duration::from_secs(2), sink.send(Message::Close(None))).await;
                         break;
@@ -5504,7 +5494,7 @@ async fn handle_client_socket(
     secure_channel_id: Option<String>,
 ) {
     let client_id = Uuid::new_v4().to_string();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
+    let (tx, mut rx) = socket_queue::channel(&state.metrics.browser_queues);
     let supervisor_connection_id = {
         let sockets = state.sockets.read().await;
         let Some(supervisor) = sockets.get(&device_id) else {
@@ -5558,6 +5548,7 @@ async fn handle_client_socket(
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        if rx.is_closed() { break; }
                         let Ok(payload) = serde_json::from_str::<Value>(&text) else { continue; };
                         let message_thread = payload.get("threadId").and_then(Value::as_str);
                         if thread_id.as_deref().zip(message_thread).is_some_and(|(a,b)| a != b) { break; }
@@ -5644,13 +5635,16 @@ async fn handle_client_socket(
             }
             outgoing = rx.recv() => {
                 match outgoing {
-                    Some(text) => {
-                        let valid = state.store.session(&session_token).await.is_some();
-                        if !valid || !matches!(tokio::time::timeout(Duration::from_secs(10),sink.send(Message::Text(text.into()))).await,Ok(Ok(()))) {
+                    Some(frame) if !rx.is_closed() => {
+                        // A slow browser may still have events buffered when
+                        // a session, share or terminal permission is revoked.
+                        let Some(scope) = &frame.scope else { break };
+                        let allowed = scope.allowed(&state.store, &session_token, &user_id, &device_id, thread_id.as_deref()).await;
+                        if !allowed || rx.is_closed() || !matches!(tokio::time::timeout(Duration::from_secs(10),sink.send(Message::Text(frame.text.into()))).await,Ok(Ok(()))) {
                             break;
                         }
                     }
-                    None => break,
+                    _ => break,
                 }
             }
         }
@@ -5675,33 +5669,62 @@ async fn send_to_supervisor_connection(
     connection_id: Uuid,
     message: Value,
 ) {
+    send_required(state, device_id, connection_id, message.to_string()).await;
+}
+
+/// Losing a client lifecycle frame, org state or revocation would leave
+/// inconsistent state on the device. Reconnect to receive a fresh snapshot.
+async fn send_required(state: &AppState, device_id: &str, connection_id: Uuid, frame: String) {
     let overflow = state
         .sockets
         .read()
         .await
         .get(device_id)
         .is_some_and(|supervisor| {
-            supervisor.connection_id == connection_id
-                && supervisor.tx.try_send(message.to_string()).is_err()
+            supervisor.connection_id == connection_id && supervisor.tx.try_send(frame).is_err()
         });
     if overflow {
         tracing::warn!(%device_id, "device queue full; dropping its connection");
         state
             .metrics
             .disconnected(connection_id, metrics::EndReason::QueueFull);
-        let mut sockets = state.sockets.write().await;
-        if sockets
-            .get(device_id)
-            .is_some_and(|s| s.connection_id == connection_id)
-        {
-            sockets.remove(device_id);
-        }
-        drop(sockets);
-        state
-            .clients
-            .write()
-            .await
-            .retain(|_, c| c.device_id != device_id || c.supervisor_connection_id != connection_id);
+        remove_supervisor_connection(state, device_id, connection_id).await;
+    }
+}
+
+struct EventScope {
+    // Configured threads are already held by the browser socket.
+    thread: Option<String>,
+    terminal: bool,
+    attached: bool,
+}
+
+impl EventScope {
+    async fn allowed(
+        &self,
+        store: &RelayStore,
+        token: &str,
+        user: &str,
+        device: &str,
+        configured: Option<&str>,
+    ) -> bool {
+        store.session(token).await.is_some()
+            && store
+                .socket_access(
+                    user,
+                    device,
+                    configured.or(self.thread.as_deref()),
+                    self.terminal,
+                )
+                .await
+                .is_some_and(|access| self.permitted(&access))
+    }
+
+    fn permitted(&self, access: &EffectiveAccess) -> bool {
+        !self.terminal
+            || access.kind == "owner"
+            || (access.allow_terminal && access.thread_access == "control")
+            || (access.own_profile && self.attached)
     }
 }
 
@@ -5718,7 +5741,7 @@ async fn forward_server_message_to_client(
             (client.device_id == device_id && client.supervisor_connection_id == connection_id)
                 .then(|| {
                     (
-                        client.tx.clone(),
+                        Arc::downgrade(&client.tx),
                         client.user_id.clone(),
                         client.thread_id.clone(),
                         client.attached_shell_id.clone(),
@@ -5744,38 +5767,41 @@ async fn forward_server_message_to_client(
     let attached = attached_shell
         .as_deref()
         .is_some_and(|shell| payload.get("shellId").and_then(Value::as_str) == Some(shell));
-    // Every event, from cached decisions (`authz`).
-    let (authorized, terminal_ok) = {
-        let access = state
-            .store
-            .socket_access(
-                &user_id,
-                device_id,
-                configured_thread.as_deref().or(event_thread),
-                terminal,
-            )
-            .await;
-        (
-            access.is_some() && state.store.session(&session_token).await.is_some(),
-            access.is_some_and(|access| {
-                access.kind == "owner"
-                    || (access.allow_terminal && access.thread_access == "control")
-                    || (access.own_profile && attached)
-            }),
-        )
+    let scope = EventScope {
+        thread: event_thread
+            .filter(|_| configured_thread.is_none())
+            .map(str::to_owned),
+        terminal,
+        attached,
     };
-    // Terminal output requires owner, an explicit org-device `allowTerminal`
-    // grant, or the caller's own profile sign-in terminal they attached to.
-    if authorized && !terminal_ok && terminal {
-        return;
+    let access = state
+        .store
+        .socket_access(
+            &user_id,
+            device_id,
+            configured_thread.as_deref().or(event_thread),
+            terminal,
+        )
+        .await;
+    if let Some(access) = access {
+        if state.store.session(&session_token).await.is_some() {
+            // A terminal event outside the grant is filtered without
+            // interrupting other authorized events.
+            if !scope.permitted(&access) {
+                return;
+            }
+            let text = payload.to_string();
+            let bytes = text.len();
+            if tx
+                .upgrade()
+                .is_some_and(|tx| tx.try_send_event(text, scope).is_ok())
+            {
+                state.metrics.ws_frame(bytes);
+                return;
+            }
+        }
     }
-    let text = payload.to_string();
-    let bytes = text.len();
-    if !authorized || tx.try_send(text).is_err() {
-        state.clients.write().await.remove(client_id);
-    } else {
-        state.metrics.ws_frame(bytes);
-    }
+    state.clients.write().await.remove(client_id);
 }
 
 fn terminal_event(payload: &Value) -> bool {
@@ -6021,7 +6047,7 @@ mod tests {
             (false, true, false, false),
         ] {
             let (state, dir) = test_app_state("shell-probe");
-            let (tx, mut requests) = tokio::sync::mpsc::channel(4);
+            let (tx, mut requests) = crate::socket_queue::test_channel(4);
             state.sockets.write().await.insert(
                 "device".into(),
                 DeviceSocket {
@@ -6127,8 +6153,8 @@ mod tests {
         assert_eq!(avatar_data(&image).unwrap(), image.as_str());
     }
 
-    fn device_socket(connection_id: Uuid) -> (DeviceSocket, tokio::sync::mpsc::Receiver<String>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
+    fn device_socket(connection_id: Uuid) -> (DeviceSocket, crate::socket_queue::TestReceiver) {
+        let (tx, rx) = crate::socket_queue::test_channel(64);
         (
             DeviceSocket {
                 tx,
@@ -6142,7 +6168,7 @@ mod tests {
     }
 
     fn client_socket(device_id: &str, supervisor_connection_id: Uuid) -> ClientSocket {
-        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let (tx, _rx) = crate::socket_queue::test_channel(64);
         ClientSocket {
             tx,
             device_id: device_id.to_string(),
@@ -6251,7 +6277,7 @@ mod tests {
         // Simulate a half-open connection: continue writing towards it, but no
         // supervisor frames arrive. Outbound traffic must not renew liveness.
         let writer = tokio::spawn(async move {
-            while tx.send("{}".into()).await.is_ok() {
+            while tx.try_send("{}".into()).is_ok() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });

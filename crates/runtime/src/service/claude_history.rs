@@ -814,7 +814,7 @@ impl Supervisor {
                 ran += 1;
                 let user: ThreadHistoryItemDto = serde_json::from_value(json!({"id":format!("{}:user",turn.id),"kind":"userMessage","text":turn.prompt,"status":"completed","createdAt":turn.started,"sourceTurnId":turn.id,"sequence":0}))?;
                 for item in std::iter::once(&user).chain(turn.items.iter()) {
-                    tx.execute("INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![Uuid::new_v4().to_string(),id,turn.id,item.id,serde_json::to_string(item)?,item.created_at.as_deref().unwrap_or(&turn.started),turn.completed])?;
+                    HistoryWrite::Insert.save(&tx, id, &turn.id, item, item.created_at.as_deref().unwrap_or(&turn.started), &turn.completed)?;
                 }
                 tx.execute("UPDATE threads SET updated_at=MAX(updated_at,?1) WHERE id=?2", params![turn.completed,id])?;
             }

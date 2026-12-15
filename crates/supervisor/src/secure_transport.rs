@@ -17,7 +17,7 @@ use pockymoe_runtime::Supervisor;
 use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -76,11 +76,59 @@ struct Recipient {
     public: String,
     expires: i64,
 }
+const REPLAY_WINDOW_MS: i64 = 180_000;
+const REPLAY_LIMIT: usize = 16_384;
+
+#[derive(Default)]
+struct ReplayCache {
+    ids: HashSet<Arc<str>>,
+    // Group by receipt time, never the client-supplied timestamp. Wall time
+    // can move backwards, so insertion order need not be expiry order.
+    by_time: BTreeMap<i64, Vec<Arc<str>>>,
+    warned: bool,
+}
+impl ReplayCache {
+    fn record(&mut self, id: &str, time: i64) -> Result<()> {
+        let cutoff = time.saturating_sub(REPLAY_WINDOW_MS);
+        while self
+            .by_time
+            .first_key_value()
+            .is_some_and(|(&at, _)| at <= cutoff)
+        {
+            for expired in self.by_time.pop_first().unwrap().1 {
+                self.ids.remove(&expired);
+            }
+        }
+        if self.ids.len() < REPLAY_LIMIT / 2 {
+            self.warned = false;
+        }
+        if self.ids.contains(id) {
+            bail!("encrypted request replay rejected");
+        }
+        // Never evict an unexpired ID to make room for a new request.
+        if self.ids.len() >= REPLAY_LIMIT {
+            bail!("too many encrypted requests");
+        }
+        let id: Arc<str> = id.into();
+        self.ids.insert(id.clone());
+        self.by_time.entry(time).or_default().push(id);
+        if !self.warned && self.ids.len() >= REPLAY_LIMIT * 3 / 4 {
+            self.warned = true;
+            tracing::warn!(
+                records = self.ids.len(),
+                limit = REPLAY_LIMIT,
+                "encrypted request replay cache nearing capacity"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Transport {
     identity: SigningKey,
     pub(super) streams: streams::Streams,
     keys: Mutex<HashMap<String, Recipient>>,
-    seen: Mutex<HashMap<String, i64>>,
+    seen: Mutex<ReplayCache>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 static TRANSPORTS: OnceLock<Mutex<HashMap<PathBuf, Arc<Transport>>>> = OnceLock::new();
@@ -312,20 +360,10 @@ impl Transport {
                 bail!("resource metadata does not match the encrypted request");
             }
         }
-        {
-            let mut seen = self
-                .seen
-                .lock()
-                .map_err(|_| anyhow!("replay lock failed"))?;
-            seen.retain(|_, at| *at + 180_000 > now());
-            if seen.contains_key(request_id) {
-                bail!("encrypted request replay rejected");
-            }
-            if seen.len() >= 16_384 {
-                bail!("too many encrypted requests");
-            }
-            seen.insert(request_id.to_string(), now());
-        }
+        self.seen
+            .lock()
+            .map_err(|_| anyhow!("replay lock failed"))?
+            .record(request_id, now())?;
         let mut response_key = [0u8; 32];
         let mut client_key = [0u8; 32];
         let mut server_key = [0u8; 32];
@@ -723,6 +761,44 @@ mod tests {
         let sealed = sender.seal(&clear, aad.as_bytes()).unwrap();
         json!({"method":method,"path":path,"headers":{"x-rcd-key":key,"x-rcd-request":id,"x-rcd-enc":B64.encode(enc.to_bytes()),"x-rcd-sealed":B64.encode(sealed),"x-rcd-resource":resource}})
     }
+    #[test]
+    fn replay_expiry_orders_receipts_and_does_not_refresh_duplicates() {
+        let mut seen = ReplayCache::default();
+        seen.record("later", 200).unwrap();
+        seen.record("first", 100).unwrap();
+        seen.record("same-time", 100).unwrap();
+        assert!(seen.record("first", 100 + REPLAY_WINDOW_MS - 1).is_err());
+        assert_eq!(seen.ids.len(), 3);
+        seen.record("first", 100 + REPLAY_WINDOW_MS).unwrap();
+        assert_eq!(seen.ids.len(), 2);
+        assert!(!seen.ids.contains("same-time"));
+        assert!(seen.record("later", 100 + REPLAY_WINDOW_MS).is_err());
+        assert!(seen.record("first", 200 + REPLAY_WINDOW_MS).is_err());
+        assert_eq!(seen.by_time.len(), 1);
+    }
+
+    #[test]
+    fn full_replay_cache_rejects_new_ids_until_expiry() {
+        let mut seen = ReplayCache::default();
+        for i in 0..REPLAY_LIMIT {
+            seen.record(&i.to_string(), i as i64).unwrap();
+        }
+        assert!(seen.warned);
+        for id in ["new", "0"] {
+            assert!(seen.record(id, REPLAY_WINDOW_MS - 1).is_err());
+        }
+        assert_eq!(seen.by_time.len(), REPLAY_LIMIT);
+        assert_eq!(seen.ids.len(), REPLAY_LIMIT);
+        seen.record("new", REPLAY_WINDOW_MS).unwrap();
+        assert_eq!(seen.ids.len(), REPLAY_LIMIT);
+        assert!(!seen.ids.contains("0"));
+        assert!(seen.ids.contains("1"));
+        seen.record("next", 2 * REPLAY_WINDOW_MS).unwrap();
+        assert_eq!(seen.ids.len(), 1);
+        assert_eq!(seen.by_time.len(), 1);
+        assert!(!seen.warned);
+    }
+
     #[test]
     fn request_authentication_replay_and_resource_binding() {
         let device = device();

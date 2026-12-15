@@ -257,6 +257,8 @@ pub(crate) enum Forwarded {
 
 #[derive(Default)]
 pub(crate) struct Metrics {
+    pub(super) tunnel_queues: Arc<socket_queue::Counters>,
+    pub(super) browser_queues: Arc<socket_queue::Counters>,
     requests: AtomicU64,
     request_bytes: AtomicU64,
     response_bytes: AtomicU64,
@@ -294,7 +296,8 @@ pub(crate) struct RelayLoad {
     pub(crate) tunnel_queue: usize,
     pub(crate) tunnel_queue_max: usize,
     pub(crate) browser_queue: usize,
-    pub(crate) queue_capacity: usize,
+    pub(crate) tunnel_bytes: socket_queue::Sample,
+    pub(crate) browser_bytes: socket_queue::Sample,
     /// The store lock (the writer) over the last minute.
     pub(crate) store: crate::store::LockSample,
     /// The read pool over the last minute, and how many connections it has.
@@ -446,35 +449,34 @@ struct Sample {
     online: Vec<String>,
 }
 
-/// Messages waiting in a socket's send queue.
-fn queued(tx: &tokio::sync::mpsc::Sender<String>) -> usize {
-    tx.max_capacity().saturating_sub(tx.capacity())
-}
-
 async fn collect(state: &AppState, minute: i64) -> Sample {
     let metrics = &state.metrics;
-    let (online, tunnel_queue, tunnel_queue_max, queue_capacity) = {
+    let (online, tunnel_queue, tunnel_queue_max, tunnel_bytes) = {
         let sockets = state.sockets.read().await;
-        let depths: Vec<usize> = sockets.values().map(|socket| queued(&socket.tx)).collect();
+        let (total, max) = sockets
+            .values()
+            .map(|s| s.tx.queued())
+            .fold((0, 0usize), |(total, max), n| (total + n, max.max(n)));
         (
             sockets.keys().cloned().collect::<Vec<String>>(),
-            depths.iter().sum::<usize>(),
-            depths.iter().copied().max().unwrap_or(0),
-            sockets
-                .values()
-                .next()
-                .map(|socket| socket.tx.max_capacity())
-                .unwrap_or(0),
+            total,
+            max,
+            metrics
+                .tunnel_queues
+                .sample(sockets.values().map(|s| &s.tx)),
         )
     };
-    let (browsers, browser_queue) = {
+    let (browsers, browser_queue, browser_bytes) = {
         let clients = state.clients.read().await;
         (
             clients.len(),
             clients
                 .values()
-                .map(|client| queued(&client.tx))
+                .map(|client| client.tx.queued())
                 .sum::<usize>(),
+            metrics
+                .browser_queues
+                .sample(clients.values().map(|s| &s.tx)),
         )
     };
     let pending = state
@@ -492,7 +494,8 @@ async fn collect(state: &AppState, minute: i64) -> Sample {
         tunnel_queue,
         tunnel_queue_max,
         browser_queue,
-        queue_capacity,
+        tunnel_bytes,
+        browser_bytes,
         store,
         reads,
         read_connections: state.store.reads.size(),
@@ -514,6 +517,26 @@ async fn collect(state: &AppState, minute: i64) -> Sample {
         ("tunnel_queue", String::new(), tunnel_queue as f64),
         ("tunnel_queue_max", String::new(), tunnel_queue_max as f64),
         ("browser_queue", String::new(), browser_queue as f64),
+        (
+            "tunnel_queue_bytes",
+            String::new(),
+            tunnel_bytes.bytes as f64,
+        ),
+        (
+            "browser_queue_bytes",
+            String::new(),
+            browser_bytes.bytes as f64,
+        ),
+        (
+            "tunnel_queue_peak_bytes",
+            String::new(),
+            tunnel_bytes.peak as f64,
+        ),
+        (
+            "browser_queue_peak_bytes",
+            String::new(),
+            browser_bytes.peak as f64,
+        ),
         ("store_wait_max_ms", String::new(), store.max_wait_ms),
         ("store_hold_max_ms", String::new(), store.max_hold_ms),
         // The share of the minute the store lock was held.
@@ -563,6 +586,8 @@ async fn collect(state: &AppState, minute: i64) -> Sample {
         ("forward_offline", take(&metrics.offline)),
         ("forward_timeout", take(&metrics.timeout)),
         ("forward_busy", take(&metrics.busy)),
+        ("tunnel_queue_full", tunnel_bytes.full),
+        ("browser_queue_full", browser_bytes.full),
         ("device_errors", take(&metrics.device_errors)),
         ("ws_frames", take(&metrics.ws_frames)),
         ("ws_bytes", take(&metrics.ws_bytes)),

@@ -58,7 +58,8 @@ use crate::actor::{
     StartSessionInput, StartTurnInput,
 };
 use crate::config::RuntimeConfig;
-use crate::db::Database;
+use crate::db::history_details::{StoredItem, Write as HistoryWrite};
+use crate::db::{Database, HistoryRead};
 use crate::files;
 use crate::history::{summarize_completed_turn, turn_activity, ActivityRow};
 use crate::import_id::{
@@ -365,6 +366,7 @@ pub struct Supervisor {
     /// `None` is the Supervisor's own HOME and PATH.
     pub(crate) git_tools: std::sync::RwLock<Option<crate::source_control::git_state::GitTools>>,
     pub(crate) git_state: crate::source_control::git_state::GitStateCell,
+    pub(crate) source_control_worker: crate::source_control::SourceControlWorker,
     pub upstream_gate: Arc<tokio::sync::Mutex<()>>,
     pub harness_install_gate: Arc<tokio::sync::Mutex<()>>,
     pub interaction: crate::interaction::InteractionState,
@@ -420,6 +422,17 @@ impl Supervisor {
         self.thread_host
             .set(host)
             .map_err(|_| anyhow!("thread host already installed"))
+    }
+
+    /// Share a host's registration across listeners for the same Supervisor.
+    /// A different host must never take over an existing registration.
+    pub fn get_or_init_thread_host<T: crate::host_hooks::ThreadHost + Default>(
+        &self,
+    ) -> Result<&T> {
+        let host = self.thread_host.get_or_init(|| Arc::new(T::default()));
+        (host.as_ref() as &dyn std::any::Any)
+            .downcast_ref()
+            .ok_or_else(|| anyhow!("a different thread host is already installed"))
     }
 
     async fn host_thread_created(
@@ -537,6 +550,7 @@ impl Supervisor {
             upstream_homes: Default::default(),
             git_tools: Default::default(),
             git_state: Default::default(),
+            source_control_worker: Default::default(),
             upstream_gate: Default::default(),
             harness_install_gate: Default::default(),
             started_at: now_rfc3339(),
@@ -770,7 +784,10 @@ impl Supervisor {
                     let Some(item) = event.payload.get("item").cloned() else {
                         return Ok(());
                     };
-                    let item = serde_json::from_value::<ThreadHistoryItemDto>(item)?;
+                    let mut item = serde_json::from_value::<ThreadHistoryItemDto>(item)?;
+                    if event.event_type == "thread.item.completed" && item.kind == "agentMessage" {
+                        item.status.get_or_insert_with(|| "completed".into());
+                    }
                     supervisor.upsert_history_item(&event.thread_id, turn_id, &item)?;
                     if event.event_type == "thread.item.completed" {
                         // Link only confirmed creation-command output. This is
@@ -829,16 +846,16 @@ impl Supervisor {
             if !running {
                 return Ok(None);
             }
-            let existing: Option<String> = conn
+            let existing = conn
                 .query_row(
-                    "SELECT item_json FROM thread_history_items
+                    "SELECT item_json, detail_zstd FROM thread_history_items
                      WHERE thread_id=?1 AND turn_id=?2 AND item_id=?3",
                     params![event.thread_id, turn_id, item_id],
-                    |row| row.get(0),
+                    StoredItem::read,
                 )
                 .optional()?;
-            let mut item = if let Some(raw) = existing {
-                serde_json::from_str::<ThreadHistoryItemDto>(&raw)?
+            let mut item = if let Some(stored) = existing {
+                serde_json::from_str::<ThreadHistoryItemDto>(&stored.restore()?)?
             } else {
                 ThreadHistoryItemDto {
                     id: item_id.into(),
@@ -868,16 +885,13 @@ impl Supervisor {
                 return Ok(None);
             }
             item.text.push_str(delta);
-            conn.execute(
-                "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                    item_json=excluded.item_json,
-                    updated_at=excluded.updated_at",
-                params![
-                    Uuid::new_v4().to_string(), event.thread_id, turn_id, item_id,
-                    serde_json::to_string(&item)?, item.created_at, event.timestamp,
-                ],
+            HistoryWrite::Replace.save(
+                conn,
+                &event.thread_id,
+                turn_id,
+                &item,
+                item.created_at.as_deref().unwrap_or(&event.timestamp),
+                &event.timestamp,
             )?;
             Ok(Some(item.text))
         })?;
@@ -897,30 +911,36 @@ impl Supervisor {
         item: &ThreadHistoryItemDto,
     ) -> Result<()> {
         let now = item.created_at.clone().unwrap_or_else(now_rfc3339);
+        // The stream can carry multi-megabyte snapshots. Keep compression
+        // outside the writer lock so unrelated turns can make progress.
+        let stored = StoredItem::encode(serde_json::to_string(item)?)?;
         self.db.with(|conn| {
-            conn.execute(
-                "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?6)
-                 ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                    item_json=CASE WHEN json_extract(thread_history_items.item_json,'$.kind') IN ('userMessage','agentMessage')
-                      AND json_type(thread_history_items.item_json,'$.createdAt')='text'
-                      THEN json_set(excluded.item_json,'$.createdAt',json_extract(thread_history_items.item_json,'$.createdAt'))
-                      ELSE excluded.item_json END,
-                    updated_at=excluded.updated_at
-                 WHERE COALESCE(json_extract(thread_history_items.item_json, '$.status'), '')
-                           NOT IN ('completed', 'failed', 'interrupted')
-                    OR json_extract(excluded.item_json, '$.status')
-                           IN ('completed', 'failed', 'interrupted')",
-                params![
-                    Uuid::new_v4().to_string(),
-                    thread_id,
-                    turn_id,
-                    item.id,
-                    serde_json::to_string(item)?,
-                    now
-                ],
-            )?;
-            Ok(())
+            // A delayed running snapshot can outlive cancellation or recovery
+            // just like a delta. Only a final reply may correct a settled turn,
+            // and neither may recreate history after a rewind.
+            if item.kind == "agentMessage" {
+                let terminal = matches!(
+                    item.status.as_deref(),
+                    Some("completed" | "failed" | "interrupted")
+                );
+                if !conn
+                    .prepare_cached(
+                        "SELECT 1 FROM thread_turns WHERE thread_id=?1 AND id=?2
+                       AND (status='inProgress' OR ?3)",
+                    )?
+                    .exists(params![thread_id, turn_id, terminal])?
+                {
+                    return Ok(());
+                }
+            }
+            HistoryWrite::Event.save_encoded(
+                conn,
+                thread_id,
+                turn_id,
+                &item.id,
+                &stored,
+                (&now, &now),
+            )
         })
     }
 
@@ -2398,21 +2418,8 @@ impl Supervisor {
                     &now,
                 )?;
                 for item in &turn.items {
-                    transaction.execute(
-                        "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                         VALUES (?1,?2,?3,?4,?5,?6,?6)
-                         ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                            item_json=excluded.item_json,
-                            updated_at=excluded.updated_at",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            thread_id,
-                            turn_id,
-                            item.id,
-                            serde_json::to_string(item)?,
-                            item.created_at.clone().unwrap_or_else(|| now.clone())
-                        ],
-                    )?;
+                    let at = item.created_at.as_deref().unwrap_or(&now);
+                    HistoryWrite::Replace.save(&transaction, thread_id, &turn_id, item, at, at)?;
                 }
             }
             transaction.commit()?;
@@ -2694,9 +2701,10 @@ impl Supervisor {
                 before_turn_id,
                 thread.source == "local_codex_import",
                 narration,
-            )?
+            )
+            .await?
         } else {
-            self.load_turns(id, limit, before_turn_id)?
+            self.load_turns(id, limit, before_turn_id).await?
         };
         self.hydrate_missing_harness_usage(&thread, &mut turns)
             .await?;
@@ -2872,45 +2880,53 @@ impl Supervisor {
         Ok(())
     }
 
-    fn load_turns(
+    async fn load_turns(
         &self,
         thread_id: &str,
         limit: Option<u32>,
         before_turn_id: Option<&str>,
     ) -> Result<(Vec<ThreadTurnDto>, u32)> {
-        let (mut turns, total) = self.load_turns_meta_page(thread_id, limit, before_turn_id)?;
-        for turn in &mut turns {
-            turn.items = self.load_items_for_turn(thread_id, &turn.id)?;
-        }
-        Ok((turns, total))
+        let catalog = self.model_pricing();
+        let thread_id = thread_id.to_owned();
+        let before = before_turn_id.map(str::to_owned);
+        self.db
+            .read_snapshot(HistoryRead::Full, move |conn| {
+                let (mut turns, total) = Self::read_turns_meta_page(
+                    conn,
+                    &catalog,
+                    &thread_id,
+                    limit,
+                    before.as_deref(),
+                )?;
+                for turn in &mut turns {
+                    turn.items = Self::read_items_for_turn(conn, &thread_id, &turn.id)?;
+                }
+                Ok((turns, total))
+            })
+            .await
     }
 
-    fn load_items_for_turn(
-        &self,
+    fn read_items_for_turn(
+        conn: &Connection,
         thread_id: &str,
         turn_id: &str,
     ) -> Result<Vec<ThreadHistoryItemDto>> {
-        self.db.with(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT item_json FROM thread_history_items
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_json, detail_zstd FROM thread_history_items
                  WHERE thread_id=?1 AND turn_id=?2
                  ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let mut items = stmt
-                .query_map(params![thread_id, turn_id], |row| row.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .filter_map(|raw| serde_json::from_str::<ThreadHistoryItemDto>(&raw).ok())
-                .map(|mut item| {
-                    crate::history::normalize_legacy_file_change(&mut item);
-                    item
-                })
-                .collect::<Vec<_>>();
-            peer_work::annotate(conn, thread_id, turn_id, &mut items, true)?;
-            Ok(items)
-        })
+        )?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(params![thread_id, turn_id], StoredItem::read)? {
+            if let Some(item) = row?.item()? {
+                items.push(item);
+            }
+        }
+        peer_work::annotate(conn, thread_id, turn_id, &mut items, true)?;
+        Ok(items)
     }
 
-    fn load_turn_summaries(
+    async fn load_turn_summaries(
         &self,
         thread_id: &str,
         limit: Option<u32>,
@@ -2918,99 +2934,104 @@ impl Supervisor {
         normalize_imported: bool,
         narration: bool,
     ) -> Result<(Vec<ThreadTurnDto>, u32)> {
-        let (mut turns, total_turn_count) =
-            self.load_turns_meta_page(thread_id, limit, before_turn_id)?;
-        for turn in &mut turns {
-            let (items, total_item_count, activity) =
-                self.load_turn_conversation(thread_id, &turn.id)?;
-            let conversation_item_count = items.len();
-            turn.items = items;
-            if normalize_imported {
-                normalize_imported_turns(std::slice::from_mut(turn));
-            }
-            let removed_item_count = conversation_item_count.saturating_sub(turn.items.len());
-            let summarized = if turn.status == "inProgress" {
-                crate::history::summarize_running_turn(
-                    turn.clone(),
-                    crate::history::RUNNING_TURN_SUMMARY_TAIL_ITEMS,
-                )
-            } else {
-                summarize_completed_turn(turn.clone(), narration)
-            };
-            let deferred = total_item_count
-                .saturating_sub(removed_item_count)
-                .saturating_sub(summarized.items.len());
-            turn.items = summarized.items;
-            if deferred > 0 {
-                turn.has_deferred_items = Some(true);
-                turn.deferred_item_count = Some(deferred as u32);
-                turn.activity = Some(activity);
-            }
-        }
-        Ok((turns, total_turn_count))
+        let catalog = self.model_pricing();
+        let thread_id = thread_id.to_owned();
+        let before = before_turn_id.map(str::to_owned);
+        self.db
+            .read_snapshot(HistoryRead::Summary, move |conn| {
+                let (turns, total_turn_count) = Self::read_turns_meta_page(
+                    conn,
+                    &catalog,
+                    &thread_id,
+                    limit,
+                    before.as_deref(),
+                )?;
+                let mut page = Vec::with_capacity(turns.len());
+                for mut turn in turns {
+                    let (items, total_item_count, activity) =
+                        Self::load_turn_conversation(conn, &thread_id, &turn.id)?;
+                    let conversation_item_count = items.len();
+                    turn.items = items;
+                    if normalize_imported {
+                        normalize_imported_turns(std::slice::from_mut(&mut turn));
+                    }
+                    let removed_item_count =
+                        conversation_item_count.saturating_sub(turn.items.len());
+                    let mut summarized = if turn.status == "inProgress" {
+                        crate::history::summarize_running_turn(
+                            turn,
+                            crate::history::RUNNING_TURN_SUMMARY_TAIL_ITEMS,
+                        )
+                    } else {
+                        summarize_completed_turn(turn, narration)
+                    };
+                    let deferred = total_item_count
+                        .saturating_sub(removed_item_count)
+                        .saturating_sub(summarized.items.len());
+                    if deferred > 0 {
+                        summarized.has_deferred_items = Some(true);
+                        summarized.deferred_item_count = Some(deferred as u32);
+                        summarized.activity = Some(activity);
+                    }
+                    page.push(summarized);
+                }
+                Ok((page, total_turn_count))
+            })
+            .await
     }
 
     fn load_turn_conversation(
-        &self,
+        conn: &Connection,
         thread_id: &str,
         turn_id: &str,
     ) -> Result<(Vec<ThreadHistoryItemDto>, usize, Value)> {
-        self.db.with(|conn| {
-            // One ordered pass over the turn: the item total and what a folded
-            // summary reports (docs/architecture.md, History payloads).
-            let mut stmt = conn.prepare(
-                "SELECT item_id, json_extract(item_json, '$.kind'),
-                   lower(COALESCE(json_extract(item_json, '$.status'), '')),
-                   json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
-                     OR json_extract(item_json, '$.kind') = 'userMessage'
-                     OR (json_extract(item_json, '$.kind') = 'agentMessage' AND length(trim(COALESCE(json_extract(item_json, '$.text'), ''))) > 0),
-                   CASE WHEN json_extract(item_json, '$.kind') = 'fileChange' THEN json_extract(item_json, '$.text') END,
-                   COALESCE(json_extract(item_json, '$.changedFiles'), 0),
-                   COALESCE(json_extract(item_json, '$.addedLines'), 0),
-                   COALESCE(json_extract(item_json, '$.removedLines'), 0),
-                   COALESCE(json_extract(item_json, '$.createdAt'), created_at),
-                   COALESCE(json_extract(item_json, '$.updatedAt'), json_extract(item_json, '$.createdAt'), created_at)
-                 FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2
-                 ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let rows = stmt
-                .query_map(params![thread_id, turn_id], |row| {
-                    Ok(ActivityRow {
-                        item_id: row.get(0)?,
-                        kind: row.get(1)?,
-                        status: row.get(2)?,
-                        anchor: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
-                        paths: row.get(4)?,
-                        changed_files: row.get(5)?,
-                        added: row.get(6)?,
-                        removed: row.get(7)?,
-                        started_at: row.get(8)?,
-                        ended_at: row.get(9)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(stmt);
-            let total_item_count = rows.len();
-            let activity = turn_activity(&rows);
-            let mut stmt = conn.prepare(
-                "SELECT item_json FROM thread_history_items
-                 WHERE thread_id=?1 AND turn_id=?2
-                   AND (json_extract(item_json, '$.kind') IN ('userMessage', 'agentMessage')
-                     OR json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification'))
-                 ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let mut items = stmt
-                .query_map(params![thread_id, turn_id], |row| row.get::<_, String>(0))?
-                .filter_map(|row| row.ok())
-                .filter_map(|raw| serde_json::from_str::<ThreadHistoryItemDto>(&raw).ok())
-                .collect::<Vec<_>>();
-            peer_work::annotate(conn, thread_id, turn_id, &mut items, false)?;
-            Ok((
-                items,
-                total_item_count,
-                Value::Object(activity),
-            ))
-        })
+        // One ordered pass over the turn: the item total and what a folded
+        // summary reports (docs/architecture.md, History payloads).
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_id, json_extract(item_json, '$.kind'),
+               lower(COALESCE(json_extract(item_json, '$.status'), '')),
+               json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
+                 OR json_extract(item_json, '$.kind') = 'userMessage'
+                 OR (json_extract(item_json, '$.kind') = 'agentMessage' AND length(trim(COALESCE(json_extract(item_json, '$.text'), ''))) > 0),
+               CASE WHEN json_extract(item_json, '$.kind') = 'fileChange' THEN json_extract(item_json, '$.text') END,
+               COALESCE(json_extract(item_json, '$.changedFiles'), 0),
+               COALESCE(json_extract(item_json, '$.addedLines'), 0),
+               COALESCE(json_extract(item_json, '$.removedLines'), 0),
+               COALESCE(json_extract(item_json, '$.createdAt'), created_at),
+               COALESCE(json_extract(item_json, '$.updatedAt'), json_extract(item_json, '$.createdAt'), created_at),
+               CASE WHEN json_extract(item_json, '$.kind') IN ('userMessage', 'agentMessage')
+                    OR json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
+                 THEN item_json END
+             FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let mut rows = Vec::new();
+        let mut items = Vec::new();
+        let mut cursor = stmt.query(params![thread_id, turn_id])?;
+        while let Some(row) = cursor.next()? {
+            rows.push(ActivityRow {
+                item_id: row.get(0)?,
+                kind: row.get(1)?,
+                status: row.get(2)?,
+                anchor: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
+                paths: row.get(4)?,
+                changed_files: row.get(5)?,
+                added: row.get(6)?,
+                removed: row.get(7)?,
+                started_at: row.get(8)?,
+                ended_at: row.get(9)?,
+            });
+            if let Some(raw) = row.get::<_, Option<String>>(10)? {
+                if let Ok(item) = serde_json::from_str::<ThreadHistoryItemDto>(&raw) {
+                    items.push(item);
+                }
+            }
+        }
+        drop(cursor);
+        let total_item_count = rows.len();
+        let activity = turn_activity(&rows);
+        peer_work::annotate(conn, thread_id, turn_id, &mut items, false)?;
+        Ok((items, total_item_count, Value::Object(activity)))
     }
 
     fn load_turns_meta(&self, thread_id: &str) -> Result<Vec<ThreadTurnDto>> {
@@ -3026,14 +3047,25 @@ impl Supervisor {
     ) -> Result<(Vec<ThreadTurnDto>, u32)> {
         let catalog = self.model_pricing();
         self.db.with(|conn| {
-            let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM thread_turns WHERE thread_id=?1",
-                params![thread_id],
-                |row| row.get(0),
-            )?;
-            // A cursor that is no longer a turn of this thread (deleted, or
-            // from another thread) must not fall back to the newest page.
-            let before_ordinal = before_turn_id
+            Self::read_turns_meta_page(conn, &catalog, thread_id, limit, before_turn_id)
+        })
+    }
+
+    fn read_turns_meta_page(
+        conn: &Connection,
+        catalog: &Value,
+        thread_id: &str,
+        limit: Option<u32>,
+        before_turn_id: Option<&str>,
+    ) -> Result<(Vec<ThreadTurnDto>, u32)> {
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM thread_turns WHERE thread_id=?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        // A cursor that is no longer a turn of this thread (deleted, or
+        // from another thread) must not fall back to the newest page.
+        let before_ordinal = before_turn_id
                 .map(|turn_id| {
                     conn.query_row(
                         "SELECT ordinal FROM thread_turns WHERE thread_id=?1 AND id=?2",
@@ -3046,42 +3078,24 @@ impl Supervisor {
                     })
                 })
                 .transpose()?;
-            let page_limit = limit
-                .map(i64::from)
-                .or_else(|| before_turn_id.map(|_| 10))
-                .unwrap_or(i64::MAX);
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {TURN_META_COLUMNS}
+        let page_limit = limit
+            .map(i64::from)
+            .or_else(|| before_turn_id.map(|_| 10))
+            .unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TURN_META_COLUMNS}
                  FROM thread_turns
                  WHERE thread_id=?1 AND (?2 IS NULL OR ordinal < ?2)
                  ORDER BY ordinal DESC, rowid DESC LIMIT ?3"
-            ))?;
-            let mut turns = stmt
-                .query_map(params![thread_id, before_ordinal, page_limit], |row| {
-                    turn_meta_row(row, &catalog)
-                })?
-                .filter_map(|r| r.ok())
-                .collect::<Vec<_>>();
-            turns.reverse();
-            Ok((turns, u32::try_from(total).unwrap_or(u32::MAX)))
-        })
-    }
-
-    fn load_turn_meta(&self, thread_id: &str, turn_id: &str) -> Result<Option<ThreadTurnDto>> {
-        let catalog = self.model_pricing();
-        self.db.with(|conn| {
-            conn.query_row(
-                &format!(
-                    "SELECT {TURN_META_COLUMNS}
-                     FROM thread_turns
-                     WHERE thread_id=?1 AND id=?2 LIMIT 1"
-                ),
-                params![thread_id, turn_id],
-                |row| turn_meta_row(row, &catalog),
-            )
-            .optional()
-            .map_err(Into::into)
-        })
+        ))?;
+        let mut turns = stmt
+            .query_map(params![thread_id, before_ordinal, page_limit], |row| {
+                turn_meta_row(row, catalog)
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        turns.reverse();
+        Ok((turns, u32::try_from(total).unwrap_or(u32::MAX)))
     }
 
     pub async fn get_thread_turn_detail(&self, id: &str, turn_id: &str) -> Result<ThreadTurnDto> {
@@ -3094,10 +3108,20 @@ impl Supervisor {
         turn_id: &str,
         tail: Option<usize>,
     ) -> Result<ThreadTurnDto> {
-        let mut turn = self
-            .load_turn_meta(id, turn_id)?
+        let catalog = self.model_pricing();
+        let thread_id = id.to_owned();
+        let turn_id = turn_id.to_owned();
+        let mut turn = self.db.read_snapshot(HistoryRead::Full, move |conn| {
+            let mut turn = conn.query_row(
+                &format!("SELECT {TURN_META_COLUMNS} FROM thread_turns WHERE thread_id=?1 AND id=?2 LIMIT 1"),
+                params![thread_id, turn_id],
+                |row| turn_meta_row(row, &catalog),
+            )
+            .optional()?
             .ok_or_else(|| anyhow!("turn not found"))?;
-        turn.items = self.load_items_for_turn(id, turn_id)?;
+            turn.items = Self::read_items_for_turn(conn, &thread_id, &turn_id)?;
+            Ok(turn)
+        }).await?;
         let thread = self.get_thread(id)?;
         if thread.source == "local_codex_import" {
             normalize_imported_turns(std::slice::from_mut(&mut turn));
@@ -3117,19 +3141,19 @@ impl Supervisor {
     }
 
     pub fn get_history_item_detail(&self, id: &str, item_id: &str) -> Result<serde_json::Value> {
-        let raw: Option<String> = self.db.with(|conn| {
+        let stored = self.db.with(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT item_json FROM thread_history_items WHERE thread_id=?1 AND item_id=?2 LIMIT 1",
+                    "SELECT item_json, detail_zstd FROM thread_history_items WHERE thread_id=?1 AND item_id=?2 LIMIT 1",
                     params![id, item_id],
-                    |row| row.get(0),
+                    StoredItem::read,
                 )
                 .optional()?)
         })?;
-        let Some(raw) = raw else {
+        let Some(stored) = stored else {
             bail!("history item not found");
         };
-        let mut item: ThreadHistoryItemDto = serde_json::from_str(&raw)?;
+        let mut item: ThreadHistoryItemDto = serde_json::from_str(&stored.restore()?)?;
         crate::history::normalize_legacy_file_change(&mut item);
         Ok(json!({
             "id": item.id,
@@ -3602,24 +3626,7 @@ impl Supervisor {
             // A failed start may never have delivered the history; keep it pending for retry.
             if matches!(status,"completed"|"interrupted") {handoff::record_seen(conn, thread_id, now)?;}
             for item in items {
-                conn.execute(
-                    "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?6)
-                     ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
-                        item_json=CASE WHEN json_extract(thread_history_items.item_json,'$.kind') IN ('userMessage','agentMessage')
-                          AND json_type(thread_history_items.item_json,'$.createdAt')='text'
-                          THEN json_set(excluded.item_json,'$.createdAt',json_extract(thread_history_items.item_json,'$.createdAt'))
-                          ELSE excluded.item_json END,
-                        updated_at=excluded.updated_at",
-                    params![
-                        Uuid::new_v4().to_string(),
-                        thread_id,
-                        turn_id,
-                        item.id,
-                        serde_json::to_string(item)?,
-                        now
-                    ],
-                )?;
+                HistoryWrite::Final.save(conn, thread_id, turn_id, item, now, now)?;
             }
             let thread_status = if status == "completed" { "idle" } else { status };
             conn.execute(
@@ -4406,6 +4413,8 @@ impl Supervisor {
             self.copy_fork_attachments(detail, &detail.turns[..copied_turn_count], &new_id);
         let rename = |text: &str| attachment_lineage::rewrite_attachment_refs(text, &renamed);
         let saved = self.db.with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             conn.execute(
                 "INSERT INTO threads(id, workspace_id, provider, agent_id, provider_session_id, source, title, model,
                     reasoning_effort, collaboration_mode, approval_mode, status, created_at, updated_at, sandbox_mode, fast_mode,
@@ -4510,21 +4519,11 @@ impl Supervisor {
                         copied.preview_text = copied.preview_text.as_deref().map(rename);
                         copied.detail_text = copied.detail_text.as_deref().map(rename);
                     }
-                    conn.execute(
-                        "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
-                         VALUES (?1,?2,?3,?4,?5,?6,?6)",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            new_id,
-                            new_turn_id,
-                            copied.id,
-                            serde_json::to_string(&copied)?,
-                            now
-                        ],
-                    )?;
+                    HistoryWrite::Insert.save(conn, &new_id, &new_turn_id, &copied, &now, &now)?;
                 }
             }
             handoff::copy_switch_entries(conn, detail, &new_id, &copied_turns, selected_turn_id.as_deref())?;
+            tx.commit()?;
             Ok(())
         });
         if let Err(error) = saved {

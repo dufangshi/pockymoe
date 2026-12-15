@@ -173,7 +173,7 @@ page's range.
 | Store lock held | share of each minute the one writing SQLite connection was held, 5 minutes | 50% | 80% |
 | Longest store wait | the longest any caller waited for that connection, 5 minutes | 1 s | 5 s |
 | Runtime delay | how late the async runtime woke a 500 ms timer, the longest in 5 minutes | 200 ms | 1 s |
-| Tunnel send queue | the fullest device tunnel's queued messages against its capacity | 50% | 90% |
+| Tunnel send queue | higher of the fullest device queue's message utilization and the last interval's peak byte utilization | 50% | 90% |
 
 It also shows the relay process (process ID, uptime, resident and virtual
 memory, CPU in cores, threads, open files, the cgroup and its limits), the host
@@ -266,6 +266,20 @@ ends. With nothing changing, a socket's messages and events and repeated device
 API requests read nothing and never take the store lock.
 
 ## Recorded statistics
+
+Device and browser WebSocket send queues each allow 8,192 pending messages
+and 160 MiB per connection. Byte accounting includes the current write.
+Ordinary forwarding that exceeds a device budget returns HTTP 429. Slow
+browsers disconnect individually. If a required lifecycle or revocation
+message cannot reach a device, the relay resets that connection for resync.
+Queued browser events are checked for access again at delivery.
+
+The server report tracks total queued bytes, the largest current queue,
+the peak per connection over the sampling interval and the number of
+refused sends. The minute series use `tunnel_queue_bytes`,
+`tunnel_queue_peak_bytes`, `tunnel_queue_full` and the corresponding
+`browser_queue_*` names. A per-connection peak can outlive the socket that
+set it. These limits do not cap the process's total memory.
 
 Code: `crates/relay/src/metrics.rs`. Counters live in memory; a sampler writes
 them once a minute in one transaction; heartbeats and forwarded requests do not

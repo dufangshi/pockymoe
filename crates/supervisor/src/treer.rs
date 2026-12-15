@@ -240,6 +240,13 @@ impl Hub {
             state.config.host_mode == pockymoe_runtime::host_mode::HostMode::Hosted,
             "Treer requires hosted mode"
         );
+        // Repeated router construction must share live bindings and register
+        // the host just once. The registry may outlive all the listeners.
+        let registry = state.get_or_init_thread_host::<registry::Registry>()?;
+        let mut current = registry.hub.lock().unwrap();
+        if let Some(hub) = current.upgrade() {
+            return Ok(Some(hub));
+        }
         let dir = state
             .config
             .database_url
@@ -313,7 +320,7 @@ impl Hub {
             registry_operations: Default::default(),
             hub_identity: Mutex::new(hub_identity),
             browser_operations: Default::default(),
-            state,
+            state: state.clone(),
             port,
             token,
             live: Default::default(),
@@ -325,8 +332,7 @@ impl Hub {
             message_workers: Default::default(),
             wake_apps: Default::default(),
         });
-        hub.state
-            .set_thread_host(Arc::new(registry::Registry::new(&hub)))?;
+        *current = Arc::downgrade(&hub);
         let weak = Arc::downgrade(&hub);
         tokio::spawn(async move {
             loop {

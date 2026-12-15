@@ -10,17 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Default)]
 pub(super) struct Registry {
-    hub: Weak<Hub>,
+    pub(super) hub: Mutex<Weak<Hub>>,
 }
 impl Registry {
-    pub(super) fn new(hub: &Arc<Hub>) -> Self {
-        Self {
-            hub: Arc::downgrade(hub),
-        }
-    }
     fn hub(&self) -> anyhow::Result<Arc<Hub>> {
         self.hub
+            .lock()
+            .unwrap()
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("host registry unavailable"))
     }

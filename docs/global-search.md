@@ -20,9 +20,15 @@ Browser requests use the existing encrypted device transport: query parameters a
 
 Runtime migration 11 (`device_conversation_search`) transactionally creates a compact `search_documents` projection and an external-content FTS5 trigram index, then backfills existing titles and conversational journal items. Migration failure rolls back the schema, backfill, and ledger update. This is a one-time startup cost proportional to persisted conversational text; subsequent clean starts do not rebuild history.
 
-SQLite triggers maintain documents and FTS in the same transaction as title edits, new/streaming message writes, message/turn/thread deletions, and fork history copies. A thread source change reprojects its messages. Rust-registered deterministic SQL functions provide Unicode lowercasing and the existing imported-Codex user-text sanitizer; injected context is excluded and imported duplicate visible messages resolve to the earliest original item. Do not write this journal through another SQLite connection lacking these functions.
+SQLite triggers maintain documents in the same transaction as title edits, message writes, message/turn/thread deletions, and fork history copies. A thread source change reprojects its messages. Rust-registered deterministic SQL functions provide Unicode lowercasing and the imported-Codex user-text sanitizer. Search excludes injected context and returns the earliest original item for duplicate visible imported messages. Search readers require `search_fold`. Journal writers also require `search_body`.
 
-Queries of at least three Unicode characters use quoted FTS trigram candidates followed by exact folded substring verification. Shorter queries scan only the device-side conversational projection with bounded returned pages; they never decode tool payloads or transfer full histories. FTS corruption can be checked/rebuilt from the projection using SQLite FTS5 `integrity-check` / `rebuild` through the owning runtime connection. The projection is derived data; the journal remains authoritative.
+The `streaming_conversation_search` migration replaces the write triggers and adds a partial index over `search_documents`. Existing indexed rows keep their IDs and tokens. Each persisted reply update keeps the latest text under the same document ID, so timestamp ties remain stable. While an agent message streams, its FTS row has an empty `folded` value. The partial index identifies nonempty replies with this marker. A terminal item or a transition out of `inProgress` indexes the saved text, including when cancellation, failure or startup recovery leaves only a partial reply. A late terminal snapshot can correct it. Repeated snapshots with unchanged folded text leave FTS untouched.
+
+Queries of at least three Unicode characters combine quoted trigram hits with pending document IDs before scope filtering, ordering and pagination. Shorter queries scan the conversational projection. Both paths verify literal substrings, folding live replies at query time. This keeps persisted prefixes searchable without decoding tool payloads or transferring full histories. SQLite FTS5 `integrity-check` and `rebuild` work against the external content even during a stream. The journal remains authoritative.
+
+The Supervisor reuses prepared search statements with fresh parameters
+for each request. Excerpts keep at most 100 characters before and 240
+after a match without building a character array for the entire reply.
 
 ## UI integration
 

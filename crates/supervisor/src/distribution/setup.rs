@@ -267,6 +267,9 @@ fn prepare_device_database(
         Ok(_) => return Ok(()),
         Err(error) => error,
     };
+    if error.is::<pockymoe_runtime::db::HistoryBackupError>() {
+        return Err(error);
+    }
     if database_busy(&error) {
         return Err(error.context(format!(
             "Another program is using {}. Stop the previous Pockymoe or Remote Codex installation, then run the setup command again",
