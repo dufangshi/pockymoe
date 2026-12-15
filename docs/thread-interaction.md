@@ -837,10 +837,11 @@ the finger, the rest of that tap does not press it. A split pins its two convers
 thread's place in that row: one tap brings the other forward, and tapping the
 shown one opens the thread sheet.
 
-The workspace drawer shows the app's mark and close, **All workspaces**, then
+The workspace drawer shows
 shortcuts (folded until opened), **This workspace** (at most half the height) and
 right after it recent conversations elsewhere; each part scrolls on its own. The
-**Thread map** sits at the drawer's foot, under the thumb. There is no Chat button
+fixed footer keeps **Manage devices** (local mode: **All workspaces**) beside
+**Thread map** as the lists scroll. There is no Chat button
 in the drawer: Terminal and Files in the top bar toggle back to the conversation.
 The desktop sidebar lists the same way, with the thread map on its rail. The tab bar and **This workspace**
 list the conversations started in the current workspace, each with all its agent
