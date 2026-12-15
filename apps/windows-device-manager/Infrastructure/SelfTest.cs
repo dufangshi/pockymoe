@@ -293,6 +293,8 @@ internal static class SelfTest
                     var command = Descendants(form).OfType<TextBox>().Single(box => box.AccessibleName == "Device setup command");
                     var token = Descendants(form).OfType<TextBox>().Single(box => box.AccessibleName == "Device token");
                     Require(command.Visible && command.UseSystemPasswordChar && token.UseSystemPasswordChar, "First use opens masked connection fields");
+                    var viewport = Descendants(form).OfType<Panel>().Single(panel => panel.AutoScroll);
+                    Require(viewport.ClientSize.Height >= 120 * scale, $"Page viewport too short at {scale}: {viewport.ClientSize.Height}");
                     foreach (var page in new[] { "Connection", "Overview", "Updates" })
                     {
                         Descendants(form).OfType<Button>().Single(button => button.Text == page).PerformClick();

@@ -12,7 +12,7 @@ internal sealed class RuntimeProvisioner(AppLogger logger, ProcessRunner runner)
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd($"Pockymoe-DeviceManager/{ProductManifest.ManagerVersion}");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"Pockymoe-DeviceManager/{ManagerRelease.Version}");
         return client;
     }
     private const string WindowsAsset = "remote-codex-win32-x64-msvc-cli.exe";

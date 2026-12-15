@@ -69,7 +69,9 @@ internal sealed class MainForm : Form
         root.Controls.Add(Card(status), 0, 1);
         root.Controls.Add(_progressBar, 0, 2);
 
-        var navigation = Grid([0, 0, 0], [0]);
+        var navigation = Grid([0, 0, 0, 0], [0]);
+        navigation.ColumnStyles[3].SizeType = SizeType.Absolute;
+        navigation.ColumnStyles[3].Width = 0;
         navigation.Padding = new Padding(0, 10, 0, 10);
         _tabs = [ActionButton("Overview", (_, _) => ShowPage(0)), ActionButton("Connection", (_, _) => ShowPage(1)), ActionButton("Updates", (_, _) => ShowPage(2))];
         foreach (var tab in _tabs) navigation.Controls.Add(tab);
@@ -87,9 +89,30 @@ internal sealed class MainForm : Form
         footer.Padding = new Padding(0, 8, 0, 0);
         footer.Controls.Add(_startWithWindowsCheckBox, 0, 0);
         footer.Controls.Add(ActionButton("Open logs", (_, _) => OpenLogs()), 1, 0);
-        footer.Controls.Add(ActionButton("Manage devices", (_, _) => OpenLink(ProductManifest.RelayPortalUri)), 2, 0);
+        footer.Controls.Add(ActionButton("Manage devices", (_, _) => OpenLink(ManagerRelease.Devices)), 2, 0);
         root.Controls.Add(footer, 0, 5);
         Controls.Add(root);
+        void FitWindow()
+        {
+            var scale = status.ColumnStyles[0].Width / 24F;
+            int Px(int value) => (int)Math.Round(value * scale);
+            var compact = ClientSize.Height < Px(570);
+            root.SuspendLayout();
+            root.Padding = compact ? new Padding(Px(12), Px(6), Px(12), Px(6)) : new Padding(Px(24), Px(10), Px(24), Px(12));
+            root.RowStyles[0].Height = compact ? 0 : Px(62);
+            root.RowStyles[1].Height = Px(compact ? 82 : 102);
+            root.RowStyles[3].Height = Px(compact ? 46 : 62);
+            status.Parent!.Padding = new Padding(Px(16), Px(compact ? 4 : 12), Px(16), Px(compact ? 4 : 12));
+            navigation.Padding = new Padding(0, Px(compact ? 4 : 10), 0, Px(compact ? 4 : 10));
+            navigation.ColumnStyles[3].Width = compact ? Px(146) : 0;
+            _themes.Margin = compact ? new Padding(Px(3)) : new Padding(0, Px(12), 0, Px(12));
+            if (compact && _themes.Parent != navigation) navigation.Controls.Add(_themes, 3, 0);
+            if (!compact && _themes.Parent != header) header.Controls.Add(_themes, 1, 0);
+            header.Visible = !compact;
+            root.ResumeLayout(true);
+        }
+        ClientSizeChanged += (_, _) => { if (IsHandleCreated && WindowState != FormWindowState.Minimized) FitWindow(); };
+        Shown += (_, _) => FitWindow();
         LoadSettings();
         _startWithWindowsCheckBox.Click += StartWithWindowsClicked;
         ShowPage(controller.HasSavedToken ? 0 : 1);
@@ -107,7 +130,7 @@ internal sealed class MainForm : Form
         Field(summary, 1, "Relay", _relay);
         Field(summary, 2, "Workspace", _workspace);
         Field(summary, 3, "Supervisor", _runtime);
-        Field(summary, 4, "Manager", Label($"{ProductManifest.ManagerVersion}   /   Windows x64"));
+        Field(summary, 4, "Manager", Label($"{ManagerRelease.Version}   /   Windows x64"));
         var hint = Label("Closing this window keeps Manager in the system tray. Disconnect to take this device offline.", muted: true);
         summary.Controls.Add(hint, 0, 5);
         summary.SetColumnSpan(hint, 2);
@@ -160,8 +183,8 @@ internal sealed class MainForm : Form
         supervisor.SetColumnSpan(hint, 3);
         updates.Controls.Add(Card(supervisor), 0, 0);
         var manager = Grid([0, 184], [46, 0]);
-        manager.Controls.Add(Label($"Windows Device Manager   /   {ProductManifest.ManagerVersion}", true), 0, 0);
-        manager.Controls.Add(ActionButton("Manager releases", (_, _) => OpenLink(ProductManifest.ManagerReleases)), 1, 0);
+        manager.Controls.Add(Label($"Windows Device Manager   /   {ManagerRelease.Version}", true), 0, 0);
+        manager.Controls.Add(ActionButton("Manager releases", (_, _) => OpenLink(ManagerRelease.Downloads)), 1, 0);
         var instructions = Label("Download and run the Manager EXE to replace the tray app. Your device registration and Supervisor stay in place.", muted: true);
         manager.Controls.Add(instructions, 0, 1);
         manager.SetColumnSpan(instructions, 2);
@@ -171,11 +194,12 @@ internal sealed class MainForm : Form
 
     private void ShowPage(int selected)
     {
+        _showToken.Checked = false;
         _scroll.SuspendLayout();
         for (var index = 0; index < _pages.Length; index++)
         {
             _pages[index].Visible = index == selected;
-            _tabs[index].Primary = index == selected;
+            _tabs[index].SelectedTab = index == selected;
             _tabs[index].AccessibleDescription = index == selected ? "Selected" : null;
             _tabs[index].Invalidate();
         }
@@ -278,6 +302,9 @@ internal sealed class MainForm : Form
     private static Label Label(string text, bool bold = false, bool muted = false) => new() { Text = text, Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, Tag = muted ? "muted" : null, Font = new Font("Segoe UI", 10F, bold ? FontStyle.Bold : FontStyle.Regular) };
     public async Task ApplyTokenAsync(string token)
     {
+        _showToken.Checked = false;
+        _parsed = null;
+        _pasteConfigurationTextBox.Clear();
         _tokenTextBox.Text = token;
         await ConnectCurrentConfigurationAsync();
     }
@@ -314,6 +341,12 @@ internal sealed class MainForm : Form
             return;
         }
         base.OnFormClosing(eventArgs);
+    }
+
+    protected override void OnVisibleChanged(EventArgs args)
+    {
+        if (!Visible) _showToken.Checked = false;
+        base.OnVisibleChanged(args);
     }
 
     private void LoadSettings()

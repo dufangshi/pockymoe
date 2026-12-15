@@ -4,7 +4,7 @@ The independently versioned Windows x64 tray app lives in
 `apps/windows-device-manager`. Download its self-contained EXE and checksum from
 the `windows-device-manager-vVERSION` GitHub release. Manager releases use
 `--latest=false` so `/releases/latest` remains the runtime release. The
-[Manager release list](https://github.com/dufangshi/pockymoe/releases?q=windows-device-manager-v)
+[Manager release list](https://github.com/dufangshi/pockymoe/releases?q=windows-device-manager-v0.)
 filters the repository's releases to the Windows tray app.
 
 ## Install and connect
