@@ -24,6 +24,18 @@ internal static class SelfTest
             Require(!RelayConfigurationParser.TryParse("setup -Relay 'https://relay.example.test' -Token a -Code b", out _, out _), "Ambiguous credentials rejected");
             Require(!RelayConfigurationParser.TryParse("setup -Relay 'https://relay.example.test' -Token a -AccountKey b", out _, out _), "Incomplete account binding rejected");
             Require(!RuntimeProvisioner.SupportsNativeMaintenance("0.13.2") && RuntimeProvisioner.SupportsNativeMaintenance("0.13.3") && RuntimeProvisioner.SupportsNativeMaintenance("0.14.0"), "Broken older Windows maintenance requires migration");
+            static object Release(string tag, bool draft = false, bool prerelease = false, bool complete = true) => new
+            {
+                tag_name = tag, draft, prerelease,
+                assets = new[] { "remote-codex-win32-x64-msvc-cli.exe", "SHA256SUMS", "remote-codex-web.zip" }
+                    .Take(complete ? 3 : 2).Select(name => new { name })
+            };
+            var releases = JsonSerializer.SerializeToElement(new[] {
+                Release("windows-device-manager-v9.9.9"), Release("v0.14.11", draft: true), Release("v0.14.12", prerelease: true),
+                Release("v0.14.13", complete: false), Release("v0.14.14"), Release("v0.14.10"), Release("v0.14.9"), Release("v0.13.2")
+            });
+            Require(RuntimeProvisioner.SelectWindowsRelease(releases, new Version("0.14.13")) == "0.14.10", "Newest complete stable Windows build");
+            Require(RuntimeProvisioner.SelectWindowsRelease(releases, new Version("0.13.2")) == null, "No supported Windows build");
             var sum = new string('a', 64); Require(RuntimeProvisioner.Checksum(sum + "  remote-codex-win32-x64-msvc-cli.exe\n", "remote-codex-win32-x64-msvc-cli.exe") == sum, "Checksum parsing");
             try { RuntimeProvisioner.Checksum(sum + "  binary\n" + sum + "  binary\n", "binary"); throw new Exception("Duplicate checksum accepted"); } catch (InvalidOperationException) { }
             Require(RuntimeProvisioner.IsNewerVersion("0.13.2", "0.12.77") && !RuntimeProvisioner.IsNewerVersion("0.12.77", "0.13.2"), "Version ordering");
@@ -278,27 +290,27 @@ internal static class SelfTest
                     using var form = new MainForm(controller);
                     form.StartPosition = FormStartPosition.Manual; form.Location = new Point(-20000, -20000); form.ShowInTaskbar = false;
                     form.Scale(new SizeF(scale, scale)); form.Show(); Application.DoEvents(); form.PerformLayout(); form.Refresh(); Application.DoEvents();
-                    using var bitmap = new Bitmap(form.Width, form.Height); form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.Size));
-                    bitmap.Save(Path.Combine(directory, $"manager-{theme}-{scale * 100:0}.png"), System.Drawing.Imaging.ImageFormat.Png);
-                    foreach (var child in Descendants(form).Where(c => c.Visible && c.Parent is TableLayoutPanel))
-                        Require(child.Left >= -1 && child.Right <= child.Parent!.ClientSize.Width + 1, $"Horizontal overflow ({theme}, {scale}): {child.GetType().Name} {child.Left}/{child.Right} parent {child.Parent!.ClientSize.Width}");
-                    foreach (var button in Descendants(form).OfType<Button>().Where(b => b.Visible))
+                    var command = Descendants(form).OfType<TextBox>().Single(box => box.AccessibleName == "Device setup command");
+                    var token = Descendants(form).OfType<TextBox>().Single(box => box.AccessibleName == "Device token");
+                    Require(command.Visible && command.UseSystemPasswordChar && token.UseSystemPasswordChar, "First use opens masked connection fields");
+                    foreach (var page in new[] { "Connection", "Overview", "Updates" })
                     {
-                        Require(button.Width >= 40 * scale && button.Height >= 20 * scale, "Action too small");
-                        if (button.Parent is FlowLayoutPanel actions)
-                            Require(button.Bottom <= actions.ClientSize.Height && button.Left >= 0, "Primary action clipped");
-                    }
-                    Require(Descendants(form).OfType<TextBox>().Single(t => t.AccessibleName == "Device token").UseSystemPasswordChar, "Token masked");
-                    if (scale == 1F)
-                    {
-                        Descendants(form).OfType<Button>().Single(b => b.Text.StartsWith("Connection details")).PerformClick();
+                        Descendants(form).OfType<Button>().Single(button => button.Text == page).PerformClick();
                         form.PerformLayout(); Application.DoEvents();
-                        using var expanded = new Bitmap(form.Width, form.Height);
-                        form.DrawToBitmap(expanded, new Rectangle(Point.Empty, form.Size));
-                        expanded.Save(Path.Combine(directory, $"manager-{theme}-details.png"), System.Drawing.Imaging.ImageFormat.Png);
-                        foreach (var child in Descendants(form).Where(c => c.Visible && c.Parent is TableLayoutPanel))
-                            Require(child.Left >= -1 && child.Right <= child.Parent!.ClientSize.Width + 1, "Expanded connection details overflow");
+                        using var bitmap = new Bitmap(form.Width, form.Height);
+                        form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.Size));
+                        bitmap.Save(Path.Combine(directory, $"manager-{theme}-{page}-{scale * 100:0}.png"), System.Drawing.Imaging.ImageFormat.Png);
+                        Require(command.Visible == (page == "Connection"), "Connection page visibility");
+                        var visible = Descendants(form).Where(child => child.Visible).ToArray();
+                        Require(visible.OfType<Button>().Any(button => button.Text == "Manager releases") == (page == "Updates"), "Independent Manager updates");
+                        foreach (var child in visible.Where(control => control.Parent is TableLayoutPanel))
+                            Require(child.Left >= -1 && child.Right <= child.Parent!.ClientSize.Width + 1, $"Horizontal overflow ({theme}, {scale}): {child.GetType().Name} {child.Left}/{child.Right} parent {child.Parent!.ClientSize.Width}");
+                        foreach (var button in visible.OfType<Button>())
+                            Require(button.Width >= 40 * scale && button.Height >= 20 * scale, $"Action too small: {button.Text} {button.Size} at {scale}");
                     }
+                    form.FocusSetupCommand();
+                    command.Text = "setup -Relay https://relay.example.test -Token synthetic";
+                    Require(command.TextLength == 0 && token.Text == "synthetic" && token.UseSystemPasswordChar, "Paste consumes and masks credentials");
                     form.Hide();
                 }
             return 0;

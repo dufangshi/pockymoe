@@ -42,7 +42,7 @@ internal sealed class ThemedPanel : Panel
     {
         base.OnPaint(e); e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         using var path = ManagerTheme.Round(new Rectangle(1, 1, Width - 3, Height - 3), Theme.Plum ? 16 : 10);
-        using var pen = new Pen(Theme.Border, 1) { DashStyle = Theme.Plum ? DashStyle.Dash : DashStyle.Solid };
+        using var pen = new Pen(Theme.Border, 1);
         e.Graphics.DrawPath(pen, path);
     }
 }
@@ -50,6 +50,9 @@ internal sealed class ThemedButton : Button
 {
     public ManagerTheme Theme { get; set; } = ManagerTheme.Get("plum-dark");
     public bool Primary { get; set; }
+    private bool _hover;
+    protected override void OnMouseEnter(EventArgs args) { base.OnMouseEnter(args); _hover = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs args) { base.OnMouseLeave(args); _hover = false; Invalidate(); }
     public ThemedButton() { FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0; DoubleBuffered = true; Cursor = Cursors.Hand; }
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -58,7 +61,7 @@ internal sealed class ThemedButton : Button
         using var path = ManagerTheme.Round(new Rectangle(1, 1, Width - 3, Height - 3), Theme.Plum ? 12 : 8);
         using var fill = new SolidBrush(Primary && Enabled ? Theme.Accent : Theme.Input);
         e.Graphics.FillPath(fill, path);
-        using var border = new Pen(Focused ? Theme.Accent : Theme.Border, Focused ? 2 : 1);
+        using var border = new Pen(Focused && Primary ? Theme.AccentText : Focused || (_hover && Enabled) ? Theme.Accent : Theme.Border, Focused ? 2 : 1);
         e.Graphics.DrawPath(border, path);
         TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, !Enabled ? Theme.Muted : Primary ? Theme.AccentText : Theme.Text,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
