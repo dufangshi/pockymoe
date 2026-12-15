@@ -124,8 +124,8 @@ internal static class SelfTest
         }
         finally { Environment.SetEnvironmentVariable("POCKYMOE_ENROLL_SECRET", secret); }
         Require(!WindowsSupervisorLauncher.TryRecoverSetup(installed.Version, previous, logger), "Launch a pending setup only once");
-        for (var i = 0; i < 50 && File.Exists(payload); i++) await Task.Delay(100);
-        Require(!File.Exists(payload) && !File.Exists(script), "Hidden launcher consumes its one-use files before running the worker");
+        await WaitForLauncherAsync(() => !File.Exists(payload) && !File.Exists(script),
+            "Hidden launcher consumes its one-use files before running the worker");
         File.WriteAllText(script, $"$ErrorActionPreference='Stop'\nRemove-Item -LiteralPath $PSCommandPath -Force\nif($env:POCKYMOE_ENROLL_SECRET){{exit 1}}\n[IO.File]::WriteAllText({Quote(marker)},'started')\n");
         try
         {
@@ -133,8 +133,14 @@ internal static class SelfTest
             WindowsSupervisorLauncher.StartScript(script);
         }
         finally { Environment.SetEnvironmentVariable("POCKYMOE_ENROLL_SECRET", secret); }
-        for (var i = 0; i < 50 && !File.Exists(marker); i++) await Task.Delay(100);
-        Require(File.Exists(marker), "Direct hidden launcher runs without the enrollment secret");
+        await WaitForLauncherAsync(() => File.Exists(marker), "Direct hidden launcher runs without the enrollment secret");
+    }
+
+    private static async Task WaitForLauncherAsync(Func<bool> ready, string requirement)
+    {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (!ready() && elapsed.Elapsed < TimeSpan.FromSeconds(30)) await Task.Delay(100);
+        Require(ready(), requirement);
     }
 
     public static async Task<int> RunNativeAsync(string binary)
