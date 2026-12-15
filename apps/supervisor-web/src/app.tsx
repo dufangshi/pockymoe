@@ -392,6 +392,7 @@ function AppShell({
   }
 
   const shellNavValue = {
+    homeIsDevices: relayModeActive(),
     ...composerPreferences,
     navOpen,
     openNav: () => setNavOpen(true),
