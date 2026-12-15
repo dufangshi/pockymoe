@@ -33,16 +33,29 @@ A damaged frame fails the read. A fork stores its own copy. Cleanup, rewind
 and deletion change the frame and the rest of the row together. Search still
 indexes only conversation messages.
 
-Opening a database adds the column without a data rewrite. Background
+Opening a database adds the column without rewriting the history rows. Background
 maintenance starts after three minutes and converts older rows in slices of up
 to 1,024 headers or one large item. Compression runs outside the shared lock.
 Each transaction checks the source row is unchanged and saves the cursor
 (`storage.historyDetailZstd.v1`) with the update. Interrupted passes resume
 from that cursor. This migration leaves automatic cleanup settings unchanged.
 
-### Returning to a schema 42 runtime
+### Upgrade backup and returning to a schema 42 runtime
 
-This version uses schema 44 with deferred full-text indexing. Older Supervisors reject the new schema. Keep the update backup for rollback.
+The first upgrade of a Rust database from schema 42 or earlier saves a
+private `<database>.pre-history-<id>.sqlite` file beside the database.
+Allow space for one more copy of the database, plus normal journal space.
+The Supervisor backs up the last committed version, including changes in
+the WAL, and checks the copy before committing the schema change. A backup
+failure rolls back the migration. Check disk space and permissions before
+retrying. Fresh installations and ordinary restarts skip this step.
+The backup contains account data and history. Keep it private and retain
+it until you have verified the upgrade. History cleanup leaves it intact.
+
+This version uses schema 44 with deferred full-text indexing. Older
+Supervisors reject the new schema. Recovering from the backup restores
+only the state at upgrade time. Review access changes made since then
+before reconnecting the device.
 To include changes made after the upgrade, use this version of the source tree
 to make a separate schema 42 copy of an offline schema 44 database. Allow
 space for the expanded copy and its temporary journal. Use a private directory

@@ -14,6 +14,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 const RUNTIME_MIGRATION_TABLE: &str = "__remote_codex_runtime_migrations";
+const LAST_INLINE_HISTORY_SCHEMA: i64 = 42;
+
+/// Setup must not offer to reset a healthy database if its backup failed.
+#[derive(Debug, thiserror::Error)]
+#[error("Could not save the pre-upgrade history backup. Check free space and directory permissions, then retry the upgrade.")]
+pub struct HistoryBackupError;
 
 struct Migration {
     version: i64,
@@ -676,7 +682,12 @@ pub fn ensure_device_owner_trust(conn: &Connection) -> Result<()> {
         version >= 13,
         "Update the Supervisor before binding this database"
     );
-    for migration in RUNTIME_MIGRATIONS.iter().filter(|m| m.version > version) {
+    // When an older Supervisor still owns the database, keep binding compatible
+    // with its inline tool records. Only the owner may cross the backup boundary.
+    for migration in RUNTIME_MIGRATIONS
+        .iter()
+        .filter(|m| m.version > version && m.version <= LAST_INLINE_HISTORY_SCHEMA)
+    {
         (migration.apply)(&tx)?;
         tx.execute("INSERT INTO __remote_codex_runtime_migrations(version,name,applied_at) VALUES(?1,?2,?3)", params![migration.version,migration.name,pockymoe_protocol::now_rfc3339()])?;
     }
@@ -804,7 +815,8 @@ impl Database {
             PRAGMA foreign_keys=ON;
             ",
         )?;
-        run_migrations(&mut conn).with_context(|| format!("migrate sqlite {}", path.display()))?;
+        run_migrations(&mut conn, &absolute)
+            .with_context(|| format!("migrate sqlite {}", path.display()))?;
         validate_runtime_schema(&conn)
             .with_context(|| format!("validate migrated sqlite {}", path.display()))?;
 
@@ -1339,7 +1351,7 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
         .is_some())
 }
 
-fn run_migrations(conn: &mut Connection) -> Result<()> {
+fn run_migrations(conn: &mut Connection, path: &Path) -> Result<()> {
     // Keep this ledger separate so the legacy Node migrator can still inspect its own history.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(&format!(
@@ -1389,6 +1401,16 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
                 pockymoe_protocol::now_rfc3339()
             ],
         )?;
+    }
+    if !applied.is_empty()
+        && applied
+            .keys()
+            .all(|version| *version <= LAST_INLINE_HISTORY_SCHEMA)
+    {
+        // BEGIN IMMEDIATE excludes other writers. A separate WAL reader still
+        // sees the committed old schema, including changes in the journal.
+        // Publish only after the migration SQL succeeded, before committing.
+        history_details::backup_before_upgrade(path).context(HistoryBackupError)?;
     }
     tx.commit()?;
     Ok(())

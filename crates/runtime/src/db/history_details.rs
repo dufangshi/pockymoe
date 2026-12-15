@@ -238,6 +238,7 @@ pub(crate) fn backfill_slice(db: &super::Database, reader: &Connection) -> Resul
 }
 
 mod rollback;
+pub(super) use rollback::backup_before_upgrade;
 
 #[cfg(test)]
 mod tests;

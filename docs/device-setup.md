@@ -51,6 +51,12 @@ Without a terminal it stops and asks to rerun the command with `--reset-database
 (PowerShell: `-ResetDatabase`), which moves it aside without asking. A database
 another program is still writing stops setup until that program is stopped.
 
+Upgrading a Rust installation across the history storage change also
+creates a [private database backup](storage.md#upgrade-backup-and-returning-to-a-schema-42-runtime).
+If the backup fails, setup stops and keeps the database in place, even
+with `--reset-database`. Binding while an older Supervisor owns the device
+leaves that history upgrade to the next Supervisor startup.
+
 `setup.sh` must stay ASCII: macOS `/bin/sh` (bash 3.2) reads a UTF-8 byte right
 after `$name` as part of the variable name and stops with "unbound variable".
 `scripts/native-setup.test.mjs` enforces this.

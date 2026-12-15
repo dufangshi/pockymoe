@@ -25,6 +25,78 @@ fn codec_keeps_non_tools_small_details_and_unknown_json_exact() -> Result<()> {
 }
 
 #[test]
+fn upgrade_preserves_wal_commits_once_and_requires_a_verified_backup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("device.sqlite");
+    let backups = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("device.sqlite.pre-history-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let db = Database::open(&path)?;
+    assert!(backups().is_empty());
+    db.with(|conn| {
+        super::rollback::restore_search_v42(conn)?;
+        conn.execute_batch(
+            "ALTER TABLE thread_history_items DROP COLUMN detail_zstd;
+                            DELETE FROM __remote_codex_runtime_migrations WHERE version=43;",
+        )?;
+        Ok(())
+    })?;
+    drop(db);
+    let mut old = Connection::open(&path)?;
+    crate::db::register_search_functions(&old)?;
+    old.execute_batch(
+        "PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);
+        INSERT INTO kv(key,value) VALUES('wal-test','saved');",
+    )?;
+    assert!(dir.path().join("device.sqlite-wal").metadata()?.len() > 0);
+    // A binding client must not migrate the history of a running older owner.
+    crate::db::ensure_device_owner_trust(&old)?;
+    let version = |c: &Connection| {
+        c.query_row(
+            "SELECT max(version) FROM __remote_codex_runtime_migrations",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(version(&old)?, 42);
+    let missing = dir.path().join("missing/device.sqlite");
+    let error = crate::db::run_migrations(&mut old, &missing).unwrap_err();
+    assert!(error.is::<crate::db::HistoryBackupError>());
+    assert_eq!(version(&old)?, 42);
+    assert!(!crate::db::table_columns(&old, "thread_history_items")?.contains("detail_zstd"));
+    assert!(backups().is_empty());
+    let db = Database::open(&path)?;
+    db.set_kv("wal-test", "changed")?;
+    drop(db);
+    drop(old);
+    drop(Database::open(&path)?);
+    let files = backups();
+    assert_eq!(files.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(files[0].metadata()?.permissions().mode() & 0o777, 0o600);
+    }
+    let copy = Connection::open_with_flags(&files[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(version(&copy)?, 42);
+    assert_eq!(
+        copy.query_row("SELECT value FROM kv WHERE key='wal-test'", [], |r| r
+            .get::<_, String>(0))?,
+        "saved"
+    );
+    Ok(())
+}
+
+#[test]
 fn migration_resumes_and_exports_a_v42_snapshot_without_modifying_the_source() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("test.sqlite");

@@ -2,10 +2,44 @@
 //! for writing. Keep the migration guard until every frame has been decoded.
 use super::{StoredItem, CURSOR};
 use crate::db::{self, Database};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
+
+/// Preserve the pre-migration database once. The random suffix keeps a
+/// restored older database from replacing or reusing a previous snapshot.
+pub(in crate::db) fn backup_before_upgrade(source: &Path) -> Result<()> {
+    let dir = source.parent().context("database directory missing")?;
+    let mut name = source
+        .file_name()
+        .context("database filename missing")?
+        .to_owned();
+    name.push(format!(
+        ".pre-history-{}.sqlite",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let original = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let file = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut copy = Connection::open(file.path())?;
+        // The owner holds the write transaction. A locked or partial backup
+        // must fail promptly instead of blocking service startup indefinitely.
+        let step = rusqlite::backup::Backup::new(&original, &mut copy)?.step(-1)?;
+        ensure!(
+            matches!(step, rusqlite::backup::StepResult::Done),
+            "incomplete history backup"
+        );
+        copy.execute_batch("PRAGMA journal_mode=DELETE;")?;
+        db::register_search_functions(&copy)?;
+        db::validate_database_before_migration(&copy)?;
+    }
+    file.as_file().sync_all()?;
+    file.persist_noclobber(dir.join(name))?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
 
 impl Database {
     pub fn export_history_v42(source: &Path, destination: &Path) -> Result<()> {
