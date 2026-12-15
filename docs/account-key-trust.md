@@ -1403,6 +1403,16 @@ full link later.
   than failing the link: the reader sees its attachment tile with the file name,
   and the sharing dialog says how many were left out (`omittedImages` in the
   publication response for live links).
+- Fixed snapshots and HTML downloads also copy local raster images embedded or
+  linked in the exported replies with Markdown. The browser reads the files at
+  export time through the workspace download API with the thread ID. Paths outside
+  the workspace are skipped. Files in `.temp/threads` use the thread image checks.
+  Links and inline images can share a single copy. A fixed link encrypts the copies
+  with the rest of the snapshot. Readers can open them after the device goes offline.
+  Images share a 10 MiB budget for fixed links and 64 MiB for downloads. Unreadable
+  or over-budget workspace images are counted and their descriptions remain.
+  Live links do not automatically publish workspace files from replies. To include
+  images in a previously shared report, create a new fixed snapshot.
 
 Revoking deletes the relay link and then sends an encrypted owner
 `DELETE /api/publications/{token}`; a strict device refuses the relay's own

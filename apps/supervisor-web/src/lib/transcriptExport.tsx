@@ -1,6 +1,5 @@
 import { relayUrl, relayFetchInit } from './relayOrigin';
-import { getLocale } from '@pockymoe/thread-ui/i18n';
-import { translate } from '@pockymoe/thread-ui/i18n';
+import { getLocale, translate } from '@pockymoe/thread-ui/i18n';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import {
@@ -8,9 +7,10 @@ import {
   transcriptSnapshot,
   type PublicTranscriptSnapshot,
 } from '@pockymoe/thread-ui';
-import type { ExportThreadTranscriptInput, ThreadTurnDto } from '@pockymoe/shared';
+import type { ExportThreadTranscriptInput, ThreadDetailDto, ThreadTurnDto } from '@pockymoe/shared';
 import { downloadThreadImage, fetchThreadDetail, fetchThreadTurnDetail } from './api';
 import { standaloneImageViewer } from './standaloneImageViewer';
+import { downloadTranscriptImage, transcriptImagePaths } from './transcriptImages';
 
 const nextFrame = () =>
   new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -54,6 +54,7 @@ export async function loadExportSnapshotReport(
   let turns: ThreadTurnDto[] = [];
   let cursor: string | undefined;
   let title = translate("sharing.thread");
+  let workspace: ThreadDetailDto['workspace'] | undefined;
   const seen = new Set<string>();
   do {
     const page = await fetchThreadDetail(id, {
@@ -61,6 +62,7 @@ export async function loadExportSnapshotReport(
       ...(cursor ? { beforeTurnId: cursor } : {}),
     });
     title = page.thread.title;
+    workspace = page.workspace;
     switches = page.harnessSwitches ?? [];
     const fresh = page.turns.filter((turn) => !seen.has(turn.id));
     if (!fresh.length) break;
@@ -106,6 +108,7 @@ export async function loadExportSnapshotReport(
   );
   snapshot.images = {};
   let imageBytes = 0;
+  const budget = prose ? 10 * 1024 * 1024 : 64 * 1024 * 1024;
   let omittedImages = 0;
   for (const path of paths) {
     let blob: Blob;
@@ -115,9 +118,29 @@ export async function loadExportSnapshotReport(
       omittedImages += 1;
       continue;
     }
+    if (imageBytes + blob.size > budget) {
+      if (prose) throw new Error(translate("sharing.attachmentsExceedThe10MBPublicSnapshot"));
+      omittedImages++;
+      continue;
+    }
     imageBytes += blob.size;
-    if (imageBytes > 10 * 1024 * 1024) throw new Error(translate("sharing.attachmentsExceedThe10MBPublicSnapshot"));
     snapshot.images[path] = await dataUrl(blob);
+  }
+  if (!workspace?.absPath) return { snapshot, omittedImages };
+  for (const [path, references] of transcriptImagePaths(snapshot, workspace.absPath)) {
+    const key = [...references].find(name => snapshot.images?.[name]) ?? references.values().next().value!;
+    if (!snapshot.images[key]) {
+      try {
+        const blob = await downloadTranscriptImage(id, workspace.id, path, budget - imageBytes);
+        if (!blob || imageBytes + blob.size > budget) { omittedImages++; continue; }
+        snapshot.images[key] = await dataUrl(blob);
+        imageBytes += blob.size;
+      } catch {
+        omittedImages++;
+        continue;
+      }
+    }
+    for (const alias of references) if (alias !== key) (snapshot.imageAliases ??= {})[alias] = key;
   }
   return { snapshot, omittedImages };
 }
@@ -174,6 +197,7 @@ async function standaloneCss() {
 
 export async function renderStandaloneTranscript(
   snapshot: PublicTranscriptSnapshot,
+  omittedImages = 0,
 ) {
   const host = document.createElement('div');
   host.style.cssText =
@@ -194,7 +218,12 @@ export async function renderStandaloneTranscript(
     await nextFrame();
     const css = await standaloneCss();
     const clone = host.firstElementChild!.cloneNode(true) as HTMLElement;
-    clone.querySelectorAll('button').forEach((button) => {
+    if (omittedImages) {
+      const notice = document.createElement('p');
+      notice.textContent = translate('sharing.imagesLeftOut', { count: omittedImages });
+      clone.querySelector('.public-transcript-header')?.append(notice);
+    }
+    clone.querySelectorAll('button:not([data-transcript-image])').forEach((button) => {
       const span = document.createElement('span');
       span.className = button.className;
       span.append(...Array.from(button.childNodes));
@@ -210,7 +239,10 @@ export async function renderStandaloneTranscript(
         if (response.ok) img.src = await dataUrl(await response.blob());
       } catch { /* External images can still load when viewing the HTML online. */ }
     }));
+    const sources = new Map<string, HTMLElement>();
     clone.querySelectorAll('img').forEach(img => {
+      sources.set(img.src, img);
+      if (img.closest('[data-transcript-image]')) return;
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'transcript-image-button';
@@ -218,6 +250,18 @@ export async function renderStandaloneTranscript(
       const anchor = img.closest('a');
       (anchor ?? img).replaceWith(button);
       button.append(img);
+    });
+    clone.querySelectorAll<HTMLButtonElement>('button[data-transcript-image]').forEach((button, index) => {
+      const src = snapshot.images?.[button.dataset.transcriptImage!];
+      delete button.dataset.transcriptImage;
+      if (!src) return;
+      const source = sources.get(src) ?? button;
+      if (source === button) {
+        source.dataset.imageSrc = src;
+        sources.set(src, source);
+      }
+      source.id ||= `transcript-source-${index}`;
+      button.dataset.imageTarget = source.id;
     });
     const theme = snapshot.theme ?? 'dark';
     // The applied theme pack is the only one in the document's stylesheets (its
