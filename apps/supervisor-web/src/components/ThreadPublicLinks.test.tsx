@@ -120,9 +120,9 @@ it('creates the link without unreadable images and says how many were left out',
     ? { id: 'partial', turnCount: 2, createdAt: '2026-12-10T12:00:00Z' } : []);
   render(<ThreadPublicLinks deviceId="mac" threadId="thread" />);
   await waitFor(() => expect(screen.getByRole('button', { name: 'Create & copy link' })).toBeEnabled());
-  expect(screen.queryByText(/could not be read/)).toBeNull();
+  expect(screen.queryByText(/images were left out/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Create & copy link' }));
-  expect(await screen.findByText('2 images could not be read, so the link shows their file names instead.')).toHaveAttribute('role', 'status');
+  expect(await screen.findByText('2 images were left out. Their descriptions or file names are still shown.')).toHaveAttribute('role', 'status');
   expect((screen.getByLabelText('Public share URL') as HTMLInputElement).value).toMatch(/\/s\/partial#k=/);
   expect(screen.queryByRole('alert')).toBeNull();
 });
@@ -138,5 +138,5 @@ it('warns about images a live publication left out', async () => {
   fireEvent.click(screen.getByRole('checkbox', { name: /Keep updated/ }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'Create & copy link' })).toBeEnabled());
   fireEvent.click(screen.getByRole('button', { name: 'Create & copy link' }));
-  expect(await screen.findByText('1 image could not be read, so the link shows its file name instead.')).toBeInTheDocument();
+  expect(await screen.findByText('1 image was left out. Its description or file name is still shown.')).toBeInTheDocument();
 });

@@ -17,10 +17,12 @@ export function standaloneImageViewer() { return `<style>
 (()=>{
 const dialog=document.getElementById('transcript-image-viewer'), image=dialog.querySelector('img'), zoom=dialog.querySelector('[data-image-zoom]');
 let opener;
-document.addEventListener('click',event=>{const button=event.target.closest('.transcript-image-button');if(!button)return;const source=button.querySelector('img');opener=button;image.src=source.src;image.alt=source.alt;dialog.dataset.zoom='false';zoom.textContent=${JSON.stringify(translate('sharing.actualSize'))};zoom.setAttribute('aria-pressed','false');dialog.showModal();});
+document.addEventListener('click',event=>{const button=event.target.closest('.transcript-image-button,button[data-image-target]');if(!button)return;
+const source=button.dataset.imageTarget?document.getElementById(button.dataset.imageTarget):button.querySelector('img');
+if(!source)return;opener=button;image.src=source.dataset.imageSrc||source.src;image.alt=source.alt||button.textContent||'';dialog.dataset.zoom='false';zoom.textContent=${JSON.stringify(translate('sharing.actualSize'))};zoom.setAttribute('aria-pressed','false');dialog.showModal();});
 dialog.querySelector('[data-image-close]').addEventListener('click',()=>dialog.close());
 dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close();});
-dialog.addEventListener('close',()=>{image.removeAttribute('src');if(opener)opener.focus();});
+dialog.addEventListener('close',()=>{image.removeAttribute('src');if(opener)opener.focus({preventScroll:true});});
 zoom.addEventListener('click',()=>{const enlarged=dialog.dataset.zoom!=='true';dialog.dataset.zoom=String(enlarged);zoom.textContent=enlarged?${JSON.stringify(translate('sharing.fitToWindow'))}:${JSON.stringify(translate('sharing.actualSize'))};zoom.setAttribute('aria-pressed',String(enlarged));});
 })();
 </script>`;
