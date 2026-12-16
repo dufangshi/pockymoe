@@ -1411,8 +1411,16 @@ full link later.
   with the rest of the snapshot. Readers can open them after the device goes offline.
   Images share a 10 MiB budget for fixed links and 64 MiB for downloads. Unreadable
   or over-budget workspace images are counted and their descriptions remain.
-  Live links do not automatically publish workspace files from replies. To include
-  images in a previously shared report, create a new fixed snapshot.
+- For an encrypted live link, the owner can use **Sync images** in the creating
+  browser. It decrypts the shared replies and lists their workspace image paths
+  for confirmation. Only after confirmation does it read the current files, using
+  the same checks as fixed snapshots and a 10 MiB budget including prompt images
+  at sync time. A successful sync replaces the previous copies. Future workspace
+  images require another sync. Previously shared links never gain files automatically.
+  The browser encrypts the copies separately with the link key, a fresh IV and
+  AAD `pockymoe-public-images-v1:{id}`. The relay stores one encrypted set per
+  live link. Readers fetch it when the revision changes, even if the device is
+  offline. Revoking the link also removes the copies.
 
 Revoking deletes the relay link and then sends an encrypted owner
 `DELETE /api/publications/{token}`; a strict device refuses the relay's own

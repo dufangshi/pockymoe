@@ -3,12 +3,12 @@ import { StrictMode } from 'react';
 import { render, screen, waitFor, cleanup, fireEvent } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ThreadPublicLinks } from './ThreadPublicLinks';
-import { request, fetchThreadExportTurns } from '../lib/api';
-import { decryptPublicSnapshot } from '../lib/publicLinkCrypto';
-import { loadExportSnapshotReport } from '../lib/transcriptExport';
+import { request, fetchThreadDetail, fetchThreadExportTurns } from '../lib/api';
+import { createPublicLinkKey, decryptPublicImages, decryptPublicSnapshot, encryptPublicSnapshot, rememberPublicLinkKey } from '../lib/publicLinkCrypto';
+import { copyWorkspaceImages, loadExportSnapshotReport } from '../lib/transcriptExport';
 
-vi.mock('../lib/api', () => ({ request: vi.fn(), fetchThreadExportTurns: vi.fn() }));
-vi.mock('../lib/transcriptExport', () => ({ loadExportSnapshotReport: vi.fn() }));
+vi.mock('../lib/api', () => ({ request: vi.fn(), fetchThreadDetail: vi.fn(), fetchThreadExportTurns: vi.fn() }));
+vi.mock('../lib/transcriptExport', () => ({ loadExportSnapshotReport: vi.fn(), copyWorkspaceImages: vi.fn() }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 beforeEach(() => { localStorage.clear(); Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto }); vi.clearAllMocks(); vi.mocked(fetchThreadExportTurns).mockResolvedValue({ totalTurnCount: 2, turns: [1, 2].map(n => ({ turnId: `turn-${n}`, turnNumber: n, status: 'completed', startedAt: null, userPromptPreview: `Prompt ${n}` })) }); });
 
@@ -73,6 +73,35 @@ it('requires explicit live consent and configures the device before publishing i
   expect(JSON.parse(posts[1]![1]!.body as string).snapshot).toBeUndefined();
   expect(JSON.parse(posts[1]![1]!.body as string).publicationToken).toBe('capability');
   expect(loadExportSnapshotReport).not.toHaveBeenCalled();
+});
+
+it('asks before copying visible reply images to the original live link and binds the encrypted copies to it', async () => {
+  const key = createPublicLinkKey();
+  rememberPublicLinkKey('photo-link', key);
+  const envelope = await encryptPublicSnapshot({ title: 'Photo', live: true, turns: [{ messages: [
+    { role: 'assistant', text: '![fig](file:///work/report.png) [view](report.png) ![ignored](/outside/path.png)' },
+    { role: 'user', text: '![ignored](private.png)' },
+  ] }] } as never, key);
+  vi.mocked(fetchThreadDetail).mockResolvedValue({ workspace: { id: 'workspace', absPath: '/work' } } as never);
+  vi.mocked(request).mockImplementation(async url => String(url).startsWith('relay/thread-links')
+    ? [{ id: 'photo-link', version: 2, live: true, createdAt: '2026-09-19T12:00:00Z' }] : envelope);
+  const payload = { images: { 'report.png': 'data:image/png;base64,AA==' } };
+  vi.mocked(copyWorkspaceImages).mockResolvedValue({ payload, omittedImages: 0 });
+  render(<ThreadPublicLinks deviceId="mac" threadId="thread" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Sync images' }));
+  const confirm = await screen.findByRole('button', { name: 'Share images' });
+  expect(screen.getByRole('dialog')).toHaveTextContent('report.png');
+  expect(screen.getByRole('dialog')).not.toHaveTextContent(/private.png|outside/);
+  expect(copyWorkspaceImages).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
+  await screen.findByText(/1 image is now available/);
+  const put = vi.mocked(request).mock.calls.find(([,init]) => init?.method === 'PUT')!;
+  expect(put[0]).toBe('relay/public-links/photo-link/images');
+  const stored = JSON.parse(put[1]!.body as string);
+  expect(Object.keys(stored)).toEqual(['version', 'iv', 'ciphertext']);
+  expect(await decryptPublicImages('photo-link', stored, `#k=${key}`)).toMatchObject(payload);
+  await expect(decryptPublicImages('different', stored, `#k=${key}`)).rejects.toThrow();
+  await expect(decryptPublicSnapshot(stored, `#k=${key}`)).rejects.toThrow();
 });
 
 it('withholds encrypted URLs whose keys were not kept and preserves legacy copy URLs', async () => {

@@ -1,12 +1,13 @@
 import { getLocale } from '@pockymoe/thread-ui/i18n';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { ErrorMark } from '@pockymoe/thread-ui';
+import { confirmAsync, ErrorMark } from '@pockymoe/thread-ui';
 import { useEffect, useState } from 'react';
 import type { ThreadExportTurnOptionDto } from '@pockymoe/shared';
-import { Copy, Link2, Trash2, Check, ImageOff } from 'lucide-react';
-import { request, fetchThreadExportTurns } from '../lib/api';
-import { createPublicLinkKey, encryptPublicSnapshot, rememberPublicLinkKey, forgetPublicLinkKey, publicLinkUrl } from '../lib/publicLinkCrypto';
-import { loadExportSnapshotReport } from '../lib/transcriptExport';
+import { Copy, Link2, Trash2, Check, ImageOff, Images } from 'lucide-react';
+import { request, fetchThreadDetail, fetchThreadExportTurns } from '../lib/api';
+import { createPublicLinkKey, decryptPublicSnapshot, encryptPublicImages, encryptPublicSnapshot, rememberPublicLinkKey, forgetPublicLinkKey, publicLinkUrl, type PublicLinkEnvelope } from '../lib/publicLinkCrypto';
+import { copyWorkspaceImages, loadExportSnapshotReport } from '../lib/transcriptExport';
+import { transcriptImagePaths } from '../lib/transcriptImages';
 interface SnapshotLink {
   id: string;
   createdAt: string;
@@ -24,7 +25,10 @@ export function ThreadPublicLinks({
 }) {
   useI18n();
   const [links, setLinks] = useState<SnapshotLink[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [pending, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState('');
+  const [synced, setSynced] = useState<{ id: string; count: number; omitted: number }>();
+  const busy = pending || !!syncing;
   // A failure is a mark after what failed (`at`): loading the links or the
   // turns, Create, or one link's Copy/Revoke.
   const [error, setError] = useState<{ at: string; message: string } | null>(null);
@@ -75,6 +79,48 @@ export function ThreadPublicLinks({
       setCopied(link.id);
     } catch {
       setError({ at, message: translate("sharing.linkCreatedCopyItUsingTheCopy") });
+    }
+  }
+  async function syncImages(link: SnapshotLink) {
+    const url = publicLinkUrl(link.id, 2);
+    if (!url) return;
+    const fragment = new URL(url).hash;
+    const key = new URLSearchParams(fragment.slice(1)).get('k');
+    if (!key) return;
+    setSyncing(link.id);
+    setSynced(undefined);
+    setError(null);
+    setCopied('');
+    setOmittedImages(0);
+    try {
+      const endpoint = `relay/public-links/${encodeURIComponent(link.id)}`;
+      const envelope = await request<PublicLinkEnvelope>(endpoint, { cache: 'no-store' });
+      if (envelope.version !== 2) throw new Error(translate('sharing.thisShareLinkIsUnavailableOrHas'));
+      const snapshot = await decryptPublicSnapshot(envelope, fragment);
+      if (!snapshot.live) throw new Error(translate('sharing.thisShareLinkIsUnavailableOrHas'));
+      const { workspace } = await fetchThreadDetail(threadId, { limit: 1 });
+      const paths = workspace?.absPath && transcriptImagePaths(snapshot, workspace.absPath);
+      if (!workspace || !paths || !paths.size) {
+        setSynced({ id: link.id, count: 0, omitted: 0 });
+        return;
+      }
+      if (!await confirmAsync({
+        title: translate('sharing.syncImages'),
+        description: `${translate('sharing.syncImagesConfirm')}\n\n${[...paths.keys()].join('\n')}`,
+        confirmLabel: translate('sharing.publishImages'),
+        tone: 'primary',
+      })) return;
+      const promptBytes = Object.values(snapshot.images ?? {}).reduce((size, src) => size + Math.floor(src.slice(src.indexOf(',') + 1).replace(/=+$/, '').length * 3 / 4), 0);
+      const { payload, omittedImages } = await copyWorkspaceImages(threadId, workspace.id, paths, 10 * 1024 * 1024 - promptBytes);
+      const count = Object.keys(payload.images ?? {}).length;
+      if (!count) throw new Error(translate('sharing.noImagesRead'));
+      const encrypted = await encryptPublicImages(link.id, payload, key);
+      await request(`${endpoint}/images`, { method: 'PUT', body: JSON.stringify(encrypted) });
+      setSynced({ id: link.id, count, omitted: omittedImages });
+    } catch (error) {
+      setError({ at: `sync:${link.id}`, message: error instanceof Error ? error.message : translate('sharing.noImagesRead') });
+    } finally {
+      setSyncing('');
     }
   }
   async function create() {
@@ -176,7 +222,7 @@ export function ThreadPublicLinks({
           className="thread-public-link-create matter-dialog-primary flex items-center gap-2 rounded-lg border px-4 py-2 text-sm"
         >
           <Link2 size={17} />
-          {busy ? translate("sharing.creatingLink") : translate("sharing.createCopyLink")}
+          {pending ? translate("sharing.creatingLink") : translate("sharing.createCopyLink")}
         </button>
         {mark('create')}
       </div>
@@ -225,6 +271,16 @@ export function ThreadPublicLinks({
             </button>
             {mark(`copy:${link.id}`)}
           </div>
+          {link.live && link.version === 2 && publicLinkUrl(link.id, 2) && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+            <button type="button" className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-[var(--theme-border)] px-3 hover:bg-[var(--theme-bg)]" disabled={busy} onClick={() => void syncImages(link)}>
+              <Images size={16} />{syncing === link.id ? translate('sharing.checkingImages') : translate('sharing.syncImages')}
+            </button>
+            {mark(`sync:${link.id}`)}
+            {synced?.id === link.id && <span role="status">
+              {synced.count ? translate('sharing.imagesSynced', { count: synced.count }) : translate('sharing.noWorkspaceImages')}
+              {synced.omitted > 0 && <> {translate('sharing.imagesLeftOut', { count: synced.omitted })}</>}
+            </span>}
+          </div>}
         </div>
       ))}
     </section>
