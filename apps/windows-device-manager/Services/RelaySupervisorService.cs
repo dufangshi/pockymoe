@@ -9,6 +9,46 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
 {
     private HashSet<string>? _maintenanceLaunchers;
     private HashSet<string>? _supervisorLaunchers;
+    private string? _maintenanceBinary;
+
+    public async Task<JsonElement> UpgradeLegacyAsync(string runningVersion, CancellationToken cancellationToken)
+    {
+        var bundle = await WindowsBundle.StageAsync(runner, cancellationToken);
+        var status = await ManagementAsync("", false, cancellationToken);
+        var health = await HealthAsync(cancellationToken);
+        var installed = RuntimeState.ResolveNative();
+        var pid = status.GetProperty("processId").GetInt32();
+        using var process = Process.GetProcessById(pid);
+        if (!status.GetProperty("canUpdate").GetBoolean() || installed?.Version != runningVersion
+            || status.GetProperty("runningVersion").GetString() != runningVersion)
+            throw new InvalidOperationException("The installed and running Supervisor versions must match before upgrading.");
+        static bool SameFile(string? path, string expected) => path != null && Path.GetFullPath(path).Equals(Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase);
+        if (health.GetProperty("processId").GetInt32() != pid
+            || !SameFile(status.GetProperty("path").GetString(), installed.Executable)
+            || !SameFile(process.MainModule?.FileName, installed.Executable))
+            throw new InvalidOperationException("The running Supervisor changed. Check for updates again.");
+        if (MaintenancePending() || health.GetProperty("activeTurnCount").GetInt32() != 0)
+            throw new InvalidOperationException("Wait for current tasks and maintenance to finish, then retry the update.");
+        var database = Saved("POCKYMOE_DATABASE_PATH");
+        if (string.IsNullOrWhiteSpace(database)) database = Saved("DATABASE_URL");
+        if (!Path.IsPathFullyQualified(database)) throw new InvalidOperationException("Cannot verify the device database path.");
+        var environment = new Dictionary<string, string?>
+        {
+            ["HOME"] = AppPaths.UserHome, ["USERPROFILE"] = AppPaths.UserHome,
+            ["POCKYMOE_UPDATE_RUNNING_VERSION"] = runningVersion, ["POCKYMOE_UPDATE_PID"] = pid.ToString(),
+            ["POCKYMOE_UPDATE_EXECUTABLE"] = Path.GetFullPath(installed.Executable), ["POCKYMOE_UPDATE_DATABASE"] = database,
+            ["POCKYMOE_UPDATE_PORT"] = Port.ToString(), ["POCKYMOE_UPDATE_HOST"] = "127.0.0.1",
+            ["POCKYMOE_UPDATE_MODE"] = "relay", ["POCKYMOE_RELAY_SUPERVISOR_CONFIG"] = AppPaths.RelayConfigPath,
+            ["POCKYMOE_ENROLL_SECRET"] = null, ["POCKYMOE_MANAGED_SERVICE"] = null,
+            ["POCKYMOE_SUPERVISOR_RESTART_STRATEGY"] = null
+        };
+        _maintenanceLaunchers = WindowsSupervisorLauncher.PendingMaintenanceLaunchers();
+        _supervisorLaunchers = WindowsSupervisorLauncher.PendingLaunchers();
+        _maintenanceBinary = bundle.Executable;
+        var result = await runner.RunAsync(bundle.Executable, ["runtime-maintenance", "launch"], TimeSpan.FromMinutes(2), environment, cancellationToken: cancellationToken);
+        if (!result.Success) throw new InvalidOperationException(AppLogger.Redact(result.StandardError));
+        return JsonSerializer.Deserialize<JsonElement>(result.StandardOutput);
+    }
     internal static Dictionary<string, JsonElement> ReadConfiguration()
     {
         var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(AppPaths.RelayConfigPath)) ?? [];
@@ -27,12 +67,13 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
     {
         if (_maintenanceLaunchers is not null && _supervisorLaunchers is not null)
         {
-            WindowsSupervisorLauncher.RecoverMaintenance(_maintenanceLaunchers, logger);
+            WindowsSupervisorLauncher.RecoverMaintenance(_maintenanceLaunchers, logger, _maintenanceBinary);
             if (RuntimeState.ResolveNative() is { } installed)
                 WindowsSupervisorLauncher.TryRecoverSetup(installed.Version, _supervisorLaunchers, logger);
         }
         if (post && action is "/restart" or "/update")
         {
+            _maintenanceBinary = null;
             _maintenanceLaunchers = WindowsSupervisorLauncher.PendingMaintenanceLaunchers();
             _supervisorLaunchers = WindowsSupervisorLauncher.PendingLaunchers();
         }
@@ -45,7 +86,7 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
             : await client.GetAsync(root + "/api/management/supervisor" + action, cancellationToken);
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Device management returned {(int)response.StatusCode}. Use Web Settings to inspect the device.");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-        if (body.RootElement.TryGetProperty("job", out var job) && job.TryGetProperty("phase", out var phase)
+        if (body.RootElement.TryGetProperty("job", out var job) && job.ValueKind == JsonValueKind.Object && job.TryGetProperty("phase", out var phase)
             && phase.GetString() is "completed" or "failed")
         {
             _maintenanceLaunchers = null;

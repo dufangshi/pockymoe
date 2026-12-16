@@ -9,31 +9,35 @@ filters the repository's releases to the Windows tray app.
 
 ## Install and connect
 
-Open the EXE. **Connection** opens on first use. Choose **Manage devices**,
+Double-click the EXE to open the window immediately, including when the Manager
+is already in the tray. **Connection** opens on first use. Choose **My devices**,
 copy a Windows setup command, paste it into the Manager, review the workspace
 and Relay, then select **Connect**. The app parses the command without evaluating
 pasted PowerShell. Both current account-bound commands (including enrollment
 secrets and setup codes) and legacy environment assignments are accepted.
 Secrets remain masked and are not written to Manager settings or logs.
 
-The Manager downloads the latest versioned native Rust runtime from GitHub,
-verifies its checksum and reported version, and calls native setup to install
-the matching Web bundle and establish account trust. A runtime release may have no
-Windows build ([Windows builds](github-runtime.md#windows-builds)). From Manager
-0.3.0, setup and migration then look for the newest supported stable release with
-the Windows x64 binary, Web bundle and checksums. Setup refuses downgrades and
+Manager releases from 0.4.0 include the newest stable Windows x64 Supervisor
+and matching Web files available at build time. On a fresh machine, first launch
+verifies and installs them locally. Connecting still requires Relay access.
+An existing installation keeps its current version until you choose to update.
+GitHub latest can skip Windows ([Windows builds](github-runtime.md#windows-builds)).
+For native versions 0.13.3 through 0.14.27, finish active work before updating.
+The Manager authenticates the device, checks its process and installation, and
+uses the bundled native maintenance command to select a Windows build. This avoids
+the older updater's assumption that every release includes Windows. Checking and
+upgrading need GitHub access. Setup refuses downgrades and
 fails closed on ambiguous checksums or verification errors. It does not install Node,
 the retired Pockymoe npm package, or a specific Agent. Install/configure Agents
-in Web Settings. Classic and Plum themes each have light/dark variants; the
-selection is saved per Windows user.
+in Web Settings. The window uses a single Classic light appearance.
 
 Registered computers open on **Overview**. Disconnect before editing **Connection**.
-In **Updates**, Check and Update apply to the Supervisor. **Manager releases**
+The Supervisor row shows **Check for updates** or **Update to** with the available version. **Manager releases**
 opens the dedicated download list. Run the downloaded EXE to replace the tray app.
 Closing the window hides it to the tray. Windows sign-in startup is optional.
 Disconnect or the tray's offline/exit action stops this device. Check/Update
 requires a running native device and uses its authenticated loopback management
-API; the Supervisor drains/restarts and recovers tasks itself. The Manager does
+API. The native worker owns restart and verification. The Manager does
 not roll back a migrated database. It waits during maintenance instead of
 starting a competing Supervisor. Reconnect reads `native/current.json` each
 time, so it follows updates started in Web Settings too.
@@ -78,11 +82,13 @@ avoiding the legacy Windows PowerShell JSON parser during native restarts.
 
 `dotnet build apps/windows-device-manager/RemoteCodex.DeviceManager.csproj`
 can cross-compile on Linux. Windows validation is
-`scripts/windows/build-device-manager.ps1`: self-contained publish, isolated
-parser/checksum/release selection/auth/state tests, plus screenshots of each page in four themes
-at 100%, 150%, and 200% scale. `--native-self-test PATH_TO_VERIFIED_RUNTIME`
+`scripts/windows/build-device-manager.ps1 -SeedDirectory <directory>`. Supply the
+verified release's `remote-codex-win32-x64-msvc-cli.exe`, `remote-codex-web.zip`,
+`runtime-version.txt` and `SHA256SUMS` there. The build checks the self-contained EXE,
+parser, checksums, release selection, authentication, state and English and Chinese
+layouts at 100%, 150%, and 200% scale. `--native-self-test PATH_TO_VERIFIED_RUNTIME`
 adds a real, isolated local Relay, account-bound native setup, authenticated
-Check, maintenance restart, reconnect following current.json, and preservation
+upgrade from 0.13.45, Check, maintenance restart, reconnect following current.json, and preservation
 of legacy configuration and device identity. Tests require
 `POCKYMOE_DEVICE_MANAGER_TEST_ROOT`; never point it at a real user profile.
 

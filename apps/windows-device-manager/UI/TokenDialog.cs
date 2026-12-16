@@ -4,7 +4,7 @@ internal sealed class TokenDialog : Form
 {
     private readonly TextBox _tokenTextBox;
 
-    public TokenDialog(string themeName)
+    public TokenDialog()
     {
         Text = "Change device token";
         StartPosition = FormStartPosition.CenterParent;
@@ -63,7 +63,7 @@ internal sealed class TokenDialog : Form
         AcceptButton = applyButton;
         CancelButton = cancelButton;
         Controls.AddRange([title, _tokenTextBox, showToken, cancelButton, applyButton]);
-        ManagerTheme.Apply(this, ManagerTheme.Get(themeName));
+        ManagerTheme.Apply(this, ManagerTheme.Classic);
     }
 
     public string DeviceToken => _tokenTextBox.Text.Trim();

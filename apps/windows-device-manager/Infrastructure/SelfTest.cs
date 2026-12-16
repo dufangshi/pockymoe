@@ -228,7 +228,8 @@ internal static class SelfTest
             var configuration = new DeviceConfiguration(origin, token, workspace, devicePort, AccountKey: publicKey, EnrollmentSecret: RandomKey(32), WebOrigin: origin);
             logger.Info("Native acceptance: verified account-bound setup.");
             using var setupDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            runtime = await new RuntimeProvisioner(logger, runner).SetupAsync(configuration, new Progress<ProvisioningProgress>(), setupDeadline.Token);
+            var provisioner = new RuntimeProvisioner(logger, runner);
+            runtime = await provisioner.SetupAsync(configuration, new Progress<ProvisioningProgress>(), setupDeadline.Token, legacyFixture: true);
             var state = await service.GetStateAsync(runtime, CancellationToken.None); Require(state == SupervisorState.Running, "Native setup connects Relay");
             logger.Info("Native acceptance: apply workspace through maintenance.");
             await service.ConfigureWorkspaceAsync(workspace, CancellationToken.None);
@@ -239,12 +240,32 @@ internal static class SelfTest
             var beforePid = (await service.ManagementAsync("", false, CancellationToken.None)).GetProperty("processId").GetInt32();
             var identity = Directory.GetFiles(AppPaths.RelayDataRoot, "*.transport-identity").Single();
             var identityBytes = File.ReadAllBytes(identity);
+            Require(runtime.RemoteCodexVersion == "0.13.45", "Old Windows setup fixture");
+            var controller = new DeviceManagerController(logger, provisioner, service, new StartupRegistrationService());
+            await controller.InitializeAsync();
+            Require(controller.AvailableRemoteCodexVersion == WindowsBundle.Release, "Offer bundled Windows build on launch");
+            await controller.UpdateRemoteCodexAsync();
+            Require(controller.CurrentRemoteCodexVersion == WindowsBundle.Release && controller.State == SupervisorState.Running, "Old Supervisor upgraded and reconnected");
+            await controller.CheckRemoteCodexUpdateAsync();
+            Require(controller.AvailableRemoteCodexVersion == null, "No incompatible updates offered after upgrade");
+            Require(File.ReadAllBytes(identity).SequenceEqual(identityBytes), "Device identity retained after upgrade");
+            beforePid = (await service.ManagementAsync("", false, CancellationToken.None)).GetProperty("processId").GetInt32();
+            logger.Info("Upgraded 0.13.45 to the verified Windows release.");
+            var updateLock = Path.Combine(Path.GetDirectoryName(database)!, "updates", "supervisor-update.lock");
+            await WaitForLauncherAsync(() => !Directory.Exists(updateLock), "Upgrade worker released the maintenance lock");
             await service.ManagementAsync("/restart", true, CancellationToken.None);
             var restarted = false;
             for (var i = 0; i < 120; i++)
             {
                 await Task.Delay(1000);
-                try { var current = await service.ManagementAsync("", false, CancellationToken.None); if (current.GetProperty("processId").GetInt32() != beforePid && current.GetProperty("job").GetProperty("phase").GetString() == "completed") { restarted = true; break; } }
+                try
+                {
+                    var current = await service.ManagementAsync("", false, CancellationToken.None);
+                    var job = current.GetProperty("job");
+                    var phase = job.GetProperty("phase").GetString();
+                    if (phase is "failed" or "rollback-failed") throw new InvalidOperationException(job.GetProperty("error").ToString());
+                    if (current.GetProperty("processId").GetInt32() != beforePid && phase == "completed") { restarted = true; break; }
+                }
                 catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
             }
             Require(restarted, "Management restart completes");
@@ -287,12 +308,13 @@ internal static class SelfTest
             ApplicationConfiguration.Initialize();
             var logger = new AppLogger(); var runner = new ProcessRunner(logger);
             var directory = Path.GetDirectoryName(Path.GetFullPath(outputPath))!; Directory.CreateDirectory(directory);
-            foreach (var theme in new[] { "classic-light", "classic-dark", "plum-light", "plum-dark" })
+            foreach (var language in new[] { "en-US", "zh-CN" })
                 foreach (var scale in new[] { 1F, 1.5F, 2F })
                 {
                     var controller = new DeviceManagerController(logger, new RuntimeProvisioner(logger, runner), new RelaySupervisorService(runner, logger), new StartupRegistrationService());
-                    controller.SetTheme(theme);
-                    controller.InitializeAsync().GetAwaiter().GetResult();
+                    System.Globalization.CultureInfo.CurrentUICulture = new System.Globalization.CultureInfo(language);
+                    Task.Run(() => controller.InitializeAsync()).GetAwaiter().GetResult();
+                    Require(controller.Runtime?.RemoteCodexVersion == WindowsBundle.Release && !controller.HasSavedToken, "Fresh offline preinstallation");
                     using var form = new MainForm(controller);
                     form.StartPosition = FormStartPosition.Manual; form.Location = new Point(-20000, -20000); form.ShowInTaskbar = false;
                     form.Scale(new SizeF(scale, scale)); form.Show(); Application.DoEvents(); form.PerformLayout(); form.Refresh(); Application.DoEvents();
@@ -301,18 +323,18 @@ internal static class SelfTest
                     Require(command.Visible && command.UseSystemPasswordChar && token.UseSystemPasswordChar, "First use opens masked connection fields");
                     var viewport = Descendants(form).OfType<Panel>().Single(panel => panel.AutoScroll);
                     Require(viewport.ClientSize.Height >= 120 * scale, $"Page viewport too short at {scale}: {viewport.ClientSize.Height}");
-                    foreach (var page in new[] { "Connection", "Overview", "Updates" })
+                    foreach (var page in new[] { "Overview", "Connection" })
                     {
-                        Descendants(form).OfType<Button>().Single(button => button.Text == page).PerformClick();
+                        Descendants(form).OfType<Button>().Single(button => button.Name == "connection").PerformClick();
                         form.PerformLayout(); Application.DoEvents();
                         using var bitmap = new Bitmap(form.Width, form.Height);
                         form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.Size));
-                        bitmap.Save(Path.Combine(directory, $"manager-{theme}-{page}-{scale * 100:0}.png"), System.Drawing.Imaging.ImageFormat.Png);
+                        bitmap.Save(Path.Combine(directory, $"manager-{language}-{page}-{scale * 100:0}.png"), System.Drawing.Imaging.ImageFormat.Png);
                         Require(command.Visible == (page == "Connection"), "Connection page visibility");
                         var visible = Descendants(form).Where(child => child.Visible).ToArray();
-                        Require(visible.OfType<Button>().Any(button => button.Text == "Manager releases") == (page == "Updates"), "Independent Manager updates");
+                        Require(visible.OfType<Button>().Any(button => button.Name == "update") == (page == "Overview"), "Updates on overview");
                         foreach (var child in visible.Where(control => control.Parent is TableLayoutPanel))
-                            Require(child.Left >= -1 && child.Right <= child.Parent!.ClientSize.Width + 1, $"Horizontal overflow ({theme}, {scale}): {child.GetType().Name} {child.Left}/{child.Right} parent {child.Parent!.ClientSize.Width}");
+                            Require(child.Left >= -1 && child.Right <= child.Parent!.ClientSize.Width + 1, $"Horizontal overflow ({language}, {scale}): {child.GetType().Name} {child.Left}/{child.Right} parent {child.Parent!.ClientSize.Width}");
                         foreach (var button in visible.OfType<Button>())
                             Require(button.Width >= 40 * scale && button.Height >= 20 * scale, $"Action too small: {button.Text} {button.Size} at {scale}");
                     }

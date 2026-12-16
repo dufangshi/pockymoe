@@ -71,11 +71,14 @@ internal sealed class DeviceManagerContext : ApplicationContext
         _monitorTimer = new System.Windows.Forms.Timer { Interval = 10_000 };
         _monitorTimer.Tick += MonitorTick;
 
+        _ = _mainForm.Handle;
+        if (!background) ShowMainWindow();
         Application.Idle += InitializeOnIdle;
     }
 
     public void ShowMainWindow()
     {
+        if (AppPaths.IsTestEnvironment) _logger.Info($"Show requested: disposed={_mainForm.IsDisposed}, invoke={_mainForm.InvokeRequired}");
         if (_mainForm.IsDisposed)
         {
             return;
@@ -93,6 +96,7 @@ internal sealed class DeviceManagerContext : ApplicationContext
         }
         _mainForm.Activate();
         _mainForm.BringToFront();
+        if (AppPaths.IsTestEnvironment) _logger.Info($"Window {_mainForm.Handle} visible={_mainForm.Visible}, state={_mainForm.WindowState}");
     }
 
     protected override void Dispose(bool disposing)
@@ -125,7 +129,7 @@ internal sealed class DeviceManagerContext : ApplicationContext
             _logger.Error("Device manager initialization failed", exception);
         }
 
-        if (!_background || !_controller.HasSavedToken || _controller.Runtime?.IsUsable != true)
+        if (_background && (!_controller.HasSavedToken || _controller.Runtime?.IsUsable != true))
         {
             ShowMainWindow();
             if (!_controller.HasSavedToken)
@@ -182,7 +186,7 @@ internal sealed class DeviceManagerContext : ApplicationContext
     private async void ChangeToken(object? sender, EventArgs eventArgs)
     {
         string token;
-        using (var dialog = new TokenDialog(_controller.Settings.Theme))
+        using (var dialog = new TokenDialog())
         {
             if (dialog.ShowDialog(_mainForm.Visible ? _mainForm : null) != DialogResult.OK)
             {
@@ -239,7 +243,7 @@ internal sealed class DeviceManagerContext : ApplicationContext
     {
         if (_trayIcon.ContextMenuStrip is { } menu)
         {
-            var theme = ManagerTheme.Get(_controller.Settings.Theme);
+            var theme = ManagerTheme.Classic;
             menu.BackColor = theme.Surface; menu.ForeColor = theme.Text;
             menu.Renderer = new ManagerMenuRenderer(theme);
         }

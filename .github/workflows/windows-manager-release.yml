@@ -25,10 +25,7 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
-      - name: Build and self-test
-        shell: pwsh
-        run: ./scripts/windows/build-device-manager.ps1 -SkipPreview
-      - name: Validate current native Windows runtime and Manager lifecycle
+      - name: Verify and bundle the current Windows release, build and self-test
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -47,13 +44,25 @@ jobs:
           $version = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v\d+\.\d+\.\d+$' -and @($_.assets.name) -contains $asset } |
             ForEach-Object { $_.tag_name.Substring(1) } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
           if (-not $version) { throw 'No runtime release has a Windows build.' }
+          $seed = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'windows-seed')
           $sums = Read-Text "$base/download/v$version/SHA256SUMS"
-          $matches = @($sums -split "`n" | Where-Object { $_ -match "^([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($asset))\s*$" })
-          if ($matches.Count -ne 1) { throw 'Missing or ambiguous checksum.' }
-          $binary = Join-Path $env:RUNNER_TEMP 'pockymoe.exe'
-          Invoke-WebRequest -UseBasicParsing "$base/download/v$version/$asset" -OutFile $binary
-          if ((Get-FileHash $binary -Algorithm SHA256).Hash.ToLowerInvariant() -ne ($matches[0] -split '\s+')[0].ToLowerInvariant()) { throw 'Checksum mismatch.' }
+          Set-Content -Path (Join-Path $seed 'SHA256SUMS') -Value $sums -Encoding ascii
+          foreach ($name in @($asset, 'remote-codex-web.zip', 'runtime-version.txt')) {
+            $entries = @($sums -split "`n" | Where-Object { $_ -match "^([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($name))\s*$" })
+            if ($entries.Count -ne 1) { throw 'Missing or ambiguous checksum.' }
+            $file = Join-Path $seed $name
+            Invoke-WebRequest -UseBasicParsing "$base/download/v$version/$name" -OutFile $file
+            if ((Get-FileHash $file -Algorithm SHA256).Hash -ne ($entries[0] -split '\s+')[0]) { throw 'Checksum mismatch.' }
+          }
+          $binary = Join-Path $seed $asset
           if ((& $binary version).Trim() -ne $version -or $LASTEXITCODE -ne 0) { throw 'Version mismatch.' }
+          ./scripts/windows/build-device-manager.ps1 -SkipPreview -SeedDirectory $seed.FullName
+          "WINDOWS_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Verify native setup, restart and upgrade from 0.13.45
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Join-Path $env:RUNNER_TEMP 'windows-seed/remote-codex-win32-x64-msvc-cli.exe'
           $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'manager-native-acceptance'
           try {
             $exe = Join-Path $PWD 'artifacts/windows-device-manager/win-x64/RemoteCodex.DeviceManager.exe'
@@ -62,9 +71,56 @@ jobs:
               Get-Content (Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/logs/device-manager.log') -Tail 30
               throw 'Native Manager lifecycle failed.'
             }
-            "Native lifecycle verified against Pockymoe $version" >> $env:GITHUB_STEP_SUMMARY
+            "Verified Supervisor 0.13.45 to $env:WINDOWS_VERSION" >> $env:GITHUB_STEP_SUMMARY
           } finally { Remove-Item Env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT -ErrorAction SilentlyContinue }
-      - name: Render four themes and verify scaled layout
+      - name: Verify manual launch and reopening from the tray
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'manager-window'
+          $installed = [IO.Path]::GetFullPath((Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/DeviceManager/RemoteCodex.DeviceManager.exe'))
+          Add-Type -Name WindowProbe -Namespace ManagerTest -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr handle);
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr handle, uint message, System.IntPtr command, System.IntPtr data);
+          '@
+          $exe = Join-Path $PWD 'artifacts/windows-device-manager/win-x64/RemoteCodex.DeviceManager.exe'
+          function Wait-ManagerWindow([bool]$Visible) {
+            for ($attempt = 0; $attempt -lt 100; $attempt++) {
+              $manager = Get-Process -Name 'RemoteCodex.DeviceManager' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed }
+              if ($manager) {
+                $manager.Refresh()
+                $handle = if ($null -ne $originalHandle) { $originalHandle } else { $manager.MainWindowHandle }
+                if ([ManagerTest.WindowProbe]::IsWindowVisible($handle) -eq $Visible) { return $manager }
+              }
+              Start-Sleep -Milliseconds 200
+            }
+            Get-Process -Name 'RemoteCodex.DeviceManager' -ErrorAction SilentlyContinue | Select-Object Id,Path,MainWindowHandle,MainWindowTitle | Out-Host
+            $log = Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/logs/device-manager.log'
+            if (Test-Path $log) { Get-Content $log -Tail 15 | Out-Host }
+            throw "Manager window visibility did not become $Visible for $installed"
+          }
+          try {
+            Start-Process -FilePath $exe
+            $first = Wait-ManagerWindow $true
+            $originalHandle = $first.MainWindowHandle
+            Write-Host "Opened Manager window in $($first.Id)"
+            foreach ($method in @('Title bar', 'CloseMainWindow')) {
+              $closed = if ($method -eq 'Title bar') {
+                [ManagerTest.WindowProbe]::PostMessage($originalHandle, 0x0112, 0xf060, 0)
+              } else { $first.CloseMainWindow() }
+              if (!$closed) { throw "Cannot close Manager using $method." }
+              $null = Wait-ManagerWindow $false
+              Write-Host "Manager hidden using $method"
+              Start-Process -FilePath $exe
+              $second = Wait-ManagerWindow $true
+              if ($first.Id -ne $second.Id) { throw 'Double click replaced the existing Manager.' }
+            }
+          } finally {
+            Get-Process -Name 'RemoteCodex.DeviceManager' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed } | Stop-Process -Force
+            Remove-Item Env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT -ErrorAction SilentlyContinue
+          }
+      - name: Verify first launch and scaled layouts in English and Chinese
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |

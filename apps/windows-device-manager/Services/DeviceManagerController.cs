@@ -38,7 +38,8 @@ internal sealed class DeviceManagerController
     public bool IsBusy { get; private set; }
     public bool HasSavedToken => RelayConfiguration.HasToken;
     public string? AvailableRemoteCodexVersion { get; private set; }
-    public string RuntimeUpdateMessage { get; private set; } = "Updates come from GitHub Releases.";
+    private bool _legacyUpdater;
+    public string RuntimeUpdateMessage { get; private set; } = "";
     private bool RequiresNativeMigration => Runtime?.IsNative == true
         && !RuntimeProvisioner.SupportsNativeMaintenance(RuntimeState.ResolveNative()?.Version ?? Runtime.RemoteCodexVersion ?? "0.0.0");
     private const string NativeMigrationMessage = "Older runtime: Disconnect, then Connect to migrate safely.";
@@ -51,7 +52,7 @@ internal sealed class DeviceManagerController
         {
             Runtime = await _provisioner.TryRecoverBundledRuntimeAsync(cancellationToken);
         }
-        if (Runtime?.IsUsable == true)
+        if (Runtime?.IsUsable == true && File.Exists(AppPaths.RelayConfigPath))
         {
             State = await _supervisor.GetStateAsync(Runtime, cancellationToken);
         }
@@ -65,7 +66,7 @@ internal sealed class DeviceManagerController
             SupervisorState.Starting => new("Connection", "Supervisor is reconnecting to the Relay…", ProvisioningStepState.Running, 80),
             _ => new("Ready", HasSavedToken ? "Saved registration is ready to connect." : "Waiting for a device setup command.", ProvisioningStepState.Pending, 0)
         };
-        if (RequiresNativeMigration) RuntimeUpdateMessage = NativeMigrationMessage;
+        OfferBundledUpgrade();
         OnChanged();
 
         if (Settings.KeepOnline && HasSavedToken && Runtime?.IsNative == true && Runtime.IsUsable && State != SupervisorState.Running)
@@ -127,7 +128,7 @@ internal sealed class DeviceManagerController
             _startup.SetEnabled(startWithWindows);
             RelayConfiguration = RelayConfigurationSnapshot.Load(_logger);
             State = SupervisorState.Running;
-            RuntimeUpdateMessage = "Updates come from GitHub Releases.";
+            OfferBundledUpgrade();
             Report(new("Running", "Relay Supervisor is running and maintaining the outbound tunnel.", ProvisioningStepState.Complete, 100));
             _logger.Info("Device connected successfully.");
         }
@@ -183,6 +184,16 @@ internal sealed class DeviceManagerController
         }
     }
 
+    private void OfferBundledUpgrade()
+    {
+        AvailableRemoteCodexVersion = null;
+        RuntimeUpdateMessage = RequiresNativeMigration ? NativeMigrationMessage : "";
+        if (Runtime?.IsNative != true || RequiresNativeMigration || WindowsBundle.Release is not { } version
+            || !RuntimeProvisioner.IsNewerVersion(version, CurrentRemoteCodexVersion)) return;
+        _legacyUpdater = Version.Parse(CurrentRemoteCodexVersion) < new Version(0, 14, 28);
+        AvailableRemoteCodexVersion = version;
+    }
+
     public async Task CheckRemoteCodexUpdateAsync(CancellationToken cancellationToken = default)
     {
         await _operationLock.WaitAsync(cancellationToken);
@@ -203,6 +214,8 @@ internal sealed class DeviceManagerController
             if (status.TryGetProperty("canUpdate", out var allowed) && allowed.ValueKind == System.Text.Json.JsonValueKind.False)
                 throw new InvalidOperationException(status.GetProperty("reason").GetString());
             var latestVersion = status.GetProperty("latestVersion").GetString()!;
+            _legacyUpdater = !status.TryGetProperty("githubLatestVersion", out _) && WindowsBundle.Release != null;
+            if (_legacyUpdater) latestVersion = (await RuntimeProvisioner.ResolveWindowsAsync(cancellationToken)).Version;
             if (RuntimeProvisioner.IsNewerVersion(latestVersion, CurrentRemoteCodexVersion))
             {
                 AvailableRemoteCodexVersion = latestVersion;
@@ -237,9 +250,12 @@ internal sealed class DeviceManagerController
         try
         {
             SetBusy(true);
-            var accepted = await _supervisor.ManagementAsync("/update", true, cancellationToken);
+            var accepted = _legacyUpdater
+                ? await _supervisor.UpgradeLegacyAsync(CurrentRemoteCodexVersion, cancellationToken)
+                : await _supervisor.ManagementAsync("/update", true, cancellationToken);
             if (accepted.TryGetProperty("canUpdate", out var allowed) && allowed.ValueKind == System.Text.Json.JsonValueKind.False)
                 throw new InvalidOperationException(accepted.GetProperty("reason").GetString());
+            AvailableRemoteCodexVersion = accepted.GetProperty("latestVersion").GetString() ?? AvailableRemoteCodexVersion;
             State = SupervisorState.Starting;
             Report(new("Update", "Supervisor is updating; tasks will resume after restart…", ProvisioningStepState.Running, 70));
             for (var i = 0; i < 600; i++)
@@ -248,9 +264,10 @@ internal sealed class DeviceManagerController
                 System.Text.Json.JsonElement status;
                 try { status = await _supervisor.ManagementAsync("", false, cancellationToken); }
                 catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { continue; }
-                if (status.TryGetProperty("job", out var job) && job.TryGetProperty("phase", out var phase))
+                if (status.TryGetProperty("job", out var job) && job.ValueKind == System.Text.Json.JsonValueKind.Object && job.TryGetProperty("phase", out var phase))
                 {
-                    if (phase.GetString() == "failed") throw new InvalidOperationException("Supervisor update failed. Open Web Settings for the recovery details.");
+                    if (phase.GetString() is "failed" or "rollback-failed") throw new InvalidOperationException(job.TryGetProperty("error", out var error)
+                        ? AppLogger.Redact(error.ToString()) : "The update worker failed. See the device logs.");
                     if (phase.GetString() != "completed") continue;
                 }
                 if (status.GetProperty("runningVersion").GetString() != AvailableRemoteCodexVersion) continue;
@@ -266,6 +283,9 @@ internal sealed class DeviceManagerController
         catch (Exception e)
         {
             LastError = AppLogger.Redact(e.Message); RuntimeUpdateMessage = LastError;
+            _logger.Error("Supervisor update failed", e);
+            if (State == SupervisorState.Starting && !RelaySupervisorService.MaintenancePending())
+                State = await _supervisor.GetStateAsync(Runtime, CancellationToken.None);
             OnChanged(); throw;
         }
         finally { SetBusy(false); _operationLock.Release(); }
@@ -346,11 +366,6 @@ internal sealed class DeviceManagerController
         {
             _operationLock.Release();
         }
-    }
-
-    public void SetTheme(string theme)
-    {
-        Settings = Settings with { Theme = theme }; Settings.Save(); OnChanged();
     }
 
     public void SetStartWithWindows(bool enabled)

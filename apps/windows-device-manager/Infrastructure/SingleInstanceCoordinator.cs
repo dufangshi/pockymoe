@@ -7,6 +7,9 @@ internal sealed class SingleInstanceCoordinator : IDisposable
 {
     private const string MutexName = "Local\\RemoteCodex.DeviceManager.Instance";
     private const string PipeName = "RemoteCodex.DeviceManager.Control";
+    private const string ShowEvent = "Local\\RemoteCodex.DeviceManager.Show";
+    private readonly EventWaitHandle? _show;
+    private RegisteredWaitHandle? _activation;
     private readonly Mutex _mutex;
     private readonly CancellationTokenSource _cancellation = new();
     private Task? _listenerTask;
@@ -15,6 +18,7 @@ internal sealed class SingleInstanceCoordinator : IDisposable
     {
         _mutex = new Mutex(initiallyOwned: true, MutexName, out var createdNew);
         IsPrimary = createdNew;
+        if (IsPrimary) _show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEvent);
     }
 
     public bool IsPrimary { get; }
@@ -26,6 +30,7 @@ internal sealed class SingleInstanceCoordinator : IDisposable
             return;
         }
 
+        _activation = ThreadPool.RegisterWaitForSingleObject(_show!, (_, _) => showWindow(), null, Timeout.Infinite, false);
         _listenerTask = Task.Run(async () =>
         {
             while (!_cancellation.IsCancellationRequested)
@@ -62,10 +67,15 @@ internal sealed class SingleInstanceCoordinator : IDisposable
     {
         try
         {
+            if (EventWaitHandle.TryOpenExisting(ShowEvent, out var signal))
+            {
+                using (signal) signal.Set();
+                if (AppPaths.IsTestEnvironment) new AppLogger().Info("Sent window activation event");
+                return;
+            }
             await using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.Asynchronous);
             await client.ConnectAsync(2_000);
-            await using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };
-            await writer.WriteLineAsync("show");
+            await client.WriteAsync("show\n"u8.ToArray());
         }
         catch
         {
@@ -75,6 +85,8 @@ internal sealed class SingleInstanceCoordinator : IDisposable
 
     public void Dispose()
     {
+        _activation?.Unregister(null);
+        _show?.Dispose();
         _cancellation.Cancel();
         try
         {
