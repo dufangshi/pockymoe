@@ -127,22 +127,29 @@ export async function loadExportSnapshotReport(
     snapshot.images[path] = await dataUrl(blob);
   }
   if (!workspace?.absPath) return { snapshot, omittedImages };
-  for (const [path, references] of transcriptImagePaths(snapshot, workspace.absPath)) {
-    const key = [...references].find(name => snapshot.images?.[name]) ?? references.values().next().value!;
-    if (!snapshot.images[key]) {
+  const copies = await copyWorkspaceImages(id, workspace.id, transcriptImagePaths(snapshot, workspace.absPath), budget - imageBytes, snapshot.images);
+  return { snapshot: { ...snapshot, ...copies.payload }, omittedImages: omittedImages + copies.omittedImages };
+}
+
+export async function copyWorkspaceImages(id: string, workspaceId: string, paths: Map<string, Set<string>>, remaining: number, images: Record<string, string> = {}) {
+  const payload: Pick<PublicTranscriptSnapshot, 'images' | 'imageAliases'> = { images };
+  let omittedImages = 0;
+  for (const [path, references] of paths) {
+    const key = [...references].find(name => images[name]) ?? references.values().next().value!;
+    if (!images[key]) {
       try {
-        const blob = await downloadTranscriptImage(id, workspace.id, path, budget - imageBytes);
-        if (!blob || imageBytes + blob.size > budget) { omittedImages++; continue; }
-        snapshot.images[key] = await dataUrl(blob);
-        imageBytes += blob.size;
+        const blob = await downloadTranscriptImage(id, workspaceId, path, remaining);
+        if (!blob || blob.size > remaining) { omittedImages++; continue; }
+        images[key] = await dataUrl(blob);
+        remaining -= blob.size;
       } catch {
         omittedImages++;
         continue;
       }
     }
-    for (const alias of references) if (alias !== key) (snapshot.imageAliases ??= {})[alias] = key;
+    for (const alias of references) if (alias !== key) (payload.imageAliases ??= {})[alias] = key;
   }
-  return { snapshot, omittedImages };
+  return { payload, omittedImages };
 }
 
 async function standaloneCss() {

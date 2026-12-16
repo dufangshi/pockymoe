@@ -50,6 +50,7 @@ const UNRELATED: &[&str] = &[
     "relay_notification_preferences",
     "relay_oauth_challenges",
     "relay_org_audit",
+    "relay_public_link_images",
     "relay_public_link_sources",
     "relay_public_link_stats",
     "relay_public_links",

@@ -7,6 +7,7 @@ export interface PublicLinkEnvelope {
   iv: string;
   ciphertext: string;
   stale?: boolean;
+  imageRevision?: string;
 }
 export class PublicLinkKeyError extends Error {
   constructor(public readonly reason: 'missing' | 'wrong') {
@@ -41,34 +42,47 @@ async function importKey(key: string, usage: KeyUsage) {
 export function createPublicLinkKey(): string {
   return encode(crypto.getRandomValues(new Uint8Array(32)));
 }
-export async function encryptPublicSnapshot(snapshot: PublicTranscriptSnapshot, key: string): Promise<PublicLinkEnvelope> {
+async function encryptEnvelope(snapshot: object, key: string, additionalData: Uint8Array<ArrayBuffer>): Promise<PublicLinkEnvelope> {
   const plaintext = new TextEncoder().encode(JSON.stringify(snapshot));
   if (plaintext.length > maxSnapshotBytes) throw new Error(translate("sharing.theTranscriptIsTooLargeToShare"));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, await importKey(key, 'encrypt'), plaintext);
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData }, await importKey(key, 'encrypt'), plaintext);
   return { version: 2, iv: encode(iv), ciphertext: encode(new Uint8Array(ciphertext)) };
 }
-export async function decryptPublicSnapshot(value: PublicTranscriptSnapshot | PublicLinkEnvelope, fragment: string): Promise<PublicTranscriptSnapshot> {
-  const version = (value as { version?: number }).version;
-  if (version === undefined || version === 1) return value as PublicTranscriptSnapshot;
-  const envelope = value as PublicLinkEnvelope;
+async function decryptEnvelope(envelope: PublicLinkEnvelope, fragment: string, additionalData: Uint8Array<ArrayBuffer>): Promise<unknown> {
   const key = new URLSearchParams(fragment.replace(/^#/, '')).get('k');
   if (!key) throw new PublicLinkKeyError('missing');
   try {
-    if (version !== 2 || typeof envelope.iv !== 'string' || typeof envelope.ciphertext !== 'string'
+    if (envelope.version !== 2 || typeof envelope.iv !== 'string' || typeof envelope.ciphertext !== 'string'
       || envelope.iv.length !== 16 || envelope.ciphertext.length > Math.ceil((maxSnapshotBytes + 16) / 3) * 4)
       throw new Error('Invalid envelope');
     const iv = decode(envelope.iv);
     const ciphertext = decode(envelope.ciphertext);
     if (iv.length !== 12 || ciphertext.length < 16 || ciphertext.length > maxSnapshotBytes + 16) throw new Error('Invalid envelope');
-    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, await importKey(key, 'decrypt'), ciphertext);
-    const snapshot = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext)) as PublicTranscriptSnapshot;
-    if (!snapshot || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.turns)) throw new Error('Invalid snapshot');
-    // Staleness belongs to the relay cache, outside the authenticated snapshot.
-    return { ...snapshot, stale: envelope.stale === true };
+    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData }, await importKey(key, 'decrypt'), ciphertext);
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
   } catch {
     throw new PublicLinkKeyError('wrong');
   }
+}
+export function encryptPublicSnapshot(snapshot: PublicTranscriptSnapshot, key: string) {
+  return encryptEnvelope(snapshot, key, aad);
+}
+export async function decryptPublicSnapshot(value: PublicTranscriptSnapshot | PublicLinkEnvelope, fragment: string): Promise<PublicTranscriptSnapshot> {
+  const version = (value as { version?: number }).version;
+  if (version === undefined || version === 1) return value as PublicTranscriptSnapshot;
+  const snapshot = await decryptEnvelope(value as PublicLinkEnvelope, fragment, aad) as PublicTranscriptSnapshot;
+  if (!snapshot || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.turns)) throw new PublicLinkKeyError('wrong');
+  return { ...snapshot, stale: value.stale === true };
+}
+export type PublicImages = Pick<PublicTranscriptSnapshot, 'images' | 'imageAliases'>;
+const imageAad = (id: string) => new TextEncoder().encode(`pockymoe-public-images-v1:${id}`);
+export function encryptPublicImages(id: string, { images, imageAliases }: PublicImages, key: string) {
+  return encryptEnvelope({ images, imageAliases }, key, imageAad(id));
+}
+export async function decryptPublicImages(id: string, envelope: PublicLinkEnvelope, fragment: string): Promise<PublicImages> {
+  const { images, imageAliases } = await decryptEnvelope(envelope, fragment, imageAad(id)) as PublicImages;
+  return { images: images ?? {}, imageAliases: imageAliases ?? {} };
 }
 export function rememberPublicLinkKey(id: string, key: string): void {
   keys.set(id, key);

@@ -149,6 +149,75 @@ pub(super) async fn list(
     Json(rows.filter_map(Result::ok).collect::<Vec<_>>()).into_response()
 }
 
+pub(super) async fn replace_images(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<Value>,
+) -> Response {
+    let owner = {
+        let conn = state.store.conn.lock().await;
+        let Some(user) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
+        else {
+            return unauthorized();
+        };
+        user.id
+    };
+    let serialized = match encrypted_envelope(&input) {
+        Ok(envelope) => envelope.to_string(),
+        Err(status) => return status.into_response(),
+    };
+    let revision = Uuid::new_v4().simple().to_string();
+    let conn = state.store.conn.lock().await;
+    match conn.execute(
+        "INSERT INTO relay_public_link_images(link_id,revision,bytes,envelope_json)
+         SELECT l.id,?2,length(CAST(?3 AS BLOB)),?3 FROM relay_public_links l
+         JOIN relay_public_link_sources s ON s.link_id=l.id
+         JOIN relay_devices d ON d.id=l.device_id
+         WHERE l.id=?1 AND l.owner_user_id=?4 AND d.owner_user_id=?4
+           AND json_extract(l.snapshot_json,'$.version')=2
+         ON CONFLICT(link_id) DO UPDATE SET revision=excluded.revision,bytes=excluded.bytes,envelope_json=excluded.envelope_json",
+        params![id,revision,serialized,owner],
+    ) {
+        Ok(1) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn public_json(payload: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        payload,
+    )
+        .into_response()
+}
+
+pub(super) async fn read_images(
+    Path((id, revision)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let conn = state.store.conn.lock().await;
+    match conn
+        .query_row(
+            "SELECT envelope_json FROM relay_public_link_images WHERE link_id=?1 AND revision=?2",
+            params![id, revision],
+            |row| row.get(0),
+        )
+        .optional()
+    {
+        Ok(Some(payload)) => public_json(payload),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 pub(super) async fn read(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     let source = {
         let conn = state.store.conn.lock().await;
@@ -192,7 +261,8 @@ pub(super) async fn read(Path(id): Path<String>, State(state): State<Arc<AppStat
     let conn = state.store.conn.lock().await;
     let snapshot: Option<String> = conn
         .query_row(
-            "SELECT snapshot_json FROM relay_public_links WHERE id=?1",
+            "SELECT CASE WHEN revision IS NULL THEN snapshot_json ELSE json_set(snapshot_json,'$.imageRevision',revision) END
+             FROM relay_public_links LEFT JOIN relay_public_link_images ON link_id=id WHERE id=?1",
             [id],
             |row| row.get(0),
         )
@@ -200,22 +270,13 @@ pub(super) async fn read(Path(id): Path<String>, State(state): State<Arc<AppStat
         .ok()
         .flatten();
     match snapshot {
-        Some(snapshot) => (
-            [
-                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::REFERRER_POLICY, "no-referrer"),
-            ],
-            if stale {
-                let mut value: Value = serde_json::from_str(&snapshot).unwrap_or(json!({}));
-                value["stale"] = json!(true);
-                value.to_string()
-            } else {
-                snapshot
-            },
-        )
-            .into_response(),
+        Some(snapshot) => public_json(if stale {
+            let mut value: Value = serde_json::from_str(&snapshot).unwrap_or(json!({}));
+            value["stale"] = json!(true);
+            value.to_string()
+        } else {
+            snapshot
+        }),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -406,6 +467,101 @@ mod tests {
             read(Path(id.into()), State(state.clone())).await.status(),
             StatusCode::NOT_FOUND
         );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_owner_can_replace_live_images_and_revocation_removes_them() {
+        let (state, dir) = crate::tests::test_app_state("public-links-images");
+        let (owner, other) = {
+            let conn = state.store.conn.lock().await;
+            for name in ["owner", "other"] {
+                conn.execute("INSERT INTO relay_users VALUES (?1,?1||'@example.test',?1,'user',1,NULL,'now','salt','hash')", [name]).unwrap();
+            }
+            conn.execute("INSERT INTO relay_devices(id,owner_user_id,name,token_hash,token_preview,created_at) VALUES ('device','owner','Test','test-hash','test','now')", []).unwrap();
+            for name in ["live", "fixed", "legacy"] {
+                let snapshot = if name == "legacy" {
+                    json!({"live":true})
+                } else {
+                    envelope()
+                };
+                conn.execute(
+                    "INSERT INTO relay_public_links VALUES (?1,'owner','device','thread',?2,'now')",
+                    params![name, snapshot.to_string()],
+                )
+                .unwrap();
+                if name != "fixed" {
+                    conn.execute(
+                        "INSERT INTO relay_public_link_sources VALUES (?1,?2,?3)",
+                        params![name, Uuid::new_v4().to_string(), now_rfc3339()],
+                    )
+                    .unwrap();
+                }
+            }
+            let session = |name| create_session(&conn, &state.store.session_secret, name).unwrap();
+            (session("owner"), session("other"))
+        };
+        let query = |token: &String| {
+            Query(TokenQuery {
+                token: Some(token.clone()),
+                device_token: None,
+                relay_session: None,
+            })
+        };
+        let upload = |id: &str, token: &String, input| {
+            replace_images(
+                Path(id.to_owned()),
+                HeaderMap::new(),
+                query(token),
+                State(state.clone()),
+                Json(input),
+            )
+        };
+        for (id, token) in [("fixed", &owner), ("legacy", &owner), ("live", &other)] {
+            assert_eq!(
+                upload(id, token, envelope()).await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            upload("live", &owner, json!({"images":{}})).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let get = |rev: String| read_images(Path(("live".into(), rev)), State(state.clone()));
+        let mut previous = String::new();
+        for _ in 0..2 {
+            assert_eq!(
+                upload("live", &owner, envelope()).await.status(),
+                StatusCode::NO_CONTENT
+            );
+            let response = read(Path("live".into()), State(state.clone())).await;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let base: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(base["ciphertext"], envelope()["ciphertext"]);
+            assert_eq!(get(previous).await.status(), StatusCode::NOT_FOUND);
+            previous = base["imageRevision"].as_str().unwrap().into();
+            let response = get(previous.clone()).await;
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), envelope());
+        }
+        assert_eq!(
+            revoke(
+                Path("live".into()),
+                HeaderMap::new(),
+                query(&owner),
+                State(state.clone())
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(get(previous).await.status(), StatusCode::NOT_FOUND);
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }

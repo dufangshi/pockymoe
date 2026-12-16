@@ -678,6 +678,12 @@ impl RelayStore {
               publication_token TEXT NOT NULL,
               refreshed_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS relay_public_link_images (
+              link_id TEXT PRIMARY KEY REFERENCES relay_public_link_sources(link_id) ON DELETE CASCADE,
+              revision TEXT NOT NULL,
+              bytes INTEGER NOT NULL,
+              envelope_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS relay_shares (
               id TEXT PRIMARY KEY,
               owner_user_id TEXT NOT NULL REFERENCES relay_users(id) ON DELETE CASCADE,

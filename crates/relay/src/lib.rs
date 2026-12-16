@@ -300,6 +300,14 @@ pub async fn serve() -> Result<()> {
             "/relay/public-links/{id}",
             get(public_links::read).delete(public_links::revoke),
         )
+        .route(
+            "/relay/public-links/{id}/images",
+            axum::routing::put(public_links::replace_images),
+        )
+        .route(
+            "/relay/public-links/{id}/images/{revision}",
+            get(public_links::read_images),
+        )
         .route("/relay/shares", get(list_shares).post(create_share))
         .route(
             "/relay/shares/{share_id}",

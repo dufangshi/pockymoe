@@ -5,8 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import fixture from '../../../../tests/fixtures/public-link-v2.json';
 import { PublicThreadPage } from './PublicThreadPage';
 import { pinTheme } from '../lib/themePacks';
+import { encryptPublicImages, encryptPublicSnapshot } from '../lib/publicLinkCrypto';
+import type { PublicTranscriptSnapshot } from '@pockymoe/thread-ui';
 
-vi.mock('@pockymoe/thread-ui', () => ({ PublicTranscript: ({ snapshot, navigation }: { snapshot: { title: string; theme: string; stale?: boolean }; navigation?: boolean }) => <div data-testid="transcript" data-navigation={navigation}>{snapshot.title} {snapshot.theme} {snapshot.stale ? 'stale' : ''}</div> }));
+vi.mock('@pockymoe/thread-ui', () => ({ PublicTranscript: ({ snapshot, navigation }: { snapshot: PublicTranscriptSnapshot; navigation?: boolean }) => <div data-testid="transcript" data-navigation={navigation} data-image={snapshot.images?.report}>{snapshot.title} {snapshot.theme} {snapshot.stale ? 'stale' : ''}</div> }));
 const release = vi.fn();
 vi.mock('../lib/themePacks', async (importOriginal) => ({ ...(await importOriginal<object>()), pinTheme: vi.fn(() => release) }));
 beforeEach(() => {
@@ -30,6 +32,18 @@ it('decrypts version 2 in the browser without sending the fragment to the relay'
   expect(await screen.findByTestId('transcript')).toHaveTextContent(`${fixture.snapshot.title} light stale`);
   expect(fetch).toHaveBeenCalledWith('/relay/public-links/test', expect.objectContaining({ credentials: 'omit', cache: 'no-store' }));
   expect(fetch.mock.calls[0]![0]).not.toContain('#');
+});
+it.each([true, false])('keeps the live text visible with a separate image response (available=%s)', async available => {
+  const snapshot = await encryptPublicSnapshot({ ...fixture.snapshot, live: true } as PublicTranscriptSnapshot, fixture.key);
+  const images = await encryptPublicImages('test', { images: { report: 'data:image/png;base64,AA==' } }, fixture.key);
+  const revision = 'a'.repeat(32);
+  const fetch = page({ ...snapshot, imageRevision: revision }, `#k=${fixture.key}`);
+  fetch.mockResolvedValueOnce({ ok: available, json: async () => images });
+  const transcript = await screen.findByTestId('transcript');
+  expect(transcript).toHaveTextContent(fixture.snapshot.title);
+  expect(fetch).toHaveBeenCalledWith(`/relay/public-links/test/images/${revision}`, expect.objectContaining({ credentials: 'omit', cache: 'no-store' }));
+  if (available) await waitFor(() => expect(transcript).toHaveAttribute('data-image', 'data:image/png;base64,AA=='));
+  else expect(transcript).not.toHaveAttribute('data-image');
 });
 it('explains missing and wrong keys and stops retrying until the fragment changes', async () => {
   const fetch = page(fixture.envelope);

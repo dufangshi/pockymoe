@@ -416,6 +416,7 @@ pub(super) async fn public_links(
         let from = "FROM relay_public_links l JOIN relay_users u ON u.id=l.owner_user_id
                     JOIN relay_devices d ON d.id=l.device_id
                     LEFT JOIN relay_public_link_sources s ON s.link_id=l.id
+                    LEFT JOIN relay_public_link_images i ON i.link_id=l.id
                     LEFT JOIN relay_public_link_stats st ON st.link_id=l.id";
         let total = count(
             &conn,
@@ -431,7 +432,7 @@ pub(super) async fn public_links(
                     "storage" => format!("COALESCE(st.encrypted,0) {d}, l.created_at DESC"),
                     "live" => format!("s.link_id IS NOT NULL {d}, l.created_at DESC"),
                     "refreshed" => format!("s.refreshed_at IS NULL, s.refreshed_at {d}"),
-                    "size" => format!("COALESCE(st.bytes,0) {d}"),
+                    "size" => format!("COALESCE(st.bytes,0)+COALESCE(i.bytes,0) {d}"),
                     _ => format!("l.created_at {d}"),
                 }
             }
@@ -440,7 +441,7 @@ pub(super) async fn public_links(
         let items: Vec<Value> = conn
             .prepare(&format!(
                 "SELECT l.id,u.username,d.name,l.created_at,s.refreshed_at,s.link_id IS NOT NULL,
-                        COALESCE(st.encrypted,0),COALESCE(st.bytes,0),l.owner_user_id,u.email,l.device_id
+                        COALESCE(st.encrypted,0),COALESCE(st.bytes,0)+COALESCE(i.bytes,0),l.owner_user_id,u.email,l.device_id
                  {from} WHERE {condition} ORDER BY {order} LIMIT ?1 OFFSET ?2"
             ))
             .and_then(|mut stmt| {
@@ -473,8 +474,9 @@ pub(super) fn public_link_summary(conn: &Connection) -> Value {
     conn.query_row(
         "SELECT COUNT(*),COALESCE(SUM(st.encrypted),0),
                 COALESCE(SUM(EXISTS(SELECT 1 FROM relay_public_link_sources s WHERE s.link_id=l.id)),0),
-                COALESCE(SUM(st.bytes),0)
-         FROM relay_public_links l LEFT JOIN relay_public_link_stats st ON st.link_id=l.id",
+                COALESCE(SUM(st.bytes),0)+COALESCE(SUM(i.bytes),0)
+         FROM relay_public_links l LEFT JOIN relay_public_link_stats st ON st.link_id=l.id
+         LEFT JOIN relay_public_link_images i ON i.link_id=l.id",
         [],
         |row| {
             let total: i64 = row.get(0)?;
