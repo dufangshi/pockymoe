@@ -38,6 +38,7 @@ internal sealed class DeviceManagerController
     public bool IsBusy { get; private set; }
     public bool HasSavedToken => RelayConfiguration.HasToken;
     public string? AvailableRemoteCodexVersion { get; private set; }
+    public UpdateDetails Updates { get; } = new();
     private bool _legacyUpdater;
     public string RuntimeUpdateMessage { get; private set; } = "";
     private bool RequiresNativeMigration => Runtime?.IsNative == true
@@ -67,6 +68,7 @@ internal sealed class DeviceManagerController
             _ => new("Ready", HasSavedToken ? "Saved registration is ready to connect." : "Waiting for a device setup command.", ProvisioningStepState.Pending, 0)
         };
         OfferBundledUpgrade();
+        if (Runtime?.IsNative == true && HasSavedToken) Updates.Job = RelaySupervisorService.ReadJob();
         OnChanged();
 
         if (Settings.KeepOnline && HasSavedToken && Runtime?.IsNative == true && Runtime.IsUsable && State != SupervisorState.Running)
@@ -186,6 +188,7 @@ internal sealed class DeviceManagerController
 
     private void OfferBundledUpgrade()
     {
+        Updates.Running = null;
         AvailableRemoteCodexVersion = null;
         RuntimeUpdateMessage = RequiresNativeMigration ? NativeMigrationMessage : "";
         if (Runtime?.IsNative != true || RequiresNativeMigration || WindowsBundle.Release is not { } version
@@ -199,23 +202,32 @@ internal sealed class DeviceManagerController
         await _operationLock.WaitAsync(cancellationToken);
         try
         {
-            SetBusy(true);
+            Updates.Begin();
             AvailableRemoteCodexVersion = null;
             RuntimeUpdateMessage = "Checking GitHub Releases…";
-            OnChanged();
+            SetBusy(true);
+            UpdateStep("checking", RuntimeUpdateMessage, 10);
 
             if (Runtime?.IsNative != true) throw new InvalidOperationException("Migrate this legacy device using a setup command from the Devices page.");
             Runtime = RuntimeState.FromNative() ?? Runtime;
             if (RequiresNativeMigration)
             {
-                RuntimeUpdateMessage = NativeMigrationMessage; OnChanged(); return;
+                RuntimeUpdateMessage = NativeMigrationMessage;
+                Report(new("Check", RuntimeUpdateMessage, ProvisioningStepState.NeedsAction, 0));
+                return;
             }
             var status = await _supervisor.ManagementAsync("/check", true, cancellationToken);
+            Updates.Observe(status);
             if (status.TryGetProperty("canUpdate", out var allowed) && allowed.ValueKind == System.Text.Json.JsonValueKind.False)
                 throw new InvalidOperationException(status.GetProperty("reason").GetString());
             var latestVersion = status.GetProperty("latestVersion").GetString()!;
             _legacyUpdater = !status.TryGetProperty("githubLatestVersion", out _) && WindowsBundle.Release != null;
-            if (_legacyUpdater) latestVersion = (await RuntimeProvisioner.ResolveWindowsAsync(cancellationToken)).Version;
+            if (_legacyUpdater)
+            {
+                UpdateStep("resolving", "Finding the latest Windows build…", 50);
+                latestVersion = (await RuntimeProvisioner.ResolveWindowsAsync(cancellationToken)).Version;
+                Updates.Observe(status, latestVersion);
+            }
             if (RuntimeProvisioner.IsNewerVersion(latestVersion, CurrentRemoteCodexVersion))
             {
                 AvailableRemoteCodexVersion = latestVersion;
@@ -223,22 +235,47 @@ internal sealed class DeviceManagerController
             }
             else
             {
-                RuntimeUpdateMessage = $"Pockymoe {CurrentRemoteCodexVersion} is up to date.";
+                RuntimeUpdateMessage = $"No newer Windows build available for {CurrentRemoteCodexVersion}.";
             }
+            RuntimeUpdateMessage = Updates.Reason ?? RuntimeUpdateMessage;
+            Updates.Add(RuntimeUpdateMessage);
             _logger.Info("Pockymoe update check completed.");
-            OnChanged();
+            Report(new("Checked", RuntimeUpdateMessage, ProvisioningStepState.Complete, 100));
         }
         catch (Exception exception)
         {
             RuntimeUpdateMessage = $"Update check failed: {AppLogger.Redact(exception.Message)}";
+            Updates.Fail(RuntimeUpdateMessage);
             _logger.Error("Pockymoe update check failed", exception);
-            OnChanged();
+            Report(new("Check", RuntimeUpdateMessage, ProvisioningStepState.Failed, Progress.Percent));
             throw;
         }
         finally
         {
             SetBusy(false);
             _operationLock.Release();
+        }
+    }
+
+    private void UpdateStep(string step, string message, int percent)
+    {
+        if (Progress.Step == step && Progress.State == ProvisioningStepState.Running) return;
+        Updates.Add(message);
+        _logger.Info(message);
+        Report(new(step, message, ProvisioningStepState.Running, percent));
+    }
+
+    private void ObserveJob(MaintenanceJob job)
+    {
+        Updates.Job = job;
+        switch (job.Phase)
+        {
+            case "scheduled": UpdateStep(job.Phase, "Starting the update worker…", 25); break;
+            case "preparing": UpdateStep(job.Phase, "Preparing the Supervisor update…", 35); break;
+            case "installing": UpdateStep(job.Phase, "Installing the Windows release…", 50); break;
+            case "restarting": UpdateStep(job.Phase, "Restarting Supervisor…", 70); break;
+            case "verifying": UpdateStep(job.Phase, "Verifying the new Supervisor and Relay connection…", 85); break;
+            case "completed": UpdateStep(job.Phase, "Confirming the running version and device connection…", 95); break;
         }
     }
 
@@ -249,44 +286,57 @@ internal sealed class DeviceManagerController
         await _operationLock.WaitAsync(cancellationToken);
         try
         {
+            Updates.Begin();
+            LastError = null;
             SetBusy(true);
+            UpdateStep("preflight", $"Checking Supervisor {CurrentRemoteCodexVersion} → {AvailableRemoteCodexVersion}…", 5);
+            var previous = RelaySupervisorService.ReadJob();
+            if (RelaySupervisorService.MaintenancePending(previous)) throw new InvalidOperationException("Supervisor maintenance is already in progress.");
+            var health = await _supervisor.HealthAsync(cancellationToken);
+            var previousPid = health.GetProperty("processId").GetInt32();
+            Updates.Running = health.GetProperty("runningVersion").GetString();
+            if (Updates.Running != CurrentRemoteCodexVersion || RuntimeState.ResolveNative()?.Version != CurrentRemoteCodexVersion)
+                throw new InvalidOperationException("The running or installed Supervisor changed. Check for updates again.");
+            UpdateStep("launch", _legacyUpdater ? "Verifying the bundled Supervisor and launching the worker…" : "Requesting the Windows update…", 15);
             var accepted = _legacyUpdater
                 ? await _supervisor.UpgradeLegacyAsync(CurrentRemoteCodexVersion, cancellationToken)
                 : await _supervisor.ManagementAsync("/update", true, cancellationToken);
+            Updates.Observe(accepted);
             if (accepted.TryGetProperty("canUpdate", out var allowed) && allowed.ValueKind == System.Text.Json.JsonValueKind.False)
                 throw new InvalidOperationException(accepted.GetProperty("reason").GetString());
             AvailableRemoteCodexVersion = accepted.GetProperty("latestVersion").GetString() ?? AvailableRemoteCodexVersion;
-            State = SupervisorState.Starting;
-            Report(new("Update", "Supervisor is updating; tasks will resume after restart…", ProvisioningStepState.Running, 70));
-            for (var i = 0; i < 600; i++)
+            if (AvailableRemoteCodexVersion != CurrentRemoteCodexVersion)
             {
-                await Task.Delay(1000, cancellationToken);
-                System.Text.Json.JsonElement status;
-                try { status = await _supervisor.ManagementAsync("", false, cancellationToken); }
-                catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { continue; }
-                if (status.TryGetProperty("job", out var job) && job.ValueKind == System.Text.Json.JsonValueKind.Object && job.TryGetProperty("phase", out var phase))
-                {
-                    if (phase.GetString() is "failed" or "rollback-failed") throw new InvalidOperationException(job.TryGetProperty("error", out var error)
-                        ? AppLogger.Redact(error.ToString()) : "The update worker failed. See the device logs.");
-                    if (phase.GetString() != "completed") continue;
-                }
-                if (status.GetProperty("runningVersion").GetString() != AvailableRemoteCodexVersion) continue;
-                Runtime = RuntimeState.FromNative() ?? Runtime;
-                Runtime.Save(); AvailableRemoteCodexVersion = null;
-                State = await _supervisor.GetStateAsync(Runtime, cancellationToken);
-                RuntimeUpdateMessage = $"Pockymoe {Runtime.RemoteCodexVersion} is running.";
-                Report(new("Updated", RuntimeUpdateMessage, ProvisioningStepState.Complete, 100));
-                return;
+                State = SupervisorState.Starting;
+                await _supervisor.WaitForMaintenanceAsync(accepted, "update", AvailableRemoteCodexVersion, previousPid, previous?.Key, ObserveJob, cancellationToken);
             }
-            throw new TimeoutException("Update is still pending. Follow its progress in Web Settings.");
+            Runtime = RuntimeState.FromNative() ?? Runtime;
+            Runtime.Save();
+            Updates.Running = CurrentRemoteCodexVersion;
+            AvailableRemoteCodexVersion = null;
+            State = SupervisorState.Running;
+            RuntimeUpdateMessage = $"Pockymoe {CurrentRemoteCodexVersion} is running.";
+            Updates.Add(RuntimeUpdateMessage);
+            Report(new("Updated", RuntimeUpdateMessage, ProvisioningStepState.Complete, 100));
         }
         catch (Exception e)
         {
             LastError = AppLogger.Redact(e.Message); RuntimeUpdateMessage = LastError;
+            Updates.Fail(LastError);
             _logger.Error("Supervisor update failed", e);
-            if (State == SupervisorState.Starting && !RelaySupervisorService.MaintenancePending())
-                State = await _supervisor.GetStateAsync(Runtime, CancellationToken.None);
-            OnChanged(); throw;
+            AvailableRemoteCodexVersion = null;
+            Runtime = RuntimeState.FromNative() ?? Runtime;
+            Updates.Running = null;
+            try
+            {
+                var health = await _supervisor.HealthAsync(CancellationToken.None);
+                Updates.Running = health.GetProperty("runningVersion").GetString();
+                State = health.GetProperty("relayConnected").GetBoolean() ? SupervisorState.Running : SupervisorState.Starting;
+                Updates.Add($"Running {Updates.Running}, PID {health.GetProperty("processId")}, Relay {State}.");
+            }
+            catch (Exception probeError) { Updates.Add(probeError.Message); State = SupervisorState.Unknown; }
+            Report(new("Update", LastError, ProvisioningStepState.Failed, Progress.Percent));
+            throw;
         }
         finally { SetBusy(false); _operationLock.Release(); }
     }
@@ -305,14 +355,23 @@ internal sealed class DeviceManagerController
 
         try
         {
-            Runtime = RuntimeState.FromNative() ?? Runtime;
-            if (RelaySupervisorService.MaintenancePending())
+            var current = RuntimeState.FromNative();
+            if (current != null && current.RemoteCodexVersion != CurrentRemoteCodexVersion)
             {
-                if (State != SupervisorState.Starting)
-                {
-                    State = SupervisorState.Starting;
-                    Report(new("Maintenance", "Supervisor maintenance is in progress; waiting for recovery…", ProvisioningStepState.Running, 70));
-                }
+                Runtime = current;
+                OfferBundledUpgrade();
+                OnChanged();
+            }
+            var journal = RelaySupervisorService.ReadJob();
+            if (journal != null && journal != Updates.Job && (Updates.Job?.UpdatedAt ?? 0) <= journal.UpdatedAt)
+            {
+                Updates.Job = journal;
+                OnChanged();
+            }
+            if (RelaySupervisorService.MaintenancePending(journal))
+            {
+                State = SupervisorState.Starting;
+                ObserveJob(journal!);
                 return;
             }
             var state = await _supervisor.GetStateAsync(Runtime, cancellationToken);

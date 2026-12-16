@@ -28,10 +28,14 @@ internal sealed record ManagerTheme(Color Background, Color Surface, Color Input
         path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90); path.CloseFigure(); return path;
     }
 }
+internal sealed class BufferedGrid : TableLayoutPanel
+{
+    public BufferedGrid() { DoubleBuffered = true; ResizeRedraw = true; }
+}
 internal sealed class ThemedPanel : Panel
 {
     public ManagerTheme Theme { get; set; } = ManagerTheme.Classic;
-    public ThemedPanel() { DoubleBuffered = true; Padding = new Padding(16, 12, 16, 12); }
+    public ThemedPanel() { DoubleBuffered = true; ResizeRedraw = true; Padding = new Padding(16, 12, 16, 12); }
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e); e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -70,7 +74,7 @@ internal sealed class ThemedProgress : Control
     public ThemedProgress() { DoubleBuffered = true; }
     protected override void OnPaint(PaintEventArgs e)
     {
-        e.Graphics.Clear(Theme.Input);
+        e.Graphics.Clear(Theme.Border);
         using var fill = new SolidBrush(Theme.Accent);
         e.Graphics.FillRectangle(fill, 0, 0, Width * Value / 100, Height);
     }
