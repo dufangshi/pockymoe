@@ -52,7 +52,7 @@ internal sealed class DeviceManagerController
         {
             Runtime = await _provisioner.TryRecoverBundledRuntimeAsync(cancellationToken);
         }
-        if (Runtime?.IsUsable == true)
+        if (Runtime?.IsUsable == true && File.Exists(AppPaths.RelayConfigPath))
         {
             State = await _supervisor.GetStateAsync(Runtime, cancellationToken);
         }
@@ -356,11 +356,6 @@ internal sealed class DeviceManagerController
         {
             _operationLock.Release();
         }
-    }
-
-    public void SetTheme(string theme)
-    {
-        Settings = Settings with { Theme = theme }; Settings.Save(); OnChanged();
     }
 
     public void SetStartWithWindows(bool enabled)

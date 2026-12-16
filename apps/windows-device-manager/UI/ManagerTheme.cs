@@ -2,16 +2,10 @@ using System.Drawing.Drawing2D;
 
 namespace RemoteCodex.DeviceManager.UI;
 
-internal sealed record ManagerTheme(Color Background, Color Surface, Color Input, Color Text, Color Muted, Color Border, Color Accent, Color AccentText, bool Plum)
+internal sealed record ManagerTheme(Color Background, Color Surface, Color Input, Color Text, Color Muted, Color Border, Color Accent, Color AccentText)
 {
     private static Color Hex(string hex) => ColorTranslator.FromHtml(hex);
-    public static ManagerTheme Get(string name) => name switch
-    {
-        "plum-light" => new(Hex("#fbf5e9"), Hex("#fffdf7"), Hex("#f4e9d1"), Hex("#402449"), Hex("#817087"), Hex("#ddbe7d"), Hex("#efb445"), Hex("#352038"), true),
-        "classic-light" => new(Hex("#f7f9f8"), Color.White, Hex("#eef2f0"), Hex("#1e2924"), Hex("#67766e"), Hex("#cbd5cf"), Hex("#008b5c"), Color.White, false),
-        "classic-dark" => new(Hex("#0c1012"), Hex("#151b20"), Hex("#202830"), Hex("#e8eeeb"), Hex("#a1ada8"), Hex("#33413c"), Hex("#00c985"), Hex("#08291d"), false),
-        _ => new(Hex("#1a1022"), Hex("#291b33"), Hex("#362441"), Hex("#f7ebd5"), Hex("#bba7c5"), Hex("#604171"), Hex("#f0b54a"), Hex("#2a1530"), true),
-    };
+    public static ManagerTheme Classic { get; } = new(Hex("#f4f6f8"), Color.White, Hex("#f8fafb"), Hex("#162736"), Hex("#526273"), Hex("#d8e0e7"), Hex("#0768c8"), Color.White);
     public static void Apply(Control control, ManagerTheme theme)
     {
         control.ForeColor = theme.Text;
@@ -36,21 +30,20 @@ internal sealed record ManagerTheme(Color Background, Color Surface, Color Input
 }
 internal sealed class ThemedPanel : Panel
 {
-    public ManagerTheme Theme { get; set; } = ManagerTheme.Get("plum-dark");
+    public ManagerTheme Theme { get; set; } = ManagerTheme.Classic;
     public ThemedPanel() { DoubleBuffered = true; Padding = new Padding(16, 12, 16, 12); }
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e); e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using var path = ManagerTheme.Round(new Rectangle(1, 1, Width - 3, Height - 3), Theme.Plum ? 16 : 10);
+        using var path = ManagerTheme.Round(new Rectangle(1, 1, Width - 3, Height - 3), 10);
         using var pen = new Pen(Theme.Border, 1);
         e.Graphics.DrawPath(pen, path);
     }
 }
 internal sealed class ThemedButton : Button
 {
-    public ManagerTheme Theme { get; set; } = ManagerTheme.Get("plum-dark");
+    public ManagerTheme Theme { get; set; } = ManagerTheme.Classic;
     public bool Primary { get; set; }
-    public bool SelectedTab { get; set; }
     private bool _hover;
     protected override void OnMouseEnter(EventArgs args) { base.OnMouseEnter(args); _hover = true; Invalidate(); }
     protected override void OnMouseLeave(EventArgs args) { base.OnMouseLeave(args); _hover = false; Invalidate(); }
@@ -59,16 +52,11 @@ internal sealed class ThemedButton : Button
     {
         e.Graphics.Clear(Parent?.BackColor ?? Theme.Background);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using var path = ManagerTheme.Round(new Rectangle(1, 1, Width - 3, Height - 3), Theme.Plum ? 12 : 8);
-        using var fill = new SolidBrush(Primary && Enabled ? Theme.Accent : SelectedTab ? Theme.Surface : Theme.Input);
+        using var path = ManagerTheme.Round(new Rectangle(1, 1, Width - 3, Height - 3), 7);
+        using var fill = new SolidBrush(Primary && Enabled ? Theme.Accent : Theme.Input);
         e.Graphics.FillPath(fill, path);
-        using var border = new Pen(Focused && Primary ? Theme.AccentText : Focused || SelectedTab || (_hover && Enabled) ? Theme.Accent : Theme.Border, Focused || SelectedTab ? 2 : 1);
+        using var border = new Pen(Focused && Primary ? Theme.AccentText : Focused || (_hover && Enabled) ? Theme.Accent : Theme.Border, Focused ? 2 : 1);
         e.Graphics.DrawPath(border, path);
-        if (SelectedTab)
-        {
-            using var indicator = new Pen(Theme.Accent, 3);
-            e.Graphics.DrawLine(indicator, Width / 3, Height - 3, 2 * Width / 3, Height - 3);
-        }
         TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, !Enabled ? Theme.Muted : Primary ? Theme.AccentText : Theme.Text,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
     }
@@ -76,7 +64,7 @@ internal sealed class ThemedButton : Button
 
 internal sealed class ThemedProgress : Control
 {
-    public ManagerTheme Theme { get; set; } = ManagerTheme.Get("plum-dark");
+    public ManagerTheme Theme { get; set; } = ManagerTheme.Classic;
     private int _value;
     public int Value { get => _value; set { _value = Math.Clamp(value, 0, 100); Invalidate(); } }
     public ThemedProgress() { DoubleBuffered = true; }

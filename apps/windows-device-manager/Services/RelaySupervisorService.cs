@@ -20,10 +20,12 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
         var pid = status.GetProperty("processId").GetInt32();
         using var process = Process.GetProcessById(pid);
         if (!status.GetProperty("canUpdate").GetBoolean() || installed?.Version != runningVersion
-            || status.GetProperty("runningVersion").GetString() != runningVersion
-            || health.GetProperty("processId").GetInt32() != pid
-            || !string.Equals(status.GetProperty("path").GetString(), installed.Executable, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(process.MainModule?.FileName, installed.Executable, StringComparison.OrdinalIgnoreCase))
+            || status.GetProperty("runningVersion").GetString() != runningVersion)
+            throw new InvalidOperationException("The installed and running Supervisor versions must match before upgrading.");
+        static bool SameFile(string? path, string expected) => path != null && Path.GetFullPath(path).Equals(Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase);
+        if (health.GetProperty("processId").GetInt32() != pid
+            || !SameFile(status.GetProperty("path").GetString(), installed.Executable)
+            || !SameFile(process.MainModule?.FileName, installed.Executable))
             throw new InvalidOperationException("The running Supervisor changed. Check for updates again.");
         if (MaintenancePending() || health.GetProperty("activeTurnCount").GetInt32() != 0)
             throw new InvalidOperationException("Wait for current tasks and maintenance to finish, then retry the update.");
@@ -34,7 +36,7 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
         {
             ["HOME"] = AppPaths.UserHome, ["USERPROFILE"] = AppPaths.UserHome,
             ["POCKYMOE_UPDATE_RUNNING_VERSION"] = runningVersion, ["POCKYMOE_UPDATE_PID"] = pid.ToString(),
-            ["POCKYMOE_UPDATE_EXECUTABLE"] = installed.Executable, ["POCKYMOE_UPDATE_DATABASE"] = database,
+            ["POCKYMOE_UPDATE_EXECUTABLE"] = Path.GetFullPath(installed.Executable), ["POCKYMOE_UPDATE_DATABASE"] = database,
             ["POCKYMOE_UPDATE_PORT"] = Port.ToString(), ["POCKYMOE_UPDATE_HOST"] = "127.0.0.1",
             ["POCKYMOE_UPDATE_MODE"] = "relay", ["POCKYMOE_RELAY_SUPERVISOR_CONFIG"] = AppPaths.RelayConfigPath,
             ["POCKYMOE_ENROLL_SECRET"] = null, ["POCKYMOE_MANAGED_SERVICE"] = null,
