@@ -78,7 +78,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'manager-window'
-          $installed = Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/DeviceManager/RemoteCodex.DeviceManager.exe'
+          $installed = [IO.Path]::GetFullPath((Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/DeviceManager/RemoteCodex.DeviceManager.exe'))
           $exe = Join-Path $PWD 'artifacts/windows-device-manager/win-x64/RemoteCodex.DeviceManager.exe'
           function Wait-ManagerWindow([bool]$Visible) {
             for ($attempt = 0; $attempt -lt 100; $attempt++) {
@@ -86,13 +86,18 @@ jobs:
               if ($manager -and (($manager.MainWindowHandle -ne [IntPtr]::Zero) -eq $Visible)) { return $manager }
               Start-Sleep -Milliseconds 200
             }
-            throw "Manager window visibility did not become $Visible"
+            Get-Process -Name 'RemoteCodex.DeviceManager' -ErrorAction SilentlyContinue | Select-Object Id,Path,MainWindowHandle,MainWindowTitle | Out-Host
+            $log = Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/logs/device-manager.log'
+            if (Test-Path $log) { Get-Content $log -Tail 15 | Out-Host }
+            throw "Manager window visibility did not become $Visible for $installed"
           }
           try {
             Start-Process -FilePath $exe
             $first = Wait-ManagerWindow $true
+            Write-Host "Opened Manager window in $($first.Id)"
             if (!$first.CloseMainWindow()) { throw 'Cannot close Manager to the tray.' }
             $null = Wait-ManagerWindow $false
+            Write-Host 'Manager is hidden in tray'
             Start-Process -FilePath $exe
             $second = Wait-ManagerWindow $true
             if ($first.Id -ne $second.Id) { throw 'Double click replaced the existing Manager.' }
