@@ -103,7 +103,7 @@ internal static class WindowsSupervisorLauncher
         StartScript(script);
     }
 
-    internal static void RecoverMaintenance(HashSet<string> previous, AppLogger logger)
+    internal static void RecoverMaintenance(HashSet<string> previous, AppLogger logger, string? maintenanceBinary = null)
     {
         var installed = RuntimeState.ResolveNative();
         if (installed is null) return;
@@ -125,7 +125,7 @@ internal static class WindowsSupervisorLauncher
                 using var plan = JsonDocument.Parse(File.ReadAllText(planPath));
                 if (!Same(plan.RootElement.GetProperty("context").GetProperty("config").GetString(), AppPaths.RelayConfigPath)
                     || !Same(plan.RootElement.GetProperty("statusFile").GetString(), Path.Combine(AppPaths.RelayDataRoot, "updates", "supervisor-update.json"))) continue;
-                using var expected = File.OpenRead(installed.Executable);
+                using var expected = File.OpenRead(maintenanceBinary ?? installed.Executable);
                 using var actual = File.OpenRead(binary);
                 if (!SHA256.HashData(expected).SequenceEqual(SHA256.HashData(actual))) continue;
                 var script = Path.ChangeExtension(payload, ".ps1");

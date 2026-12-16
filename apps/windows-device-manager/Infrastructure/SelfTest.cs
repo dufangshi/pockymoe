@@ -228,7 +228,8 @@ internal static class SelfTest
             var configuration = new DeviceConfiguration(origin, token, workspace, devicePort, AccountKey: publicKey, EnrollmentSecret: RandomKey(32), WebOrigin: origin);
             logger.Info("Native acceptance: verified account-bound setup.");
             using var setupDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            runtime = await new RuntimeProvisioner(logger, runner).SetupAsync(configuration, new Progress<ProvisioningProgress>(), setupDeadline.Token);
+            var provisioner = new RuntimeProvisioner(logger, runner);
+            runtime = await provisioner.SetupAsync(configuration, new Progress<ProvisioningProgress>(), setupDeadline.Token, legacyFixture: true);
             var state = await service.GetStateAsync(runtime, CancellationToken.None); Require(state == SupervisorState.Running, "Native setup connects Relay");
             logger.Info("Native acceptance: apply workspace through maintenance.");
             await service.ConfigureWorkspaceAsync(workspace, CancellationToken.None);
@@ -239,6 +240,16 @@ internal static class SelfTest
             var beforePid = (await service.ManagementAsync("", false, CancellationToken.None)).GetProperty("processId").GetInt32();
             var identity = Directory.GetFiles(AppPaths.RelayDataRoot, "*.transport-identity").Single();
             var identityBytes = File.ReadAllBytes(identity);
+            Require(runtime.RemoteCodexVersion == "0.13.45", "Old Windows setup fixture");
+            var controller = new DeviceManagerController(logger, provisioner, service, new StartupRegistrationService());
+            await controller.InitializeAsync();
+            await controller.CheckRemoteCodexUpdateAsync();
+            Require(controller.AvailableRemoteCodexVersion == WindowsBundle.Release, "Select newest actual Windows build");
+            await controller.UpdateRemoteCodexAsync();
+            Require(controller.CurrentRemoteCodexVersion == WindowsBundle.Release && controller.State == SupervisorState.Running, "Old Supervisor upgraded and reconnected");
+            Require(File.ReadAllBytes(identity).SequenceEqual(identityBytes), "Device identity retained after upgrade");
+            beforePid = (await service.ManagementAsync("", false, CancellationToken.None)).GetProperty("processId").GetInt32();
+            logger.Info("Upgraded 0.13.45 to the verified Windows release.");
             await service.ManagementAsync("/restart", true, CancellationToken.None);
             var restarted = false;
             for (var i = 0; i < 120; i++)

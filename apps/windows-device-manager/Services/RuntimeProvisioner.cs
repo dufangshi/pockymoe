@@ -32,7 +32,7 @@ internal sealed class RuntimeProvisioner(AppLogger logger, ProcessRunner runner)
         return selected?.ToString();
     }
 
-    private static async Task<(string Version, string Checksum)> ResolveWindowsAsync(CancellationToken cancellationToken)
+    internal static async Task<(string Version, string Checksum)> ResolveWindowsAsync(CancellationToken cancellationToken)
     {
         var raw = (await Client.GetStringAsync($"{ProductManifest.ReleaseRepository}/releases/latest/download/runtime-version.txt", cancellationToken)).Trim();
         if (!Regex.IsMatch(raw, @"^[0-9]+\.[0-9]+\.[0-9]+$") || !Version.TryParse(raw, out _))
@@ -52,7 +52,19 @@ internal sealed class RuntimeProvisioner(AppLogger logger, ProcessRunner runner)
         }
         throw new InvalidOperationException($"No supported Windows x64 build found up to Pockymoe {raw}.");
     }
-    public Task<RuntimeState?> TryRecoverBundledRuntimeAsync(CancellationToken cancellationToken) => Task.FromResult(RuntimeState.FromNative());
+    public async Task<RuntimeState?> TryRecoverBundledRuntimeAsync(CancellationToken cancellationToken)
+    {
+        var current = RuntimeState.FromNative();
+        if (current == null && !File.Exists(AppPaths.NativeCurrentPath) && !File.Exists(AppPaths.RelayConfigPath) && WindowsBundle.Release != null)
+        {
+            var files = await WindowsBundle.StageAsync(runner, cancellationToken);
+            var temporary = AppPaths.NativeCurrentPath + $".{Environment.ProcessId}.tmp";
+            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(files, RuntimeState.JsonOptions), cancellationToken);
+            File.Move(temporary, AppPaths.NativeCurrentPath);
+            current = RuntimeState.FromNative();
+        }
+        return current;
+    }
     public static bool IsNewerVersion(string candidate, string current) => Version.TryParse(candidate, out var a) && Version.TryParse(current, out var b) && a > b;
 
     internal static bool SupportsNativeMaintenance(string version) => Version.TryParse(version, out var parsed)
@@ -65,12 +77,16 @@ internal sealed class RuntimeProvisioner(AppLogger logger, ProcessRunner runner)
         return matches[0].Groups[1].Value.ToLowerInvariant();
     }
     public async Task<RuntimeState> SetupAsync(DeviceConfiguration configuration,
-        IProgress<ProvisioningProgress> progress, CancellationToken cancellationToken)
+        IProgress<ProvisioningProgress> progress, CancellationToken cancellationToken, bool legacyFixture = false)
     {
         AppPaths.EnsureDirectories();
         progress.Report(new("GitHub", "Checking the current native release…", ProvisioningStepState.Running, 8));
-        var (version, sum) = await ResolveWindowsAsync(cancellationToken);
         var installed = RuntimeState.ResolveNative();
+        var bundled = WindowsBundle.Release is { } release && !legacyFixture && (installed == null || !IsNewerVersion(installed.Version, release))
+            ? await WindowsBundle.StageAsync(runner, cancellationToken) : null;
+        var (version, sum) = bundled != null ? (bundled.Version, "") : legacyFixture && AppPaths.IsTestEnvironment
+            ? ("0.13.45", Checksum(await Client.GetStringAsync($"{ProductManifest.ReleaseRepository}/releases/download/v0.13.45/SHA256SUMS", cancellationToken), WindowsAsset))
+            : await ResolveWindowsAsync(cancellationToken);
         if (installed is not null && IsNewerVersion(installed.Version, version))
             throw new InvalidOperationException("The installed runtime is newer than the available Windows build. Automatic downgrade is disabled.");
         var baseUrl = $"{ProductManifest.ReleaseRepository}/releases/download/v{version}";
@@ -78,17 +94,17 @@ internal sealed class RuntimeProvisioner(AppLogger logger, ProcessRunner runner)
         Directory.CreateDirectory(stage);
         try
         {
-            var binary = Path.Combine(stage, "pockymoe.exe");
-            progress.Report(new("Download", $"Downloading Pockymoe {version}…", ProvisioningStepState.Running, 25));
-            using (var response = await Client.GetAsync($"{baseUrl}/{WindowsAsset}", HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+            var binary = bundled?.Executable ?? Path.Combine(stage, "pockymoe.exe");
+            if (bundled == null)
             {
+                progress.Report(new("Download", $"Downloading Pockymoe {version}…", ProvisioningStepState.Running, 25));
+                using var response = await Client.GetAsync($"{baseUrl}/{WindowsAsset}", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 response.EnsureSuccessStatusCode();
-                await using var stream = File.Create(binary);
-                await response.Content.CopyToAsync(stream, cancellationToken);
-            }
-            await using (var stream = File.OpenRead(binary))
-                if (Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant() != sum)
+                await using (var stream = File.Create(binary)) await response.Content.CopyToAsync(stream, cancellationToken);
+                await using var download = File.OpenRead(binary);
+                if (Convert.ToHexString(await SHA256.HashDataAsync(download, cancellationToken)).ToLowerInvariant() != sum)
                     throw new InvalidOperationException("Runtime checksum mismatch. Nothing was installed.");
+            }
             var actual = await runner.RunAsync(binary, ["version"], TimeSpan.FromSeconds(15), cancellationToken: cancellationToken);
             if (!actual.Success || actual.StandardOutput.Trim() != version) throw new InvalidOperationException("Downloaded runtime version mismatch.");
             progress.Report(new("Setup", "Installing the verified runtime and Web UI…", ProvisioningStepState.Running, 60));

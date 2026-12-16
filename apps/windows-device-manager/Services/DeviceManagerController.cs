@@ -38,6 +38,7 @@ internal sealed class DeviceManagerController
     public bool IsBusy { get; private set; }
     public bool HasSavedToken => RelayConfiguration.HasToken;
     public string? AvailableRemoteCodexVersion { get; private set; }
+    private bool _legacyUpdater;
     public string RuntimeUpdateMessage { get; private set; } = "Updates come from GitHub Releases.";
     private bool RequiresNativeMigration => Runtime?.IsNative == true
         && !RuntimeProvisioner.SupportsNativeMaintenance(RuntimeState.ResolveNative()?.Version ?? Runtime.RemoteCodexVersion ?? "0.0.0");
@@ -203,6 +204,8 @@ internal sealed class DeviceManagerController
             if (status.TryGetProperty("canUpdate", out var allowed) && allowed.ValueKind == System.Text.Json.JsonValueKind.False)
                 throw new InvalidOperationException(status.GetProperty("reason").GetString());
             var latestVersion = status.GetProperty("latestVersion").GetString()!;
+            _legacyUpdater = !status.TryGetProperty("githubLatestVersion", out _) && WindowsBundle.Release != null;
+            if (_legacyUpdater) latestVersion = (await RuntimeProvisioner.ResolveWindowsAsync(cancellationToken)).Version;
             if (RuntimeProvisioner.IsNewerVersion(latestVersion, CurrentRemoteCodexVersion))
             {
                 AvailableRemoteCodexVersion = latestVersion;
@@ -237,9 +240,12 @@ internal sealed class DeviceManagerController
         try
         {
             SetBusy(true);
-            var accepted = await _supervisor.ManagementAsync("/update", true, cancellationToken);
+            var accepted = _legacyUpdater
+                ? await _supervisor.UpgradeLegacyAsync(CurrentRemoteCodexVersion, cancellationToken)
+                : await _supervisor.ManagementAsync("/update", true, cancellationToken);
             if (accepted.TryGetProperty("canUpdate", out var allowed) && allowed.ValueKind == System.Text.Json.JsonValueKind.False)
                 throw new InvalidOperationException(accepted.GetProperty("reason").GetString());
+            AvailableRemoteCodexVersion = accepted.GetProperty("latestVersion").GetString() ?? AvailableRemoteCodexVersion;
             State = SupervisorState.Starting;
             Report(new("Update", "Supervisor is updating; tasks will resume after restart…", ProvisioningStepState.Running, 70));
             for (var i = 0; i < 600; i++)
@@ -248,9 +254,10 @@ internal sealed class DeviceManagerController
                 System.Text.Json.JsonElement status;
                 try { status = await _supervisor.ManagementAsync("", false, cancellationToken); }
                 catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { continue; }
-                if (status.TryGetProperty("job", out var job) && job.TryGetProperty("phase", out var phase))
+                if (status.TryGetProperty("job", out var job) && job.ValueKind == System.Text.Json.JsonValueKind.Object && job.TryGetProperty("phase", out var phase))
                 {
-                    if (phase.GetString() == "failed") throw new InvalidOperationException("Supervisor update failed. Open Web Settings for the recovery details.");
+                    if (phase.GetString() == "failed") throw new InvalidOperationException(job.TryGetProperty("error", out var error)
+                        ? AppLogger.Redact(error.ToString()) : "The update worker failed. See the device logs.");
                     if (phase.GetString() != "completed") continue;
                 }
                 if (status.GetProperty("runningVersion").GetString() != AvailableRemoteCodexVersion) continue;
@@ -266,6 +273,9 @@ internal sealed class DeviceManagerController
         catch (Exception e)
         {
             LastError = AppLogger.Redact(e.Message); RuntimeUpdateMessage = LastError;
+            _logger.Error("Supervisor update failed", e);
+            if (State == SupervisorState.Starting && !RelaySupervisorService.MaintenancePending())
+                State = await _supervisor.GetStateAsync(Runtime, CancellationToken.None);
             OnChanged(); throw;
         }
         finally { SetBusy(false); _operationLock.Release(); }

@@ -1,9 +1,9 @@
-param([string]$Configuration = 'Release', [string]$Runtime = 'win-x64', [string]$OutputPath, [switch]$SkipPreview)
+param([string]$Configuration = 'Release', [string]$Runtime = 'win-x64', [string]$OutputPath, [switch]$SkipPreview, [string]$SeedDirectory)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 if (-not $OutputPath) { $OutputPath = Join-Path $root 'artifacts\windows-device-manager\win-x64' }
 $project = Join-Path $root 'apps\windows-device-manager\RemoteCodex.DeviceManager.csproj'
-& dotnet publish $project -c $Configuration -r $Runtime --self-contained true -o $OutputPath -p:PublishSingleFile=true
+& dotnet publish $project -c $Configuration -r $Runtime --self-contained true -o $OutputPath -p:PublishSingleFile=true "-p:SeedDirectory=$SeedDirectory"
 if ($LASTEXITCODE -ne 0) { throw 'Device Manager publish failed.' }
 $exe = Join-Path $OutputPath 'RemoteCodex.DeviceManager.exe'
 [xml]$metadata = Get-Content $project
