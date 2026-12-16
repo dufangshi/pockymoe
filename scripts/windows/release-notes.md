@@ -1,10 +1,9 @@
-**Windows tray app · x64 · Manager 0.3.0**
+**Windows Device Manager 0.4.0 · x64**
 
-Download `RemoteCodex.DeviceManager.exe` and run it to install or replace the Manager. Existing registrations and workspaces stay in place. This self-contained EXE is unsigned. Verify it using the accompanying SHA-256 file.
+Download and double-click `RemoteCodex.DeviceManager.exe`. The single-file Manager includes the latest Windows Supervisor and matching Web files available when it was built. This EXE is unsigned. Verify the accompanying SHA-256 file.
 
-- **Overview** shows connection status, the computer, Relay, workspace and installed versions. Connect or disconnect from any page.
-- **Connection** opens on first use. Choose **Manage devices**, copy the Windows setup command, paste it and check the workspace before connecting. The Manager reads the command locally without executing PowerShell.
-- **Updates** keeps Supervisor maintenance separate from Manager downloads. The [Manager release list](https://github.com/dufangshi/pockymoe/releases?q=windows-device-manager-v0.) filters out runtime releases.
-- Setup and migration now select a verified Windows build when the latest runtime only ships other platforms.
+- **New device** — First launch installs the verified Supervisor locally. Open **My devices**, copy the Windows setup command, paste it and connect.
+- **Existing device** — Keep the saved registration. Once active tasks finish, choose **Update to** on the Supervisor row. Older versions including 0.13.45 can now upgrade when the latest runtime release skips Windows. Upgrading requires GitHub access.
+- **One Classic window** — Double-click to open it or bring it back from the tray. The dashboard groups connection status, workspace and updates. Windows sign-in can still start Manager in the background.
 
-This release contains only the Windows Manager. The [latest Supervisor release](https://github.com/dufangshi/pockymoe/releases/latest) keeps its own version and update channel.
+[Manager releases](https://github.com/dufangshi/pockymoe/releases?q=windows-device-manager-v0.) and [Supervisor releases](https://github.com/dufangshi/pockymoe/releases/latest) have independent versions and update channels.

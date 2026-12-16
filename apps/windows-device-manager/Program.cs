@@ -42,6 +42,15 @@ internal static class Program
         {
             try
             {
+                if (SelfInstaller.SameBuild(Environment.ProcessPath!, installedPath))
+                {
+                    using var instance = new SingleInstanceCoordinator();
+                    if (!instance.IsPrimary)
+                    {
+                        await instance.NotifyPrimaryAsync();
+                        return;
+                    }
+                }
                 SelfInstaller.InstallAndRestart(installedPath, args);
             }
             catch (Exception exception)

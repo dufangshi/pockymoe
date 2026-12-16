@@ -34,7 +34,7 @@ internal static class SelfInstaller
             ?? throw new InvalidOperationException("The installed application could not be started.");
     }
 
-    private static bool SameBuild(string sourcePath, string installedPath)
+    internal static bool SameBuild(string sourcePath, string installedPath)
     {
         if (!File.Exists(installedPath) || new FileInfo(sourcePath).Length != new FileInfo(installedPath).Length) return false;
         using var source = File.OpenRead(sourcePath);
