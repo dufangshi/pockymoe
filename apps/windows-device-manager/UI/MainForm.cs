@@ -253,7 +253,7 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs eventArgs)
     {
-        if (!_allowClose && eventArgs.CloseReason == CloseReason.UserClosing)
+        if (!_allowClose && eventArgs.CloseReason is CloseReason.UserClosing or CloseReason.TaskManagerClosing)
         {
             eventArgs.Cancel = true;
             Hide();

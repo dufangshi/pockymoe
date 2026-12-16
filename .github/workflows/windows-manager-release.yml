@@ -80,7 +80,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'manager-window'
           $installed = [IO.Path]::GetFullPath((Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/DeviceManager/RemoteCodex.DeviceManager.exe'))
-          Add-Type -Name WindowProbe -Namespace ManagerTest -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr handle);'
+          Add-Type -Name WindowProbe -Namespace ManagerTest -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr handle);
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr handle, uint message, System.IntPtr command, System.IntPtr data);
+          '@
           $exe = Join-Path $PWD 'artifacts/windows-device-manager/win-x64/RemoteCodex.DeviceManager.exe'
           function Wait-ManagerWindow([bool]$Visible) {
             for ($attempt = 0; $attempt -lt 100; $attempt++) {
@@ -102,12 +105,17 @@ jobs:
             $first = Wait-ManagerWindow $true
             $originalHandle = $first.MainWindowHandle
             Write-Host "Opened Manager window in $($first.Id)"
-            if (!$first.CloseMainWindow()) { throw 'Cannot close Manager to the tray.' }
-            $null = Wait-ManagerWindow $false
-            Write-Host 'Manager is hidden in tray'
-            Start-Process -FilePath $exe
-            $second = Wait-ManagerWindow $true
-            if ($first.Id -ne $second.Id) { throw 'Double click replaced the existing Manager.' }
+            foreach ($method in @('Title bar', 'CloseMainWindow')) {
+              $closed = if ($method -eq 'Title bar') {
+                [ManagerTest.WindowProbe]::PostMessage($originalHandle, 0x0112, 0xf060, 0)
+              } else { $first.CloseMainWindow() }
+              if (!$closed) { throw "Cannot close Manager using $method." }
+              $null = Wait-ManagerWindow $false
+              Write-Host "Manager hidden using $method"
+              Start-Process -FilePath $exe
+              $second = Wait-ManagerWindow $true
+              if ($first.Id -ne $second.Id) { throw 'Double click replaced the existing Manager.' }
+            }
           } finally {
             Get-Process -Name 'RemoteCodex.DeviceManager' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed } | Stop-Process -Force
             Remove-Item Env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT -ErrorAction SilentlyContinue
