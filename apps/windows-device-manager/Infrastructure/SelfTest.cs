@@ -251,12 +251,21 @@ internal static class SelfTest
             Require(File.ReadAllBytes(identity).SequenceEqual(identityBytes), "Device identity retained after upgrade");
             beforePid = (await service.ManagementAsync("", false, CancellationToken.None)).GetProperty("processId").GetInt32();
             logger.Info("Upgraded 0.13.45 to the verified Windows release.");
+            var updateLock = Path.Combine(Path.GetDirectoryName(database)!, "updates", "supervisor-update.lock");
+            await WaitForLauncherAsync(() => !Directory.Exists(updateLock), "Upgrade worker released the maintenance lock");
             await service.ManagementAsync("/restart", true, CancellationToken.None);
             var restarted = false;
             for (var i = 0; i < 120; i++)
             {
                 await Task.Delay(1000);
-                try { var current = await service.ManagementAsync("", false, CancellationToken.None); if (current.GetProperty("processId").GetInt32() != beforePid && current.GetProperty("job").GetProperty("phase").GetString() == "completed") { restarted = true; break; } }
+                try
+                {
+                    var current = await service.ManagementAsync("", false, CancellationToken.None);
+                    var job = current.GetProperty("job");
+                    var phase = job.GetProperty("phase").GetString();
+                    if (phase is "failed" or "rollback-failed") throw new InvalidOperationException(job.GetProperty("error").ToString());
+                    if (current.GetProperty("processId").GetInt32() != beforePid && phase == "completed") { restarted = true; break; }
+                }
                 catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
             }
             Require(restarted, "Management restart completes");

@@ -74,6 +74,7 @@ jobs:
             "Verified Supervisor 0.13.45 to $env:WINDOWS_VERSION" >> $env:GITHUB_STEP_SUMMARY
           } finally { Remove-Item Env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT -ErrorAction SilentlyContinue }
       - name: Verify manual launch and reopening from the tray
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
