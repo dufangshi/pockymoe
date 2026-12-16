@@ -17,6 +17,7 @@ export interface SecurityStatus {
     name: string;
     current: boolean;
     createdAt: number;
+    renewedAt?: number | null;
     expiresAt: number;
   }>;
   trustedBrowsers: Array<{

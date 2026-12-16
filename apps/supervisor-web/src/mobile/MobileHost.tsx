@@ -56,10 +56,13 @@ export function MobileActivity({ children }: { children: ReactNode }) {
   // `/relay-devices` link redirecting, issue #115) must not restart it.
   const navigateRef = useRef(navigate); navigateRef.current = navigate;
   const [index, setIndex] = useState<DesktopIndexStore | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => { if (surface === 'mobile') window.dispatchEvent(new Event('pockymoe-desktop-route')); }, [surface, location.pathname]);
   useEffect(() => {
     const host = mobileHost(); if (!host || !relayModeActive()) return;
     let cancelled = false; let store: DesktopIndexStore | undefined; let stop = () => {}; let commands = () => {};
+    let timer: number | undefined;
+    const resume = () => { if (!cancelled && !document.hidden) setAttempt(value => value + 1); };
     void (async () => {
       const session = await fetchRelaySession(); if (cancelled || !session.authenticated || !session.user) return;
       void loadPushSettings().then(settings => {
@@ -72,9 +75,19 @@ export function MobileActivity({ children }: { children: ReactNode }) {
         if (command.type === 'back' || command.type === 'liveActivityToken') return;
         void handleHostCommand(command, { store: index, navigate: (to: string) => navigateRef.current(to), openMap: () => navigateRef.current('/'), revealInMap: () => navigateRef.current('/'), newThread: () => navigateRef.current(devicesHref()), openUpstreams: () => navigateRef.current('/relay-settings?tab=connections') }).then(result => host.commandResult(command.id, result));
       });
-    })().catch(() => { /* Device/index retries are owned by the shared store. */ });
-    return () => { cancelled = true; stop(); commands(); store?.stop(); setIndex(null); };
-  }, [surface]);
+    })().catch(() => {
+      if (cancelled) return;
+      timer = window.setTimeout(resume, 5000);
+      window.addEventListener('online', resume);
+      document.addEventListener('visibilitychange', resume);
+    });
+    return () => {
+      cancelled = true; stop(); commands(); store?.stop(); setIndex(null);
+      window.clearTimeout(timer);
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [surface, attempt]);
   useRouteDevice(index, location.pathname);
   return <MobileIndexContext.Provider value={index}>{children}</MobileIndexContext.Provider>;
 }

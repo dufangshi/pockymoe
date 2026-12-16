@@ -127,6 +127,7 @@ export function RelayAdminPage() {
     return (
       <main className="flex min-h-screen items-center justify-center p-4" data-page="admin-verify">
         <LoginVerification
+          admin
           challenge={challenge}
           onBack={() => setChallenge(null)}
           onSuccess={async () => {

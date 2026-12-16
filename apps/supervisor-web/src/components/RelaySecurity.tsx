@@ -42,10 +42,12 @@ function FailureMark({ failure, at }: { failure: Failure; at: string }) {
 }
 
 export function LoginVerification({
+  admin = false,
   challenge,
   onSuccess,
   onBack,
 }: {
+  admin?: boolean;
   challenge: LoginChallenge;
   onSuccess: () => Promise<void>;
   onBack: () => void;
@@ -56,6 +58,13 @@ export function LoginVerification({
     [recovery, setRecovery] = useState(false);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState<Failure>(null);
+  const rememberOption = !recovery && <div className="space-y-1 text-[var(--theme-fg-muted)]">
+    <label className="flex items-center gap-2 text-sm">
+      <input type="checkbox" checked={remember} onChange={event => setRemember(event.target.checked)} />
+      {translate(admin ? 'auth.trustCodesOnly' : 'auth.trustThisBrowserFor30Days')}
+    </label>
+    {remember && !admin && <p className="pl-5 text-xs leading-5">{translate('auth.renewalPolicy')}</p>}
+  </div>;
   async function verify(passkey = false) {
     setBusy(true);
     setError(null);
@@ -113,15 +122,7 @@ export function LoginVerification({
               required
             />
           </label>
-          {!recovery && (
-            <label className="flex items-center gap-2 text-sm text-[var(--theme-fg-muted)]">
-              <input
-                type="checkbox"
-                checked={remember}
-                onChange={(e) => setRemember(e.target.checked)}
-              />{' '}
-              {translate("auth.trustThisBrowserFor30Days")}</label>
-          )}
+          {rememberOption}
           <div className="flex items-center gap-2">
             <button
               className="relay-button-primary min-h-11 w-full min-w-0"
@@ -133,15 +134,7 @@ export function LoginVerification({
           </div>
         </form>
       )}
-      {!challenge.authenticator && !recovery && (
-        <label className="flex items-center gap-2 text-sm text-[var(--theme-fg-muted)]">
-          <input
-            type="checkbox"
-            checked={remember}
-            onChange={(e) => setRemember(e.target.checked)}
-          />{' '}
-          {translate("auth.trustThisBrowserFor30Days")}</label>
-      )}
+      {!challenge.authenticator && rememberOption}
       <div className="flex flex-wrap justify-between gap-3 text-sm">
         <button
           type="button"
@@ -423,6 +416,7 @@ export function RelaySecurityPanel({
     });
   }
   const date = (value: number) => new Date(value).toLocaleDateString(getLocale());
+  const sessionTime = (value: number) => new Date(value).toLocaleString(getLocale(), { dateStyle: 'medium', timeStyle: 'short' });
   return (
     <section className={embedded ? "space-y-5" : "grid gap-5 py-6 sm:grid-cols-[11rem_minmax(0,1fr)] sm:gap-8"}>
       {!embedded && <header>
@@ -740,8 +734,10 @@ export function RelaySecurityPanel({
                         )}
                       </p>
                       <p className="mt-1 text-xs text-[var(--theme-fg-muted)]">
-                        {translate("auth.signedIn")} {date(session.createdAt)}
+                        {translate("auth.signedIn")} {sessionTime(session.createdAt)}
                       </p>
+                      {session.renewedAt && <p className="mt-1 text-xs text-[var(--theme-fg-muted)]">{translate('auth.lastRenewed')} {sessionTime(session.renewedAt)}</p>}
+                      <p className="mt-1 text-xs text-[var(--theme-fg-muted)]">{translate('auth.expires')} {sessionTime(session.expiresAt)}</p>
                     </div>
                     {!session.current && (
                       <span className="flex items-center gap-2">

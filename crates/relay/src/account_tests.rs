@@ -67,6 +67,7 @@ impl Fixture {
             .route("/relay/auth/login", post(login))
             .route("/relay/auth/logout", post(logout))
             .route("/relay/auth/session", get(session))
+            .route("/relay/auth/session/renew", post(session_renewal::renew))
             .route("/relay/account/password", patch(update_account_password))
             .route("/relay/portal", get(portal))
             .route("/relay/devices", get(list_devices).post(create_device))
@@ -165,6 +166,177 @@ impl Fixture {
         assert_eq!(s, StatusCode::OK);
         token.into()
     }
+}
+
+#[tokio::test]
+async fn remembered_session_renews_only_with_matching_live_browser_and_preserves_auth_age() {
+    let fixture = Fixture::new("remember-browser").await;
+    let ordinary = fixture.setup().await;
+    let secret = &fixture.state.store.session_secret;
+    let payload = verify_session(secret, &ordinary).unwrap();
+    let day = 86_400_000;
+    let start = auth_factors::now();
+    assert!((payload.expires_at as i64 - start - 14 * day).abs() < 60_000);
+    let cookies = {
+        let conn = fixture.state.store.conn.lock().await;
+        let user = load_user_by_id(&conn, &payload.user_id).unwrap();
+        let login =
+            auth_api::login_response(&conn, &fixture.state, &user, &HeaderMap::new(), true, true)
+                .unwrap();
+        login
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|header| {
+                let value = header.to_str().unwrap();
+                value
+                    .contains("Max-Age=2592000")
+                    .then(|| value.split(';').next().unwrap().to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cookies.len(), 2);
+    let both = cookies.join("; ");
+    let token = cookies[0].split_once('=').unwrap().1;
+    let signed = verify_session(secret, token).unwrap();
+    assert!((signed.expires_at as i64 - start - 90 * day).abs() < 60_000);
+    let inspect = || {
+        fixture
+            .req(Method::GET, "/relay/auth/session", None)
+            .header(header::COOKIE, &both)
+            .send()
+    };
+    let initial: Value = inspect().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        initial["sessionExpiresAt"].as_i64().unwrap() - initial["renewAfter"].as_i64().unwrap(),
+        7 * day
+    );
+    let renew = |cookie: &str| {
+        fixture
+            .req(Method::POST, "/relay/auth/session/renew", None)
+            .header(header::ORIGIN, &fixture.base)
+            .header(header::COOKIE, cookie)
+    };
+    assert_eq!(
+        renew(&both).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let hash = security::token_hash(token);
+    {
+        let conn = fixture.state.store.conn.lock().await;
+        conn.execute("UPDATE relay_auth_sessions SET expires_at=?2,strong_auth_at=1,account_browser_id='bound' WHERE token_hash=?1",params![hash,start+6*day]).unwrap();
+    }
+    assert_eq!(
+        renew(&cookies[0]).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        renew(&both)
+            .header(header::USER_AGENT, "Different")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        renew(&both)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let (first, second) = tokio::join!(renew(&both).send(), renew(&both).send());
+    let mut responses = [first.unwrap(), second.unwrap()];
+    responses.sort_by_key(|response| response.status());
+    let [response, concurrent] = responses;
+    assert_eq!(concurrent.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .count(),
+        2
+    );
+    assert_eq!(
+        renew(&both).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let after: Value = inspect().await.unwrap().json().await.unwrap();
+    assert_eq!(after["account"]["recentAuth"], false);
+    assert_eq!(after["account"]["browserBound"], true);
+    assert!(after["sessionExpiresAt"].as_i64().unwrap() >= start + 30 * day);
+    {
+        let conn = fixture.state.store.conn.lock().await;
+        conn.execute(
+            "UPDATE relay_trusted_browsers SET created_at=?1,expires_at=?2",
+            params![start - 85 * day, start + day],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE relay_auth_sessions SET expires_at=?2 WHERE token_hash=?1",
+            params![hash, start + day],
+        )
+        .unwrap();
+    }
+    let limited: Value = renew(&both).send().await.unwrap().json().await.unwrap();
+    assert_eq!(limited["sessionExpiresAt"], start + 5 * day);
+    {
+        let conn = fixture.state.store.conn.lock().await;
+        let user = load_user_by_id(&conn, &payload.user_id).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, both.parse().unwrap());
+        let login =
+            auth_api::login_response(&conn, &fixture.state, &user, &headers, false, false).unwrap();
+        let next = login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1;
+        assert_eq!(
+            verify_session(secret, next).unwrap().expires_at as i64,
+            start + 5 * day
+        );
+        conn.execute(
+            "UPDATE relay_trusted_browsers SET expires_at=?1",
+            [start - 1],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE relay_auth_sessions SET expires_at=?2 WHERE token_hash=?1",
+            params![hash, start + day],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        renew(&both).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    fixture
+        .state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "DELETE FROM relay_auth_sessions WHERE token_hash=?1",
+            [hash],
+        )
+        .unwrap();
+    assert_eq!(
+        renew(&both).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let revoked: Value = inspect().await.unwrap().json().await.unwrap();
+    assert_eq!(revoked["authenticated"], false);
 }
 
 #[tokio::test]

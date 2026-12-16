@@ -1642,6 +1642,7 @@ senders).
 | `POST /relay/auth/register` | Public | `{userId, email, username, authKey, recoveryAuthKey, vault, registrationPassword?}` → session; 202 `pendingApproval`; 409 `user_id_taken` or `conflict` |
 | `POST /relay/auth/recover` | Public | `{login, recoveryAuthKey}` → recovery session (setup session for an account without a vault) or challenge |
 | `GET /relay/auth/session` | Any | Session with the `account` field |
+| `POST /relay/auth/session/renew` | Full user session with matching browser cookies and origin | Refresh session and trusted-browser cookies when due |
 | `GET /relay/account/vault` | Signed in | → vault; 404 `vault_missing` |
 | `PUT /relay/account/vault` | Signed in | `{vault, expectedRevision, currentAuthKey?, currentRecoveryAuthKey?, authKey?, recoveryAuthKey?, loginKeySignature?}` → vault; 409 `vault_conflict`; 429 `rate_limited` (with `DELETE` and `login-key`, 10 per 5 minutes) |
 | `POST /relay/account/login-key` | Full session of an OAuth-only account with a vault and no login key, recent authentication | `{authKey, signature}` (signature: [login key](#signing-inputs) over the stored vault) → `{account}`; the account becomes a password account; no session or trusted browser is signed out; 403 `reauthentication_required`, 403 `forbidden` (bad signature or restricted session), 404 `vault_missing`, 409 `login_key_exists` |
@@ -1714,6 +1715,13 @@ session without it to sign in again before showing the setup form.
 A bound session refuses any other browser's certificate (403 `forbidden`), so a
 browser that lost its key (for example after its site data was cleared while
 the relay cookie stayed) is asked to sign in again instead of unlocking.
+
+An authenticated session read includes `sessionExpiresAt` and, when eligible,
+`renewAfter` in Unix milliseconds. A full user sign-in on a trusted browser lasts
+30 days. Foreground activity in the final seven days renews both cookies for up
+to 30 days, capped at 90 days from browser verification. Ordinary and admin
+sessions keep their 14-day lifetime. Renewal preserves the browser binding,
+session identity, revocation checks and the original `recentAuth` clock.
 
 | Session | Created by | Allowed requests |
 | --- | --- | --- |

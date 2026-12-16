@@ -1,5 +1,6 @@
 import { playHaptic } from '../desktop/surface';
 import { currentSessionActor, observeSessionActor, sessionRevision } from './sessionActor';
+import { clearSessionLifetime, trackSession, watchSessionActivity } from './sessionLifetime';
 import { shareSessionRead, waitForThread } from './relayStartup';
 import { appPathname, appUrl } from './webBase';
 import { readAutoCollapseCompletedTurns } from './transcriptPreferences';
@@ -742,7 +743,9 @@ export const fetchRelaySession = shareSessionRead(async () => {
   const revision = sessionRevision();
   const result = await request<RelaySessionDto>('relay/auth/session', {
     cache: 'no-store',
+    signal: AbortSignal.timeout(15_000),
   });
+  if (typeof result?.authenticated !== 'boolean' || (result.authenticated && !result.user?.id)) throw new Error(translate('auth.unableToLoadTheRelayPortal'));
   const actor = result.authenticated && result.user ? `relay:${result.user.id}` : null;
   // A response begun under A must not reinstall A after another window signed in as B.
   if (revision !== sessionRevision() && currentSessionActor() !== actor) throw new Error(translate('auth.yourRelaySessionHasEndedSignIn'));
@@ -750,8 +753,13 @@ export const fetchRelaySession = shareSessionRead(async () => {
   observeSessionActor(result.authenticated && result.user ? workspaceActorScope : null);
   await setAccountSession(result.authenticated ? result.user?.id ?? null : null, (result as RelaySessionDto & { account?: AccountSessionState }).account ?? false);
   if (result.authenticated && result.user) await rememberAccountLogin(result.user);
+  if (currentSessionActor() === actor) trackSession(result);
   return result;
 });
+
+export function watchRelaySession() {
+  return watchSessionActivity(() => request('relay/auth/session/renew', { method: 'POST', signal: AbortSignal.timeout(15_000) }));
+}
 
 export async function relayLogin(input: {
   identifier: string;
@@ -825,6 +833,7 @@ export async function relayLogout() {
     return await request<RelaySessionDto>('relay/auth/logout', { method: 'POST' });
   } finally {
     observeSessionActor(null);
+    clearSessionLifetime();
     cancelAccountLogin(); await logoutAccount(); setStoredRelayToken(null);
     setSelectedRelayDeviceId(null); setSelectedRelayThreadId(null);
   }

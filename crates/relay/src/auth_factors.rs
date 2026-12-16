@@ -297,7 +297,7 @@ pub(crate) fn trust(
             environment(headers),
             browser_name(headers),
             now(),
-            now() + 30 * 24 * 60 * 60 * 1000
+            now() + super::session_renewal::lifetime(true)
         ],
     )?;
     Ok(token)

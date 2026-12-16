@@ -1,4 +1,5 @@
 import { useThreadReadState } from './useThreadReadState';
+import { SessionReconnect } from '../components/auth/SessionReconnect';
 import { ThreadMapProvider } from '../components/ThreadMapHost';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
@@ -21,19 +22,23 @@ import './web-shell.css';
 export default function WebEntry({ children }: { children: ReactNode }) {
   const [store, setStore] = useState<DesktopIndexStore | null>(null);
   const [signedOut, setSignedOut] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const location = useLocation();
   useEffect(() => {
     let cancelled = false, created: DesktopIndexStore | undefined;
     void (async () => {
       const session = await fetchRelaySession();
-      if (!session.authenticated || !session.user || session.user.role === 'admin') throw new Error('signed out');
+      if (cancelled) return;
+      if (!session.authenticated || !session.user || session.user.role === 'admin') { setSignedOut(true); return; }
       // A browser keeps live sockets only for the devices its page shows.
       created = new DesktopIndexStore(session.user.id, undefined, { liveDevices: 'focused' }); await created.hydrate();
       if (cancelled) return;
       setStore(created); created.start();
-    })().catch(() => { if (!cancelled) setSignedOut(true); });
+    })().catch(error => { if (!cancelled) setFailure(String(error)); });
     return () => { cancelled = true; created?.stop(); };
-  }, []);
+  }, [attempt]);
+  if (failure && !store) return <SessionReconnect error={failure} retry={() => { setFailure(null); setAttempt(value => value + 1); }} />;
   if (signedOut) return <Navigate to={'/relay-portal?returnTo=' + encodeURIComponent(location.pathname + location.search)} replace />;
   if (!store) return null;
   return <DesktopStoreContext.Provider value={store}><ThreadMapProvider><WebNavigation store={store}>{children}</WebNavigation></ThreadMapProvider></DesktopStoreContext.Provider>;

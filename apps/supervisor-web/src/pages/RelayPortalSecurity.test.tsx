@@ -13,6 +13,15 @@ vi.mock('../components/RelaySecurity', () => ({ usePendingLogin: () => useState(
 vi.mock('../components/auth/AccountSetupFlow', () => ({ AccountSetupFlow: ({ initialPassword }: { initialPassword?: string }) => <p>setup with {initialPassword}</p> }));
 vi.mock('../lib/accountVaultState', () => ({ createVault: state.create, openVault: vi.fn(), registerBrowser: vi.fn(), changeAccountPassword: vi.fn(),
   AccountTrustError: class extends Error { constructor(public code: string) { super(code); } } }));
+it('keeps the sign-in form hidden during a service outage', async () => {
+  state.session.mockRejectedValueOnce(new Error('Service unavailable'));
+  render(<MemoryRouter><RelayPortalPage /></MemoryRouter>);
+  const retry = await screen.findByRole('button', { name: translate('auth.retryConnection') });
+  expect(screen.queryByLabelText(translate('auth.password'))).toBeNull();
+  fireEvent.click(retry);
+  await screen.findByLabelText(translate('auth.password'));
+});
+
 async function signInFails() {
   const { AccountTrustError } = await import('../lib/accountVaultState');
   state.login.mockRejectedValue(new AccountTrustError('unauthorized'));

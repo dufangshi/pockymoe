@@ -49,6 +49,15 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if conn
+        .prepare("SELECT renewed_at FROM relay_auth_sessions LIMIT 0")
+        .is_err()
+    {
+        conn.execute(
+            "ALTER TABLE relay_auth_sessions ADD COLUMN renewed_at INTEGER",
+            [],
+        )?;
+    }
     // Hash of the invite code given when a Google/GitHub sign-up started; the
     // callback checks it before creating an account. NULL for sign-in starts.
     if conn
