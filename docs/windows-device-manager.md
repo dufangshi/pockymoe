@@ -40,7 +40,9 @@ requires a running native device and uses its authenticated loopback management
 API. The native worker owns restart and verification. The Manager does
 not roll back a migrated database. It waits during maintenance instead of
 starting a competing Supervisor. Reconnect reads `native/current.json` each
-time, so it follows updates started in Web Settings too.
+time, so it follows updates started in Web Settings too. After a workspace
+change, the Manager waits for a new Supervisor process and reports the
+maintenance error if the restart fails or rolls back.
 
 ## Existing installations
 

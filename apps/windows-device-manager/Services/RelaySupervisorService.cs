@@ -162,17 +162,25 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
             File.Move(receipt + ".tmp", receipt, true);
         }
         // Supervisor maintenance owns draining/recovery when applying the preference.
-        await ManagementAsync("/restart", true, cancellationToken);
+        var before = await ManagementAsync("", false, cancellationToken);
+        var previousPid = before.GetProperty("processId").GetInt32();
+        var accepted = await ManagementAsync("/restart", true, cancellationToken);
+        if (accepted.TryGetProperty("canRestart", out var allowed) && allowed.ValueKind == JsonValueKind.False)
+            throw new InvalidOperationException(accepted.TryGetProperty("reason", out var reason) ? AppLogger.Redact(reason.ToString()) : "Supervisor cannot restart to apply the workspace.");
         for (var i = 0; i < 120; i++)
         {
             await Task.Delay(1000, cancellationToken);
             try
             {
                 var current = await ManagementAsync("", false, cancellationToken);
-                if (current.TryGetProperty("job", out var job) && job.TryGetProperty("phase", out var phase))
+                if (current.TryGetProperty("job", out var job) && job.ValueKind == JsonValueKind.Object && job.TryGetProperty("phase", out var phase))
                 {
-                    if (phase.GetString() == "failed") throw new InvalidOperationException("Workspace restart failed. Open Web Settings for recovery details.");
-                    if (phase.GetString() == "completed") return;
+                    if (phase.GetString() is "failed" or "rollback-failed" or "rolled-back")
+                    {
+                        var detail = job.TryGetProperty("error", out var error) ? AppLogger.Redact(error.ToString()) : "Open Web Settings for recovery details.";
+                        throw new InvalidOperationException($"Workspace restart failed. {detail}");
+                    }
+                    if (phase.GetString() == "completed" && current.GetProperty("processId").GetInt32() != previousPid) return;
                 }
             }
             catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
