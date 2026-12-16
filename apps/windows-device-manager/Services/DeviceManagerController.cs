@@ -39,7 +39,7 @@ internal sealed class DeviceManagerController
     public bool HasSavedToken => RelayConfiguration.HasToken;
     public string? AvailableRemoteCodexVersion { get; private set; }
     private bool _legacyUpdater;
-    public string RuntimeUpdateMessage { get; private set; } = "Updates come from GitHub Releases.";
+    public string RuntimeUpdateMessage { get; private set; } = "";
     private bool RequiresNativeMigration => Runtime?.IsNative == true
         && !RuntimeProvisioner.SupportsNativeMaintenance(RuntimeState.ResolveNative()?.Version ?? Runtime.RemoteCodexVersion ?? "0.0.0");
     private const string NativeMigrationMessage = "Older runtime: Disconnect, then Connect to migrate safely.";
@@ -66,7 +66,7 @@ internal sealed class DeviceManagerController
             SupervisorState.Starting => new("Connection", "Supervisor is reconnecting to the Relay…", ProvisioningStepState.Running, 80),
             _ => new("Ready", HasSavedToken ? "Saved registration is ready to connect." : "Waiting for a device setup command.", ProvisioningStepState.Pending, 0)
         };
-        if (RequiresNativeMigration) RuntimeUpdateMessage = NativeMigrationMessage;
+        OfferBundledUpgrade();
         OnChanged();
 
         if (Settings.KeepOnline && HasSavedToken && Runtime?.IsNative == true && Runtime.IsUsable && State != SupervisorState.Running)
@@ -128,7 +128,7 @@ internal sealed class DeviceManagerController
             _startup.SetEnabled(startWithWindows);
             RelayConfiguration = RelayConfigurationSnapshot.Load(_logger);
             State = SupervisorState.Running;
-            RuntimeUpdateMessage = "Updates come from GitHub Releases.";
+            OfferBundledUpgrade();
             Report(new("Running", "Relay Supervisor is running and maintaining the outbound tunnel.", ProvisioningStepState.Complete, 100));
             _logger.Info("Device connected successfully.");
         }
@@ -182,6 +182,16 @@ internal sealed class DeviceManagerController
             SetBusy(false);
             _operationLock.Release();
         }
+    }
+
+    private void OfferBundledUpgrade()
+    {
+        AvailableRemoteCodexVersion = null;
+        RuntimeUpdateMessage = RequiresNativeMigration ? NativeMigrationMessage : "";
+        if (Runtime?.IsNative != true || RequiresNativeMigration || WindowsBundle.Release is not { } version
+            || !RuntimeProvisioner.IsNewerVersion(version, CurrentRemoteCodexVersion)) return;
+        _legacyUpdater = Version.Parse(CurrentRemoteCodexVersion) < new Version(0, 14, 28);
+        AvailableRemoteCodexVersion = version;
     }
 
     public async Task CheckRemoteCodexUpdateAsync(CancellationToken cancellationToken = default)
@@ -256,7 +266,7 @@ internal sealed class DeviceManagerController
                 catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { continue; }
                 if (status.TryGetProperty("job", out var job) && job.ValueKind == System.Text.Json.JsonValueKind.Object && job.TryGetProperty("phase", out var phase))
                 {
-                    if (phase.GetString() == "failed") throw new InvalidOperationException(job.TryGetProperty("error", out var error)
+                    if (phase.GetString() is "failed" or "rollback-failed") throw new InvalidOperationException(job.TryGetProperty("error", out var error)
                         ? AppLogger.Redact(error.ToString()) : "The update worker failed. See the device logs.");
                     if (phase.GetString() != "completed") continue;
                 }

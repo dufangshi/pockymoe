@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 
 namespace RemoteCodex.DeviceManager.Infrastructure;
 
@@ -9,11 +10,13 @@ internal static class SelfInstaller
         var sourcePath = Environment.ProcessPath
             ?? throw new InvalidOperationException("The executable path is unavailable.");
         Directory.CreateDirectory(Path.GetDirectoryName(installedPath)!);
-        StopExistingInstalledInstance(installedPath);
-
-        var temporaryPath = $"{installedPath}.{Environment.ProcessId}.new";
-        File.Copy(sourcePath, temporaryPath, overwrite: true);
-        File.Move(temporaryPath, installedPath, overwrite: true);
+        if (!SameBuild(sourcePath, installedPath))
+        {
+            StopExistingInstalledInstance(installedPath);
+            var temporaryPath = $"{installedPath}.{Environment.ProcessId}.new";
+            File.Copy(sourcePath, temporaryPath, overwrite: true);
+            File.Move(temporaryPath, installedPath, overwrite: true);
+        }
 
         var startInfo = new ProcessStartInfo
         {
@@ -29,6 +32,14 @@ internal static class SelfInstaller
 
         _ = Process.Start(startInfo)
             ?? throw new InvalidOperationException("The installed application could not be started.");
+    }
+
+    private static bool SameBuild(string sourcePath, string installedPath)
+    {
+        if (!File.Exists(installedPath) || new FileInfo(sourcePath).Length != new FileInfo(installedPath).Length) return false;
+        using var source = File.OpenRead(sourcePath);
+        using var installed = File.OpenRead(installedPath);
+        return SHA256.HashData(source).SequenceEqual(SHA256.HashData(installed));
     }
 
     private static void StopExistingInstalledInstance(string installedPath)

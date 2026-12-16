@@ -40,7 +40,7 @@ internal sealed class MainForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
         Font = new Font("Segoe UI", 10F);
-        ClientSize = new Size(610, 468);
+        ClientSize = new Size(610, 488);
         MinimumSize = new Size(510, 380);
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
         var root = Grid([0], [92, 4, 0, 48]);
@@ -299,7 +299,7 @@ internal sealed class MainForm : Form
             if (!Clipboard.ContainsText())
             {
                 _pasteStateLabel.ForeColor = ErrorColor;
-                _pasteStateLabel.Text = "The clipboard does not contain text.";
+                _pasteStateLabel.Text = Local("The clipboard does not contain text.", "剪贴板中没有文字。");
                 return;
             }
             _pasteConfigurationTextBox.Text = Clipboard.GetText(TextDataFormat.Text).ReplaceLineEndings(" ");
@@ -344,11 +344,7 @@ internal sealed class MainForm : Form
         _pasteConfigurationTextBox.ClearUndo();
         _isApplyingPaste = false;
         _pasteStateLabel.ForeColor = OnlineColor;
-        _pasteStateLabel.Text = configuration.SetupCode is not null
-            ? "Setup code ready. Connect to enroll this device."
-            : configuration.AccountKey is not null
-                ? "Account-bound configuration ready. Connect to continue."
-                : "Device configuration ready. Connect to continue.";
+        _pasteStateLabel.Text = Local("Configuration ready. Select Connect to continue.", "配置已读取，点击「连接」继续。");
     }
 
     private async void CheckUpdateClicked(object? sender, EventArgs eventArgs)
@@ -371,7 +367,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception exception)
         {
-            MessageBox.Show(this, AppLogger.Redact(exception.Message), "Update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, AppLogger.Redact(exception.Message), Local("Update failed", "更新失败"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -481,7 +477,10 @@ internal sealed class MainForm : Form
         var version = native ? _controller.CurrentRemoteCodexVersion : _controller.Runtime?.IsUsable == true ? "Legacy npm" : Local("Not installed", "未安装");
         _runtimeTitle.Text = $"Supervisor    {version}";
         var target = _controller.AvailableRemoteCodexVersion;
-        _runtimeUpdate.Text = running ? _controller.RuntimeUpdateMessage : Local("Connect to check for Supervisor updates.", "连接设备后可检查 Supervisor 更新。");
+        _runtimeUpdate.Text = !running ? Local("Connect to check for Supervisor updates.", "连接设备后可检查 Supervisor 更新。")
+            : _controller.RuntimeUpdateMessage.Length > 0 ? _controller.RuntimeUpdateMessage
+            : target != null ? Local("Finish active tasks before upgrading.", "请在当前任务结束后更新。")
+            : Local("Updates apply to this computer only.", "仅更新本机的 Supervisor。");
         _update.Text = target == null ? Local("Check for updates", "检查更新") : Local($"Update to {target}", $"更新到 {target}");
         _update.Enabled = !busy && running && native;
         _update.Primary = _update.Enabled && target != null;

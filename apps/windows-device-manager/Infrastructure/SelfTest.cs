@@ -243,10 +243,11 @@ internal static class SelfTest
             Require(runtime.RemoteCodexVersion == "0.13.45", "Old Windows setup fixture");
             var controller = new DeviceManagerController(logger, provisioner, service, new StartupRegistrationService());
             await controller.InitializeAsync();
-            await controller.CheckRemoteCodexUpdateAsync();
-            Require(controller.AvailableRemoteCodexVersion == WindowsBundle.Release, "Select newest actual Windows build");
+            Require(controller.AvailableRemoteCodexVersion == WindowsBundle.Release, "Offer bundled Windows build on launch");
             await controller.UpdateRemoteCodexAsync();
             Require(controller.CurrentRemoteCodexVersion == WindowsBundle.Release && controller.State == SupervisorState.Running, "Old Supervisor upgraded and reconnected");
+            await controller.CheckRemoteCodexUpdateAsync();
+            Require(controller.AvailableRemoteCodexVersion == null, "No incompatible updates offered after upgrade");
             Require(File.ReadAllBytes(identity).SequenceEqual(identityBytes), "Device identity retained after upgrade");
             beforePid = (await service.ManagementAsync("", false, CancellationToken.None)).GetProperty("processId").GetInt32();
             logger.Info("Upgraded 0.13.45 to the verified Windows release.");
