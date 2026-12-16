@@ -1,4 +1,5 @@
 import { ProductHeader } from '../components/ProductHeader';
+import { SessionReconnect } from '../components/auth/SessionReconnect';
 import { translate } from '@pockymoe/thread-ui/i18n';
 import { useContext, useEffect, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
@@ -35,22 +36,22 @@ function StandaloneWebDevicesRoute() {
   const [ownStore, setStore] = useState<DesktopIndexStore | null>(null);
   const store = mobile ? mobileIndex : ownStore;
   const [signedOut, setSignedOut] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let cancelled = false, created: DesktopIndexStore | undefined;
-    if (mobile) {
-      // Signed out: the host's index never arrives; send the reader to sign in.
-      void fetchRelaySession().then(session => { if (!cancelled && (!session.authenticated || !session.user || session.user.role === 'admin')) setSignedOut(true); }).catch(() => { if (!cancelled) setSignedOut(true); });
-      return () => { cancelled = true; };
-    }
     void (async () => {
       const session = await fetchRelaySession();
-      if (!session.authenticated || !session.user || session.user.role === 'admin') throw new Error('signed out');
+      if (cancelled) return;
+      if (!session.authenticated || !session.user || session.user.role === 'admin') { setSignedOut(true); return; }
+      if (mobile) return;
       created = new DesktopIndexStore(session.user.id, undefined, { liveDevices: 'focused' }); await created.hydrate();
       if (cancelled) return;
       setStore(created); created.start();
-    })().catch(() => { if (!cancelled) setSignedOut(true); });
+    })().catch(error => { if (!cancelled) setFailure(String(error)); });
     return () => { cancelled = true; created?.stop(); };
-  }, [mobile]);
+  }, [mobile, attempt]);
+  if (failure && !store) return <SessionReconnect error={failure} retry={() => { setFailure(null); setAttempt(value => value + 1); }} />;
   if (signedOut) return <Navigate to={'/relay-portal?returnTo=' + encodeURIComponent(location.pathname + location.search)} replace />;
   if (!store) return null;
   return <DesktopStoreContext.Provider value={store}>

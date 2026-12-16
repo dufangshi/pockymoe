@@ -1,4 +1,5 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { fetchRelaySession } from './lib/api';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -83,6 +84,20 @@ describe('RootRoute', () => {
 });
 
 describe('unauthenticated Relay redirects', () => {
+  it.each(['gate', 'devices', 'mobile'])('waits for a confirmed session result after disconnection at %s', async scenario => {
+    if (scenario === 'mobile') state.surface = 'mobile';
+    vi.mocked(fetchRelaySession).mockRejectedValueOnce(new TypeError('network unavailable'));
+    render(<MemoryRouter initialEntries={['/desktop/devices']}><Routes>
+      <Route path="/relay-portal" element={<LocationEcho />} />
+      <Route path="/desktop/devices" element={scenario === 'gate' ? <RelayGate>Protected content</RelayGate> : <WebDevicesRoute />} />
+    </Routes></MemoryRouter>);
+    await screen.findByRole('button', { name: /retry connection/i });
+    expect(screen.queryByTestId('location')).toBeNull();
+    expect(screen.queryByText('Protected content')).toBeNull();
+    fireEvent(window, new Event('online'));
+    expect(await screen.findByTestId('location')).toHaveTextContent('/relay-portal?returnTo=%2Fdesktop%2Fdevices');
+  });
+
   it('redirects /desktop/devices cleanly to /relay-portal through RelayGate without mounting children', async () => {
     render(
       <MemoryRouter initialEntries={['/desktop/devices']}>

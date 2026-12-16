@@ -158,8 +158,37 @@ pub(crate) fn login_response_mode(
     if mode == crate::account::RESET {
         crate::account::consume_reset(conn, &user.id)?;
     }
-    let token =
-        super::create_session(conn, &state.store.session_secret, &user.id).map_err(internal)?;
+    let trust = remember
+        .then(|| factors::trust(conn, &user.id, headers))
+        .transpose()
+        .map_err(internal)?;
+    let browser_token = trust
+        .clone()
+        .or_else(|| security::cookie(headers, "remote_codex_trusted_browser"));
+    let browser = match browser_token {
+        Some(value) => conn
+            .query_row(
+                "SELECT id,created_at FROM relay_trusted_browsers
+             WHERE token_hash=?1 AND user_id=?2 AND expires_at>?3 AND environment=?4",
+                params![
+                    security::token_hash(&value),
+                    user.id,
+                    factors::now(),
+                    factors::environment(headers)
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(internal)?,
+        None => None,
+    };
+    let trusted_since = browser
+        .as_ref()
+        .filter(|_| mode == crate::account::FULL && user.role != "admin")
+        .map(|(_, created)| *created);
+    let (token, lifetime) =
+        super::issue_session(conn, &state.store.session_secret, &user.id, trusted_since)
+            .map_err(internal)?;
     // Keep RESET through the factor challenge and consume it above, but a user
     // without a vault needs the ordinary setup permissions after authentication.
     let session_mode =
@@ -176,34 +205,30 @@ pub(crate) fn login_response_mode(
     if strong && (!oauth_recovery || factors::has_factors(conn, &user.id)) {
         factors::mark_strong(conn, &token).map_err(internal)?;
     }
-    let trust = if remember {
-        Some(factors::trust(conn, &user.id, headers).map_err(internal)?)
-    } else {
-        None
-    };
-    let browser_token = trust
-        .clone()
-        .or_else(|| security::cookie(headers, "remote_codex_trusted_browser"));
-    let browser_id: Option<String> = browser_token.and_then(|t| conn.query_row("SELECT id FROM relay_trusted_browsers WHERE token_hash=?1 AND user_id=?2 AND expires_at>?3",params![security::token_hash(&t),user.id,factors::now()],|r|r.get(0)).optional().ok().flatten());
     conn.execute(
         "UPDATE relay_auth_sessions SET environment=?2,trusted_browser_id=?3 WHERE token_hash=?1",
         params![
             security::token_hash(&token),
             factors::browser_name(headers),
-            browser_id
+            browser.map(|(id, _)| id)
         ],
     )
     .map_err(internal)?;
     let session = crate::account::session_json(conn, user, &state.oauth, &token);
-    let mut response = super::with_session_cookie(
+    let mut response = super::session_cookie(
         Json(json!({"token":token,"account":session["account"],"session":session})).into_response(),
         &token,
+        lifetime / 1000,
     );
     if user.role == "admin" {
         response.headers_mut().insert(header::SET_COOKIE,format!("remote_codex_relay_admin_session={token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=1209600").parse().unwrap());
     }
     if let Some(trust) = trust {
-        response.headers_mut().append(header::SET_COOKIE,format!("remote_codex_trusted_browser={trust}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000").parse().unwrap());
+        super::session_renewal::trust_cookie(
+            &mut response,
+            &trust,
+            super::session_renewal::lifetime(true) / 1000,
+        );
     }
     response.headers_mut().append(header::SET_COOKIE,"remote_codex_factor_challenge=; HttpOnly; Secure; SameSite=Lax; Path=/relay/auth; Max-Age=0".parse().unwrap());
     tx.commit().map_err(internal)?;
@@ -349,8 +374,8 @@ async fn summary(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiR
     let conn = state.store.conn.lock().await;
     let (user, token) = auth(&conn, &state, &headers)?;
     let session_hash = security::token_hash(&token);
-    let mut stmt = conn.prepare("SELECT token_hash,environment,created_at,expires_at FROM relay_auth_sessions WHERE user_id=?1 AND expires_at>?2 ORDER BY created_at DESC").map_err(internal)?;
-    let sessions = stmt.query_map(params![user.id,factors::now()],|r| { let id:String=r.get(0)?; Ok(json!({"current":id==session_hash,"id":id,"name":r.get::<_,String>(1)?,"createdAt":r.get::<_,i64>(2)?,"expiresAt":r.get::<_,i64>(3)?})) }).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+    let mut stmt = conn.prepare("SELECT token_hash,environment,created_at,expires_at,renewed_at FROM relay_auth_sessions WHERE user_id=?1 AND expires_at>?2 ORDER BY created_at DESC").map_err(internal)?;
+    let sessions = stmt.query_map(params![user.id,factors::now()],|r| { let id:String=r.get(0)?; Ok(json!({"current":id==session_hash,"id":id,"name":r.get::<_,String>(1)?,"createdAt":r.get::<_,i64>(2)?,"expiresAt":r.get::<_,i64>(3)?,"renewedAt":r.get::<_,Option<i64>>(4)?})) }).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
     let mut stmt = conn.prepare("SELECT id,name,created_at,expires_at,last_used_at FROM relay_trusted_browsers WHERE user_id=?1 AND expires_at>?2 ORDER BY last_used_at DESC").map_err(internal)?;
     let browsers = stmt.query_map(params![user.id,factors::now()],|r| Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"createdAt":r.get::<_,i64>(2)?,"expiresAt":r.get::<_,i64>(3)?,"lastUsedAt":r.get::<_,i64>(4)?}))).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
     let mut stmt = conn.prepare("SELECT id,name,created_at,last_used_at FROM relay_passkeys WHERE user_id=?1 ORDER BY created_at DESC").map_err(internal)?;

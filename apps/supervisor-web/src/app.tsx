@@ -16,6 +16,7 @@ import { appUrl, webBase } from './lib/webBase';
 import { HostCapabilitiesProvider, UnscopedOnly, useHostScope } from './lib/hostCapabilities';
 import { relayDeviceIdFromPath, threadIdFromPath } from './lib/relayRoutes';
 import { AccountSessionGate } from './components/AccountSessionGate';
+import { SessionReconnect } from './components/auth/SessionReconnect';
 import { WorkspaceDocumentNavigationGuard } from "./components/WorkspaceDocumentNavigationGuard";
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { installNotificationRouteResponder } from './lib/relayPush';
@@ -69,6 +70,7 @@ import {
   fetchAuthSession,
   readSelectedRelayDeviceId,
   fetchRelaySession,
+  watchRelaySession,
   login,
   relayModeActive,
 } from './lib/api';
@@ -669,8 +671,10 @@ function AuthGate({ children }: { children: React.ReactNode }) {
 export function RelayGate({ children }: { children: React.ReactNode }) {
   const { locale: i18nLocale } = useI18n();
   const location = useLocation();
+  const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<
     | { status: 'checking' }
+    | { status: 'reconnect'; message: string }
     | { status: 'authenticated'; session: RelaySessionDto; revision: number }
     | { status: 'loginRequired' }
   >({ status: 'checking' });
@@ -692,15 +696,22 @@ export function RelayGate({ children }: { children: React.ReactNode }) {
             : { status: 'loginRequired' },
         );
       })
-      .catch(() => {
+      .catch((error) => {
         if (!cancelled) {
-          setState({ status: 'loginRequired' });
+          setState({ status: 'reconnect', message: error instanceof Error ? error.message : String(error) });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
+
+  useEffect(() => state.status === 'authenticated' ? watchRelaySession() : undefined, [state.status]);
+
+  if (state.status === 'reconnect') return <SessionReconnect error={state.message} retry={() => {
+    setState({ status: 'checking' });
+    setAttempt(current => current + 1);
+  }} />;
 
   if (state.status === 'checking') {
     return (

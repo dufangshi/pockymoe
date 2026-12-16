@@ -1,4 +1,6 @@
 import { devicesHref } from '../lib/devicesRoute';
+import { SessionReconnect } from '../components/auth/SessionReconnect';
+import { signInReason } from '../lib/sessionLifetime';
 import { openOAuth } from '../mobile/auth';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
@@ -115,6 +117,8 @@ export function RelayPortalPage() {
       if (next.authenticated && next.user?.role === 'admin') { setAdmin(true); setSession(null); return; }
       setAdmin(false);
       setSession(next);
+      const reason = signInReason();
+      if (!next.authenticated && reason && !oauthReturn) setNotice(translate(reason));
       // The account gate in front of the app finishes setup, unlock and resets.
       if (next.authenticated) continueToRequestedPage();
     } catch (caught) {
@@ -149,6 +153,7 @@ export function RelayPortalPage() {
   }
 
   if (loading) return <AuthLoading />;
+  if (error) return <SessionReconnect error={error} retry={() => void load()} />;
   if (finished?.kind === 'setup') {
     return (
       <AuthShell>
@@ -190,12 +195,10 @@ export function RelayPortalPage() {
   return (
     <AuthShell>
       <SignInPanel
-        initialError={error}
         initialNotice={notice ? { tone: 'info', text: notice } : oauthReturn?.register ? null : oauthReturn?.notice ?? null}
         oauthRegister={oauthReturn?.register ? oauthReturn : undefined}
         onAuthenticated={handleAuthenticated}
         onRegistered={(code, pending) => setFinished({ kind: 'recovery-code', code, pending })}
-        onRetry={error ? load : undefined}
         key={registrationLink ?? 'portal'}
         registrationLink={registrationLink}
         onLeaveRegistrationLink={() => navigate({ pathname: location.pathname, search: location.search }, { replace: true })}
@@ -208,10 +211,9 @@ export function RelayPortalPage() {
 
 type View = 'signin' | 'register' | 'reset';
 
-function SignInPanel({ registrationEnabled, settings, initialError, initialNotice, oauthRegister, registrationLink, onLeaveRegistrationLink, onAuthenticated, onRegistered, onRetry }: {
+function SignInPanel({ registrationEnabled, settings, initialNotice, oauthRegister, registrationLink, onLeaveRegistrationLink, onAuthenticated, onRegistered }: {
   registrationEnabled: boolean;
   settings: RelaySessionDto['registrationSettings'];
-  initialError: string | null;
   initialNotice: SignInNotice | null;
   /** Back from Google/GitHub with no account and an invite code to enter. */
   oauthRegister: OAuthReturn | undefined;
@@ -219,7 +221,6 @@ function SignInPanel({ registrationEnabled, settings, initialError, initialNotic
   onLeaveRegistrationLink: () => void;
   onAuthenticated: (password?: string) => Promise<void>;
   onRegistered: (recoveryCode: string, pendingApproval: boolean) => void;
-  onRetry: (() => Promise<void>) | undefined;
 }) {
   useI18n();
   const navigate = useNavigate();
@@ -228,7 +229,7 @@ function SignInPanel({ registrationEnabled, settings, initialError, initialNotic
   const [challenge, setChallenge] = usePendingLogin();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(initialError);
+  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<SignInNotice | null>(initialNotice);
   const [busy, setBusy] = useState(false);
   // Shown after a failed sign-in: older accounts finish the upgrade with their old password.
@@ -237,7 +238,6 @@ function SignInPanel({ registrationEnabled, settings, initialError, initialNotic
   // The password a legacy upgrade signed in with, reused to create the vault.
   const [upgradePassword, setUpgradePassword] = useState<string>();
 
-  useEffect(() => { setError(initialError); }, [initialError]);
   useEffect(() => { setNotice(initialNotice); }, [initialNotice]);
   function go(next: View) { setView(next); setError(null); setNotice(null); setLegacy(null); setPassword(''); setPendingOAuth(null); }
 
@@ -341,8 +341,7 @@ function SignInPanel({ registrationEnabled, settings, initialError, initialNotic
             </button>
           </div>
         ) : null}
-        <AuthSubmit busy={busy} disabled={!identifier || !password} error={error}
-          onRetry={onRetry && error === initialError ? () => void onRetry() : undefined}>{translate('auth.signIn')}</AuthSubmit>
+        <AuthSubmit busy={busy} disabled={!identifier || !password} error={error}>{translate('auth.signIn')}</AuthSubmit>
       </form>
     </AuthCard>
   );

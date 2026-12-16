@@ -457,6 +457,8 @@ export interface RelayProjectDeviceDto {
 
 export interface RelaySessionDto {
   authenticated: boolean;
+  sessionExpiresAt?: number;
+  renewAfter?: number;
   user: RelayUserDto | null;
   registrationEnabled: boolean;
   registrationSettings?: RelayRegistrationSettingsDto;

@@ -32,6 +32,7 @@ mod route_acl;
 mod sandbox_offers;
 mod sandboxes;
 mod security;
+mod session_renewal;
 mod share_activity;
 mod share_input;
 mod share_presence;
@@ -278,6 +279,7 @@ pub async fn serve() -> Result<()> {
         .route("/relay/auth/login", post(login))
         .route("/relay/auth/logout", post(logout))
         .route("/relay/auth/session", get(session))
+        .route("/relay/auth/session/renew", post(session_renewal::renew))
         .route(
             "/relay/auth/oauth/{provider}/start",
             get(oauth_start).post(oauth_start_with_invite),
@@ -481,12 +483,25 @@ struct SessionPayload {
 }
 
 fn create_session(conn: &Connection, session_secret: &str, user_id: &str) -> Result<String> {
+    issue_session(conn, session_secret, user_id, None).map(|(token, _)| token)
+}
+
+fn issue_session(
+    conn: &Connection,
+    session_secret: &str,
+    user_id: &str,
+    trusted_since: Option<i64>,
+) -> Result<(String, i64)> {
     let mut nonce = [0_u8; 16];
     OsRng.fill_bytes(&mut nonce);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let now = auth_factors::now();
+    let limit = trusted_since.map_or(now + session_renewal::lifetime(false), |start| {
+        start + session_renewal::MAX_LIFETIME
+    });
+    let lifetime = session_renewal::lifetime(trusted_since.is_some()).min(limit - now);
     let payload = SessionPayload {
         user_id: user_id.to_string(),
-        expires_at: now + 14 * 24 * 60 * 60 * 1000,
+        expires_at: limit as u64,
         nonce: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
     };
     let payload =
@@ -501,8 +516,8 @@ fn create_session(conn: &Connection, session_secret: &str, user_id: &str) -> Res
         params![now],
     )?;
     conn.execute("INSERT INTO relay_auth_sessions(token_hash,user_id,created_at,expires_at) VALUES (?1,?2,?3,?4)",
-        params![security::token_hash(&token), user_id, now, now + 14 * 24 * 60 * 60 * 1000])?;
-    Ok(token)
+        params![security::token_hash(&token), user_id, now, now + lifetime])?;
+    Ok((token, lifetime))
 }
 
 fn verify_session(session_secret: &str, token: &str) -> Option<SessionPayload> {
@@ -694,9 +709,13 @@ fn extract_session_token(headers: &HeaderMap, query: &TokenQuery) -> Option<Stri
 }
 
 fn load_user_by_id(conn: &Connection, user_id: &str) -> Option<UserRow> {
+    query_user_by_id(conn, user_id).ok().flatten()
+}
+
+fn query_user_by_id(conn: &Connection, user_id: &str) -> rusqlite::Result<Option<UserRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, email, username, role, enabled, created_at, (SELECT avatar_data_url FROM relay_user_profiles WHERE user_id=relay_users.id) FROM relay_users WHERE id=?1",
-    ).ok()?;
+    )?;
     stmt.query_row(params![user_id], |row| {
         Ok(UserRow {
             id: row.get(0)?,
@@ -709,8 +728,6 @@ fn load_user_by_id(conn: &Connection, user_id: &str) -> Option<UserRow> {
         })
     })
     .optional()
-    .ok()
-    .flatten()
 }
 
 fn load_user_by_session(conn: &Connection, session_secret: &str, token: &str) -> Option<UserRow> {
@@ -799,10 +816,14 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-fn with_session_cookie(mut response: Response, token: &str) -> Response {
+fn with_session_cookie(response: Response, token: &str) -> Response {
+    session_cookie(response, token, session_renewal::lifetime(false) / 1000)
+}
+
+fn session_cookie(mut response: Response, token: &str, seconds: i64) -> Response {
     let value = format!(
         "remote_codex_relay_session={token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
-        14 * 24 * 60 * 60
+        seconds
     );
     if let Ok(value) = value.parse() {
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -1444,18 +1465,19 @@ async fn session(
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
-) -> Json<Value> {
+) -> Response {
     let token = extract_session_token(&headers, &query);
-    let user = match token.as_deref() {
-        Some(token) => state.store.session(token).await.map(|session| session.user),
-        None => None,
-    };
     // Read-only: on the read pool.
     let conn = state.store.read().await;
-    Json(match (user, token) {
-        (Some(user), Some(token)) => account::session_json(&conn, &user, &state.oauth, &token),
+    let value = match token
+        .as_deref()
+        .map(|token| session_renewal::describe(&conn, token, &state))
+    {
+        Some(Ok(Some(value))) => value,
+        Some(Err(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         _ => session_json(&conn, None, &state.oauth),
-    })
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 
 #[derive(Deserialize, Default)]
