@@ -78,6 +78,7 @@ internal sealed class DeviceManagerContext : ApplicationContext
 
     public void ShowMainWindow()
     {
+        if (AppPaths.IsTestEnvironment) _logger.Info($"Show requested: disposed={_mainForm.IsDisposed}, invoke={_mainForm.InvokeRequired}");
         if (_mainForm.IsDisposed)
         {
             return;
@@ -95,6 +96,7 @@ internal sealed class DeviceManagerContext : ApplicationContext
         }
         _mainForm.Activate();
         _mainForm.BringToFront();
+        if (AppPaths.IsTestEnvironment) _logger.Info($"Window {_mainForm.Handle} visible={_mainForm.Visible}, state={_mainForm.WindowState}");
     }
 
     protected override void Dispose(bool disposing)

@@ -45,6 +45,7 @@ internal static class Program
                 if (SelfInstaller.SameBuild(Environment.ProcessPath!, installedPath))
                 {
                     using var instance = new SingleInstanceCoordinator();
+                    if (AppPaths.IsTestEnvironment) new AppLogger().Info($"Manual launch {Environment.ProcessId}, primary: {instance.IsPrimary}");
                     if (!instance.IsPrimary)
                     {
                         await instance.NotifyPrimaryAsync();

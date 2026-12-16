@@ -70,6 +70,7 @@ internal sealed class SingleInstanceCoordinator : IDisposable
             if (EventWaitHandle.TryOpenExisting(ShowEvent, out var signal))
             {
                 using (signal) signal.Set();
+                if (AppPaths.IsTestEnvironment) new AppLogger().Info("Sent window activation event");
                 return;
             }
             await using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.Asynchronous);

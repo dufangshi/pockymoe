@@ -79,11 +79,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'manager-window'
           $installed = [IO.Path]::GetFullPath((Join-Path $env:POCKYMOE_DEVICE_MANAGER_TEST_ROOT 'local-app-data/RemoteCodex/DeviceManager/RemoteCodex.DeviceManager.exe'))
+          Add-Type -Name WindowProbe -Namespace ManagerTest -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr handle);'
           $exe = Join-Path $PWD 'artifacts/windows-device-manager/win-x64/RemoteCodex.DeviceManager.exe'
           function Wait-ManagerWindow([bool]$Visible) {
             for ($attempt = 0; $attempt -lt 100; $attempt++) {
               $manager = Get-Process -Name 'RemoteCodex.DeviceManager' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed }
-              if ($manager -and (($manager.MainWindowHandle -ne [IntPtr]::Zero) -eq $Visible)) { return $manager }
+              if ($manager) {
+                $manager.Refresh()
+                $handle = if ($null -ne $originalHandle) { $originalHandle } else { $manager.MainWindowHandle }
+                if ([ManagerTest.WindowProbe]::IsWindowVisible($handle) -eq $Visible) { return $manager }
+              }
               Start-Sleep -Milliseconds 200
             }
             Get-Process -Name 'RemoteCodex.DeviceManager' -ErrorAction SilentlyContinue | Select-Object Id,Path,MainWindowHandle,MainWindowTitle | Out-Host
@@ -94,6 +99,7 @@ jobs:
           try {
             Start-Process -FilePath $exe
             $first = Wait-ManagerWindow $true
+            $originalHandle = $first.MainWindowHandle
             Write-Host "Opened Manager window in $($first.Id)"
             if (!$first.CloseMainWindow()) { throw 'Cannot close Manager to the tray.' }
             $null = Wait-ManagerWindow $false
