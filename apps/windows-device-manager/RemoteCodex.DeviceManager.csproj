@@ -14,10 +14,11 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <PublishTrimmed>false</PublishTrimmed>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <DebugType>embedded</DebugType>
-    <Version>0.4.0</Version>
+    <Version>0.4.1</Version>
     <AssemblyTitle>Pockymoe Device Manager</AssemblyTitle>
     <Product>Pockymoe Device Manager</Product>
     <Description>Windows tray application for a Pockymoe Relay Device.</Description>

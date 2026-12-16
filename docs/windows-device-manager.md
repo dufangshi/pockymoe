@@ -44,6 +44,17 @@ time, so it follows updates started in Web Settings too. After a workspace
 change, the Manager waits for a new Supervisor process and reports the
 maintenance error if the restart fails or rolls back.
 
+From Manager 0.4.1, **Check for updates** shows the newest Windows version and
+the Supervisor's explanation when a newer GitHub release skips Windows. The
+last update or restart can have failed even if the current version is online.
+**Update details** shows the running and installed versions, maintenance phase,
+error and a redacted excerpt from the job's own local `update.log` when available.
+Review local file paths before sharing copied details. The progress bar follows
+maintenance stages, not downloaded bytes. The Manager follows the native journal
+beside the configured database while the local API restarts, ignores previous
+jobs, and verifies the new PID, version and Relay connection after completion.
+The compressed EXE still includes .NET and the verified offline installation.
+
 ## Existing installations
 
 The executable/assembly name, mutex/pipe, current-user startup registry value,

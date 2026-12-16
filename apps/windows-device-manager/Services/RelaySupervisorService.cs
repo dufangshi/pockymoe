@@ -63,7 +63,7 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
     }
     private static int Port => int.TryParse(Saved("POCKYMOE_RELAY_SUPERVISOR_PORT"), out var port) ? port : ProductManifest.DefaultSupervisorPort;
     private static HttpClient LocalClient() => new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
-    public async Task<JsonElement> ManagementAsync(string action, bool post, CancellationToken cancellationToken)
+    private void RecoverLaunchers()
     {
         if (_maintenanceLaunchers is not null && _supervisorLaunchers is not null)
         {
@@ -71,6 +71,9 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
             if (RuntimeState.ResolveNative() is { } installed)
                 WindowsSupervisorLauncher.TryRecoverSetup(installed.Version, _supervisorLaunchers, logger);
         }
+    }
+    public async Task<JsonElement> ManagementAsync(string action, bool post, CancellationToken cancellationToken)
+    {
         if (post && action is "/restart" or "/update")
         {
             _maintenanceBinary = null;
@@ -84,14 +87,20 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
         login.EnsureSuccessStatusCode();
         using var response = post ? await client.PostAsync(root + "/api/management/supervisor" + action, new StringContent("{}", System.Text.Encoding.UTF8, "application/json"), cancellationToken)
             : await client.GetAsync(root + "/api/management/supervisor" + action, cancellationToken);
-        if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Device management returned {(int)response.StatusCode}. Use Web Settings to inspect the device.");
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-        if (body.RootElement.TryGetProperty("job", out var job) && job.ValueKind == JsonValueKind.Object && job.TryGetProperty("phase", out var phase)
-            && phase.GetString() is "completed" or "failed")
+        var content = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (!response.IsSuccessStatusCode)
         {
-            _maintenanceLaunchers = null;
-            _supervisorLaunchers = null;
+            var detail = response.ReasonPhrase;
+            try
+            {
+                using var failure = JsonDocument.Parse(content);
+                if (failure.RootElement.ValueKind == JsonValueKind.Object && failure.RootElement.TryGetProperty("message", out var message)
+                    && message.ValueKind == JsonValueKind.String) detail = message.GetString();
+            }
+            catch (JsonException) { }
+            throw new InvalidOperationException(AppLogger.Redact($"Supervisor{action} (HTTP {(int)response.StatusCode}): {detail}"));
         }
+        using var body = JsonDocument.Parse(content);
         return body.RootElement.Clone();
     }
     public async Task<SupervisorState> GetStateAsync(RuntimeState runtime, CancellationToken cancellationToken)
@@ -167,48 +176,78 @@ internal sealed class RelaySupervisorService(ProcessRunner runner, AppLogger log
         var accepted = await ManagementAsync("/restart", true, cancellationToken);
         if (accepted.TryGetProperty("canRestart", out var allowed) && allowed.ValueKind == JsonValueKind.False)
             throw new InvalidOperationException(accepted.TryGetProperty("reason", out var reason) ? AppLogger.Redact(reason.ToString()) : "Supervisor cannot restart to apply the workspace.");
-        for (var i = 0; i < 120; i++)
-        {
-            await Task.Delay(1000, cancellationToken);
-            try
-            {
-                var current = await ManagementAsync("", false, cancellationToken);
-                if (current.TryGetProperty("job", out var job) && job.ValueKind == JsonValueKind.Object && job.TryGetProperty("phase", out var phase))
-                {
-                    if (phase.GetString() is "failed" or "rollback-failed" or "rolled-back")
-                    {
-                        var detail = job.TryGetProperty("error", out var error) ? AppLogger.Redact(error.ToString()) : "Open Web Settings for recovery details.";
-                        throw new InvalidOperationException($"Workspace restart failed. {detail}");
-                    }
-                    if (phase.GetString() == "completed" && current.GetProperty("processId").GetInt32() != previousPid) return;
-                }
-            }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
-        }
-        throw new TimeoutException("Workspace preference saved; restart is still pending in Web Settings.");
+        await WaitForMaintenanceAsync(accepted, "restart", before.GetProperty("runningVersion").GetString()!, previousPid,
+            MaintenanceJob.FromStatus(before)?.Key, null, cancellationToken);
     }
 
-    internal static bool MaintenancePending()
+    internal async Task WaitForMaintenanceAsync(JsonElement accepted, string action, string target, int previousPid,
+        string? previousKey, Action<MaintenanceJob>? report, CancellationToken cancellationToken)
+    {
+        var expected = MaintenanceJob.FromStatus(accepted)?.Key;
+        var timer = Stopwatch.StartNew();
+        var timeout = TimeSpan.FromMinutes(action == "restart" ? 2 : 10);
+        string? lastError = null;
+        while (timer.Elapsed < timeout)
+        {
+            await Task.Delay(750, cancellationToken);
+            RecoverLaunchers();
+            try
+            {
+                var job = ReadJob();
+                if (job == null || !job.Matches(action, target, expected, previousKey) || (job.Active && !MaintenancePending(job)))
+                {
+                    var status = await ManagementAsync("", false, cancellationToken);
+                    job = MaintenanceJob.FromStatus(status);
+                    if (job == null || !job.Matches(action, target, expected, previousKey)) continue;
+                }
+                expected ??= job.Key;
+                report?.Invoke(job);
+                if (job.Failed) throw new InvalidOperationException(job.Error ?? $"Supervisor {action}: {job.Phase}");
+                if (job.Phase != "completed") continue;
+                var health = await HealthAsync(cancellationToken);
+                if (health.GetProperty("processId").GetInt32() != previousPid && health.GetProperty("runningVersion").GetString() == target
+                    && health.GetProperty("relayConnected").GetBoolean() && RuntimeState.ResolveNative()?.Version == target) return;
+                lastError = "Waiting for the new process, installation and Relay connection to match.";
+            }
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is HttpRequestException or TaskCanceledException)
+            {
+                lastError = AppLogger.Redact(error.Message);
+            }
+        }
+        throw new TimeoutException($"Supervisor {action} to {target} has not been verified after {timeout.TotalMinutes} min. {lastError}");
+    }
+
+    internal static string UpdatesDirectory
+    {
+        get
+        {
+            var database = Saved("POCKYMOE_DATABASE_PATH");
+            if (string.IsNullOrEmpty(database)) database = Saved("DATABASE_URL");
+            return Path.Combine(Path.IsPathFullyQualified(database) ? Path.GetDirectoryName(database)! : AppPaths.RelayDataRoot, "updates");
+        }
+    }
+    internal static string JournalPath => Path.Combine(UpdatesDirectory, "supervisor-update.json");
+    internal static MaintenanceJob? ReadJob()
     {
         try
         {
-            var db = Saved("POCKYMOE_DATABASE_PATH");
-            if (string.IsNullOrEmpty(db)) db = Saved("DATABASE_URL");
-            var statusFile = Path.Combine(Path.GetDirectoryName(db)!, "updates", "supervisor-update.json");
-            using var doc = JsonDocument.Parse(File.ReadAllText(statusFile));
-            var phase = doc.RootElement.GetProperty("phase").GetString();
-            if (phase is not ("scheduled" or "preparing" or "installing" or "restarting" or "verifying")) return false;
-            if (doc.RootElement.TryGetProperty("workerPid", out var worker) && worker.TryGetInt32(out var pid) && pid > 0)
-            {
-                try { using var process = Process.GetProcessById(pid); return !process.HasExited; }
-                catch (ArgumentException) { return false; }
-                catch (System.ComponentModel.Win32Exception) { return true; }
-            }
-            if (phase == "scheduled" && doc.RootElement.TryGetProperty("updatedAt", out var updated) && updated.TryGetInt64(out var at))
-                return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - at <= 30_000;
-            return true;
+            using var file = new FileStream(JournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var doc = JsonDocument.Parse(file);
+            return MaintenanceJob.Parse(doc.RootElement);
         }
-        catch { return false; }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { return null; }
+    }
+    internal static bool MaintenancePending() => MaintenancePending(ReadJob());
+    internal static bool MaintenancePending(MaintenanceJob? job)
+    {
+        if (job?.Active != true) return false;
+        if (job.WorkerPid > 0)
+        {
+            try { using var process = Process.GetProcessById(job.WorkerPid); return !process.HasExited; }
+            catch (ArgumentException) { return false; }
+            catch (System.ComponentModel.Win32Exception) { return true; }
+        }
+        return job.Phase != "scheduled" || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - job.UpdatedAt <= 30_000;
     }
     public async Task StopAsync(RuntimeState runtime, CancellationToken cancellationToken)
     {

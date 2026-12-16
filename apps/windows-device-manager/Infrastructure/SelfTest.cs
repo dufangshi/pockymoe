@@ -10,6 +10,14 @@ namespace RemoteCodex.DeviceManager.Infrastructure;
 
 internal static class SelfTest
 {
+    private static JsonElement FailedUpdate(string? logPath = null) => JsonSerializer.SerializeToElement(new
+    {
+        runningVersion = "0.14.40", latestVersion = "0.14.40", githubLatestVersion = "0.14.43", canUpdate = true,
+        reason = "Pockymoe 0.14.43 has no Windows build, and no Windows build is newer than 0.14.40.",
+        job = new { phase = "failed", action = "update", targetVersion = "0.14.40", jobId = "previous", logPath,
+            error = "The independent native update worker stopped unexpectedly. Check its log before retrying." }
+    });
+
     private static void Require(bool passed, string message) { if (!passed) throw new InvalidOperationException(message); }
     public static async Task<int> RunAsync()
     {
@@ -86,6 +94,16 @@ internal static class SelfTest
             Require(!RelaySupervisorService.MaintenancePending(), "Stale scheduled maintenance does not block migration");
             var redacted = AppLogger.Redact("POCKYMOE_ENROLL_SECRET=synthetic-secret TOKEN=synthetic-token rcd_synthetic Authorization synthetic-auth");
             Require(!redacted.Contains("synthetic-secret") && !redacted.Contains("synthetic-token") && !redacted.Contains("synthetic-auth"), "Secret redaction");
+            var log = Path.Combine(Directory.CreateDirectory(Path.Combine(update, $"supervisor-{Guid.NewGuid():D}")).FullName, "update.log");
+            File.WriteAllText(log, "Worker failed\r\nAuthorization: Bearer synthetic-auth\r\n{\"controlToken\":\"synthetic-token\"}", Encoding.Unicode);
+            var details = new UpdateDetails();
+            details.Observe(FailedUpdate(log));
+            var report = details.Describe("0.14.40");
+            Require(details.Latest == details.Running && details.Error != null && report.Contains("0.14.43 has no Windows build")
+                && report.Contains("stopped unexpectedly") && report.Contains("Worker failed") && !report.Contains("synthetic"), "Windows version, failure and redacted PowerShell log coexist");
+            Require(!details.Job!.Matches("update", "0.14.40", "next", null) && !details.Job.Matches("update", "0.14.40", null, "previous"), "Ignore a stale failure during retry");
+            details.Observe(FailedUpdate(database));
+            Require(!details.Describe("0.14.40").Contains("preserve-device-and-history"), "Reject unrelated log paths");
             return 0;
         }
         catch (Exception e) { new AppLogger().Error("Self-test failed", e); return 1; }
@@ -244,8 +262,11 @@ internal static class SelfTest
             var controller = new DeviceManagerController(logger, provisioner, service, new StartupRegistrationService());
             await controller.InitializeAsync();
             Require(controller.AvailableRemoteCodexVersion == WindowsBundle.Release, "Offer bundled Windows build on launch");
+            var steps = new List<int>();
+            controller.Changed += (_, _) => { if (controller.IsBusy) steps.Add(controller.Progress.Percent); };
             await controller.UpdateRemoteCodexAsync();
             Require(controller.CurrentRemoteCodexVersion == WindowsBundle.Release && controller.State == SupervisorState.Running, "Old Supervisor upgraded and reconnected");
+            Require(steps.Contains(5) && steps.Contains(95) && steps.Last() == 100 && controller.Updates.Job?.Phase == "completed", "Progress reaches completion after native verification");
             await controller.CheckRemoteCodexUpdateAsync();
             Require(controller.AvailableRemoteCodexVersion == null, "No incompatible updates offered after upgrade");
             Require(File.ReadAllBytes(identity).SequenceEqual(identityBytes), "Device identity retained after upgrade");
@@ -253,22 +274,8 @@ internal static class SelfTest
             logger.Info("Upgraded 0.13.45 to the verified Windows release.");
             var updateLock = Path.Combine(Path.GetDirectoryName(database)!, "updates", "supervisor-update.lock");
             await WaitForLauncherAsync(() => !Directory.Exists(updateLock), "Upgrade worker released the maintenance lock");
-            await service.ManagementAsync("/restart", true, CancellationToken.None);
-            var restarted = false;
-            for (var i = 0; i < 120; i++)
-            {
-                await Task.Delay(1000);
-                try
-                {
-                    var current = await service.ManagementAsync("", false, CancellationToken.None);
-                    var job = current.GetProperty("job");
-                    var phase = job.GetProperty("phase").GetString();
-                    if (phase is "failed" or "rollback-failed") throw new InvalidOperationException(job.GetProperty("error").ToString());
-                    if (current.GetProperty("processId").GetInt32() != beforePid && phase == "completed") { restarted = true; break; }
-                }
-                catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
-            }
-            Require(restarted, "Management restart completes");
+            var restart = await service.ManagementAsync("/restart", true, CancellationToken.None);
+            await service.WaitForMaintenanceAsync(restart, "restart", controller.CurrentRemoteCodexVersion, beforePid, controller.Updates.Job?.Key, null, CancellationToken.None);
             Require(File.ReadAllBytes(identity).SequenceEqual(identityBytes), "Device identity preserved after maintenance");
             await service.StopAsync(runtime, CancellationToken.None);
             // Prove relaunch follows current.json, rather than the stale RuntimeState binary.
@@ -315,6 +322,7 @@ internal static class SelfTest
                     System.Globalization.CultureInfo.CurrentUICulture = new System.Globalization.CultureInfo(language);
                     Task.Run(() => controller.InitializeAsync()).GetAwaiter().GetResult();
                     Require(controller.Runtime?.RemoteCodexVersion == WindowsBundle.Release && !controller.HasSavedToken, "Fresh offline preinstallation");
+                    controller.Updates.Observe(FailedUpdate());
                     using var form = new MainForm(controller);
                     form.StartPosition = FormStartPosition.Manual; form.Location = new Point(-20000, -20000); form.ShowInTaskbar = false;
                     form.Scale(new SizeF(scale, scale)); form.Show(); Application.DoEvents(); form.PerformLayout(); form.Refresh(); Application.DoEvents();

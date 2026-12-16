@@ -21,9 +21,10 @@ internal sealed class MainForm : Form
     private readonly Label _statusDetail = Label("", muted: true);
     private readonly Label _relay = Label(""), _workspace = Label("");
     private readonly Label _runtimeTitle = Label("", true), _runtimeUpdate = Label("", muted: true);
+    private readonly Label _lastUpdate = Label("", muted: true);
     private readonly CheckBox _startWithWindowsCheckBox = new() { Text = Local("Start at sign-in", "登录时启动"), Dock = DockStyle.Fill };
     private readonly Panel _statusDot = new() { Size = new Size(12, 12), Anchor = AnchorStyles.Left };
-    private readonly ThemedProgress _progressBar = new() { Dock = DockStyle.Fill };
+    private readonly ThemedProgress _progressBar = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 8), AccessibleRole = AccessibleRole.ProgressBar };
     private readonly ThemedButton _action, _update, _edit;
     private readonly Control[] _pages;
     private readonly Panel _scroll = new() { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
@@ -40,10 +41,11 @@ internal sealed class MainForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
         Font = new Font("Segoe UI", 10F);
-        ClientSize = new Size(610, 488);
-        MinimumSize = new Size(510, 380);
+        DoubleBuffered = true;
+        ClientSize = new Size(660, 550);
+        MinimumSize = new Size(560, 380);
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
-        var root = Grid([0], [92, 4, 0, 48]);
+        var root = Grid([0], [84, 16, 0, 48]);
         root.Padding = new Padding(20, 8, 20, 12);
         var status = Grid([24, 0, 148], [34, 0]);
         _statusTitle.Font = new Font(Font.FontFamily, 14F, FontStyle.Bold);
@@ -90,19 +92,23 @@ internal sealed class MainForm : Form
 
     private Control OverviewPage()
     {
-        var body = Grid([0], [108, 12, 174]);
-        body.Height = 294;
+        var body = Grid([0], [108, 12, 230]);
+        body.Height = 350;
         var details = Grid([108, 0], [42, 42]);
         Field(details, 0, Local("Workspace", "工作目录"), _workspace);
         Field(details, 1, Local("Relay", "中继地址"), _relay);
         body.Controls.Add(Card(details), 0, 0);
-        var versions = Grid([0, 166], [46, 52, 48]);
+        var versions = Grid([0, 170], [46, 50, 62, 48]);
         versions.Controls.Add(_runtimeTitle, 0, 0);
         versions.Controls.Add(_update, 1, 0);
         versions.Controls.Add(_runtimeUpdate, 0, 1);
         versions.SetColumnSpan(_runtimeUpdate, 2);
-        versions.Controls.Add(Label($"Device Manager    {ManagerRelease.Version}", true), 0, 2);
-        versions.Controls.Add(ActionButton(Local("Manager releases", "管理器版本"), (_, _) => OpenLink(ManagerRelease.Downloads)), 1, 2);
+        versions.Controls.Add(_lastUpdate, 0, 2);
+        var showDetails = ActionButton(Local("Update details", "更新详情"), (_, _) => ShowUpdateDetails());
+        showDetails.Margin = new Padding(3, 10, 3, 10);
+        versions.Controls.Add(showDetails, 1, 2);
+        versions.Controls.Add(Label($"Device Manager    {ManagerRelease.Version}", true), 0, 3);
+        versions.Controls.Add(ActionButton(Local("Manager releases", "管理器版本"), (_, _) => OpenLink(ManagerRelease.Downloads)), 1, 3);
         body.Controls.Add(Card(versions), 0, 2);
         return body;
     }
@@ -151,11 +157,12 @@ internal sealed class MainForm : Form
         _edit.Text = selected == 1 ? Local("Overview", "概览") : Local("Connection", "连接配置");
         _scroll.AutoScrollPosition = Point.Empty;
         _scroll.ResumeLayout(true);
+        _scroll.Invalidate(true);
     }
 
     private static TableLayoutPanel Grid(int[] columns, int[] rows)
     {
-        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = columns.Length, RowCount = rows.Length };
+        var grid = new BufferedGrid { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = columns.Length, RowCount = rows.Length };
         foreach (var width in columns) grid.ColumnStyles.Add(width == 0 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.Absolute, width));
         foreach (var height in rows) grid.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
         return grid;
@@ -218,7 +225,7 @@ internal sealed class MainForm : Form
         DwmSetWindowAttribute(Handle, 36, ref foreground, sizeof(int));
     }
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); ApplyTitleBar(); }
-    private static Label Label(string text, bool bold = false, bool muted = false) => new() { Text = text, Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, Tag = muted ? "muted" : null, Font = new Font("Segoe UI", 10F, bold ? FontStyle.Bold : FontStyle.Regular) };
+    private static Label Label(string text, bool bold = false, bool muted = false) => new() { Text = text, UseMnemonic = false, Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, Tag = muted ? "muted" : null, Font = new Font("Segoe UI", 10F, bold ? FontStyle.Bold : FontStyle.Regular) };
     public async Task ApplyTokenAsync(string token)
     {
         _showToken.Checked = false;
@@ -347,6 +354,36 @@ internal sealed class MainForm : Form
         _pasteStateLabel.Text = Local("Configuration ready. Select Connect to continue.", "配置已读取，点击「连接」继续。");
     }
 
+    private void ShowUpdateDetails(string? error = null)
+    {
+        using var dialog = new Form
+        {
+            Text = Local("Supervisor update details", "Supervisor 更新详情"), StartPosition = FormStartPosition.CenterParent,
+            ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96, 96),
+            ClientSize = new Size(650, 420), MinimumSize = new Size(440, 270), Font = Font, Padding = new Padding(14)
+        };
+        var root = Grid([0, 150, 110], [0, 48]);
+        var details = _controller.Updates.Describe(_controller.CurrentRemoteCodexVersion);
+        if (error != null && !details.Contains(error)) details = $"{error}\r\n\r\n{details}";
+        var output = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+            Dock = DockStyle.Fill, Text = details, AccessibleName = dialog.Text, BorderStyle = BorderStyle.FixedSingle };
+        root.Controls.Add(output, 0, 0);
+        root.SetColumnSpan(output, 3);
+        var copy = ActionButton(Local("Copy details", "复制详情"), (sender, _) =>
+        {
+            try { Clipboard.SetText(output.Text); ((Button)sender!).Text = Local("Copied", "已复制"); }
+            catch (ExternalException) { output.Focus(); output.SelectAll(); }
+        });
+        root.Controls.Add(copy, 1, 1);
+        var close = ActionButton(Local("Close", "关闭"), (_, _) => dialog.Close());
+        root.Controls.Add(close, 2, 1);
+        dialog.CancelButton = close;
+        dialog.Controls.Add(root);
+        ManagerTheme.Apply(dialog, ManagerTheme.Classic);
+        dialog.Shown += (_, _) => output.Select(0, 0);
+        dialog.ShowDialog(this);
+    }
+
     private async void CheckUpdateClicked(object? sender, EventArgs eventArgs)
     {
         try
@@ -355,7 +392,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception exception)
         {
-            MessageBox.Show(this, AppLogger.Redact(exception.Message), "Update check failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ShowUpdateDetails(AppLogger.Redact(exception.Message));
         }
     }
 
@@ -367,7 +404,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception exception)
         {
-            MessageBox.Show(this, AppLogger.Redact(exception.Message), Local("Update failed", "更新失败"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ShowUpdateDetails(AppLogger.Redact(exception.Message));
         }
     }
 
@@ -461,9 +498,20 @@ internal sealed class MainForm : Form
         };
         _statusTitle.Text = title;
         _statusDot.BackColor = color;
-        _statusDetail.Text = busy && _controller.Progress.State == ProvisioningStepState.Running ? _controller.Progress.Message : detail;
-        _progressBar.Visible = busy;
-        _progressBar.Value = _controller.Progress.Percent;
+        var progress = _controller.Progress;
+        var updating = progress.State == ProvisioningStepState.Running && (busy || _controller.Updates.Job?.Active == true);
+        _statusDetail.Text = updating ? Local(progress.Message, progress.Step switch
+        {
+            "checking" => "正在检查 GitHub 发布版本…", "resolving" => "正在查找最新 Windows 版本…",
+            "preflight" => "正在核对本机版本与进程…", "launch" => "正在准备 Windows 更新…",
+            "scheduled" => "正在启动更新进程…", "preparing" => "正在准备 Supervisor 更新…",
+            "installing" => "正在安装 Windows 版本…", "restarting" => "正在重启 Supervisor…",
+            "verifying" => "正在验证新版本与中继连接…", "completed" => "正在核对运行版本和设备连接…",
+            _ => progress.Message
+        }) : detail;
+        _progressBar.Visible = updating;
+        _progressBar.Value = progress.Percent;
+        _progressBar.AccessibleName = _statusDetail.Text;
         _action.Text = busy ? Local("Working…", "处理中…") : connected ? Local("Disconnect", "断开连接") : Local("Connect", "连接");
         _action.Primary = !connected;
         _action.Enabled = !busy && _controller.State != SupervisorState.Unknown;
@@ -475,12 +523,22 @@ internal sealed class MainForm : Form
         _workspace.Text = _controller.Settings.WorkspaceRoot;
         var native = _controller.Runtime?.IsNative == true;
         var version = native ? _controller.CurrentRemoteCodexVersion : _controller.Runtime?.IsUsable == true ? "Legacy npm" : Local("Not installed", "未安装");
-        _runtimeTitle.Text = $"Supervisor    {version}";
+        var updates = _controller.Updates;
+        _runtimeTitle.Text = $"Supervisor    {(running ? updates.Running ?? version : version)}";
         var target = _controller.AvailableRemoteCodexVersion;
-        _runtimeUpdate.Text = !running ? Local("Connect to check for Supervisor updates.", "连接设备后可检查 Supervisor 更新。")
+        _runtimeUpdate.Text = updates.Latest is { } latest && updates.GitHub is { } github && github != latest
+            ? Local(updates.Reason ?? $"Pockymoe {github} has no Windows build. Latest for Windows: {latest}.", $"Pockymoe {github} 未发布 Windows 版。Windows 最新可用版本为 {latest}。")
+            : updates.Latest != null ? Local($"Latest for Windows: {updates.Latest}", $"Windows 最新可用版本为 {updates.Latest}。")
+            : !running ? Local("Connect to check for Supervisor updates.", "连接设备后可检查 Supervisor 更新。")
             : _controller.RuntimeUpdateMessage.Length > 0 ? _controller.RuntimeUpdateMessage
             : target != null ? Local("Finish active tasks before upgrading.", "请在当前任务结束后更新。")
             : Local("Updates apply to this computer only.", "仅更新本机的 Supervisor。");
+        _lastUpdate.ForeColor = updates.Error == null ? palette.Muted : Color.FromArgb(165, 47, 39);
+        _lastUpdate.Text = updates.Error is { } problem
+            ? (updates.Job?.Action == "restart" && updates.Failure == null ? Local("Last restart failed: ", "上次重启失败：") : Local("Last update failed: ", "上次更新失败：")) + problem
+            : updating ? _statusDetail.Text
+            : updates.Job?.Phase == "completed" ? Local("Last maintenance completed.", "上次维护已完成。")
+            : Local("View the latest check and worker log.", "查看最近一次检查和更新进程日志。");
         _update.Text = target == null ? Local("Check for updates", "检查更新") : Local($"Update to {target}", $"更新到 {target}");
         _update.Enabled = !busy && running && native;
         _update.Primary = _update.Enabled && target != null;

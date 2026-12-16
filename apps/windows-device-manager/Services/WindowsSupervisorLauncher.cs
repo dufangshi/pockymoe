@@ -74,7 +74,7 @@ internal static class WindowsSupervisorLauncher
 
     internal static HashSet<string> PendingMaintenanceLaunchers()
     {
-        var updates = Path.Combine(AppPaths.RelayDataRoot, "updates");
+        var updates = RelaySupervisorService.UpdatesDirectory;
         return Directory.Exists(updates) ? Directory.GetFiles(updates, "update.*.launch.json", SearchOption.AllDirectories)
             .ToHashSet(StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
     }
@@ -124,7 +124,7 @@ internal static class WindowsSupervisorLauncher
                     || !Same(root.GetProperty("log").GetString(), Path.Combine(directory, "update.log"))) continue;
                 using var plan = JsonDocument.Parse(File.ReadAllText(planPath));
                 if (!Same(plan.RootElement.GetProperty("context").GetProperty("config").GetString(), AppPaths.RelayConfigPath)
-                    || !Same(plan.RootElement.GetProperty("statusFile").GetString(), Path.Combine(AppPaths.RelayDataRoot, "updates", "supervisor-update.json"))) continue;
+                    || !Same(plan.RootElement.GetProperty("statusFile").GetString(), RelaySupervisorService.JournalPath)) continue;
                 using var expected = File.OpenRead(maintenanceBinary ?? installed.Executable);
                 using var actual = File.OpenRead(binary);
                 if (!SHA256.HashData(expected).SequenceEqual(SHA256.HashData(actual))) continue;
