@@ -4,6 +4,10 @@ A file dragged, pasted or picked in the composer goes to the device and is named
 the prompt as `[FILE ./.temp/threads/<thread>/<name>]` or `[PHOTO ...]`. Each file
 can be up to 1 GiB, and a prompt can carry 10.
 
+If a photo has zero bytes, the Web composer keeps the draft and asks you to
+remove that photo and select it again before uploading any files. You can still
+attach an empty regular file.
+
 ## How an agent receives them
 
 `[FILE]` reaches an ACP agent as a `resource_link` to the file. `[PHOTO]` is an
