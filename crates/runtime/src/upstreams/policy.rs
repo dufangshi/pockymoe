@@ -36,6 +36,51 @@ pub struct Group {
     pub members: Vec<Connection>,
 }
 
+fn agreed<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
+}
+
+pub(super) fn dsh_defaults(connection: &Connection) -> BTreeMap<String, ModelOverride> {
+    let policies = &connection.model_policies;
+    let supports_efforts = matches!(
+        connection.protocol_for("deepseek"),
+        Some("openai_chat" | "openai_responses")
+    );
+    let mut result = BTreeMap::new();
+    for id in policies
+        .values()
+        .flat_map(|policy| policy.overrides.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let own = policies
+            .get("deepseek")
+            .and_then(|policy| policy.overrides.get(id));
+        let edits = policies
+            .values()
+            .filter_map(|policy| policy.overrides.get(id));
+        let mut shared = ModelOverride::default();
+        if own.and_then(|edit| edit.accepts_images).is_none()
+            && !connection.model_inputs.contains_key(id)
+        {
+            shared.accepts_images = agreed(edits.clone().filter_map(|edit| edit.accepts_images));
+        }
+        if supports_efforts && own.and_then(|edit| edit.efforts.as_ref()).is_none() {
+            shared.efforts = agreed(edits.filter_map(|edit| edit.efforts.as_ref())).map(|levels| {
+                levels
+                    .iter()
+                    .filter(|level| *level != "ultra")
+                    .cloned()
+                    .collect()
+            });
+        }
+        if shared.accepts_images.is_some() || shared.efforts.is_some() {
+            result.insert(id.clone(), shared);
+        }
+    }
+    result
+}
+
 impl ModelPolicy {
     pub fn validate(&self, harness: &str) -> Result<()> {
         ensure!(
@@ -139,32 +184,38 @@ impl ModelPolicy {
                 model.name = name.clone()
             }
             model.context_window = edit.context_window.or(model.context_window);
-            if let Some(images) = edit.accepts_images {
-                model.input.retain(|value| value != "image");
-                if !model.input.iter().any(|value| value == "text") {
-                    model.input.push("text".into());
-                }
-                if images {
-                    model.input.push("image".into());
-                }
-            }
-            if let Some(levels) = &edit.efforts {
-                model.reasoning = Some(ReasoningCapabilities {
-                    default: edit
-                        .default_effort
-                        .clone()
-                        .or_else(|| levels.first().cloned()),
-                    efforts: levels
-                        .iter()
-                        .map(|level| ReasoningEffortOptionDto {
-                            reasoning_effort: level.clone(),
-                            description: level.clone(),
-                        })
-                        .collect(),
-                });
-            }
+            edit.apply_capabilities(model);
         }
         models
+    }
+}
+
+impl ModelOverride {
+    pub(super) fn apply_capabilities(&self, model: &mut DiscoveredModel) {
+        if let Some(images) = self.accepts_images {
+            model.input.retain(|value| value != "image");
+            if !model.input.iter().any(|value| value == "text") {
+                model.input.push("text".into());
+            }
+            if images {
+                model.input.push("image".into());
+            }
+        }
+        if let Some(levels) = &self.efforts {
+            model.reasoning = Some(ReasoningCapabilities {
+                default: self
+                    .default_effort
+                    .clone()
+                    .or_else(|| levels.first().cloned()),
+                efforts: levels
+                    .iter()
+                    .map(|level| ReasoningEffortOptionDto {
+                        reasoning_effort: level.clone(),
+                        description: level.clone(),
+                    })
+                    .collect(),
+            });
+        }
     }
 }
 

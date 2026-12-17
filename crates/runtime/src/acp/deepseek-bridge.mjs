@@ -47,7 +47,49 @@ const SETTINGS = {
   'session-log-deepseek': { enabled: 'boolean' },
 };
 
+export function routeSwitchCompaction(engine) {
+  const compact = engine?.compactPressure;
+  if (typeof compact !== 'function' || typeof engine.summarize !== 'function' ||
+      !Array.isArray(engine.config?.modelPolicies) || !Object.isExtensible(engine)) return;
+  const own = Object.getOwnPropertyDescriptor(engine, 'compactPressure');
+  if (own && !own.configurable) return;
+  function compactPressure(agent, header, signal, switching) {
+    const target = header?.config;
+    const previous = switching === true && agent.session.requestHeader()?.config;
+    if (!previous || !target?.provider || !target.model ||
+        (previous.provider === target.provider && previous.model === target.model)) {
+      return compact.apply(this, arguments);
+    }
+    const policy = route => this.config.modelPolicies.find(entry =>
+      entry.provider === route.provider && entry.model === route.model);
+    const current = policy(previous);
+    const next = policy(target);
+    if (current?.summarizationProvider ?? this.config.summarizationProvider) {
+      return compact.apply(this, arguments);
+    }
+    const summary = {
+      summarizationProvider: next?.summarizationProvider || target.provider,
+      summarizationModel: next?.summarizationModel || target.model,
+    };
+    const config = { ...this.config, ...summary,
+      modelPolicies: this.config.modelPolicies.map(entry => entry === current ? { ...entry, ...summary } : entry),
+    };
+    const scoped = Object.create(this, { config: { value: config } });
+    return compact.apply(scoped, arguments);
+  }
+  Object.defineProperty(engine, 'compactPressure', { configurable: true, writable: true, value: compactPressure });
+  return () => {
+    if (engine.compactPressure !== compactPressure) return;
+    if (own) Object.defineProperty(engine, 'compactPressure', own);
+    else delete engine.compactPressure;
+  };
+}
+
 export function apply(ctx, config) {
+  ctx.inject(['compaction'], child => {
+    const restore = routeSwitchCompaction(child.get('compaction'));
+    if (restore) child.on('dispose', restore);
+  });
   const inspectContext = config.contextInspection === true;
   const contextReader = createContextReader(ctx);
   const invoker = createRemoteInvoker(ctx);

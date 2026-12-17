@@ -102,6 +102,39 @@ beforeEach(() => {
   vi.mocked(request).mockReset();
 });
 
+it('previews inherited DSH settings on reapply without writing an image override', async () => {
+  const model = 'deepseek-v4.1-flash-1214';
+  const dshDefaults = { [model]: { acceptsImages: true, efforts: ['low', 'high', 'max'] } };
+  const provider = local({ model, dshDefaults, modelPolicies: {
+    codex: { modelIds: [model], defaultModel: model, overrides: dshDefaults },
+  } });
+  inventory.push({ id: 'deepseek', name: 'DSH', base: { installed: true } });
+  try {
+    server(({ path }) => {
+      if (path.endsWith('/apply')) return { ok: true };
+      if (path.endsWith('/models')) return { models: [{ id: model }] };
+      return catalog([provider], {
+        modelPoliciesSupported: true,
+        bindings: { deepseek: { connectionId: 'work', model, revision: 'r1' } },
+      });
+    });
+    renderPage();
+    const row = await harnessRow('DSH');
+    fireEvent.click(within(row).getByRole('button', { name: 'Reapply Work API to DSH' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.queryByRole('checkbox', { name: 'Accepts images' })).toBeNull();
+    expect(dialog.getByText('Image input · Supported')).toBeVisible();
+    expect(dialog.getByText('Reasoning levels · low / high / max')).toBeVisible();
+    fireEvent.click(dialog.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(calls.find((call) => call.path.endsWith('/apply'))?.body).toEqual({
+      harness: 'deepseek', model, revision: 'r1', sources: {},
+    });
+  } finally {
+    inventory.pop();
+  }
+});
+
 it('saves filtered model overrides separately and pins every source on apply', async () => {
   const models = [{ id: 'model-a' }, { id: 'model-b' }];
   const codex = {

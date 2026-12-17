@@ -45,6 +45,19 @@ offers an off setting alongside other levels. The harness controls how it
 sends each level. For example, Codex can send `max` for an `ultra` turn.
 Check the levels and default in the apply preview before switching.
 
+Expanded rows show reference input and output prices per million tokens for
+matched models. **Catalog levels** fill gaps in discovery. **Reported levels**
+come directly from the endpoint, including an explicit lack of reasoning.
+
+DSH reuses explicit image and reasoning settings for the same model ID on the
+same connection, even under automatic discovery. Each field is independent.
+DSH's own selections take priority, followed by a saved connection-wide image
+setting and then matching overrides from other harnesses. Conflicting overrides
+leave the field on automatic discovery. Lists, context windows and defaults stay
+separate. OpenAI-compatible DSH routes omit `ultra` and use the provider's
+default until a thread selects a level. The Messages route uses native levels.
+On older Supervisors set these fields under **Models → DSH** directly.
+
 **Save** records the choices on this device. In **Use in harnesses**, choose
 the connection and open **Apply** or **Reapply** to review the default, sources
 and models. Applying updates the harness configuration and restarts its idle
@@ -238,8 +251,9 @@ Clients cannot supply it.
   as `input` modalities and fills missing `input` on discovered models (such as
   `deepseek-v4-1-flash-1017`). In **Settings → Upstreams**, the owner can
   inspect the catalog default and explicitly check or uncheck **Accepts images**
-  per model (both when editing a connection and when applying it to a harness,
-  via `acceptsImages`). Owner `modelInputs` overrides win over both upstream
+  per model. Apply and Reapply show the saved choice. Only legacy devices
+  without the Models editor still offer the checkbox during application.
+  Owner `modelInputs` overrides win over both upstream
   `/models` declarations and the catalog.
 
 Applying a connection uses the declared context window of the selected model; a
@@ -251,7 +265,9 @@ and `llm-deepseek` `inputModalities`) and reasoning levels. Missing names, input
 modalities and reasoning levels first use the shared Relay model catalog, then
 owner `modelInputs` overrides take precedence. Other missing facts fall back to
 Codex's model catalog
-(`codex debug models`, cached for ten minutes), then to what DSH already had.
+(`codex debug models`, cached for ten minutes). Routes retained only to resume
+earlier threads keep their previous capabilities. Reapplying a current model
+after clearing its overrides drops the old image and reasoning settings.
 Each Codex run is limited to twenty seconds in total, covering its exit and the
 closing of its output, and to 16 MiB of output; its process group is stopped
 when either limit is hit, and the run then contributes no facts. Shared pricing context sizes never replace

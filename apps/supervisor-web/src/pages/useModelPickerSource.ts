@@ -3,6 +3,7 @@ import type { ModelOptionDto, ThreadDto } from '@pockymoe/shared';
 import { agentDisplayName, modelFactsFromCatalog, threadAgentKey, type ComposerModelPickerSource, type HandoffSummary } from '@pockymoe/thread-ui';
 import { deviceRequest, interruptThread } from '../lib/api';
 import type { ModelPricingCatalog } from '../lib/modelPricingApi';
+import { normalizeModelName } from '../desktop/devices/usage';
 
 /** How long a listed agent's models are reused before the picker asks again. */
 const MODELS_FRESH_MS = 60_000;
@@ -30,14 +31,24 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
   onForked?: ((thread: ThreadDto) => void) | undefined;
 }): ComposerModelPickerSource | undefined {
   const [pricing, setPricing] = useState<{ deviceId: string | null | undefined; catalog: ModelPricingCatalog | null }>();
-  // The catalog is the device's own; read it once per device, quietly.
   useEffect(() => {
     if (!canSwitch) return;
-    let active = true;
-    deviceRequest<ModelPricingCatalog>(deviceId, 'api/config/model-pricing', { cache: 'no-store' })
-      .then((catalog) => { if (active) setPricing({ deviceId, catalog }); })
-      .catch(() => { if (active) setPricing({ deviceId, catalog: null }); });
-    return () => { active = false; };
+    let generation = 0;
+    const refresh = () => {
+      const request = ++generation;
+      models.current.clear();
+      void deviceRequest<ModelPricingCatalog>(deviceId, 'api/config/model-pricing', { cache: 'no-store' })
+        .then((catalog) => { if (request === generation) setPricing({ deviceId, catalog }); })
+        .catch(() => {});
+    };
+    refresh();
+    window.addEventListener('model-pricing-updated', refresh);
+    window.addEventListener('model-catalog-updated', refresh);
+    return () => {
+      generation++;
+      window.removeEventListener('model-pricing-updated', refresh);
+      window.removeEventListener('model-catalog-updated', refresh);
+    };
   }, [canSwitch, deviceId]);
   const catalog = pricing && pricing.deviceId === deviceId ? pricing.catalog : null;
 
@@ -79,7 +90,7 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
   return useMemo<ComposerModelPickerSource | undefined>(() => {
     if (!canSwitch) return undefined;
     const facts = (model: ModelOptionDto & { contextWindow?: number }) => {
-      const wireModel = model.model.replace(/^pmroute-[\da-f-]{36}-/, '');
+      const wireModel = normalizeModelName(model.model).replace(/^pmroute-[\da-f-]{36}-/, '');
       const rates = catalog ? modelFactsFromCatalog(catalog, { ...model, model: wireModel }) : null;
       return model.contextWindow ? { ...rates, contextWindow: model.contextWindow } : rates;
     };
@@ -96,7 +107,7 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
       const query = new URLSearchParams({ agentId, ...(cwd ? { cwd } : {}) });
       const request = deviceRequest<ModelOptionDto[]>(deviceId, `api/agent-runtimes/acp/models?${query}`, { cache: 'no-store' });
       models.current.set(key, { at: Date.now(), request });
-      request.catch(() => models.current.delete(key));
+      request.catch(() => { if (models.current.get(key)?.request === request) models.current.delete(key); });
       return request;
     };
     const target = (agentId: string, model: string | null, reasoningEffort: string | null = null) =>

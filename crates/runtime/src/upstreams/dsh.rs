@@ -167,6 +167,7 @@ fn compatible_model(
     if let Some(window) = window {
         model["contextWindow"] = json!(window);
     }
+    let previous = previous.filter(|_| declared.is_none());
     match declared.and_then(|m| m.reasoning.as_ref()) {
         // The upstream says this model does not reason.
         Some(cap) if cap.efforts.is_empty() => model["reasoningEfforts"] = json!(false),
@@ -851,6 +852,16 @@ mod tests {
             kept,
             json!({"id":"old","name":"old","contextWindow":128000,"reasoningEfforts":{"high":"high"}})
         );
+        let previous = json!({"input":["text","image"],"reasoningEfforts":{"max":"max"}});
+        let cleared = compatible_model(
+            "old",
+            None,
+            Some(&DiscoveredModel::default()),
+            None,
+            Some(&previous),
+        );
+        assert!(cleared.get("reasoningEfforts").is_none());
+        assert!(cleared.get("input").is_none());
         assert_eq!(
             retry_policy()["retryableCodes"]
                 .as_array()

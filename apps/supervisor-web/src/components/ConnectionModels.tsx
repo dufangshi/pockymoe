@@ -40,9 +40,11 @@ function ReasoningLevels({
   harness,
   edit,
   reported,
+  fromCatalog,
   onChange,
 }: {
   harness: string;
+  fromCatalog: boolean;
   edit: ModelOverride | undefined;
   reported: DiscoveredModel['reasoning'];
   onChange: (update: ModelOverride) => void;
@@ -129,7 +131,7 @@ function ReasoningLevels({
       </div>
       {reported && (
         <p className={muted}>
-          {text('reportedLevels')} ·{' '}
+          {text(fromCatalog ? 'catalogLevels' : 'reportedLevels')} ·{' '}
           {reported.efforts.map((entry) => entry.reasoningEffort).join(' · ') ||
             unsupported}
         </p>
@@ -468,6 +470,11 @@ export function ConnectionModels({
               {open && (
                 <div className="space-y-2 bg-[var(--theme-hover)] p-3">
                   <p className="break-all font-mono">{id}</p>
+                  {model?.inputUsdPerMillion != null && model.outputUsdPerMillion != null && (
+                    <p className={`${muted} tabular-nums`}>
+                      {text('referenceRates')} · ${model.inputUsdPerMillion} / ${model.outputUsdPerMillion}
+                    </p>
+                  )}
                   {!checked ? (
                     <button
                       className={action}
@@ -543,6 +550,7 @@ export function ConnectionModels({
                         harness={harness}
                         edit={edit}
                         reported={model?.reasoning}
+                        fromCatalog={model?.reasoningSource === 'catalog'}
                         onChange={(update) => patch([id], update)}
                       />
                       <div className="flex flex-wrap items-center justify-between gap-1">

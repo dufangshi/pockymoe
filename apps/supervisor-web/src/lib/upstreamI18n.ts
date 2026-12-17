@@ -7,6 +7,12 @@ const messages = {
   defaultEffort: ['默认档位', 'Default effort'],
   autoEffort: ['自动 ({level})', 'Auto ({level})'],
   reportedLevels: ['上游档位', 'Reported levels'],
+  catalogLevels: ['参考档位', 'Catalog levels'],
+  referenceRates: ['每百万 token 参考价（输入 / 输出）', 'Reference per 1M tokens (in / out)'],
+  dshLegacy: [
+    '此设备的 Supervisor 需要在「模型 → DSH」单独设置图片和推理档位。',
+    'This Supervisor needs image and reasoning settings under Models → DSH.',
+  ],
   setDefault: ['设为默认', 'Set default'],
   window: ['上下文', 'Window'],
   selection: [

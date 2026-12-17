@@ -231,14 +231,26 @@ fn enrich_catalog_view(catalog: &mut Value, pricing: &Value) {
             .get("input")
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
-        if has_input {
-            continue;
-        }
         let Some(id) = model.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if let Some(input) = pockymoe_protocol::pricing::model_input_modalities(pricing, id) {
-            model["input"] = json!(input);
+        let Some((key, fixed)) = pockymoe_protocol::pricing::resolve_model(pricing, id) else {
+            continue;
+        };
+        let rates = &pricing["models"][key];
+        if !has_input {
+            if let Some(input) = pockymoe_protocol::pricing::model_input_modalities(pricing, id) {
+                model["input"] = json!(input);
+            }
+        }
+        for field in ["inputUsdPerMillion", "outputUsdPerMillion"] {
+            if rates[field].is_number() {
+                model[field] = rates[field].clone();
+            }
+        }
+        if model["reasoning"].is_null() && fixed.is_none() && rates["reasoningEfforts"].is_array() {
+            model["reasoning"] = json!({"efforts": rates["reasoningEfforts"], "default": rates["defaultReasoningEffort"]});
+            model["reasoningSource"] = json!("catalog");
         }
     }
 }

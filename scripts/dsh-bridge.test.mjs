@@ -6,7 +6,46 @@ import { once } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { apply } from '../crates/runtime/src/acp/deepseek-bridge.mjs';
+import { apply, routeSwitchCompaction } from '../crates/runtime/src/acp/deepseek-bridge.mjs';
+
+test('DSH switch compaction uses the destination while keeping session and policy isolation', async () => {
+  const previous = Object.freeze({ provider: 'retired', model: 'deepseek-v4.1-flash-1017' });
+  const agent = { session: { requestHeader: () => ({ config: previous }) } };
+  const target = { provider: 'active', model: 'deepseek-v4.1-flash-1214' };
+  const engine = {
+    config: { modelPolicies: [], summarizationProvider: '', summarizationModel: '' },
+    async compactPressure(owner, header, signal) {
+      await Promise.resolve();
+      signal.throwIfAborted();
+      return this.summarize(owner);
+    },
+    summarize(owner) {
+      const old = owner.session.requestHeader().config;
+      const rule = this.config.modelPolicies.find(entry => entry.provider === old.provider && entry.model === old.model);
+      const provider = rule?.summarizationProvider ?? this.config.summarizationProvider;
+      const model = rule?.summarizationModel ?? this.config.summarizationModel;
+      if (!provider) throw Error('404 model_not_found');
+      return { provider, model };
+    },
+  };
+  const original = engine.compactPressure;
+  const restore = routeSwitchCompaction(engine);
+  const run = (config, switching = true, signal = new AbortController().signal) =>
+    engine.compactPressure(agent, { config }, signal, switching);
+  const other = { provider: 'another', model: 'other' };
+  assert.deepEqual(await Promise.all([run(target), run(other)]), [target, other]);
+  assert.equal(agent.session.requestHeader().config, previous);
+  await assert.rejects(run(target, false), /404/);
+  await assert.rejects(run(previous), /404/);
+  await assert.rejects(run(target, true, AbortSignal.abort()), { name: 'AbortError' });
+  engine.config.modelPolicies = [{ ...previous, summarizationProvider: '', summarizationModel: '' }];
+  assert.deepEqual(await run(target), target);
+  engine.config.modelPolicies = [{ ...previous, summarizationProvider: 'pinned', summarizationModel: 'small' }];
+  assert.deepEqual(await run(target), { provider: 'pinned', model: 'small' });
+  restore();
+  assert.equal(engine.compactPressure, original);
+  assert.equal(routeSwitchCompaction({}), undefined);
+});
 
 // A minimal DSH context: event listeners, injected services and appReady.
 function fakeDsh(overrides = {}) {
