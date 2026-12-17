@@ -181,6 +181,10 @@ impl CodexRuntime {
                 return Err(e);
             }
         };
+        if method == "thread/resume" && response["thread"]["id"].as_str() != raw {
+            let _ = process.shutdown().await;
+            anyhow::bail!("Codex resumed a different thread");
+        }
         let raw = response["thread"]["id"]
             .as_str()
             .context("Codex thread id missing")?;
@@ -882,6 +886,7 @@ impl AgentRuntime for CodexRuntime {
         let mut remaining = count;
         let mut cursor = Value::Null;
         let mut visited = std::collections::HashSet::new();
+        let mut seen_turns = std::collections::HashSet::new();
         let mut before = None;
         while remaining > 0 {
             anyhow::ensure!(
@@ -898,7 +903,14 @@ impl AgentRuntime for CodexRuntime {
                 .as_array()
                 .context("Codex turn history missing")?
             {
-                before = turn["id"].as_str().map(str::to_owned);
+                let turn_id = turn["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("Missing Codex turn ID")?;
+                if !seen_turns.insert(turn_id.to_owned()) {
+                    continue;
+                }
+                before = Some(turn_id.to_owned());
                 remaining -= 1;
                 if remaining == 0 {
                     break;
@@ -909,6 +921,10 @@ impl AgentRuntime for CodexRuntime {
                 break;
             }
         }
+        anyhow::ensure!(
+            remaining == 0,
+            "Codex history has fewer turns than requested"
+        );
         if let Some(before) = before {
             s.request(
                 "thread/revert",

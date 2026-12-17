@@ -26,6 +26,7 @@ const AGENT_SCHEMES: &[(&str, &str)] = &[
     ("deepseek", "deepseek"),
     ("dsh", "deepseek"),
     ("acp", "acp"),
+    ("custom", "custom"),
 ];
 
 const KNOWN_AGENTS: &[&str] = &[
@@ -82,7 +83,12 @@ pub fn session_ids_match(stored: &str, candidate: &str) -> bool {
     if stored == candidate {
         return true;
     }
-    raw_session_id(stored) == raw_session_id(candidate)
+    match (split_scoped(stored), split_scoped(candidate)) {
+        (Some((left, first)), Some((right, second))) => {
+            canonical_agent(left) == canonical_agent(right) && first == second
+        }
+        _ => raw_session_id(stored) == raw_session_id(candidate),
+    }
 }
 
 pub fn raw_session_id(value: &str) -> &str {
@@ -201,6 +207,13 @@ fn canonical_agent(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_sessions_do_not_alias_between_agents() {
+        assert!(!session_ids_match("claude::same", "codex::same"));
+        assert!(session_ids_match("agy::same", "antigravity::same"));
+        assert!(session_ids_match("codex::same", "same"));
+    }
 
     #[test]
     fn antigravity_session_refs_name_the_antigravity_agent() {

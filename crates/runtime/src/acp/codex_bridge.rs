@@ -84,12 +84,15 @@ impl CodexBridge {
             let mut remaining=count;
             let mut cursor=Value::Null;
             let mut visited=HashSet::new();
+            let mut seen_turns=HashSet::new();
             let mut before=None;
             while remaining>0 {
                 anyhow::ensure!(visited.insert(cursor.to_string()),"Codex rewind cursor repeated");
                 let page=request(stream,"thread/turns/list",json!({"threadId":session,"cursor":cursor,"limit":remaining.min(100),"sortDirection":"desc","itemsView":"summary"})).await?;
                 for turn in page["data"].as_array().context("Codex turn history missing")? {
-                    before=turn["id"].as_str().map(str::to_owned);remaining-=1;if remaining==0{break;}
+                    let id=turn["id"].as_str().filter(|id|!id.is_empty()).context("Missing Codex turn ID")?;
+                    if !seen_turns.insert(id.to_owned()){continue;}
+                    before=Some(id.to_owned());remaining-=1;if remaining==0{break;}
                 }
                 cursor=page["nextCursor"].clone();if cursor.is_null(){break;}
             }
@@ -113,9 +116,10 @@ impl CodexBridge {
             // parent's app-server strands that writer when ACP later loads the fork
             // with its own CLI identity. A dedicated process reads the persisted
             // source without resuming it, then exits before the fork is exposed.
-            let (process, _, _) = super::rpc::AcpProcess::spawn(
+            let (process, mut updates, _requests) = super::rpc::AcpProcess::spawn(
                 &format!("{} app-server", self.command), cwd, &[],
             ).await?;
+            tokio::spawn(async move { while updates.recv().await.is_some() {} });
             let result = async {
                 process.request("initialize", json!({
                     "clientInfo":{"name":"pockymoe-fork","version":env!("CARGO_PKG_VERSION")},
@@ -132,14 +136,21 @@ impl CodexBridge {
                 if rollback_count > 0 {
                     let mut remaining = rollback_count as usize;
                     let mut cursor = Value::Null;
-                    loop {
+                    let mut visited = HashSet::new();
+                    let mut seen_turns = HashSet::new();
+                    'pages: loop {
+                        anyhow::ensure!(visited.insert(cursor.to_string()),"Codex fork cursor repeated");
                         let turns = process.request("thread/turns/list", json!({"threadId":source,"sortDirection":"desc","limit":100,"itemsView":"summary","cursor":cursor})).await?;
                         let data = turns["data"].as_array().context("Codex returned no turn list")?;
-                        if let Some(turn) = data.get(remaining) {
-                            params["lastTurnId"] = turn.get("id").filter(|id| id.is_string()).context("Codex turn id missing")?.clone();
-                            break;
+                        for turn in data {
+                            let id=turn["id"].as_str().filter(|id|!id.is_empty()).context("Codex turn id missing")?;
+                            if !seen_turns.insert(id.to_owned()){continue;}
+                            if remaining == 0 {
+                                params["lastTurnId"] = json!(id);
+                                break 'pages;
+                            }
+                            remaining -= 1;
                         }
-                        remaining = remaining.saturating_sub(data.len());
                         let next = turns.get("nextCursor").filter(|value| value.is_string()).context("The selected Codex turn was not found")?;
                         if next == &cursor { bail!("Codex turn pagination did not advance"); }
                         cursor = next.clone();

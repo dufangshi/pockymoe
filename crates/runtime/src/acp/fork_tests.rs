@@ -1,6 +1,61 @@
 use super::*;
 
 #[tokio::test]
+async fn import_replays_only_target_and_terminates_on_cursor_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut def, _) = antigravity_fork_fixture_def(dir.path(), "1.5.20", true, false);
+    let script = dir.path().join("history.py");
+    std::fs::write(&script,r#"
+import json, os, sys
+def send(message):
+    print(json.dumps(dict(message,jsonrpc='2.0')),flush=True)
+for line in sys.stdin:
+    message=json.loads(line)
+    method=message['method']
+    params=message['params']
+    if method=='initialize':
+        result={'agentCapabilities':{'loadSession':True,'sessionCapabilities':{'list':{}}}}
+    elif method=='session/list':
+        cursor=params.get('cursor')
+        ids={None:['a'],'second':[],'third':['a','target','wrong']}[cursor]
+        result={'sessions':[{'sessionId':key,'cwd':os.getcwd()} for key in ids],'nextCursor':'third' if cursor=='second' else 'second'}
+    elif method=='session/load':
+        assert params['sessionId'] in ('target','wrong')
+        for role,text in [('user','query')]+[('agent','x')]*32:
+            send({'method':'session/update','params':{'sessionId':'target','update':{'sessionUpdate':role+'_message_chunk','content':{'type':'text','text':text}}}})
+        result={'sessionId':'target'}
+    else:
+        raise ValueError(method)
+    send({'id':message['id'],'result':result})
+"#).unwrap();
+    def.server_command = shell_words::join([
+        which::which("python3").unwrap().to_str().unwrap(),
+        script.to_str().unwrap(),
+    ]);
+    let runtime = AcpRuntime::bound(Provider::Acp, "antigravity", 5000);
+    let listed = tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.list_agent_sessions(&def, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().all(|session| session.turns.is_empty()));
+    let target = runtime
+        .list_agent_sessions(&def, Some("target"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(target.turns[0].items[1].text, "x".repeat(32));
+    assert!(runtime
+        .list_agent_sessions(&def, Some("wrong"))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn codex_fork_releases_writer_before_independent_load() {
     let dir = tempfile::tempdir().unwrap();
     let python = which::which("python3").unwrap();
@@ -151,9 +206,10 @@ async fn native_codex_fork_writer_handoff() {
             .to_string_lossy()
             .into_owned(),
     ]);
-    let (source, _, _) = AcpProcess::spawn(&format!("{command} app-server"), cwd, &[])
-        .await
-        .unwrap();
+    let (source, _source_updates, _source_requests) =
+        AcpProcess::spawn(&format!("{command} app-server"), cwd, &[])
+            .await
+            .unwrap();
     let source = Arc::new(source);
     let _source_cleanup = StartupProcess(Some(source.clone()));
     let initialize = json!({"clientInfo":{"name":"fork-regression","version":"1"},"capabilities":{"experimentalApi":true}});
@@ -175,9 +231,10 @@ async fn native_codex_fork_writer_handoff() {
     let bridge = super::super::codex_bridge::CodexBridge::new(&command, &mut vec![], &policy, None)
         .await
         .unwrap();
-    let (child, _, _) = AcpProcess::spawn(&format!("{command} app-server"), cwd, &[])
-        .await
-        .unwrap();
+    let (child, _child_updates, _child_requests) =
+        AcpProcess::spawn(&format!("{command} app-server"), cwd, &[])
+            .await
+            .unwrap();
     let child = Arc::new(child);
     let _child_cleanup = StartupProcess(Some(child.clone()));
     child.request("initialize", initialize).await.unwrap();
@@ -212,6 +269,11 @@ async fn native_codex_fork_writer_handoff() {
     let meta: Value = serde_json::from_str(rollout.lines().next().unwrap()).unwrap();
     let base = &meta["payload"]["history_base"];
     assert_eq!(base["thread_id"], source_id);
+    let imported = crate::local_sessions::find_codex_session(dir.path(), &fork_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(imported.session_id, fork_id);
+    assert_eq!(imported.cwd, cwd);
     let source_rollout =
         std::fs::read_to_string(started["thread"]["path"].as_str().unwrap()).unwrap();
     assert!(

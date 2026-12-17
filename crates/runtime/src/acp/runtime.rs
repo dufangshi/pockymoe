@@ -742,6 +742,10 @@ impl AcpRuntime {
         if session_id.is_empty() {
             bail!("ACP session id missing");
         }
+        ensure!(
+            load_id.is_none_or(|requested| requested == session_id),
+            "ACP agent resumed a different session"
+        );
         if def.id == "antigravity" {
             if let Some(auth) = self.inner.antigravity_auth.read().unwrap().as_ref() {
                 if auth.enabled() {
@@ -1014,17 +1018,34 @@ impl AcpRuntime {
         env
     }
 
-    async fn list_agent_sessions(&self, def: &AcpAgentDef) -> Result<Vec<ImportSessionMeta>> {
+    async fn list_agent_sessions(
+        &self,
+        def: &AcpAgentDef,
+        target: Option<&str>,
+    ) -> Result<Vec<ImportSessionMeta>> {
         let cwd = std::env::temp_dir();
         let extra_env = self.launch_environment(def);
         let adapter = adapter_for(&def.id);
         let server_command = agent_server_command(def, false);
-        let (process, _updates_rx, _requests_rx) = tokio::time::timeout(
+        let (process, mut updates, mut requests) = tokio::time::timeout(
             self.startup_timeout,
             AcpProcess::spawn(&server_command, &cwd.to_string_lossy(), &extra_env),
         )
         .await
         .map_err(|_| anyhow!("ACP spawn timeout"))??;
+        tokio::spawn(async move { while updates.recv().await.is_some() {} });
+        let process = Arc::new(process);
+        let weak = Arc::downgrade(&process);
+        tokio::spawn(async move {
+            while let Some((id, _, _)) = requests.recv().await {
+                let Some(process) = weak.upgrade() else {
+                    break;
+                };
+                let _ = process
+                    .respond_error(id, "Client operations unavailable during import")
+                    .await;
+            }
+        });
         let init = process
             .request(
                 "initialize",
@@ -1055,6 +1076,8 @@ impl AcpRuntime {
         }
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut seen_sessions = HashSet::new();
         loop {
             let mut params = json!({});
             if let Some(cursor) = &cursor {
@@ -1066,12 +1089,19 @@ impl AcpRuntime {
                     let Some(session_id) = info.get("sessionId").and_then(Value::as_str) else {
                         continue;
                     };
+                    if target.is_some_and(|requested| requested != session_id) {
+                        continue;
+                    }
                     let cwd = info
                         .get("cwd")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    if cwd.is_empty() || !PathBuf::from(&cwd).is_absolute() {
+                    if cwd.is_empty()
+                        || !PathBuf::from(&cwd).is_absolute()
+                        || session_id.is_empty()
+                        || !seen_sessions.insert(session_id.to_owned())
+                    {
                         continue;
                     }
                     sessions.push(ImportSessionMeta {
@@ -1095,12 +1125,35 @@ impl AcpRuntime {
                             .map(str::to_string),
                         model: None,
                         turns: Vec::new(),
+                        history_branch: None,
                     });
+                    if target.is_some() {
+                        if negotiated.load_session {
+                            let capture = super::replay::Capture::new(session_id);
+                            let request = process.request_with_timeout("session/load",json!({"sessionId":session_id,"cwd":info["cwd"],"mcpServers":[],"_meta":adapter.session_load_meta()}),Some(Duration::from_secs(60)));
+                            match super::replay::IMPORT.scope(capture.clone(), request).await {
+                                Ok(result) => {
+                                    ensure!(
+                                        result["sessionId"]
+                                            .as_str()
+                                            .is_none_or(|id| id == session_id),
+                                        "ACP agent loaded a different session"
+                                    );
+                                    sessions[0].turns = capture.finish(&def.id)?.turns;
+                                }
+                                Err(_) => {
+                                    tracing::warn!(agent=%def.id,"ACP history replay unavailable during import")
+                                }
+                            }
+                        }
+                        return Ok(sessions);
+                    }
                 }
             }
             cursor = response
                 .get("nextCursor")
                 .and_then(Value::as_str)
+                .filter(|value| !value.is_empty() && seen_cursors.insert((*value).to_string()))
                 .map(str::to_string);
             if cursor.is_none() {
                 break;
@@ -1402,7 +1455,10 @@ impl AcpRuntime {
                     )
                     .await?;
                 if let Some(id) = response.get("sessionId").and_then(Value::as_str) {
-                    live.session_id = id.to_string();
+                    ensure!(
+                        id == live.session_id,
+                        "ACP agent loaded a different session"
+                    );
                 }
                 if let Some(proj) = adapter_for(&live.adapter_id).project_session(&response) {
                     apply_projection(live, proj);
@@ -1890,7 +1946,7 @@ impl AgentRuntime for AcpRuntime {
                 .await
                 .iter()
                 .any(|(key, live)| session_ids_match(key, session_id)
-                    || session_ids_match(&live.session_id, raw)),
+                    || session_ids_match(&process_session_id(live), session_id)),
             "conflict: the DSH session is still loaded"
         );
         for dir in quick_ask::dsh_session_dirs(raw) {
@@ -4029,6 +4085,12 @@ impl AgentRuntime for AcpRuntime {
                         json!({"sessionId":id, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated, process.profile.is_some())}),
                     )
                     .await?;
+                ensure!(
+                    loaded["sessionId"]
+                        .as_str()
+                        .is_none_or(|loaded_id| loaded_id == id),
+                    "ACP agent loaded a different fork"
+                );
                 loaded["sessionId"] = json!(id);
                 loaded
             } else {
@@ -4622,13 +4684,28 @@ impl AgentRuntime for AcpRuntime {
         if classify_availability(&def) != "ready" {
             return Ok(Vec::new());
         }
-        match self.list_agent_sessions(&def).await {
+        match self.list_agent_sessions(&def, None).await {
             Ok(sessions) => Ok(sessions),
             Err(err) => {
                 tracing::warn!(error = %err, agent = %def.id, "ACP session list failed");
                 Ok(Vec::new())
             }
         }
+    }
+
+    async fn resolve_import_session(
+        &self,
+        agent_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<Option<ImportSessionMeta>> {
+        let def = self.agent_def(agent_id)?;
+        if classify_availability(&def) != "ready" {
+            return Ok(None);
+        }
+        Ok(self
+            .list_agent_sessions(&def, Some(crate::import_id::raw_session_id(session_id)))
+            .await?
+            .pop())
     }
 
     fn session_loaded(&self, session_id: &str) -> bool {
@@ -4639,7 +4716,7 @@ impl AgentRuntime for AcpRuntime {
             .map(|sessions| {
                 sessions.iter().any(|(key, live)| {
                     (session_ids_match(key, session_id)
-                        || session_ids_match(&live.session_id, session_id))
+                        || session_ids_match(&process_session_id(live), session_id))
                         && cli_context_matches(&live.process.cli_env)
                         // A session whose adapter process has exited (crashed or
                         // was killed while idle) is not loaded: the next turn must
@@ -4657,7 +4734,7 @@ impl AgentRuntime for AcpRuntime {
             .iter()
             .find(|(key, live)| {
                 session_ids_match(key, session_id)
-                    || session_ids_match(&live.session_id, session_id)
+                    || session_ids_match(&process_session_id(live), session_id)
             })
             .map(|(key, _)| key.clone());
         let Some(key) = key else {
@@ -4712,7 +4789,7 @@ impl AgentRuntime for AcpRuntime {
             .iter()
             .find(|(key, live)| {
                 session_ids_match(key, session_id)
-                    || session_ids_match(&live.session_id, session_id)
+                    || session_ids_match(&process_session_id(live), session_id)
             })?
             .1;
         if live.process.connection_open().await {
@@ -4728,7 +4805,7 @@ impl AgentRuntime for AcpRuntime {
             .iter()
             .find(|(key, live)| {
                 session_ids_match(key, session_id)
-                    || session_ids_match(&live.session_id, session_id)
+                    || session_ids_match(&process_session_id(live), session_id)
             })?
             .1;
         if live.process.connection_open().await {

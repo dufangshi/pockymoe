@@ -511,6 +511,7 @@ pub struct GoalState {
 
 #[derive(Debug, Clone, Default)]
 pub struct ImportSessionMeta {
+    pub history_branch: Option<String>,
     pub session_id: String,
     pub agent_id: String,
     pub cwd: String,

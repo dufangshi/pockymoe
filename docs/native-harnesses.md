@@ -54,6 +54,29 @@ approval requests and explicit compaction. Its Rust process transport uses the
 same execution-context and process-cleanup implementation as ACP. Create the
 thread under the ACP agent when a feature is only available there.
 
+## Importing and refreshing local history
+
+Open the same deep link again or choose **Resume** on an idle imported thread
+to refresh its history. The Supervisor matches both the harness and the session
+ID. It preserves turns sent through Pockymoe when it can match them in sequence
+by ID or unique prompt. If those turns cannot be matched, it keeps the existing
+history. Active turns and personal profiles are excluded from this refresh.
+
+Codex imports follow the indexed rollout and its `history_base` references,
+including archived and compressed ancestors. Each ancestor contributes only
+the inherited prefix. Missing parents or inconsistent boundaries stop the
+import before any changes to the saved thread. Legacy rollback events also
+trim the visible history. Claude Code imports follow the active message chain
+and exclude sidechains. Claude Code and Grok retain multiple reply blocks.
+
+For ACP agents such as Antigravity, Cursor, Gemini, Copilot, OpenCode and
+DeepSeek, the importer pages through `session/list`. When `session/load` is
+available, the Supervisor saves the user and assistant text replayed for the
+selected session. Listing candidates alone never loads their conversations.
+An agent offering only `session/resume`, or loading without replaying messages,
+may restore its own context without providing a transcript. Replay does not
+recover attachments, hidden reasoning or tool outputs.
+
 Native Codex also exposes goals and uses the same local rollout reader as ACP
 for per-request billing, including subagent requests. Context occupancy streams
 from the native token counter; opt-in host context inspection uses the existing
