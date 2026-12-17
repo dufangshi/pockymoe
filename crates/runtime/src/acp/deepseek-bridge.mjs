@@ -79,7 +79,7 @@ export function routeSwitchCompaction(engine) {
   }
   Object.defineProperty(engine, 'compactPressure', { configurable: true, writable: true, value: compactPressure });
   return () => {
-    if (engine.compactPressure !== compactPressure) return;
+    if (Object.getOwnPropertyDescriptor(engine, 'compactPressure')?.value !== compactPressure) return;
     if (own) Object.defineProperty(engine, 'compactPressure', own);
     else delete engine.compactPressure;
   };
@@ -90,6 +90,23 @@ export function apply(ctx, config) {
     const restore = routeSwitchCompaction(child.get('compaction'));
     if (restore) child.on('dispose', restore);
   });
+  const presetHooks = new Map();
+  function releasePreset(agent) {
+    const hook = presetHooks.get(agent);
+    if (!hook) return;
+    presetHooks.delete(agent);
+    if (![...presetHooks.values()].includes(hook)) hook.restore();
+  }
+  function bindPreset(agent, registry) {
+    const engine = registry.serviceFor?.(agent, 'compaction');
+    if (presetHooks.get(agent)?.engine === engine) return;
+    releasePreset(agent);
+    if (!engine) return;
+    const shared = [...presetHooks.values()].find(hook => hook.engine === engine);
+    if (shared) return presetHooks.set(agent, shared);
+    const restore = routeSwitchCompaction(engine);
+    if (restore) presetHooks.set(agent, { engine, restore });
+  }
   const inspectContext = config.contextInspection === true;
   const contextReader = createContextReader(ctx);
   const invoker = createRemoteInvoker(ctx);
@@ -164,12 +181,12 @@ export function apply(ctx, config) {
     const projections = ctx.get('sessionProjections');
     if (!registry || !projections || !root(agent)) return;
     const recorded = projections.snapshot(agent.session, ['agentPreset']).values.agentPreset ?? null;
-    if (recorded) return void await registry.recompose(agent.ctx, recorded);
-    if (turnStarted(projections, agent)) {
-      // A session from before run modes keeps its log; give it the default tools.
-      return void await registry.recompose(agent.ctx, registry.defaultId);
+    if (recorded || turnStarted(projections, agent)) {
+      await registry.recompose(agent.ctx, recorded || registry.defaultId);
+    } else {
+      await registry.select(agent, config.preset || registry.defaultId);
     }
-    await registry.select(agent, config.preset || registry.defaultId);
+    bindPreset(agent, registry);
   });
   // Billing usage: DSH's ACP reports only context occupancy. Each model
   // call's tokens count toward the root session's turn, subagents included.
@@ -233,6 +250,7 @@ export function apply(ctx, config) {
     if (top) report(top, agent, status);
   });
   ctx.on('agent/disposed', ({ agent }) => {
+    releasePreset(agent);
     for (const top of roots()) if (top !== agent) report(top, agent, 'idle');
   });
   ctx.inject(['sessionProjections'], projectionCtx => {
@@ -332,6 +350,8 @@ export function apply(ctx, config) {
     });
   });
   ctx.on('dispose', () => {
+    for (const hook of new Set(presetHooks.values())) hook.restore();
+    presetHooks.clear();
     dispose();
     invoker.dispose();
     socket?.destroy();
@@ -392,7 +412,10 @@ export function apply(ctx, config) {
       case 'selectPreset': {
         const registry = ctx.get('agentPresets');
         if (!registry) throw new Error('This DSH composition has no run modes');
-        return { agentPreset: await registry.select(liveRoot(params.sessionId), String(params.preset)) };
+        const agent = liveRoot(params.sessionId);
+        const agentPreset = await registry.select(agent, String(params.preset));
+        bindPreset(agent, registry);
+        return { agentPreset };
       }
       case 'console': return openConsole();
       case 'rename': {
@@ -499,7 +522,7 @@ export function createContextReader(ctx) {
         ...(paths.length === 1 ? { path: paths[0] } : {}),
       };
     });
-    const compaction = ctx.get('compaction')?.config;
+    const compaction = (ctx.get('agentPresets')?.serviceFor?.(agent, 'compaction') ?? ctx.get('compaction'))?.config;
     const policy = compaction?.modelPolicies?.find(policy => policy.provider === state.route?.provider && policy.model === state.route?.model);
     const compactRatio = policy?.thresholdRatio ?? compaction?.thresholdRatio;
     const routeKey = route => route ? JSON.stringify([route.provider, route.model, route.contextWindow]) : null;

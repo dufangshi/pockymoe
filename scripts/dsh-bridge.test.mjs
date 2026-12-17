@@ -340,6 +340,62 @@ function presets(selected) {
   };
 }
 
+test('native Web presets use their isolated compactor for resume, switching and shared agents', async () => {
+  const { server, port, connection } = await supervisor();
+  const previous = { provider: 'old', model: 'deepseek-v4.1-flash-1017' };
+  const target = { provider: 'next', model: 'deepseek-v4.1-flash-1214' };
+  const compactPressure = function (agent) {
+    return this.summarize(agent);
+  };
+  const engine = () => ({
+    config: { modelPolicies: [], summarizationProvider: '', summarizationModel: '' },
+    compactPressure,
+    summarize(agent) {
+      return this.config.summarizationModel || agent.session.requestHeader().config.model;
+    },
+  });
+  const modes = { standard: engine(), minimal: engine() };
+  const bound = new Map();
+  const dsh = fakeDsh({
+    agentPresets: {
+      ...presets([]),
+      async recompose(ctx, id) { bound.set(ctx, modes[id]); },
+      async select(agent, id) { bound.set(agent.ctx, modes[id]); return id; },
+      serviceFor(agent, name) { if (name === 'compaction') return bound.get(agent.ctx); },
+    },
+    sessionProjections: {
+      onChanged: () => () => {},
+      snapshot: () => ({ values: { agentPreset: 'standard' } }),
+    },
+  });
+  dsh.agent.ctx = {};
+  dsh.agent.session.requestHeader = () => ({ config: previous });
+  const second = { ...dsh.agent, id: 'session-2', ctx: {} };
+  dsh.ctx.agents.roots = () => [dsh.agent, second];
+  const run = agent => bound.get(agent.ctx).compactPressure(agent, { config: target }, undefined, true);
+  try {
+    apply(dsh.ctx, { port, token: 'local' });
+    dsh.ready();
+    const socket = await connection;
+    const next = lines(socket);
+    await next();
+    const created = dsh.listeners.get('agent/created');
+    await created({ agent: dsh.agent });
+    assert.equal(run(dsh.agent), target.model);
+    const installed = modes.standard.compactPressure;
+    await created({ agent: second });
+    assert.equal(modes.standard.compactPressure, installed);
+    socket.write(JSON.stringify({ id: 1, method: 'selectPreset', params: { sessionId: 'session-1', preset: 'minimal' } }) + '\n');
+    assert.deepEqual((await next()).result, { agentPreset: 'minimal' });
+    assert.equal(run(dsh.agent), target.model);
+    assert.equal(run(second), target.model);
+    dsh.listeners.get('agent/disposed')({ agent: second });
+    assert.equal(modes.standard.compactPressure, compactPressure);
+    assert.equal(run(dsh.agent), target.model);
+  } finally { await stop(server, dsh); }
+  assert.equal(modes.minimal.compactPressure, compactPressure);
+});
+
 test('run modes bind before the first turn and are fixed after it', async () => {
   const { server, port, connection } = await supervisor();
   const selected = [];

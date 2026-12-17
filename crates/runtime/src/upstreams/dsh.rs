@@ -119,6 +119,84 @@ fn dsh_efforts<'a>(efforts: impl Iterator<Item = &'a str>) -> serde_json::Map<St
         .collect()
 }
 
+fn declared_efforts<'a>(levels: impl Iterator<Item = &'a str>) -> Value {
+    let efforts = dsh_efforts(levels);
+    if efforts.keys().any(|level| level != "off") {
+        Value::Object(efforts)
+    } else {
+        Value::Bool(false)
+    }
+}
+
+fn model_efforts(model: &DiscoveredModel) -> Option<Value> {
+    let levels = &model.reasoning.as_ref()?.efforts;
+    Some(declared_efforts(
+        levels.iter().map(|level| level.reasoning_effort.as_str()),
+    ))
+}
+
+pub(super) fn legacy_effort_patch(
+    root: &Path,
+    profile: &Profile,
+    connection: &connections::Connection,
+) -> Option<Value> {
+    let mut defaults = policy::dsh_defaults(connection);
+    if let Some(own) = connection.model_policies.get("deepseek") {
+        for (id, edit) in &own.overrides {
+            if edit.efforts.is_some() {
+                defaults.insert(id.clone(), edit.clone());
+            }
+        }
+    }
+    if !defaults.values().any(|edit| edit.efforts.is_some()) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(root.join("profiles/web/cordis.patch.yml")).ok()?;
+    if raw.contains("!!js") || raw.contains("__jsExpr") || root.join("cordis.patch.yml").exists() {
+        return None;
+    }
+    let rows = serde_yaml::from_str::<Vec<Value>>(&raw).ok()?;
+    let mut entries = rows
+        .into_iter()
+        .filter(|row| row["id"] == "llm-pi-ai" && row.get("insert").is_none());
+    let mut config = entries.next()?.get_mut("config")?.take();
+    if entries.next().is_some() {
+        return None;
+    }
+    let route = config.get_mut("providers")?.get_mut(provider_id(profile))?;
+    let api = match profile.api_type.as_str() {
+        "responses" => "openai-responses",
+        "chat_completions" => "openai-completions",
+        _ => return None,
+    };
+    if route["baseURL"] != profile.base_url
+        || route["apiKeyEnv"] != credential_ref(profile)
+        || route["api"] != api
+    {
+        return None;
+    }
+    let mut changed = false;
+    for model in route.get_mut("models")?.as_array_mut()? {
+        let id = model["id"].as_str()?;
+        let Some(levels) = defaults.get(id).and_then(|edit| edit.efforts.as_ref()) else {
+            continue;
+        };
+        let saved = profile.models.iter().find(|entry| entry.id == id);
+        if id != profile.model && saved.is_none() {
+            continue;
+        }
+        let desired = declared_efforts(levels.iter().map(String::as_str));
+        if let Some(current) = model.get("reasoningEfforts") {
+            if current == &desired || saved.and_then(model_efforts).as_ref() != Some(current) {
+                continue;
+            }
+        }
+        model["reasoningEfforts"] = desired;
+        changed = true;
+    }
+    changed.then(|| json!({"id":"llm-pi-ai", "config":config}))
+}
+
 /// At most this many models are declared on the route; the selected and
 /// earlier ones always are.
 const MAX_MODELS: usize = 200;
@@ -168,20 +246,8 @@ fn compatible_model(
         model["contextWindow"] = json!(window);
     }
     let previous = previous.filter(|_| declared.is_none());
-    match declared.and_then(|m| m.reasoning.as_ref()) {
-        // The upstream says this model does not reason.
-        Some(cap) if cap.efforts.is_empty() => model["reasoningEfforts"] = json!(false),
-        Some(cap) => {
-            let efforts = dsh_efforts(cap.efforts.iter().map(|e| e.reasoning_effort.as_str()));
-            if efforts.keys().any(|level| level != "off") {
-                model["reasoningEfforts"] = Value::Object(efforts);
-            } else {
-                // DSH cannot expose an off-only map (nor Codex-only levels).
-                // Do not fall back to capabilities the endpoint ruled out.
-                model["reasoningEfforts"] = json!(false);
-            }
-        }
-        None => {}
+    if let Some(efforts) = declared.and_then(model_efforts) {
+        model["reasoningEfforts"] = efforts;
     }
     if model.get("reasoningEfforts").is_none() {
         let efforts = meta

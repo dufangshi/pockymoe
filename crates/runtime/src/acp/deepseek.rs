@@ -360,9 +360,18 @@ impl Launch {
         inspection: bool,
         model: Option<&str>,
         default_route: Option<(String, String)>,
+        effort_patch: Option<Value>,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let token = uuid::Uuid::new_v4().to_string();
+        #[cfg(unix)]
+        let directory = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?
+        };
+        #[cfg(not(unix))]
         let directory = tempfile::tempdir()?;
         let plugin = directory.path().join("remote-codex-bridge.mjs");
         std::fs::write(&plugin, include_str!("deepseek-bridge.mjs"))?;
@@ -396,6 +405,7 @@ impl Launch {
         if let Some((provider, model)) = model.and_then(route).or(default_route) {
             entries.push(json!({"id":"acp","config":{"provider":provider,"model":model}}));
         }
+        entries.extend(effort_patch);
         let patch = directory.path().join("patch.json");
         std::fs::write(&patch, serde_json::to_vec(&entries)?)?;
         patches.push(patch);
@@ -2105,6 +2115,7 @@ mod tests {
             false,
             None,
             fallback.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -2126,12 +2137,14 @@ mod tests {
 
         // 2. Explicit thread route overrides the default route in the trailing patch.
         let mut cmd_explicit = "dsh --profile acp".to_string();
+        let effort_patch = json!({"id":"llm-pi-ai", "config":{"providers":{}}});
         let launch_explicit = Launch::prepare_with_default_route(
             &mut cmd_explicit,
             Some(&composition),
             false,
             Some(r#"["e2e-scripted","vision"]"#),
             fallback,
+            Some(effort_patch.clone()),
         )
         .await
         .unwrap();
@@ -2143,6 +2156,7 @@ mod tests {
             patch_json[1],
             json!({"id":"acp","config":{"provider":"e2e-scripted","model":"vision"}})
         );
+        assert_eq!(patch_json[2], effort_patch);
         drop(launch_explicit);
     }
 

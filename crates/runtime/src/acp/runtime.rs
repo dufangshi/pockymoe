@@ -947,6 +947,13 @@ impl AcpRuntime {
                 .filter(|c| c.profile == "web")
                 .and_then(|_| dsh_home.as_deref())
                 .and_then(super::deepseek::default_web_route);
+            let effort_patch = composition
+                .as_ref()
+                .filter(|active| active.profile == "web" && host_profile().is_none())
+                .and_then(|_| self.upstreams.as_ref().zip(dsh_home.as_deref()))
+                .and_then(|(upstreams, home)| {
+                    crate::upstreams::connections::dsh_launch_patch(upstreams.directory(), home)
+                });
             let launch = super::deepseek::Launch::prepare_with_default_route(
                 &mut server_command,
                 composition.as_ref(),
@@ -955,6 +962,7 @@ impl AcpRuntime {
                     .any(|(key, value)| *key == "POCKYMOE_CONTEXT_INSPECTION" && value == "1"),
                 model,
                 default_route,
+                effort_patch,
             )
             .await?;
             let (process, updates, requests) = tokio::time::timeout(
