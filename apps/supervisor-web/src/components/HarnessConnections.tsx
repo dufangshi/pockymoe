@@ -141,7 +141,10 @@ function HarnessRow({
 }) {
   // What applying did shows on this harness, not at the end of the list.
   const [notice, setNotice] = useState('');
-  const onApplied = setNotice;
+  const onApplied = (message: string) => {
+    setNotice(message);
+    window.dispatchEvent(new Event('model-catalog-updated'));
+  };
   const { catalog, reload } = store;
   const installed = isInstalled(harness);
   const binding = catalog?.bindings[harness.id];
@@ -371,6 +374,7 @@ function HarnessRow({
         <ApplyDialog
           apiRoot={apiRoot}
           connection={applying}
+          modelTools={!!catalog?.modelPoliciesSupported}
           alternatives={compatible.filter(
             (source) =>
               source.id !== applying.id && !!source.modelPolicies?.[harness.id],
@@ -405,6 +409,7 @@ function ApplyDialog({
   apiRoot,
   connection,
   initialModel,
+  modelTools,
   harness,
   onClose,
   onApplied,
@@ -414,6 +419,7 @@ function ApplyDialog({
   alternatives: ConnectionSummary[];
   included: string[];
   initialModel: string;
+  modelTools: boolean;
   harness: { id: string; name: string };
   onClose: () => void;
   onApplied: (model: string) => void;
@@ -450,6 +456,18 @@ function ApplyDialog({
   );
   const acceptsImages =
     imageOverride !== undefined ? imageOverride : imageCap.accepts;
+  const selectedId = model.trim();
+  const isDsh = harness.id === 'deepseek';
+  const inherited = isDsh ? connection.dshDefaults?.[selectedId] : undefined;
+  const configured = policy?.overrides[selectedId];
+  const imageInput = configured?.acceptsImages ?? inherited?.acceptsImages ??
+    (imageCap.source === 'unknown' ? undefined : imageCap.accepts);
+  const levels = configured?.efforts ?? inherited?.efforts;
+  const legacyDsh = isDsh && !connection.dshDefaults && !policy &&
+    Object.values(connection.modelPolicies ?? {}).some((rules) => {
+      const edit = rules.overrides[selectedId];
+      return edit?.efforts !== undefined || edit?.acceptsImages !== undefined;
+    });
   return (
     <FormDialog
       secondary
@@ -475,7 +493,7 @@ function ApplyDialog({
               harness.id,
               model.trim(),
               imageOverride,
-              policy
+              policy || inherited
                 ? {
                     revision: connection.revision,
                     sources: Object.fromEntries(
@@ -609,7 +627,19 @@ function ApplyDialog({
             disabled={busy}
           />
         )}
-        {!policy && model.trim() && (
+        {modelTools && selectedId && (legacyDsh ? (
+          <p className="text-xs leading-5">{text('dshLegacy')}</p>
+        ) : (imageInput !== undefined || (isDsh && levels)) && (
+          <div className="rounded-lg bg-[var(--theme-hover)] px-3 py-2 text-xs leading-5">
+            {imageInput !== undefined && (
+              <p>{text('imageInput')} · {text(imageInput ? 'supported' : 'unsupported')}</p>
+            )}
+            {isDsh && levels && (
+              <p>{text('levels')} · {levels.join(' / ') || text('noReasoning')}</p>
+            )}
+          </div>
+        ))}
+        {!modelTools && !policy && model.trim() && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface,var(--theme-panel))] px-2.5 py-1.5">
             <label className="flex min-h-10 min-w-0 cursor-pointer items-center gap-2 text-xs text-[var(--theme-fg)] sm:min-h-8">
               <input

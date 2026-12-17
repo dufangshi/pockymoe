@@ -8,6 +8,28 @@ use crate::{
 use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
+#[test]
+fn catalog_view_adds_rates_and_missing_efforts_without_overwriting_endpoint_limits() {
+    let pricing = json!({"models":{"known":{
+        "aliases":["alias"],"inputUsdPerMillion":0.3,"outputUsdPerMillion":1.2,
+        "reasoningEfforts":[{"reasoningEffort":"high","description":"High"}],"defaultReasoningEffort":"high"
+    }}});
+    let mut view = json!({"models":[{"id":"alias","input":["text"]},
+        {"id":"known","reasoning":{"efforts":[]}}, {"id":"known-high"}, {"id":"unknown"}]});
+    enrich_catalog_view(&mut view, &pricing);
+    let rows = &view["models"];
+    assert_eq!(
+        rows[0]["reasoning"]["efforts"][0]["reasoningEffort"],
+        "high"
+    );
+    assert_eq!(rows[0]["reasoningSource"], "catalog");
+    assert_eq!(rows[0]["inputUsdPerMillion"], 0.3);
+    assert_eq!(rows[1]["reasoning"]["efforts"], json!([]));
+    assert_eq!(rows[2]["outputUsdPerMillion"], 1.2);
+    assert!(rows[2].get("reasoning").is_none());
+    assert_eq!(rows[3], json!({"id":"unknown"}));
+}
+
 fn add(s: &Supervisor) -> saved::Connection {
     let c:saved::Connection=serde_json::from_value(json!({"name":"Shared test","protocol":"openai_chat","baseUrl":"https://example.invalid/v1","apiKey":"fixture-private-key","model":"test-model","headers":{"x-project":"private-project-header"}})).unwrap();
     let v = saved::upsert(&dir(s), c).unwrap();

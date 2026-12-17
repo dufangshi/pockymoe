@@ -143,7 +143,8 @@ impl Connection {
         json!({"id":self.id,"name":self.name,"protocol":self.protocol,"baseUrl":self.base_url,
             "authType":self.auth_type,"model":self.model,"headers":self.headers.keys().map(|k|(k,MASK)).collect::<BTreeMap<_,_>>(),
             "hasApiKey":!self.api_key.is_empty(),"revision":self.revision,"local":true,"sources":[],"legacyHarness":self.legacy_harness,
-            "modelInputs":self.model_inputs,"modelPolicies":self.model_policies,"catalog":self.catalog})
+            "modelInputs":self.model_inputs,"modelPolicies":self.model_policies,"catalog":self.catalog,
+            "dshDefaults":policy::dsh_defaults(self)})
     }
     pub fn metadata(&self) -> Value {
         json!({"id":self.id,"name":self.name,"protocol":self.protocol,"revision":self.revision})
@@ -1340,11 +1341,19 @@ pub fn apply_selection(
         model
     };
     let mut p = effective.profile(harness, &id, model)?;
-    if harness == "deepseek" {
-        super::discovery::enrich_models(&mut p.models, &p.model, catalog);
-        apply_model_inputs(&mut p.models, &effective.model_inputs);
-    }
     let sources = policy::project(&mut p, c, root, catalog, group)?;
+    if harness == "deepseek" {
+        if !p.curated {
+            super::discovery::enrich_models(&mut p.models, &p.model, catalog);
+            apply_model_inputs(&mut p.models, &effective.model_inputs);
+        }
+        let defaults = policy::dsh_defaults(c);
+        for model in &mut p.models {
+            if let Some(edit) = defaults.get(&model.id) {
+                edit.apply_capabilities(model);
+            }
+        }
+    }
     p.live_revision = expected;
     if let Some(old) = previous {
         p.sort_index = old.sort_index;
@@ -1876,6 +1885,93 @@ mod tests {
         assert_eq!(native["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "manual-tier");
         assert_eq!(native["env"]["ANTHROPIC_CUSTOM_HEADERS"], "x-project: new");
     }
+    #[test]
+    fn dsh_reapply_inherits_only_unambiguous_model_capabilities() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("store");
+        let root = temp.path().join("dsh");
+        let id = "deepseek-v4.1-flash-1214";
+        let mut source = fixture("openai_responses");
+        source.model_policies = serde_json::from_value(json!({"codex":{
+            "defaultModel":id,"modelIds":[id,"private"],"overrides":{
+                (id):{"efforts":["low","high","max"],"acceptsImages":true,"contextWindow":1000000},
+                "private":{"acceptsImages":true}
+            }
+        }}))
+        .unwrap();
+        let saved = upsert(&dir, source).unwrap();
+        let mut source = get(&dir, saved["id"].as_str().unwrap()).unwrap();
+        source.catalog = Some(catalog(&["openai_chat"]));
+        let pricing = json!({"models":{(id):{"input":["text"],"reasoningEfforts":[{"reasoningEffort":"medium","description":"Medium"}]}}});
+        let project = |connection: &Connection| {
+            apply_at_with_catalog(&dir, connection, "deepseek", id, &root, &pricing).unwrap();
+            let rows: Value = serde_yaml::from_str(
+                &std::fs::read_to_string(root.join("profiles/web/cordis.patch.yml")).unwrap(),
+            )
+            .unwrap();
+            let pi = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "llm-pi-ai")
+                .unwrap();
+            pi["config"]["providers"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()["models"]
+                .clone()
+        };
+        let models = project(&source);
+        assert_eq!(
+            models[0]["reasoningEfforts"],
+            json!({"low":"low","high":"high","max":"max"})
+        );
+        assert_eq!(models[0]["input"], json!(["text", "image"]));
+        assert_ne!(models[0]["contextWindow"], 1000000);
+        assert_eq!(models.as_array().unwrap().len(), 3);
+        assert!(models
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| model["id"] != "private"));
+        source.model_policies.insert(
+            "deepseek".into(),
+            serde_json::from_value(json!({
+                "modelIds":[id],"defaultModel":id,"overrides":{(id):{"acceptsImages":false}}
+            }))
+            .unwrap(),
+        );
+        let curated = project(&source);
+        assert_eq!(curated.as_array().unwrap().len(), 1);
+        assert_eq!(curated[0]["input"], json!(["text"]));
+        assert_eq!(
+            curated[0]["reasoningEfforts"],
+            models[0]["reasoningEfforts"]
+        );
+        source.model_policies.insert(
+            "grok".into(),
+            serde_json::from_value(json!({
+                "modelIds":[id],"defaultModel":id,"overrides":{(id):{"efforts":["high"]}}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            project(&source)[0]["reasoningEfforts"],
+            json!({"medium":"medium"})
+        );
+        source
+            .model_policies
+            .get_mut("deepseek")
+            .unwrap()
+            .overrides
+            .get_mut(id)
+            .unwrap()
+            .efforts = Some(vec![]);
+        assert_eq!(project(&source)[0]["reasoningEfforts"], false);
+    }
+
     #[test]
     fn dsh_apply_projects_shared_metadata_and_reuses_only_its_own_connection_route() {
         let temp = tempfile::tempdir().unwrap();

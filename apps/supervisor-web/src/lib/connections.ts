@@ -55,6 +55,7 @@ export type RouteUsage = Record<
 >;
 
 export type ConnectionSummary = {
+  dshDefaults?: Record<string, ModelOverride>;
   modelPolicies?: Record<string, ModelPolicy>;
   id: string;
   name: string;
@@ -135,6 +136,9 @@ export type ConnectionDraft = {
 };
 
 export type DiscoveredModel = {
+  inputUsdPerMillion?: number;
+  outputUsdPerMillion?: number;
+  reasoningSource?: 'catalog';
   id: string;
   name?: string;
   aliases?: string[];

@@ -56,6 +56,20 @@ describe('useModelPickerSource', () => {
     expect(body).toEqual({ provider: 'acp', agentId: 'codex', model: 'gpt-6.1-sol', reasoningEffort: null });
   });
 
+  it('refreshes prices and discards cached agent models after reapply', async () => {
+    const { result, unmount } = renderHook(() => useModelPickerSource({
+      thread, deviceId: 'desk', cwd: '/w', agentOptions: agents, canSwitch: true, onSwitched: vi.fn(),
+    }));
+    await waitFor(() => expect(result.current?.facts?.(models[0]!)?.inputUsdPerMillion).toBe(1));
+    await result.current!.switching!.loadModels('deepseek');
+    api.deviceRequest.mockResolvedValueOnce({ models: { haiku: { inputUsdPerMillion: 2 } } });
+    window.dispatchEvent(new Event('model-catalog-updated'));
+    await waitFor(() => expect(result.current?.facts?.(models[0]!)?.inputUsdPerMillion).toBe(2));
+    await result.current!.switching!.loadModels('deepseek');
+    expect(api.deviceRequest.mock.calls.filter((call) => String(call[1]).includes('/models?'))).toHaveLength(2);
+    unmount();
+  });
+
   it('lists ready agents and reads models, history and facts on the thread device', async () => {
     const { result } = renderHook(() => useModelPickerSource({
       thread, deviceId: 'device-2', cwd: '/w', agentOptions: agents, canSwitch: true, onSwitched: vi.fn(), onForked: vi.fn(),
@@ -64,6 +78,9 @@ describe('useModelPickerSource', () => {
     expect(result.current?.facts?.(routed)).toMatchObject({ contextWindow: 1000000 });
     await waitFor(() => expect(result.current?.facts?.(models[0]!)).toEqual({ contextWindow: 200000, inputUsdPerMillion: 1, outputUsdPerMillion: 5 }));
     expect(result.current?.facts?.(routed)).toEqual({ contextWindow: 1000000, inputUsdPerMillion: 1, outputUsdPerMillion: 5 });
+    const dsh = { ...models[0]!, model: '["remote-codex-abc","haiku"]', displayName: 'My route · My label' };
+    expect(result.current?.facts?.(dsh)).toMatchObject({ inputUsdPerMillion: 1, outputUsdPerMillion: 5 });
+    expect(result.current?.facts?.({ ...dsh, model: '["remote-codex-abc","unknown"]' })).toBeNull();
     const switching = result.current!.switching!;
     expect(switching.currentAgentId).toBe('codex');
     expect(switching.agents).toEqual([{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude Agent' }]);

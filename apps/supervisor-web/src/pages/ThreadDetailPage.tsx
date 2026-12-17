@@ -2565,6 +2565,9 @@ export function ThreadDetailPage() {
       if (event.type === 'thread.persistence.failed') {
         setError(String(event.payload.message ?? translate("workbench.unableToSaveOutput")));
       }
+      if (event.type === 'thread.updated' && event.payload.reason === 'model_pricing_updated') {
+        window.dispatchEvent(new Event('model-catalog-updated'));
+      }
       if (event.type === 'thread.updated' && Array.isArray(event.payload.pendingSteers)) {
         const pendingSteers = event.payload.pendingSteers as ThreadDetailDto['pendingSteers'];
         setDetail(current => current ? {...current, pendingSteers} : current);
