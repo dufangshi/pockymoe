@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ComposerUploadProgressState, PromptAttachmentUpload } from '@pockymoe/thread-ui';
-import { translate as t } from '@pockymoe/thread-ui/i18n';
+import { getLocale, translate as t } from '@pockymoe/thread-ui/i18n';
 import { ApiError, deviceRequest } from './api';
+import { threadFileLabel } from './threadFilesI18n';
 
 /**
  * Attachments too large for one request go to the device in chunks before their
@@ -126,6 +127,12 @@ export async function prepareAttachments<T extends { prompt: string; attachments
   thread: string, input: T, device: string | null | undefined, signal: AbortSignal, onProgress: Progress,
 ): Promise<T> {
   const attachments = input.attachments ?? [];
+  const emptyPhoto = attachments.find(attachment => attachment.kind === 'photo' && attachment.file.size === 0);
+  if (emptyPhoto) {
+    const name = emptyPhoto.originalName.trim() || emptyPhoto.file.name;
+    const message = threadFileLabel(getLocale())('This image is empty. Remove it and select it again.');
+    throw new Error([name, message].filter(Boolean).join(' · '));
+  }
   const total = attachments.reduce((sum, attachment) => sum + attachment.file.size, 0);
   if (attachments.some((attachment) => attachment.file.size > MAX_ATTACHMENT_BYTES)) throw new Error(t('workbench.attachmentOver1Gb'));
   if (total <= ONE_REQUEST_BYTES) return input;

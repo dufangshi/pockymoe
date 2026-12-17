@@ -11,6 +11,13 @@ function attachment(size: number, clientId = 'a', placeholder = '[FILE 1]') {
 }
 const never = new AbortController().signal;
 
+function scanPhoto(contents: string) {
+  return {
+    clientId: 'photo', kind: 'photo' as const, originalName: 'scan.png', placeholder: '[PHOTO scan.png]',
+    file: new File([contents], 'scan.png', { type: 'image/png' }),
+  };
+}
+
 /** A device that takes chunks; `fail` may answer one request instead. */
 function device(fail?: (path: string, method: string) => unknown) {
   let received = 0;
@@ -33,6 +40,21 @@ function device(fail?: (path: string, method: string) => unknown) {
 
 describe('prepareAttachments', () => {
   beforeEach(() => { request.mockReset(); });
+
+  it.each([0, 17 * MB])('keeps the draft and rejects an empty photo before uploading a %i byte companion', async size => {
+    const photo = scanPhoto('');
+    const input = { prompt: 'read [FILE 1] [PHOTO scan.png]', attachments: [attachment(size), photo] };
+    device();
+    await expect(prepareAttachments('t', input, null, never, () => undefined)).rejects.toThrow('scan.png');
+    expect(request).not.toHaveBeenCalled();
+    expect(input.prompt).toBe('read [FILE 1] [PHOTO scan.png]');
+    expect(input.attachments[1]).toBe(photo);
+  });
+
+  it('accepts a reselected photo alongside an intentionally empty regular file', async () => {
+    const input = { prompt: 'read [FILE 1] [PHOTO scan.png]', attachments: [attachment(0), scanPhoto('x')] };
+    expect(await prepareAttachments('t', input, null, never, () => undefined)).toBe(input);
+  });
 
   it('leaves what fits one request to the prompt itself', async () => {
     const input = { prompt: 'x [FILE 1]', attachments: [attachment(MB)] };

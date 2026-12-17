@@ -16,6 +16,7 @@ const chinese = {
   'Pin': '固定',
   'Hide folder': '隐藏文件夹',
   'Download': '下载',
+  'This image is empty. Remove it and select it again.': '这张图片没有内容。请移除后重新选择。',
 };
 
 export function threadFileLabel(locale: string) {

@@ -1,6 +1,6 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 async function openComposer(page: Page, request: APIRequestContext) {
@@ -18,7 +18,7 @@ async function openComposer(page: Page, request: APIRequestContext) {
   await page.goto(`/threads/${id}`);
   const editor = page.getByRole('textbox', { name: 'Prompt', exact: true });
   await expect(editor).toHaveAttribute('contenteditable', 'plaintext-only');
-  return { editor, base, id };
+  return { editor, base, id, absPath };
 }
 
 test('a scrolled prompt stays steady between frames of a last-line edit', async ({ page, request }) => {
@@ -68,6 +68,39 @@ test('a scrolled prompt stays steady between frames of a last-line edit', async 
   await editor.press('Backspace');
   await editor.press('Backspace');
   await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBeLessThan(offsets[0]);
+});
+
+test('an empty photo keeps the draft until the user replaces it', async ({ page, request }) => {
+  const { editor, base, id, absPath } = await openComposer(page, request);
+  const picker = page.locator('input[type=file][accept]');
+  const tile = editor.locator('[data-segment-type="attachment"]');
+  const send = editor.locator('xpath=ancestor::form').locator('button[type=submit]');
+  await editor.fill('Check this receipt');
+  await editor.press('End');
+  await picker.setInputFiles({ name: 'scan.png', mimeType: 'image/png', buffer: Buffer.alloc(0) });
+  await expect(tile).toBeVisible();
+  await send.click();
+  await page.locator('.composer-send-error').click();
+  await expect(page.locator('.error-mark-detail')).toContainText('scan.png');
+  await expect(editor).toContainText('Check this receipt');
+  expect((await (await request.get(`${base}/api/threads/${id}`)).json()).turns).toHaveLength(0);
+  await page.keyboard.press('Escape');
+  await tile.click();
+  await page.locator('.attachment-card-actions .is-danger').click();
+  await expect(tile).toHaveCount(0);
+  const replacement = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ1sAAAAASUVORK5CYII=', 'base64');
+  await picker.setInputFiles({ name: 'scan.png', mimeType: 'image/png', buffer: replacement });
+  await expect(tile).toBeVisible();
+  await send.click();
+  await expect.poll(async () => (await (await request.get(`${base}/api/threads/${id}`)).json()).turns.length).toBe(1);
+  await expect(editor).toBeEmpty();
+  const directory = path.join(absPath, '.temp', 'threads', id);
+  const files = await readdir(directory);
+  expect(files).toHaveLength(1);
+  expect(await readFile(path.join(directory, files[0]!))).toEqual(replacement);
+  const detail = await (await request.get(`${base}/api/threads/${id}`)).json();
+  const prompt = detail.turns[0].items.find((item: { kind: string }) => item.kind === 'userMessage').text as string;
+  expect(prompt.split(`[PHOTO ./.temp/threads/${id}/${files[0]}]`).map(part => part.trim())).toEqual(['Check this receipt', '']);
 });
 
 test('plain-text composition and dictation replacements preserve inline attachment order and native text nodes', async ({ page, request }) => {
