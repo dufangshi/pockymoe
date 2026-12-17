@@ -40,7 +40,7 @@ export interface DesktopIndex {
 }
 export const entityKey = (deviceId: string, id: string) => `${deviceId}:${id}`;
 export const unread = (thread: DesktopThread) => Boolean(thread.lastTurnCompletedAt && thread.lastTurnCompletedAt > (thread.lastViewedAt ?? thread.firstIndexedCompletedAt ?? ''));
-export const running = (thread: DesktopThread) => thread.status === 'running' || thread.status === 'recovering';
+export const running = (thread: DesktopThread) => thread.status === 'running';
 export const failed = (thread: Pick<ThreadDto, 'status'>) => thread.status === 'failed' || thread.status === 'system_error';
 export const recentFailure = (thread: DesktopThread, now = Date.now()) => failed(thread) && (thread.lastTurnCompletedAt ?? thread.updatedAt) > (thread.lastViewedAt ?? '') && now - Date.parse(thread.lastTurnCompletedAt ?? thread.updatedAt) < 86_400_000;
 export const needsAttention = (thread: DesktopThread, now = Date.now()) => thread.requests.length > 0 || recentFailure(thread, now);

@@ -119,6 +119,71 @@ async fn seeded_thread_with(
     (dir, supervisor, workspace, thread)
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn restart_requires_a_matching_stopped_guardian_before_showing_interrupted() {
+    for (receipt, confirmed) in [
+        ("stopped", true),
+        ("running", false),
+        ("missing", false),
+        ("invalid", false),
+        ("other-thread", false),
+        ("other-process", false),
+    ] {
+        let (_dir, state, _workspace, thread) = seeded_thread(Provider::Codex).await;
+        insert_stale_turn(&state, &thread.id, "crash");
+        state.db.with(|conn| {
+            conn.execute("INSERT INTO kv(key,value) VALUES('turn-guardian:crash','process')", [])?;
+            conn.execute("INSERT INTO thread_pending_steers(id,thread_id,turn_id,display_prompt,submitted_prompt,delivery,created_at,updated_at) VALUES ('old-steer',?1,'crash','note','note','steer','2026-09-07','2026-09-07')", [&thread.id])?;
+            Ok(())
+        }).unwrap();
+        let directory = state
+            .environments
+            .host_process_context(&thread.id)
+            .directory;
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("process.json");
+        match receipt {
+            "missing" => (),
+            "invalid" => std::fs::write(path, "{").unwrap(),
+            _ => {
+                let record = serde_json::json!({
+                    "threadId": if receipt == "other-thread" { "foreign" } else { &thread.id },
+                    "id": if receipt == "other-process" { "older" } else { "process" },
+                    "pid": 42, "start": "100", "stopped": receipt != "running"
+                });
+                std::fs::write(path, record.to_string()).unwrap();
+            }
+        }
+        let config = state.config.clone();
+        drop(state);
+        let db = Database::open(&config.database_url).unwrap();
+        let restarted = Supervisor::new(config, db, vec![]);
+        let row = restarted.get_thread(&thread.id).unwrap();
+        let expected = if confirmed {
+            "interrupted"
+        } else {
+            "recovering"
+        };
+        assert_eq!(row.status, expected, "{receipt}");
+        assert_eq!(row.last_error.is_none(), confirmed);
+        assert_eq!(row.last_turn_completed_at.is_some(), confirmed);
+        assert!(row.active_turn_id.is_none());
+        let detail = restarted.get_thread_detail(&thread.id, None).await.unwrap();
+        assert_eq!(detail.turns.len(), 1);
+        assert_eq!(detail.turns[0].status, expected);
+        assert_eq!(detail.pending_steers.is_empty(), confirmed);
+        assert_eq!(
+            restarted
+                .db
+                .get_kv("turn-guardian:crash")
+                .unwrap()
+                .is_none(),
+            confirmed
+        );
+    }
+}
+
 #[tokio::test]
 async fn reconnect_returns_before_queued_work_and_keeps_it_owned() {
     let (_dir, state, _workspace, thread) = seeded_thread(Provider::Codex).await;

@@ -2,11 +2,12 @@ import { useBrowserStateKey } from './browserStateScope';
 import { useEffect } from 'react';
 import type { ThreadDto } from '@pockymoe/shared';
 
-export type TabState = 'working' | 'waiting' | 'unread' | 'idle' | 'failed' | 'interrupted';
+export type TabState = 'working' | 'waiting' | 'unread' | 'idle' | 'failed' | 'interrupted' | 'unknown';
 
 export function tabState(status: string, completed: number, seen: number, waiting = false): TabState {
   if (waiting) return 'waiting';
-  if (status === 'running' || status === 'recovering') return 'working';
+  if (status === 'recovering') return 'unknown';
+  if (status === 'running') return 'working';
   if (status === 'failed' || status === 'system_error') return 'failed';
   if (status === 'interrupted') return 'interrupted';
   if (completed > seen) return 'unread';
@@ -16,6 +17,7 @@ export function tabState(status: string, completed: number, seen: number, waitin
 // The thread status marks of ui-principles §6, drawn on the dark tile in their
 // dark-mode colors: open ring, speech bubble, solid dot, hollow ring, diamond, square.
 const iconShapes: Record<TabState, string> = {
+  unknown: '<circle cx="16" cy="16" r="6" fill="none" stroke="#a6b2bd" stroke-dasharray="3 3" stroke-width="2"/>',
   working:
     '<path d="M16 7a9 9 0 1 1-9 9" fill="none" stroke="#8ab8f2" stroke-width="3.5" stroke-linecap="round"/>',
   waiting:

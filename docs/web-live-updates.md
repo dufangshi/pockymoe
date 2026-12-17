@@ -133,12 +133,12 @@ reads:
 | Data | Refreshed by | Fallback |
 | --- | --- | --- |
 | Portal (devices, presence, shares) | Opening; return to the tab | 30 s while visible |
-| Each online owned device's workspaces and threads | Index events on a live socket, at most every 2 s; a socket that opens | 60 s |
+| Each online owned device's workspaces and threads | Index events on a live socket, at most every 2 s; a socket that opens. A read replaces a row unless an event changed it after the read began; an event older than its row reads the list | 60 s |
 | Map activity, today's cost, metrics and Supervisor version | Opening the map; a turn ending | 60 s while the map shows |
 
 In a browser the index keeps an event socket only for the devices the page shows:
 the one the address names, the devices of open tabs, a device's own Devices page,
-and every online device while the map shows. A socket no page needs closes after
+and every online device while the map or the Devices overview shows. A socket no page needs closes after
 30 s; the other devices follow the 60 s list refresh. The desktop and mobile
 hosts keep a socket for every online device, since their badge and activity
 cover the whole account.

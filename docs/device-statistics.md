@@ -107,8 +107,9 @@ duration; known completion times are preserved during import.
 duration in the selected range. `durationMs` is that mean. Workspace
 `lastActivityAt` is the latest selected completion/start, or null if all included
 turns are undated. Workspaces sort by turn count; model groups sort by known tokens.
-`activeThreads` counts open running/recovering threads; `runningTurns` counts
-non-copy inProgress/recovering rows whose thread is also running/recovering.
+`activeThreads` counts open running threads; `runningTurns` counts non-copy
+inProgress rows whose thread is also running. Unconfirmed (`recovering`) turns are
+in neither.
 These are current persisted observations, not proof that a disconnected harness
 is still executing.
 

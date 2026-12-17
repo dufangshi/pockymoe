@@ -374,6 +374,8 @@ describe('account thread navigation', () => {
     expect(workbenchThreadStatus({ ...activity, status: 'system_error' })).toBe('failed');
     expect(workbenchThreadStatus({ status: 'idle' })).toBe('idle');
     expect(workbenchThreadStatus({ status: 'not_loaded' })).toBe('unknown');
+    expect(workbenchThreadStatus({ status: 'recovering', lastTurnCompletedAt: completed })).toBe('unknown');
+    expect(workbenchThreadStatus({ status: 'interrupted', lastTurnCompletedAt: completed })).toBe('interrupted');
     expect(workbenchThreadStatus(undefined)).toBe('unknown');
     // Never opened: only a turn finished after the browser first listed it is unread.
     expect(workbenchThreadStatus(activity, undefined, activity.lastTurnCompletedAt!)).toBe('idle');

@@ -60,7 +60,7 @@ test('an offline device says since when on its card and on its page', async ({ p
   const card = page.getByRole('article', { name: 'Linux Server', exact: true });
   await expect(card.locator('.pd-last-seen')).toHaveText('离线 · 3 小时前');
   // This browser never read the device: no "0 threads" claim.
-  await expect(card.locator('.pd-counts b')).toHaveText(['—', '—', '—', '—']);
+  await expect(card.locator('.pd-counts b')).toHaveText(['—', '—', '—']);
   await expect(page.getByRole('article', { name: 'MacBook Pro', exact: true }).locator('.pd-last-seen')).toHaveCount(0);
   await page.goto('/desktop/devices/device-2');
   await expect(page.locator('.device-status-line')).toContainText('最后在线 3 小时前');

@@ -84,6 +84,12 @@ export class DesktopIndexStore {
   private persistTimer?: ReturnType<typeof setTimeout>;
   private pulseTimer?: ReturnType<typeof setTimeout>;
   private generation = 0;
+  /** When each row last changed by an event or an action, counted in `changes`.
+   * A read answers with the device's state unless the row changed after the read
+   * began. Comparing `updatedAt` instead kept a wrong row for good: an event can
+   * be later than the stored row it belongs to, and a device's clock can go back. */
+  private changed = new Map<string, number>();
+  private changes = 0;
   private stopped = false;
   private mapVisible = false;
   private focused = new Map<symbol, ReadonlySet<string>>();
@@ -296,7 +302,7 @@ export class DesktopIndexStore {
   }
   refreshDevice = (deviceId: string): Promise<void> => this.single(`list:${deviceId}`, async () => {
     if (this.stopped || !visible() || !this.online(deviceId)) return;
-    const generation = this.generation; this.lastList.set(deviceId, Date.now());
+    const generation = this.generation, since = this.changes; this.lastList.set(deviceId, Date.now());
     const [workspaceResult, threadResult] = await this.withSignal(signal => Promise.allSettled([
       this.io.get<WorkspaceDto[]>(deviceId, 'api/workspaces', { signal, cache: 'no-store' }),
       this.io.get<ThreadDto[]>(deviceId, 'api/threads?includeAgentThreads=true', { signal, cache: 'no-store' }).catch(error => {
@@ -312,7 +318,7 @@ export class DesktopIndexStore {
     const previous = new Map(this.state.threads.map(row => [row.key, row]));
     const next = threads.map(row => {
       const old = previous.get(entityKey(deviceId, row.id));
-      return old && old.updatedAt > row.updatedAt ? old : summarizeThread(deviceId, row, old);
+      return old && this.changedSince(old.key, since) ? old : summarizeThread(deviceId, row, old);
     });
     this.publish({
       ...(workspaces ? { workspaces: mergeRows(this.state.workspaces, [...this.state.workspaces.filter(row => row.deviceId !== deviceId), ...workspaces.map(row => ({ ...row, key: entityKey(deviceId, row.id), deviceId }))], row => row.key) } : {}),
@@ -374,6 +380,7 @@ export class DesktopIndexStore {
     const promise = task().catch(() => undefined).finally(() => { this.requests.delete(key); });
     this.requests.set(key, promise); return promise;
   }
+  private changedSince(key: string, since: number) { return (this.changed.get(key) ?? 0) > since; }
   private updateThread(key: string, update: (thread: DesktopThread) => DesktopThread) {
     this.publish({ threads: mergeRows(this.state.threads, this.state.threads.map(row => row.key === key ? update(row) : row), row => row.key) });
   }
@@ -383,10 +390,12 @@ export class DesktopIndexStore {
     if (keys.length !== previous.length || keys.some((value, i) => value !== previous[i])) this.publish({ recentThreadKeys: keys });
   };
   markRead = (key: string) => { this.rememberThread(key); this.updateThread(key, row => ({ ...row, lastViewedAt: new Date().toISOString() })); };
-  patchThread = (deviceId: string, thread: ThreadDto) => this.updateThread(entityKey(deviceId, thread.id), row => summarizeThread(deviceId, thread, row));
-  acceptDetail(deviceId: string, detail: ThreadDetailDto, requestsAtStart?: DesktopThread['requests']) {
+  patchThread = (deviceId: string, thread: ThreadDto) => { const key = entityKey(deviceId, thread.id); this.changed.set(key, ++this.changes); this.updateThread(key, row => summarizeThread(deviceId, thread, row)); };
+  /** `since`: `changes` when this detail was asked for. */
+  acceptDetail(deviceId: string, detail: ThreadDetailDto, requestsAtStart?: DesktopThread['requests'], since?: number) {
     const key = entityKey(deviceId, detail.thread.id);
-    this.updateThread(key, row => ({ ...(detail.thread.updatedAt >= row.updatedAt ? summarizeThread(deviceId, detail.thread, row) : row),
+    const fresh = since !== undefined && !this.changedSince(key, since);
+    this.updateThread(key, row => ({ ...(fresh || detail.thread.updatedAt >= row.updatedAt ? summarizeThread(deviceId, detail.thread, row) : row),
       lastTurnId: detail.turns.at(-1)?.id ?? row.lastTurnId,
       requests: requestsAtStart === undefined || row.requests === requestsAtStart ? detail.pendingRequests.map(summarizeRequest) : row.requests,
     }));
@@ -394,12 +403,12 @@ export class DesktopIndexStore {
   async loadDetail(deviceId: string, threadId: string, force = false): Promise<ThreadDetailDto> {
     const key = entityKey(deviceId, threadId), pending = this.detailRequests.get(key); if (pending) return pending;
     const cached = this.details.get(key); if (!force && cached && Date.now() - cached.at < 15_000) return cached.detail;
-    const generation = this.generation, requestState = this.state.threads.find(row => row.key === key)?.requests;
+    const generation = this.generation, since = this.changes, requestState = this.state.threads.find(row => row.key === key)?.requests;
     const task = this.withSignal(signal => this.io.get<ThreadDetailDto>(deviceId, `api/threads/${encodeURIComponent(threadId)}?view=summary&limit=1&compact=1`, { signal, cache: 'no-store' })).then(detail => {
       if (generation !== this.generation || this.stopped) return detail;
       this.details.delete(key); this.details.set(key, { detail, at: Date.now() });
       while (this.details.size > 8) this.details.delete(this.details.keys().next().value!);
-      this.acceptDetail(deviceId, detail, requestState); return detail;
+      this.acceptDetail(deviceId, detail, requestState, since); return detail;
     }).finally(() => this.detailRequests.delete(key));
     this.detailRequests.set(key, task); return task;
   }
@@ -429,8 +438,11 @@ export class DesktopIndexStore {
     if (!isIndexEvent(event.type) || this.stopped) return;
     const key = entityKey(deviceId, event.threadId);
     if (!this.state.threads.some(row => row.key === key)) { this.scheduleList(deviceId); return; }
+    // Older than the row: a late event, or a device whose clock went back. Reading
+    // the list tells which.
+    if (this.state.threads.find(row => row.key === key)!.updatedAt > event.timestamp) { this.scheduleList(deviceId); return; }
+    this.changed.set(key, ++this.changes);
     this.updateThread(key, row => {
-      if (event.timestamp < row.updatedAt) return row;
       switch (event.type) {
         case 'thread.updated': {
           const status = event.payload.status;
@@ -444,10 +456,15 @@ export class DesktopIndexStore {
             updatedAt: event.payload.reason ? row.updatedAt : event.timestamp };
         }
         case 'thread.turn.started': return { ...row, resultSummary: null, status: 'running', activeTurnId: event.payload.turnId, lastTurnId: event.payload.turnId, lastTurnStartedAt: event.timestamp, closedAt: null, updatedAt: event.timestamp };
-        case 'thread.turn.completed': return { ...row, status: event.payload.status === 'failed' ? 'failed' : event.payload.status === 'interrupted' ? 'interrupted' : 'idle', activeTurnId: null, lastTurnId: event.payload.turnId, lastTurnCompletedAt: event.timestamp, updatedAt: event.timestamp };
-        case 'thread.turn.failed': return { ...row, status: event.payload.willRetry ? 'recovering' : 'failed', activeTurnId: event.payload.willRetry ? row.activeTurnId : null, lastTurnId: event.payload.turnId, lastTurnCompletedAt: event.payload.willRetry ? row.lastTurnCompletedAt : event.timestamp, resultSummary: plainSummary(event.payload.error), updatedAt: event.timestamp };
-        case 'thread.request.created': return { ...row, requests: [...row.requests.filter(request => request.id !== event.payload.request.id), summarizeRequest(event.payload.request)], updatedAt: event.timestamp };
-        case 'thread.request.resolved': return { ...row, requests: row.requests.filter(request => request.id !== event.payload.requestId), updatedAt: event.timestamp };
+        case 'thread.turn.completed': {
+          const status = event.payload.status;
+          return { ...row, status: status === 'recovering' || status === 'failed' || status === 'interrupted' ? status : 'idle',
+            activeTurnId: null, lastTurnId: event.payload.turnId, updatedAt: event.timestamp,
+            lastTurnCompletedAt: status === 'recovering' ? row.lastTurnCompletedAt : event.timestamp };
+        }
+        case 'thread.turn.failed': return { ...row, status: event.payload.willRetry ? 'running' : 'failed', activeTurnId: event.payload.willRetry ? row.activeTurnId : null, lastTurnId: event.payload.turnId, lastTurnCompletedAt: event.payload.willRetry ? row.lastTurnCompletedAt : event.timestamp, resultSummary: plainSummary(event.payload.error), updatedAt: event.timestamp };
+        case 'thread.request.created': return { ...row, requests: [...row.requests.filter(request => request.id !== event.payload.request.id), summarizeRequest(event.payload.request)] };
+        case 'thread.request.resolved': return { ...row, requests: row.requests.filter(request => request.id !== event.payload.requestId) };
         default: return row;
       }
     });

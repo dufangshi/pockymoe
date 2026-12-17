@@ -1125,11 +1125,6 @@ impl Supervisor {
         include_disconnected: bool,
     ) -> Result<usize> {
         let now = now_rfc3339();
-        let turn_status = if only_thread_id.is_some() {
-            "interrupted"
-        } else {
-            "recovering"
-        };
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let thread_ids = {
@@ -1160,15 +1155,31 @@ impl Supervisor {
                     let rows = query.query_map([thread_id], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                     rows
                 };
+                let confirmed = if only_thread_id.is_some() {
+                    true
+                } else if let [turn] = transitioned.as_slice() {
+                    let process: Option<String> = tx.query_row(
+                        "SELECT value FROM kv WHERE key=?1", [format!("turn-guardian:{turn}")],
+                        |row| row.get(0),
+                    ).optional()?;
+                    process.is_some_and(|id| self.environments.host_process_context(thread_id)
+                        .confirmed_exit(&id).unwrap_or(false))
+                } else {
+                    false
+                };
+                let turn_status = if confirmed { "interrupted" } else { "recovering" };
                 for turn in &transitioned {
-                    if turn_status=="interrupted" {
-                        queue_pause::settle_lost(&tx, thread_id, turn, &now)?;
-                    } else {
+                    if only_thread_id.is_none() {
                         queue_pause::lost(&tx, turn, &now)?;
                     }
+                    if confirmed {
+                        queue_pause::settle_lost(&tx, thread_id, turn, &now)?;
+                    }
                 }
-                if turn_status=="interrupted" {
+                if confirmed {
                     for turn in &transitioned {
+                        tx.execute("DELETE FROM kv WHERE key=?1", [format!("turn-guardian:{turn}")])?;
+                        tx.execute("DELETE FROM thread_pending_steers WHERE thread_id=?1 AND turn_id=?2 AND delivery='steer'", params![thread_id,turn])?;
                         automation::turn_ended(&tx,thread_id,turn,"interrupted",&now)?;
                         if self.config.relay_server_url.is_some() {
                             crate::relay_notifications::record(&tx, thread_id, turn, "interrupted", &now)?;
@@ -3605,6 +3616,11 @@ impl Supervisor {
                 .await?;
         }
         let handoff = self.pending_handoff(&thread, &prompt)?;
+        let guardian = if crate::execution::host_process::is_enabled() {
+            runtime.session_instance_id(&session_id).await
+        } else {
+            None
+        };
         let turn_id = Uuid::new_v4().to_string();
         let now = now_rfc3339();
         let turn_model = model.clone().or_else(|| thread.model.clone());
@@ -3670,6 +3686,9 @@ impl Supervisor {
                     thread.profile_user_id
                 ],
             )?;
+            if let Some(process) = &guardian {
+                conn.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", params![format!("turn-guardian:{turn_id}"), process])?;
+            }
             let mut user_item = ThreadHistoryItemDto {
                 id: format!("{turn_id}:user"),
                 created_at: Some(now.clone()),
@@ -3913,7 +3932,7 @@ impl Supervisor {
             payload: json!({
                 "status": thread_status,
                 "turnId": turn_id,
-                "completedAt": completed_at
+                "completedAt": (thread_status != "recovering").then_some(&completed_at)
             }),
         });
         if let Err(error) = self.settle_auto_approval(&thread.id).await {
@@ -3944,6 +3963,9 @@ impl Supervisor {
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let conn = &tx;
+            if status != "recovering" {
+                conn.execute("DELETE FROM kv WHERE key=?1", [format!("turn-guardian:{turn_id}")])?;
+            }
             conn.execute(
                 "UPDATE thread_turns SET status=?1, error=?2, completed_at=CASE WHEN ?1='recovering' THEN NULL ELSE ?3 END WHERE id=?4",
                 params![status, error, now, turn_id],
@@ -3955,7 +3977,8 @@ impl Supervisor {
             }
             let thread_status = if status == "completed" { "idle" } else { status };
             conn.execute(
-                "UPDATE threads SET status=?1, last_error=?2, updated_at=?3, last_turn_completed_at=?3 WHERE id=?4",
+                "UPDATE threads SET status=?1, last_error=?2, updated_at=?3,
+                 last_turn_completed_at=CASE WHEN ?1='recovering' THEN last_turn_completed_at ELSE ?3 END WHERE id=?4",
                 params![thread_status, error, now, thread_id],
             )?;
             let (model, reasoning_effort, display_prompt, started_at): (

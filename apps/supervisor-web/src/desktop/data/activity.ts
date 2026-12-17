@@ -9,6 +9,7 @@ export function buildActivityItems(index: DesktopIndex, now = Date.now()): Activ
   const threads = new Map(index.threads.map(thread => [thread.key, thread]));
   return index.threads.flatMap<ActivityItem>(thread => {
     if (devices.get(thread.deviceId)?.activityStale) return [];
+    if (thread.status === 'recovering' && !thread.requests.length) return [];
     const state = thread.requests.length ? 'needsInput' : recentFailure(thread, now) ? 'failed' : thread.status === 'interrupted' && unread(thread) && now - Date.parse(thread.lastTurnCompletedAt ?? thread.updatedAt) < 86_400_000 ? 'interrupted' : running(thread) ? 'running' : unread(thread) && !failed(thread) ? 'completed' : 'idle';
     if (state === 'idle') return [];
     const request = thread.requests[0];
