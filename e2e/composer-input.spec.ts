@@ -88,7 +88,6 @@ test('an empty photo keeps the draft until the user replaces it', async ({ page,
   await tile.click();
   await page.locator('.attachment-card-actions .is-danger').click();
   await expect(tile).toHaveCount(0);
-  await editor.press('End');
   const replacement = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ1sAAAAASUVORK5CYII=', 'base64');
   await picker.setInputFiles({ name: 'scan.png', mimeType: 'image/png', buffer: replacement });
   await expect(tile).toBeVisible();
