@@ -58,6 +58,14 @@ separate. OpenAI-compatible DSH routes omit `ultra` and use the provider's
 default until a thread selects a level. The Messages route uses native levels.
 On older Supervisors set these fields under **Models → DSH** directly.
 
+An upgrade does not rewrite an existing DSH profile. When the Web profile
+starts, Pockymoe can supply missing reasoning levels for an older applied
+OpenAI-compatible route in the private launch patch. This requires the same
+applied connection revision, provider, endpoint, credential reference and
+model ID. It preserves explicit native settings, including disabled reasoning.
+If the connection has changed or you use custom patch layers, review the
+levels under **Models → DSH**, save, then **Reapply** to DSH.
+
 **Save** records the choices on this device. In **Use in harnesses**, choose
 the connection and open **Apply** or **Reapply** to review the default, sources
 and models. Applying updates the harness configuration and restarts its idle

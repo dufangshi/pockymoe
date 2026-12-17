@@ -742,6 +742,19 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
 pub fn binding(dir: &Path, harness: &str) -> Result<Option<Binding>> {
     Ok(effective_bindings(dir, &read(dir)?)?.remove(harness))
 }
+pub(crate) fn dsh_launch_patch(dir: &Path, root: &Path) -> Option<Value> {
+    let store = read(dir).ok()?;
+    let binding = store.bindings.get("deepseek")?;
+    let connection = store.connections.iter().find(|connection| {
+        connection.id == binding.connection_id && connection.revision == binding.revision
+    })?;
+    let profile = active_profile(dir, "deepseek").ok()??;
+    if profile.id != binding.profile_id || profile.base_url != connection.base_url {
+        return None;
+    }
+    super::dsh::legacy_effort_patch(root, &profile, connection)
+}
+
 pub fn applied_route(dir: &Path, profile: &Profile, model: &str) -> Result<Connection> {
     ensure!(
         profile.curated && profile.models.iter().any(|entry| entry.id == model),
@@ -1885,6 +1898,76 @@ mod tests {
         assert_eq!(native["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "manual-tier");
         assert_eq!(native["env"]["ANTHROPIC_CUSTOM_HEADERS"], "x-project: new");
     }
+    #[test]
+    fn dsh_launch_repairs_missing_levels_only_for_the_applied_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("store");
+        let root = temp.path().join("dsh");
+        let mut source = fixture("openai_responses");
+        let model = "deepseek-v4.1-flash-1214";
+        source.model_policies = serde_json::from_value(json!({"codex":{
+            "modelIds":[model],"defaultModel":model,
+            "overrides":{(model):{"efforts":["low","high","max"]}}
+        }}))
+        .unwrap();
+        let saved = upsert(&dir, source).unwrap();
+        let mut source = get(&dir, saved["id"].as_str().unwrap()).unwrap();
+        let mut legacy = source.clone();
+        legacy.model_policies.clear();
+        apply_at(&dir, &legacy, "deepseek", model, &root).unwrap();
+        let path = root.join("profiles/web/cordis.patch.yml");
+        let profile = active_profile(&dir, "deepseek").unwrap().unwrap();
+        let provider = selected_provider(&profile);
+        let mut rows: Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let index = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|row| row["id"] == "llm-pi-ai")
+            .unwrap();
+        rows[index]["config"]["providers"]["other"] = json!({"models":[{"id":model}]});
+        let before = serde_yaml::to_string(&rows).unwrap();
+        std::fs::write(&path, &before).unwrap();
+        let patch = dsh_launch_patch(&dir, &root).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(!patch.to_string().contains(&source.api_key));
+        let mut expected = rows[index].clone();
+        expected["config"]["providers"][&provider]["models"][0]["reasoningEfforts"] =
+            json!({"low":"low","high":"high","max":"max"});
+        assert_eq!(patch, expected);
+        let mut redirected = rows.clone();
+        redirected[index]["config"]["providers"][&provider]["baseURL"] =
+            json!("https://other.invalid");
+        std::fs::write(&path, serde_yaml::to_string(&redirected).unwrap()).unwrap();
+        assert!(dsh_launch_patch(&dir, &root).is_none());
+        for value in [json!(false), json!({"medium":"medium"})] {
+            rows[index]["config"]["providers"][&provider]["models"][0]["reasoningEfforts"] = value;
+            std::fs::write(&path, serde_yaml::to_string(&rows).unwrap()).unwrap();
+            assert!(dsh_launch_patch(&dir, &root).is_none());
+        }
+        std::fs::write(&path, before).unwrap();
+        let mut direct = source.clone();
+        direct.model_policies.insert(
+            "deepseek".into(),
+            serde_json::from_value(json!({
+                "modelIds":[model],"defaultModel":model,"overrides":{(model):{"efforts":["medium"]}}
+            }))
+            .unwrap(),
+        );
+        let patch = super::super::dsh::legacy_effort_patch(&root, &profile, &direct).unwrap();
+        assert_eq!(
+            patch["config"]["providers"][&provider]["models"][0]["reasoningEfforts"],
+            json!({"medium":"medium"})
+        );
+        std::fs::write(root.join("cordis.patch.yml"), "[]").unwrap();
+        assert!(dsh_launch_patch(&dir, &root).is_none());
+        std::fs::remove_file(root.join("cordis.patch.yml")).unwrap();
+        source.name = "Not reapplied".into();
+        upsert(&dir, source).unwrap();
+        assert!(dsh_launch_patch(&dir, &root).is_none());
+    }
+
     #[test]
     fn dsh_reapply_inherits_only_unambiguous_model_capabilities() {
         let temp = tempfile::tempdir().unwrap();
