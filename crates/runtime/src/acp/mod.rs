@@ -33,6 +33,7 @@ mod working_locations;
 pub(crate) use mapper::TurnMapper;
 mod modes;
 pub(crate) mod prompt;
+pub(crate) mod replay;
 pub(crate) mod rpc;
 pub(crate) mod runtime;
 mod terminal;

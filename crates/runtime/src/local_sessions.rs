@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use pockymoe_protocol::{now_rfc3339, Provider, ThreadHistoryItemDto, ThreadTurnDto};
+use pockymoe_protocol::{Provider, ThreadHistoryItemDto, ThreadTurnDto};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
@@ -58,7 +59,9 @@ pub fn find_local_session(
         return None;
     }
     match agent_id {
-        "codex" => find_codex_session(&homes.codex_home, &session_id),
+        "codex" => find_codex_session(&homes.codex_home, &session_id)
+            .ok()
+            .flatten(),
         "grok" => find_grok_session(&homes.grok_home, &session_id),
         "claude" => find_claude_session(&homes.claude_home, &session_id),
         _ => None,
@@ -85,32 +88,32 @@ fn list_codex_sessions(home: &Path) -> Vec<ImportSessionMeta> {
     dedupe_sessions(out)
 }
 
-fn find_codex_session(home: &Path, session_id: &str) -> Option<ImportSessionMeta> {
-    for sqlite in codex_state_files(home) {
-        if let Ok(conn) = open_readonly(&sqlite) {
-            if let Ok(sessions) = query_codex_threads(&conn, Some(session_id)) {
-                if let Some(mut session) = sessions.into_iter().next() {
-                    if session.turns.is_empty() {
-                        session.turns = load_codex_history(home, session_id, Some(&session.cwd));
-                    }
-                    return Some(session);
-                }
+mod lineage;
+
+pub(crate) fn find_codex_session(
+    home: &Path,
+    session_id: &str,
+) -> anyhow::Result<Option<ImportSessionMeta>> {
+    let mut indexed = codex_state_files(home).into_iter().find_map(|sqlite| {
+        query_codex_threads(&open_readonly(&sqlite).ok()?, Some(session_id))
+            .ok()?
+            .pop()
+    });
+    if let Some(path) = codex_history_head(home, session_id) {
+        let transcript = lineage::read(home, &path, session_id, false)?;
+        if let Some(session) = &mut indexed {
+            session.turns = transcript.turns;
+            session.history_branch = transcript.history_branch;
+            if session.cwd.is_empty() {
+                session.cwd = transcript.cwd;
             }
+        } else {
+            return Ok(Some(transcript));
         }
+    } else if let Some(session) = &mut indexed {
+        session.turns = load_codex_paginated_history(home, session_id, None).unwrap_or_default();
     }
-    find_codex_rollout(home, session_id).map(|path| {
-        parse_codex_rollout(&path).unwrap_or_else(|| ImportSessionMeta {
-            session_id: session_id.into(),
-            agent_id: "codex".into(),
-            cwd: String::new(),
-            title: "Untitled imported session".into(),
-            preview: None,
-            created_at: None,
-            updated_at: None,
-            model: None,
-            turns: Vec::new(),
-        })
-    })
+    Ok(indexed)
 }
 
 fn query_codex_threads(
@@ -145,6 +148,7 @@ fn query_codex_threads(
             .or_else(|| preview.clone())
             .unwrap_or_else(|| "Untitled imported session".into());
         out.push(ImportSessionMeta {
+            history_branch: None,
             session_id: id,
             agent_id: "codex".into(),
             cwd,
@@ -157,16 +161,6 @@ fn query_codex_threads(
         });
     }
     Ok(out)
-}
-
-fn load_codex_history(home: &Path, session_id: &str, cwd: Option<&str>) -> Vec<ThreadTurnDto> {
-    let paginated = load_codex_paginated_history(home, session_id).unwrap_or_default();
-    let rollout = find_codex_rollout(home, session_id)
-        .and_then(|path| parse_codex_rollout(&path))
-        .filter(|session| cwd.map(|value| session.cwd == value).unwrap_or(true))
-        .map(|session| session.turns)
-        .unwrap_or_default();
-    merge_codex_turns(paginated, rollout)
 }
 
 fn merge_codex_turns(
@@ -280,7 +274,11 @@ fn parse_codex_turn_error(value: Option<&str>) -> Option<String> {
         .or_else(|| Some(value.to_string()))
 }
 
-fn load_codex_paginated_history(home: &Path, session_id: &str) -> Option<Vec<ThreadTurnDto>> {
+fn load_codex_paginated_history(
+    home: &Path,
+    session_id: &str,
+    end: Option<u64>,
+) -> Option<Vec<ThreadTurnDto>> {
     let path = codex_sqlite_home(home)
         .unwrap_or_else(|| home.to_path_buf())
         .join("thread_history_1.sqlite");
@@ -288,11 +286,11 @@ fn load_codex_paginated_history(home: &Path, session_id: &str) -> Option<Vec<Thr
     let mut stmt = conn
         .prepare(
             "SELECT turn_id, status, error_json, started_at FROM thread_turns
-             WHERE thread_id = ?1 ORDER BY rollout_ordinal ASC",
+             WHERE thread_id = ?1 AND (?2 IS NULL OR rollout_ordinal < ?2) ORDER BY rollout_ordinal ASC",
         )
         .ok()?;
     let turns: Vec<(String, String, Option<String>, Option<i64>)> = stmt
-        .query_map(params![session_id], |row| {
+        .query_map(params![session_id, end], |row| {
             Ok((
                 row.get(0)?,
                 row.get::<_, String>(1)
@@ -311,11 +309,11 @@ fn load_codex_paginated_history(home: &Path, session_id: &str) -> Option<Vec<Thr
         .prepare(
             "SELECT turn_id, rollout_ordinal, created_at_ms, item_type, item_json
              FROM thread_items
-             WHERE thread_id = ?1 ORDER BY rollout_ordinal ASC",
+             WHERE thread_id = ?1 AND (?2 IS NULL OR rollout_ordinal < ?2) ORDER BY rollout_ordinal ASC",
         )
         .ok()?;
     let mut items_by_turn: HashMap<String, Vec<ThreadHistoryItemDto>> = HashMap::new();
-    if let Ok(rows) = item_stmt.query_map(params![session_id], |row| {
+    if let Ok(rows) = item_stmt.query_map(params![session_id, end], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
@@ -615,6 +613,14 @@ fn normalize_item_status(status: &str) -> String {
 }
 
 pub(crate) fn find_codex_rollout(home: &Path, session_id: &str) -> Option<PathBuf> {
+    indexed_rollout(home, session_id).or_else(|| lineage::named_rollout(home, session_id))
+}
+
+pub(crate) fn codex_history_head(home: &Path, session_id: &str) -> Option<PathBuf> {
+    indexed_rollout(home, session_id).or_else(|| lineage::fallback(home, session_id))
+}
+
+fn indexed_rollout(home: &Path, session_id: &str) -> Option<PathBuf> {
     // Current Codex versions index rollout locations; avoid walking every session
     // each time a native child is inspected. Older versions retain the fallback.
     for sqlite in codex_state_files(home) {
@@ -628,69 +634,24 @@ pub(crate) fn find_codex_rollout(home: &Path, session_id: &str) -> Option<PathBu
                 if path.is_file() {
                     return Some(path);
                 }
+                let compressed = path.with_extension("jsonl.zst");
+                if compressed.is_file() {
+                    return Some(compressed);
+                }
             }
-        }
-    }
-    let sessions = home.join("sessions");
-    if !sessions.is_dir() {
-        return None;
-    }
-    for entry in walkdir::WalkDir::new(sessions)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-    {
-        let name = entry.file_name().to_string_lossy();
-        if name.ends_with(".jsonl") && name.contains(session_id) {
-            return Some(entry.path().to_path_buf());
         }
     }
     None
 }
 
-fn parse_codex_rollout(path: &Path) -> Option<ImportSessionMeta> {
-    let raw = fs::read_to_string(path).ok()?;
-    let entries: Vec<Value> = raw
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    parse_codex_rollout_entries(entries)
-}
-
-pub(crate) fn read_codex_usage_history(path: &Path) -> Option<Vec<ThreadTurnDto>> {
-    use std::io::BufRead;
-    let file = fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut entries = Vec::new();
-    let mut line = String::new();
-    while reader.read_line(&mut line).ok()? > 0 {
-        // Avoid parsing large tool outputs and assistant transcripts when only
-        // restoring billing metadata. Keep prompts for unambiguous turn matching.
-        if [
-            "session_meta",
-            "turn_context",
-            "task_started",
-            "task_complete",
-            "token_count",
-            "user_message",
-            "turn_aborted",
-            "task_cancelled",
-            "\"user\"",
-        ]
-        .iter()
-        .any(|kind| {
-            line.as_bytes()[..line.len().min(512)]
-                .windows(kind.len())
-                .any(|window| window == kind.as_bytes())
-        }) {
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                entries.push(value);
-            }
-        }
-        line.clear();
-    }
-    parse_codex_rollout_entries(entries).map(|session| session.turns)
+pub(crate) fn read_codex_usage_history(
+    home: &Path,
+    path: &Path,
+    id: &str,
+) -> Option<Vec<ThreadTurnDto>> {
+    lineage::read(home, path, id, true)
+        .ok()
+        .map(|session| session.turns)
 }
 
 fn parse_codex_rollout_entries(entries: Vec<Value>) -> Option<ImportSessionMeta> {
@@ -774,6 +735,13 @@ fn parse_codex_rollout_entries(entries: Vec<Value>) -> Option<ImportSessionMeta>
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or(model);
+            if let Some(id) = payload["turn_id"].as_str().filter(|id| !id.is_empty()) {
+                if current.as_ref().is_none_or(|turn| turn.id != id) {
+                    finish_codex_turn(&mut current, &mut turns);
+                    current = Some(empty_codex_turn(id.to_owned(), timestamp.clone()));
+                    turn_baseline = cumulative_tokens.clone();
+                }
+            }
             let turn =
                 ensure_codex_turn(&mut current, &mut fallback_turn_count, timestamp.as_deref());
             turn.model = model.clone();
@@ -851,6 +819,11 @@ fn parse_codex_rollout_entries(entries: Vec<Value>) -> Option<ImportSessionMeta>
             continue;
         }
         match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+            "thread_rolled_back" => {
+                finish_codex_turn(&mut current, &mut turns);
+                let count = payload["num_turns"].as_u64().unwrap_or(0) as usize;
+                turns.truncate(turns.len().saturating_sub(count));
+            }
             "task_started" => {
                 finish_codex_turn(&mut current, &mut turns);
                 fallback_turn_count += 1;
@@ -1013,15 +986,13 @@ fn parse_codex_rollout_entries(entries: Vec<Value>) -> Option<ImportSessionMeta>
         }
     }
     finish_codex_turn(&mut current, &mut turns);
-    if cwd.is_empty() {
-        return None;
-    }
     let preview = turns
         .iter()
         .flat_map(|turn| turn.items.iter())
         .find(|item| item.kind == "userMessage")
         .map(|item| item.text.clone());
     Some(ImportSessionMeta {
+        history_branch: None,
         session_id,
         agent_id: "codex".into(),
         cwd,
@@ -1182,6 +1153,7 @@ fn parse_grok_summary(path: &Path, with_history: bool) -> Option<ImportSessionMe
     .or_else(|| preview.clone())
     .unwrap_or_else(|| "Untitled imported session".into());
     Some(ImportSessionMeta {
+        history_branch: None,
         session_id,
         agent_id: "grok".into(),
         cwd,
@@ -1330,7 +1302,7 @@ fn parse_grok_history(path: &Path) -> Vec<ThreadTurnDto> {
             "assistant" => {
                 if let Some(turn) = current.as_mut() {
                     turn.items.push(item(
-                        format!("{}:assistant", turn.id),
+                        format!("{}:assistant:{}", turn.id, turn.items.len()),
                         "agentMessage",
                         text,
                         "completed",
@@ -1355,7 +1327,19 @@ fn list_claude_sessions(home: &Path) -> Vec<ImportSessionMeta> {
 }
 
 fn find_claude_session(home: &Path, session_id: &str) -> Option<ImportSessionMeta> {
-    claude_jsonl_paths(home).into_iter().find_map(|path| {
+    let mut paths = claude_jsonl_paths(home);
+    paths.sort_by_cached_key(|path| {
+        std::cmp::Reverse((
+            path.file_stem().is_some_and(|stem| stem == session_id),
+            path.metadata().and_then(|meta| meta.modified()).ok(),
+        ))
+    });
+    paths.into_iter().find_map(|path| {
+        if !path.file_stem().is_some_and(|stem| stem == session_id)
+            && !session_ids_match(&parse_claude_jsonl(&path, false)?.session_id, session_id)
+        {
+            return None;
+        }
         let parsed = parse_claude_jsonl(&path, true)?;
         session_ids_match(&parsed.session_id, session_id).then_some(parsed)
     })
@@ -1378,8 +1362,66 @@ fn claude_jsonl_paths(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn claude_branch(raw: &str) -> Option<(Vec<Value>, Option<String>)> {
+    let entries: Vec<Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?
+        .into_iter()
+        .filter(|entry| entry["isSidechain"] != true)
+        .collect();
+    let by_uuid: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((entry["uuid"].as_str()?, index)))
+        .collect();
+    let Some(mut index) = entries
+        .iter()
+        .rposition(|entry| matches!(entry["type"].as_str(), Some("assistant" | "user")))
+    else {
+        return Some((entries, None));
+    };
+    let mut active = HashSet::new();
+    let boundary = loop {
+        active.insert(index);
+        let entry = &entries[index];
+        let Some(parent) = entry["parentUuid"]
+            .as_str()
+            .or_else(|| entry["logicalParentUuid"].as_str())
+        else {
+            break index;
+        };
+        let Some(previous) = by_uuid
+            .get(parent)
+            .copied()
+            .filter(|previous| *previous < index)
+        else {
+            break index;
+        };
+        index = previous;
+    };
+    let mut fork = None;
+    let branch = entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            if index >= boundary
+                && !active.contains(&index)
+                && !entry["uuid"].is_null()
+                && matches!(entry["type"].as_str(), Some("user" | "assistant"))
+            {
+                fork = entry["uuid"].as_str().map(str::to_owned);
+            }
+            (index < boundary || active.contains(&index) || entry["uuid"].is_null())
+                .then_some(entry)
+        })
+        .collect();
+    Some((branch, fork))
+}
+
 fn parse_claude_jsonl(path: &Path, with_history: bool) -> Option<ImportSessionMeta> {
-    let raw = fs::read_to_string(path).ok()?;
     let mut session_id = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -1387,18 +1429,24 @@ fn parse_claude_jsonl(path: &Path, with_history: bool) -> Option<ImportSessionMe
     let mut cwd = String::new();
     let mut turns = Vec::new();
     let mut current: Option<ThreadTurnDto> = None;
-    for line in raw.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        // Sidechain records belong to native subagents, not another conversation
-        // execution. Live accounting includes their requests under the owning turn.
-        if value["isSidechain"] == true {
-            continue;
-        }
-        if let Some(id) = value.get("sessionId").and_then(Value::as_str) {
-            session_id = id.to_string();
-        }
+    let (entries, history_branch) = if with_history {
+        claude_branch(&fs::read_to_string(path).ok()?)?
+    } else {
+        let metadata = BufReader::new(fs::File::open(path).ok()?)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .find(|entry| entry["cwd"].is_string() && entry["isSidechain"] != true)?;
+        (vec![metadata], None)
+    };
+    if let Some(id) = entries
+        .iter()
+        .rev()
+        .find_map(|entry| entry["sessionId"].as_str())
+    {
+        session_id = id.to_string();
+    }
+    for value in entries {
         if cwd.is_empty() {
             if let Some(found) = value.get("cwd").and_then(Value::as_str) {
                 cwd = found.to_string();
@@ -1476,7 +1524,13 @@ fn parse_claude_jsonl(path: &Path, with_history: bool) -> Option<ImportSessionMe
                 if let Some(turn) = current.take() {
                     turns.push(turn);
                 }
-                let id = format!("imported-{session_id}-{}", turns.len() + 1);
+                let id = format!(
+                    "imported-{session_id}-{}",
+                    value["uuid"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| (turns.len() + 1).to_string())
+                );
                 current = Some(ThreadTurnDto {
                     provider: Some(Provider::Claude),
                     agent_id: Some("claude".into()),
@@ -1509,7 +1563,7 @@ fn parse_claude_jsonl(path: &Path, with_history: bool) -> Option<ImportSessionMe
             "assistant" => {
                 if let Some(turn) = current.as_mut() {
                     turn.items.push(item(
-                        format!("{}:assistant", turn.id),
+                        format!("{}:assistant:{}", turn.id, turn.items.len()),
                         "agentMessage",
                         text,
                         "completed",
@@ -1532,6 +1586,7 @@ fn parse_claude_jsonl(path: &Path, with_history: bool) -> Option<ImportSessionMe
         .find(|item| item.kind == "userMessage")
         .map(|item| item.text.clone());
     Some(ImportSessionMeta {
+        history_branch,
         session_id,
         agent_id: "claude".into(),
         cwd,
@@ -1659,7 +1714,7 @@ fn content_text(value: &Value) -> Option<String> {
 fn item(id: String, kind: &str, text: String, status: &str, turn_id: &str) -> ThreadHistoryItemDto {
     ThreadHistoryItemDto {
         id,
-        created_at: Some(now_rfc3339()),
+        created_at: None,
         kind: kind.into(),
         text,
         preview_text: None,
@@ -1709,6 +1764,38 @@ mod accounting_import_tests {
     use super::*;
 
     #[test]
+    fn claude_import_follows_active_chain_and_preserves_assistant_blocks() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("active.jsonl");
+        let records = [
+            json!({"cwd":home.path(),"type":"user","uuid":"start","message":{"content":"start"}}),
+            json!({"type":"assistant","uuid":"a","parentUuid":"start","message":{"content":"first"}}),
+            json!({"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"second"}}),
+            json!({"type":"user","uuid":"old","parentUuid":"b","message":{"content":"discarded"}}),
+            json!({"type":"system","uuid":"compact","logicalParentUuid":"b"}),
+            json!({"type":"user","uuid":"new","parentUuid":"compact","message":{"content":"new"}}),
+            json!({"type":"assistant","uuid":"c","parentUuid":"new","message":{"content":"answer"}}),
+            json!({"type":"user","isSidechain":true,"uuid":"side","parentUuid":"a","message":{"content":"side"}}),
+        ];
+        fs::write(
+            &path,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let session = parse_claude_jsonl(&path, true).unwrap();
+        assert!(session.history_branch.is_some());
+        assert_eq!(session.turns.len(), 2);
+        assert_eq!(session.turns[1].items[0].text, "new");
+        let items = &session.turns[0].items;
+        assert_eq!(items.len(), 3);
+        assert_ne!(items[1].id, items[2].id);
+    }
+
+    #[test]
     fn grok_import_reads_the_history_of_the_matching_session_only() {
         let home = tempfile::tempdir().unwrap();
         for (id, text) in [("01a0-one", "first"), ("01a0-two", "second")] {
@@ -1721,13 +1808,19 @@ mod accounting_import_tests {
             .unwrap();
             std::fs::write(
                 dir.join("chat_history.jsonl"),
-                format!("{}\n", json!({"type":"user","content":text})),
+                format!(
+                    "{}\n{}\n{}\n",
+                    json!({"type":"user","content":text}),
+                    json!({"type":"assistant","content":"one"}),
+                    json!({"type":"assistant","content":"two"})
+                ),
             )
             .unwrap();
         }
         let found = find_grok_session(home.path(), "01a0-two").unwrap();
         assert_eq!(found.session_id, "01a0-two");
         assert_eq!(found.turns[0].items[0].text, "second");
+        assert_ne!(found.turns[0].items[1].id, found.turns[0].items[2].id);
         assert!(find_grok_session(home.path(), "01a0-three").is_none());
     }
 

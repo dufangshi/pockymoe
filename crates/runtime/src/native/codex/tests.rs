@@ -62,6 +62,7 @@ async fn scripted_start_stream_fork_rollback_compact_resume_release() {
     r.compact_session(&id, "thread", EventBus::new())
         .await
         .unwrap();
+    assert!(r.rewind_session(&id, 2).await.is_err());
     r.rewind_session(&id, 1).await.unwrap();
     let fork = r.fork_session(&id).await.unwrap();
     r.release_session(&fork.provider_session_id).await.unwrap();

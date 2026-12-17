@@ -69,7 +69,7 @@ impl UsageHistoryCache {
             let path = if grok {
                 crate::local_sessions::find_grok_updates(&search.0, &search.1)
             } else {
-                crate::local_sessions::find_codex_rollout(&search.0, &search.1)
+                crate::local_sessions::codex_history_head(&search.0, &search.1)
             }?;
             let meta = std::fs::metadata(&path).ok()?;
             Some((path, meta.len(), meta.modified().ok()))
@@ -83,11 +83,13 @@ impl UsageHistoryCache {
         }
         let history = if let Some((path, _, _)) = &fingerprint {
             let path = path.clone();
+            let home = home.to_path_buf();
+            let id = crate::import_id::parse_session_ref(session_id).raw_id;
             tokio::task::spawn_blocking(move || {
                 if grok {
                     crate::local_sessions::read_grok_usage_history(&path).map(Arc::new)
                 } else {
-                    crate::local_sessions::read_codex_usage_history(&path).map(Arc::new)
+                    crate::local_sessions::read_codex_usage_history(&home, &path, &id).map(Arc::new)
                 }
             })
             .await

@@ -17,6 +17,7 @@ pub use quick_ask::{
     QuickAskListDto, QuickAskMeta, QuickAskQuestion, QuickAskResult,
 };
 pub use side_chat::{SideChatCreated, SideChatInput};
+mod import_sync;
 mod inbox_reminder;
 pub(crate) mod peer_work;
 mod quick_ask;
@@ -2169,7 +2170,10 @@ impl Supervisor {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| crate::import_id::default_agent_for_provider(provider))
             .to_string();
-        let mut sessions = list_local_sessions(&self.local_session_homes, &agent);
+        let homes = self.local_session_homes.clone();
+        let local_agent = agent.clone();
+        let mut sessions =
+            tokio::task::spawn_blocking(move || list_local_sessions(&homes, &local_agent)).await?;
         if let Ok(runtime) = self.runtime(provider) {
             match runtime.list_import_sessions(Some(&agent)).await {
                 Ok(listed) => sessions.extend(listed),
@@ -2182,13 +2186,10 @@ impl Supervisor {
             if session.session_id.trim().is_empty() || !Path::new(&session.cwd).is_absolute() {
                 continue;
             }
-            if existing.iter().any(|thread| {
-                thread
-                    .provider_session_id
-                    .as_deref()
-                    .map(|stored| session_ids_match(stored, &session.session_id))
-                    .unwrap_or(false)
-            }) {
+            if existing
+                .iter()
+                .any(|thread| import_sync::matches(thread, &agent, &session.session_id))
+            {
                 continue;
             }
             if out.iter().any(|candidate: &ImportThreadCandidateDto| {
@@ -2235,13 +2236,38 @@ impl Supervisor {
             parsed.agent_id.as_deref(),
             &enabled,
         );
-        if let Some(existing) = self.find_thread_by_session(&parsed.raw_id)? {
+        if let Some(existing) = self
+            .list_threads(None, true)?
+            .into_iter()
+            .find(|thread| import_sync::matches(thread, &agent_id, &parsed.raw_id))
+        {
+            {
+                let _harness = self.hold_harness(&existing.id).await;
+                self.refresh_import(&existing).await?;
+                if existing.source == "local_provider_import"
+                    && existing.profile_user_id.is_none()
+                    && existing.active_turn_id.is_none()
+                    && !matches!(agent_id.as_str(), "claude" | "grok" | "codex")
+                {
+                    let runtime = self.runtime(existing.provider)?;
+                    if !runtime
+                        .session_loaded(existing.provider_session_id.as_deref().unwrap_or_default())
+                    {
+                        if let Some(session) = runtime
+                            .resolve_import_session(Some(&agent_id), &parsed.raw_id)
+                            .await?
+                        {
+                            self.persist_imported_turns(&existing.id, &session)?;
+                        }
+                    }
+                }
+            }
             return self
                 .get_thread_detail_page(&existing.id, Some(3), None, true)
                 .await;
         }
 
-        let mut session = find_local_session(&self.local_session_homes, &agent_id, &parsed.raw_id);
+        let mut session = self.local_import(&agent_id, &parsed.raw_id).await?;
         if session.is_none() {
             if let Ok(runtime) = self.runtime(provider) {
                 session = runtime
@@ -2272,8 +2298,10 @@ impl Supervisor {
             .clone()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "default".into());
+        let catalog = self.model_pricing();
         self.db.with(|conn| {
-            conn.execute(
+            let transaction = conn.unchecked_transaction()?;
+            transaction.execute(
                 "INSERT INTO threads(id, workspace_id, provider, agent_id, provider_session_id, source, title, model,
                     reasoning_effort, collaboration_mode, approval_mode, status, summary_text, created_at, updated_at, is_connected,
                     harness_protocol)
@@ -2292,9 +2320,10 @@ impl Supervisor {
                     requested_protocol.filter(|_| pockymoe_protocol::NATIVE_AGENTS.contains(&agent_id.as_str()))
                 ],
             )?;
+            Self::write_import(&transaction,&thread_id,&session,&catalog,&HashSet::new())?;
+            transaction.commit()?;
             Ok(())
         })?;
-        self.persist_imported_turns(&thread_id, &session)?;
         self.host_thread_created(
             &self.get_thread(&thread_id)?,
             crate::host_hooks::ThreadOrigin::Local,
@@ -2302,16 +2331,6 @@ impl Supervisor {
         .await?;
         self.get_thread_detail_page(&thread_id, Some(3), None, true)
             .await
-    }
-
-    fn find_thread_by_session(&self, session_id: &str) -> Result<Option<ThreadDto>> {
-        Ok(self.list_threads(None, true)?.into_iter().find(|thread| {
-            thread
-                .provider_session_id
-                .as_deref()
-                .map(|stored| session_ids_match(stored, session_id))
-                .unwrap_or(false)
-        }))
     }
 
     fn ensure_workspace_at(&self, abs_path: &str) -> Result<WorkspaceDto> {
@@ -2351,80 +2370,124 @@ impl Supervisor {
     }
 
     fn persist_imported_turns(&self, thread_id: &str, session: &ImportSessionMeta) -> Result<()> {
-        if session.turns.is_empty() {
+        if session.turns.is_empty() && session.history_branch.is_none() {
             return Ok(());
         }
-        let now = now_rfc3339();
         let catalog = self.model_pricing();
         self.db.with(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            for (index, turn) in session.turns.iter().enumerate() {
-                let turn_id = if turn.id.trim().is_empty() {
-                    format!("imported-{thread_id}-{}", index + 1)
-                } else {
-                    turn.id.clone()
-                };
-                let display_prompt = turn
-                    .items
-                    .iter()
-                    .find(|item| item.kind == "userMessage")
-                    .map(|item| item.text.as_str());
-                let mut usage_val = turn.token_usage.clone();
-                let (resolved_model, pricing_model_key, pricing_tier_key) =
-                    crate::usage::resolve_persisted_turn_pricing(
-                        usage_val.as_mut(),
-                        turn.model.as_deref(),
-                        None,
-                        false,
-                        None,
-                        &catalog,
-                        turn.started_at.as_deref(),
-                    );
-                let token_usage_json = usage_val.as_ref().map(serde_json::to_string).transpose()?;
+            if let Some(retained) = import_sync::prepare(&transaction, thread_id, session)? {
+                Self::write_import(&transaction, thread_id, session, &catalog, &retained)?;
                 transaction.execute(
-                    "INSERT INTO thread_turns(
-                       id, thread_id, status, error, model, reasoning_effort,
-                       token_usage_json, pricing_model_key, pricing_tier_key,
-                       display_prompt, started_at, ordinal, completed_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-                    params![
-                        turn_id,
-                        thread_id,
-                        if turn.status.as_str().trim().is_empty() {
-                            "completed".to_string()
-                        } else {
-                            turn.status.to_string()
-                        },
-                        turn.error.clone(),
-                        resolved_model.as_deref().or(turn.model.as_deref()),
-                        turn.reasoning_effort.clone(),
-                        token_usage_json,
-                        pricing_model_key,
-                        pricing_tier_key,
-                        display_prompt,
-                        turn.started_at.clone(),
-                        (index as i64) + 1,
-                        turn.completed_at
-                    ],
+                    "UPDATE threads SET updated_at=?2 WHERE id=?1",
+                    params![thread_id, now_rfc3339()],
                 )?;
-                upsert_legacy_turn_metadata(
-                    &transaction,
-                    thread_id,
-                    &turn_id,
-                    resolved_model.as_deref().or(turn.model.as_deref()),
-                    turn.reasoning_effort.as_deref(),
-                    display_prompt,
-                    turn.started_at.as_deref(),
-                    &now,
-                )?;
-                for item in &turn.items {
-                    let at = item.created_at.as_deref().unwrap_or(&now);
-                    HistoryWrite::Replace.save(&transaction, thread_id, &turn_id, item, at, at)?;
-                }
             }
             transaction.commit()?;
             Ok(())
         })
+    }
+
+    fn write_import(
+        transaction: &Connection,
+        thread_id: &str,
+        session: &ImportSessionMeta,
+        catalog: &Value,
+        retained: &HashSet<usize>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        for (index, turn) in session.turns.iter().enumerate() {
+            if retained.contains(&index) {
+                continue;
+            }
+            let mut turn_id = if turn.id.trim().is_empty() {
+                format!("imported-{thread_id}-{}", index + 1)
+            } else {
+                turn.id.clone()
+            };
+            let copied: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_turns WHERE id=?1 AND thread_id<>?2)",
+                params![turn_id, thread_id],
+                |row| row.get(0),
+            )?;
+            if copied {
+                turn_id = format!("imported-{thread_id}-{turn_id}");
+            }
+            let display_prompt = turn
+                .items
+                .iter()
+                .find(|item| item.kind == "userMessage")
+                .map(|item| item.text.as_str());
+            let mut usage_val = turn.token_usage.clone();
+            let (resolved_model, pricing_model_key, pricing_tier_key) =
+                crate::usage::resolve_persisted_turn_pricing(
+                    usage_val.as_mut(),
+                    turn.model.as_deref(),
+                    None,
+                    false,
+                    None,
+                    catalog,
+                    turn.started_at.as_deref(),
+                );
+            let token_usage_json = usage_val.as_ref().map(serde_json::to_string).transpose()?;
+            transaction.execute(
+                "INSERT INTO thread_turns(
+                       id, thread_id, status, error, model, reasoning_effort,
+                       token_usage_json, pricing_model_key, pricing_tier_key,
+                       display_prompt, started_at, ordinal, completed_at, history_copy_of
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    turn_id,
+                    thread_id,
+                    if turn.status.as_str().trim().is_empty() {
+                        "completed".to_string()
+                    } else {
+                        turn.status.to_string()
+                    },
+                    turn.error.clone(),
+                    resolved_model.as_deref().or(turn.model.as_deref()),
+                    turn.reasoning_effort.clone(),
+                    token_usage_json,
+                    pricing_model_key,
+                    pricing_tier_key,
+                    display_prompt,
+                    turn.started_at.clone(),
+                    (index as i64) + 1,
+                    turn.completed_at,
+                    copied.then_some(&turn.id)
+                ],
+            )?;
+            upsert_legacy_turn_metadata(
+                transaction,
+                thread_id,
+                &turn_id,
+                resolved_model.as_deref().or(turn.model.as_deref()),
+                turn.reasoning_effort.as_deref(),
+                display_prompt,
+                turn.started_at.as_deref(),
+                &now,
+            )?;
+            for item in &turn.items {
+                let at = item.created_at.as_deref().unwrap_or(&now);
+                let mut stored;
+                let item = if copied {
+                    stored = item.clone();
+                    stored.source_turn_id = Some(turn_id.clone());
+                    &stored
+                } else {
+                    item
+                };
+                HistoryWrite::Replace.save(transaction, thread_id, &turn_id, item, at, at)?;
+            }
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO kv(key,value) VALUES(?1,?2)",
+            params![
+                format!("import:snapshot:{thread_id}"),
+                import_sync::digest(session)?
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn ensure_prompt_allowed(&self, thread: &ThreadDto) -> Result<()> {
@@ -4591,12 +4654,32 @@ impl Supervisor {
     async fn reconnect_thread(&self, id: &str) -> Result<()> {
         let harness = self.hold_harness(id).await;
         let thread = self.get_thread(id)?;
+        self.refresh_import(&thread).await?;
         let cwd = self.session_cwd(&thread);
         if let Some(session) = &thread.provider_session_id {
             let runtime = self.runtime(thread.provider)?;
-            let session = self
-                .resume_thread_session(&thread, session, cwd.as_deref(), HarnessLoadReason::Resume)
-                .await?;
+            let resume = self.resume_thread_session(
+                &thread,
+                session,
+                cwd.as_deref(),
+                HarnessLoadReason::Resume,
+            );
+            let agent = thread.agent_id.as_deref().unwrap_or_default();
+            let session = if thread.source == "local_provider_import"
+                && !matches!(agent, "claude" | "grok" | "codex")
+                && thread.profile_user_id.is_none()
+                && thread.active_turn_id.is_none()
+            {
+                let capture =
+                    crate::acp::replay::Capture::new(crate::import_id::raw_session_id(session));
+                let resumed = crate::acp::replay::IMPORT
+                    .scope(capture.clone(), resume)
+                    .await?;
+                self.persist_imported_turns(id, &capture.finish(agent)?)?;
+                resumed
+            } else {
+                resume.await?
+            };
             runtime
                 .apply_session_settings(
                     &session,

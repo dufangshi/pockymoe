@@ -18,6 +18,7 @@ const ACP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Pending {
     pub tx: oneshot::Sender<Result<Value>>,
+    replay: Option<super::replay::Capture>,
 }
 
 #[derive(Default)]
@@ -458,7 +459,13 @@ impl AcpProcess {
             if let Some(reason) = &state.closed_reason {
                 return Err(anyhow!(reason.clone()));
             }
-            state.pending.insert(id, Pending { tx });
+            state.pending.insert(
+                id,
+                Pending {
+                    tx,
+                    replay: super::replay::pending(method, &params),
+                },
+            );
         }
         let mut guard = PendingGuard {
             id,
@@ -704,6 +711,18 @@ async fn dispatch(
             serde_json::to_vec(&params)?.len() <= MAX_ACP_FRAME,
             "ACP update exceeds transport limit"
         );
+        if method == "session/update"
+            && matches!(
+                params["update"]["sessionUpdate"].as_str(),
+                Some("agent_message_chunk" | "user_message_chunk")
+            )
+        {
+            for pending in state.lock().await.pending.values() {
+                if let Some(replay) = &pending.replay {
+                    replay.record(&params);
+                }
+            }
+        }
         // Normal streaming bursts can fill this bounded queue while the mux
         // handles session state. Apply backpressure without dropping updates or
         // killing a healthy harness. The frame cap and queue capacity still
