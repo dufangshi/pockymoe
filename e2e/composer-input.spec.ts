@@ -1,9 +1,12 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-test('plain-text composition and dictation replacements preserve inline attachment order and native text nodes', async ({ page, request }) => {
+async function openComposer(page: Page, request: APIRequestContext) {
+  await page.addInitScript(() => {
+    localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [] }));
+  });
   const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}`;
   const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, randomUUID());
   await mkdir(absPath, { recursive: true });
@@ -15,6 +18,60 @@ test('plain-text composition and dictation replacements preserve inline attachme
   await page.goto(`/threads/${id}`);
   const editor = page.getByRole('textbox', { name: 'Prompt', exact: true });
   await expect(editor).toHaveAttribute('contenteditable', 'plaintext-only');
+  return { editor, base, id };
+}
+
+test('a scrolled prompt stays steady between frames of a last-line edit', async ({ page, request }) => {
+  const { editor } = await openComposer(page, request);
+  await editor.focus();
+  await expect(editor.locator('xpath=ancestor::form')).toHaveAttribute('data-composer-layout', 'expanded');
+  await editor.fill('长段落\n'.repeat(16) + '候选');
+  const offsets = await editor.evaluate(async element => {
+    const frame = () => new Promise(requestAnimationFrame);
+    const text = document.createTextNode(element.innerText);
+    element.replaceChildren(text);
+    const selectEnd = () => getSelection()!.collapse(text, text.length);
+    selectEnd();
+    await frame();
+    element.scrollTop = element.scrollHeight;
+    const samples = [element.scrollTop];
+    element.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    for (const candidate of ['zhong', '中']) {
+      const edit = { inputType: 'insertCompositionText', bubbles: true, isComposing: true, data: candidate };
+      element.dispatchEvent(new CompositionEvent('compositionupdate', edit));
+      element.dispatchEvent(new InputEvent('beforeinput', edit));
+      text.deleteData(text.data.lastIndexOf('\n'), text.length);
+      selectEnd();
+      if (candidate === '中') {
+        element.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, inputType: 'deleteCompositionText' }));
+      }
+      await frame();
+      await frame();
+      samples.push(element.scrollTop);
+      text.appendData('\n' + candidate);
+      selectEnd();
+      element.dispatchEvent(new InputEvent('input', edit));
+      await frame();
+      samples.push(element.scrollTop);
+    }
+    element.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中' }));
+    await frame();
+    samples.push(element.scrollTop);
+    return samples;
+  });
+  expect(offsets[0]).toBeGreaterThan(0);
+  expect(offsets).toEqual(offsets.map(() => offsets[0]));
+  await page.keyboard.insertText('文');
+  await expect(editor).toContainText('中文');
+  await editor.press('Backspace');
+  expect(await editor.evaluate(element => element.scrollTop)).toBe(offsets[0]);
+  await editor.press('Backspace');
+  await editor.press('Backspace');
+  await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBeLessThan(offsets[0]);
+});
+
+test('plain-text composition and dictation replacements preserve inline attachment order and native text nodes', async ({ page, request }) => {
+  const { editor, base, id } = await openComposer(page, request);
   await page.clock.install();
   await editor.fill('前文');
   await editor.press('End');
@@ -59,7 +116,7 @@ test('plain-text composition and dictation replacements preserve inline attachme
   // Insert a file at the caret inside the dictation wrapper, before the suffix.
   await page.locator('input[type=file]:not([accept])').setInputFiles({ name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('file-order-test') });
   await expect(editor.locator('[data-segment-type="attachment"]')).toHaveCount(2);
-  await editor.press('End');
+  await editor.press('Control+End');
   await editor.press('Shift+Enter');
   await page.keyboard.insertText('第二行');
   await page.getByRole('button', { name: 'Send Prompt', exact: true }).click();
