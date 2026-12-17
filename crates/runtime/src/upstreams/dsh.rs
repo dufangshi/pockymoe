@@ -119,6 +119,22 @@ fn dsh_efforts<'a>(efforts: impl Iterator<Item = &'a str>) -> serde_json::Map<St
         .collect()
 }
 
+fn declared_efforts<'a>(levels: impl Iterator<Item = &'a str>) -> Value {
+    let efforts = dsh_efforts(levels);
+    if efforts.keys().any(|level| level != "off") {
+        Value::Object(efforts)
+    } else {
+        Value::Bool(false)
+    }
+}
+
+fn model_efforts(model: &DiscoveredModel) -> Option<Value> {
+    let levels = &model.reasoning.as_ref()?.efforts;
+    Some(declared_efforts(
+        levels.iter().map(|level| level.reasoning_effort.as_str()),
+    ))
+}
+
 pub(super) fn legacy_effort_patch(
     root: &Path,
     profile: &Profile,
@@ -162,19 +178,21 @@ pub(super) fn legacy_effort_patch(
     let mut changed = false;
     for model in route.get_mut("models")?.as_array_mut()? {
         let id = model["id"].as_str()?;
-        if model.get("reasoningEfforts").is_some()
-            || (id != profile.model && !profile.models.iter().any(|entry| entry.id == id))
-        {
-            continue;
-        }
         let Some(levels) = defaults.get(id).and_then(|edit| edit.efforts.as_ref()) else {
             continue;
         };
-        let efforts = dsh_efforts(levels.iter().map(String::as_str));
-        if efforts.keys().any(|level| level != "off") {
-            model["reasoningEfforts"] = Value::Object(efforts);
-            changed = true;
+        let saved = profile.models.iter().find(|entry| entry.id == id);
+        if id != profile.model && saved.is_none() {
+            continue;
         }
+        let desired = declared_efforts(levels.iter().map(String::as_str));
+        if let Some(current) = model.get("reasoningEfforts") {
+            if current == &desired || saved.and_then(model_efforts).as_ref() != Some(current) {
+                continue;
+            }
+        }
+        model["reasoningEfforts"] = desired;
+        changed = true;
     }
     changed.then(|| json!({"id":"llm-pi-ai", "config":config}))
 }
@@ -228,20 +246,8 @@ fn compatible_model(
         model["contextWindow"] = json!(window);
     }
     let previous = previous.filter(|_| declared.is_none());
-    match declared.and_then(|m| m.reasoning.as_ref()) {
-        // The upstream says this model does not reason.
-        Some(cap) if cap.efforts.is_empty() => model["reasoningEfforts"] = json!(false),
-        Some(cap) => {
-            let efforts = dsh_efforts(cap.efforts.iter().map(|e| e.reasoning_effort.as_str()));
-            if efforts.keys().any(|level| level != "off") {
-                model["reasoningEfforts"] = Value::Object(efforts);
-            } else {
-                // DSH cannot expose an off-only map (nor Codex-only levels).
-                // Do not fall back to capabilities the endpoint ruled out.
-                model["reasoningEfforts"] = json!(false);
-            }
-        }
-        None => {}
+    if let Some(efforts) = declared.and_then(model_efforts) {
+        model["reasoningEfforts"] = efforts;
     }
     if model.get("reasoningEfforts").is_none() {
         let efforts = meta

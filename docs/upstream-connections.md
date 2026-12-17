@@ -59,10 +59,11 @@ default until a thread selects a level. The Messages route uses native levels.
 On older Supervisors set these fields under **Models → DSH** directly.
 
 An upgrade does not rewrite an existing DSH profile. When the Web profile
-starts, Pockymoe can supply missing reasoning levels for an older applied
-OpenAI-compatible route in the private launch patch. This requires the same
+starts, Pockymoe applies manual levels to older OpenAI-compatible routes in
+the private launch patch. Manual levels override missing or automatically
+discovered levels, even if discovery reported no support. This requires the same
 applied connection revision, provider, endpoint, credential reference and
-model ID. It preserves explicit native settings, including disabled reasoning.
+model ID. Native settings that differ from the saved projection are preserved.
 If the connection has changed or you use custom patch layers, review the
 levels under **Models → DSH**, save, then **Reapply** to DSH.
 
