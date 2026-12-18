@@ -42,7 +42,7 @@ impl Supervisor {
     /// its session where it can; otherwise, and for another harness, the saved
     /// conversation is handed over as text (portable history).
     pub async fn create_side_chat(
-        &self,
+        self: &Arc<Self>,
         parent_id: &str,
         input: SideChatInput,
     ) -> Result<SideChatCreated> {
@@ -71,6 +71,7 @@ impl Supervisor {
                 model: input.model.clone(),
                 reasoning_effort: input.reasoning_effort.clone(),
             });
+        let same_harness = target.is_none();
         let (thread, context) = match (target, through) {
             (Some(target), _) => (
                 self.fork_portable(parent_id, known, Some(target)).await?,
@@ -87,6 +88,9 @@ impl Supervisor {
                         .await
                 };
                 match native {
+                    Ok((thread, _, _)) if thread.provider_session_id.is_none() => {
+                        (thread, "handoff")
+                    }
                     Ok((thread, _, _)) => (thread, "fork"),
                     Err(error) => {
                         tracing::info!(%error, thread = parent_id, "side chat hands the conversation over as text");
@@ -124,7 +128,7 @@ impl Supervisor {
             tx.commit()?;
             Ok(())
         })?;
-        if context == "fork" && (input.model.is_some() || input.reasoning_effort.is_some()) {
+        if same_harness && (input.model.is_some() || input.reasoning_effort.is_some()) {
             if let Err(error) = self
                 .update_settings(
                     &thread.id,
@@ -215,6 +219,19 @@ impl Supervisor {
     ) -> Result<ThreadDto> {
         let detail = self.get_thread_detail(parent_id, None).await?;
         let count = count.min(detail.turns.len());
+        self.fork_portable_snapshot(&detail, count, target).await
+    }
+
+    pub(super) async fn fork_portable_snapshot(
+        &self,
+        detail: &ThreadDetailDto,
+        count: usize,
+        target: Option<HarnessSwitchInput>,
+    ) -> Result<ThreadDto> {
+        ensure!(
+            count <= detail.turns.len(),
+            "conflict: Fork history changed"
+        );
         let through = count
             .checked_sub(1)
             .and_then(|index| detail.turns.get(index))
@@ -225,7 +242,7 @@ impl Supervisor {
             reasoning_effort: None,
         };
         let (thread, _, _) = self.persist_forked_thread(
-            &detail,
+            detail,
             empty,
             count,
             through,
@@ -233,6 +250,11 @@ impl Supervisor {
         )?;
         let staged = self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE thread_turns SET status='interrupted', completed_at=COALESCE(completed_at,?1)
+                 WHERE thread_id=?2 AND status='recovering'",
+                params![now_rfc3339(),thread.id],
+            )?;
             tx.execute(
                 "UPDATE threads SET provider_session_id=NULL WHERE id=?1",
                 [&thread.id],
@@ -257,7 +279,7 @@ impl Supervisor {
         self.host_thread_created(
             &thread,
             crate::host_hooks::ThreadOrigin::Fork {
-                source_thread_id: parent_id.into(),
+                source_thread_id: detail.thread.id.clone(),
             },
         )
         .await?;

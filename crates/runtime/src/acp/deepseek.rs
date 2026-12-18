@@ -25,6 +25,7 @@ pub(super) const PERMISSION_ENV: &str = "DSH_PERMISSION_MODE";
 const PROTOCOL: u64 = 1;
 const MAX_LINE: u64 = 2 * 1024 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const DISCONNECT_SETTLE: Duration = Duration::from_secs(2);
 /// `/compact` summarizes with a model call; mode commands return at once.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// Commands that only switch session state; callers may hold session locks.
@@ -464,6 +465,7 @@ impl Launch {
                 pending: Default::default(),
                 next_id: AtomicU64::new(1),
                 events,
+                failures: Default::default(),
                 closed: Default::default(),
                 _directory: self.directory,
             };
@@ -623,20 +625,70 @@ fn usage_report(message: &Value) -> Option<Value> {
 }
 
 type Pending = std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>;
+type FailureWatches = std::sync::Mutex<HashMap<(String, String), oneshot::Sender<String>>>;
+
+pub(super) struct TurnWatch {
+    failures: Arc<FailureWatches>,
+    key: (String, String),
+    receiver: oneshot::Receiver<String>,
+}
+
+impl Drop for TurnWatch {
+    fn drop(&mut self) {
+        self.failures.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl TurnWatch {
+    pub async fn failure(&mut self) -> Option<String> {
+        match (&mut self.receiver).await {
+            Ok(message) => Some(message),
+            Err(_) => {
+                tokio::time::sleep(DISCONNECT_SETTLE).await;
+                None
+            }
+        }
+    }
+}
 
 pub(super) struct Bridge {
     writer: Arc<Mutex<OwnedWriteHalf>>,
     pending: Arc<Pending>,
     next_id: AtomicU64,
     events: broadcast::Sender<BridgeEvent>,
+    failures: Arc<FailureWatches>,
     closed: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
 }
 
 impl Bridge {
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub async fn watch_turn(&self, session_id: &str, turn_id: &str) -> Result<TurnWatch> {
+        let (sender, receiver) = oneshot::channel();
+        let watch = TurnWatch {
+            failures: self.failures.clone(),
+            key: (session_id.into(), turn_id.into()),
+            receiver,
+        };
+        self.failures
+            .lock()
+            .unwrap()
+            .insert(watch.key.clone(), sender);
+        self.call(
+            "watchTurn",
+            json!({"sessionId":session_id,"turnId":turn_id}),
+        )
+        .await?;
+        Ok(watch)
+    }
+
     fn spawn_reader(&self, mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>) {
         let pending = self.pending.clone();
         let events = self.events.clone();
+        let failures = self.failures.clone();
         let closed = self.closed.clone();
         let writer = self.writer.clone();
         tokio::spawn(async move {
@@ -661,6 +713,20 @@ impl Bridge {
                     if let Some(sender) = pending.lock().unwrap().remove(&id) {
                         let _ = sender.send(result);
                     }
+                } else if message["event"] == "turnFailed" {
+                    if let (Some(session), Some(turn), Some(detail)) = (
+                        message["sessionId"].as_str(),
+                        message["turnId"].as_str(),
+                        message["message"].as_str(),
+                    ) {
+                        if let Some(sender) = failures
+                            .lock()
+                            .unwrap()
+                            .remove(&(session.into(), turn.into()))
+                        {
+                            let _ = sender.send(detail.into());
+                        }
+                    }
                 } else if let Some(event) = BridgeEvent::parse(&message) {
                     let _ = events.send(event);
                 }
@@ -668,6 +734,7 @@ impl Bridge {
             // New calls fail at once; closing our side stops DSH from writing
             // questions and events that nobody reads.
             closed.store(true, Ordering::SeqCst);
+            failures.lock().unwrap().clear();
             for (_, sender) in pending.lock().unwrap().drain() {
                 let _ = sender.send(Err("DSH bridge disconnected".into()));
             }
@@ -696,7 +763,7 @@ impl Bridge {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.is_closed() {
             bail!("DSH bridge disconnected");
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);

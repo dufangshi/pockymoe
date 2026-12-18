@@ -58,6 +58,10 @@ mod release_tests;
 mod completion_tests;
 
 #[cfg(all(test, unix))]
+#[path = "deepseek_tests.rs"]
+mod deepseek_tests;
+
+#[cfg(all(test, unix))]
 #[path = "antigravity_steer_tests.rs"]
 mod antigravity_steer_tests;
 
@@ -1340,6 +1344,13 @@ impl AcpRuntime {
                         }),
                     )
                     .await?;
+                if live.dsh.is_some() && config_id == "model" {
+                    live.model = config_value(&response["configOptions"], "model");
+                    ensure!(
+                        live.model.as_deref() == Some(&value),
+                        "DSH did not confirm the requested model"
+                    );
+                }
                 if live.adapter_id == "grok" && config_id == "reasoning_effort" {
                     let actual = response["configOptions"]
                         .as_array()
@@ -1642,6 +1653,9 @@ impl AcpRuntime {
 
     /// Keep a bridge `session` reply: projection views plus panel metadata.
     fn store_dsh_session(live: &mut LiveSession, state: &Value) {
+        if let Some(running) = state["running"].as_bool() {
+            live.dsh_running = running;
+        }
         if let Some(projections) = state["projections"].as_object() {
             live.dsh_projections.extend(projections.clone());
         }
@@ -2608,6 +2622,7 @@ impl AgentRuntime for AcpRuntime {
                 let live = &sessions[&existing];
                 if process_profile_matches(&live.process)
                     && cli_context_matches(&live.process.cli_env)
+                    && !live.dsh.as_ref().is_some_and(|bridge| bridge.is_closed())
                     && (live.active.is_some()
                         || !matches!(live.adapter_id.as_str(), "codex" | "claude" | "deepseek")
                         || self
@@ -2688,6 +2703,11 @@ impl AgentRuntime for AcpRuntime {
         let Some(live) = sessions.get(session_id) else {
             return crate::actor::ExecutionState::Unknown;
         };
+        if live.dsh.as_ref().is_some_and(|bridge| bridge.is_closed())
+            || (live.dsh_running && live.active.is_none())
+        {
+            return crate::actor::ExecutionState::Unknown;
+        }
         adapter_for(&live.adapter_id).execution_state(
             live.process.connection_open().await,
             live.active.as_ref().map(|turn| turn.turn_id.as_str()),
@@ -2724,7 +2744,7 @@ impl AgentRuntime for AcpRuntime {
         let _operation = operation
             .try_lock()
             .map_err(|_| anyhow!("conflict: The session is busy."))?;
-        {
+        let dsh_process = {
             let sessions = self.inner.sessions.lock().await;
             let live = sessions
                 .get(&input.provider_session_id)
@@ -2732,17 +2752,25 @@ impl AgentRuntime for AcpRuntime {
             if live.active.is_some() {
                 bail!("ACP session already has an active turn");
             }
+            live.dsh.as_ref().map(|_| live.process.clone())
+        };
+        if let Err(error) = self
+            .apply_live_settings(
+                &input.provider_session_id,
+                input.model.as_deref(),
+                input.reasoning_effort.as_deref(),
+                input.sandbox_mode.as_deref(),
+                input.collaboration_mode.as_deref(),
+                input.approval_mode.as_deref(),
+                input.performance_mode,
+            )
+            .await
+        {
+            if let Some(process) = dsh_process {
+                self.retire_dsh(&input.provider_session_id, &process).await;
+            }
+            return Err(error);
         }
-        self.apply_live_settings(
-            &input.provider_session_id,
-            input.model.as_deref(),
-            input.reasoning_effort.as_deref(),
-            input.sandbox_mode.as_deref(),
-            input.collaboration_mode.as_deref(),
-            input.approval_mode.as_deref(),
-            input.performance_mode,
-        )
-        .await?;
         // DSH fixes ACP `promptCapabilities.image` at process boot. If an idle
         // DSH thread switched to a model that declares image input and this turn
         // carries a photo, resume the session in a fresh DSH booted on that route.
@@ -2783,6 +2811,15 @@ impl AgentRuntime for AcpRuntime {
                 let _lifecycle = self.inner.lifecycle.lock().await;
                 let removed = {
                     let mut sessions = self.inner.sessions.lock().await;
+                    if let Some(current) = sessions.get(&input.provider_session_id) {
+                        ensure!(
+                            !sessions
+                                .iter()
+                                .any(|(key, other)| key != &input.provider_session_id
+                                    && Arc::ptr_eq(&other.process, &current.process)),
+                            "conflict: Cannot restart a shared DSH process for an image prompt"
+                        );
+                    }
                     sessions
                         .get(&input.provider_session_id)
                         .is_some_and(|live| live.active.is_none())
@@ -2802,8 +2839,9 @@ impl AgentRuntime for AcpRuntime {
                             Some(&target_model),
                         )
                         .await?;
+                    let mut startup = StartupProcess(Some(replacement.process.clone()));
                     if replacement.model.as_deref() != Some(target_model.as_str()) {
-                        let _ = Self::apply_setting_op(
+                        Self::apply_setting_op(
                             &replacement.process.clone(),
                             &mut replacement,
                             SessionSettingOp::SetConfig {
@@ -2811,7 +2849,7 @@ impl AgentRuntime for AcpRuntime {
                                 value: target_model.clone(),
                             },
                         )
-                        .await;
+                        .await?;
                     }
                     if let Some(effort) = target_effort.as_deref().filter(|value| {
                         *value != "auto" && replacement.reasoning_effort.as_deref() != Some(*value)
@@ -2834,6 +2872,8 @@ impl AgentRuntime for AcpRuntime {
                     replacement.dsh_title = previous.dsh_title;
                     replacement.goal = previous.goal;
                     replacement.load = previous.load;
+                    replacement.operation = previous.operation;
+                    startup.0 = None;
                     self.inner
                         .sessions
                         .lock()
@@ -2965,6 +3005,17 @@ impl AgentRuntime for AcpRuntime {
         let steering_mode = adapter.steering_mode();
         let accepts_continuations =
             adapter_id == "claude" || steering_mode == SteeringMode::ConcurrentPrompt;
+        let mut dsh_watch = if let Some(bridge) = &dsh {
+            match bridge.watch_turn(&session_id, &input.turn_id).await {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    self.retire_dsh(&input.provider_session_id, &process).await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let (claude_sequence, eager_prompt_rpc) = {
             let mut sessions = self.inner.sessions.lock().await;
             let live = sessions
@@ -3073,6 +3124,14 @@ impl AgentRuntime for AcpRuntime {
         };
         let mut dsh_events = dsh.as_ref().map(|bridge| bridge.subscribe());
         let mut dsh_running = false;
+        let dsh_prompt = dsh.is_some() && dsh_goal_command.is_none();
+        let dsh_failure = async {
+            match &mut dsh_watch {
+                Some(watch) => watch.failure().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(dsh_failure);
         let prompt_rpc: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>,
         > = if let Some(rpc) = eager_prompt_rpc {
@@ -3172,7 +3231,9 @@ impl AgentRuntime for AcpRuntime {
                 _ = tokio::time::sleep_until(cancel_deadline), if cancel_sent && (!prompt_done || pending_prompts > 0) => {
                     // Never reuse a session while its previous prompt may still be
                     // executing. A stalled cancellation must resume a fresh process.
-                    let _ = process.shutdown().await;
+                    if dsh.is_none() {
+                        let _ = process.shutdown().await;
+                    }
                     discard_session = true;
                     break TurnOutcome::Interrupted;
                 }
@@ -3183,6 +3244,16 @@ impl AgentRuntime for AcpRuntime {
                         prompt_requests.push(Box::pin(async move { (true, seq, response.await) }));
                         prompt_done = false;
                     }
+                }
+                failure = &mut dsh_failure, if !cancel_sent => {
+                    discard_session = true;
+                    break match failure {
+                        Some(message) => TurnOutcome::Failed(anyhow!("DSH turn failed: {message}")),
+                        None if prompt_done => TurnOutcome::Completed,
+                        None => TurnOutcome::Failed(crate::actor::ExecutionUncertain(
+                            "DSH bridge disconnected before ACP confirmed the turn outcome".into()
+                        ).into()),
+                    };
                 }
                 result = prompt_requests.next(), if !prompt_requests.is_empty() => {
                     let (continuation, prompt_seq, result) = result.expect("nonempty prompt response queue");
@@ -3570,6 +3641,14 @@ impl AgentRuntime for AcpRuntime {
             }
         };
         continuation_rx.close();
+        if dsh.as_ref().is_some_and(|bridge| {
+            bridge.is_closed()
+                || discard_session
+                || dsh_prompt && matches!(outcome, TurnOutcome::Failed(_))
+        }) {
+            self.retire_dsh(&input.provider_session_id, &process).await;
+            discard_session = false;
+        }
         if let Some(reader) = claude_usage_reader.as_mut() {
             for usage in reader.poll_final() {
                 emit_usage(&bus, &input.thread_id, &input.turn_id, usage, input.hidden);
@@ -3590,12 +3669,10 @@ impl AgentRuntime for AcpRuntime {
                 }
             }
         }
-        if let Some(live) = self
-            .inner
-            .sessions
-            .lock()
-            .await
+        let mut sessions = self.inner.sessions.lock().await;
+        if let Some(live) = sessions
             .get_mut(&input.provider_session_id)
+            .filter(|live| Arc::ptr_eq(&live.process, &process))
         {
             if live
                 .active
@@ -3616,14 +3693,11 @@ impl AgentRuntime for AcpRuntime {
                     payload: json!({"providerSessionId": input.provider_session_id}),
                 });
             }
+            if discard_session {
+                sessions.remove(&input.provider_session_id);
+            }
         }
-        if discard_session {
-            self.inner
-                .sessions
-                .lock()
-                .await
-                .remove(&input.provider_session_id);
-        }
+        drop(sessions);
         if let Some(reader) = usage_reader.as_mut() {
             for usage in reader.poll_final() {
                 super::context::native_usage(
@@ -4726,6 +4800,7 @@ impl AgentRuntime for AcpRuntime {
                     (session_ids_match(key, session_id)
                         || session_ids_match(&process_session_id(live), session_id))
                         && cli_context_matches(&live.process.cli_env)
+                        && !live.dsh.as_ref().is_some_and(|bridge| bridge.is_closed())
                         // A session whose adapter process has exited (crashed or
                         // was killed while idle) is not loaded: the next turn must
                         // resume it in a new process, not write to the dead one.

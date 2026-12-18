@@ -67,6 +67,7 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 - Rust 调用：
   - `snapshot`：含 `runModes`，以及 `console`/`runModes` 功能位；
   - `session`：projection、全部命令、运行状态、`presetLocked`；
+  - `watchTurn`：提交前按根会话和 Pockymoe 轮次登记失败监听，等待 bridge 确认后才发请求；
   - `invoke`：白名单 Remote；
   - `command`：会话里注册的任意命令，包括 DSH 插件的命令；未注册的命令报错；
   - `selectPreset`；
@@ -75,13 +76,14 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 - DSH 事件：
   - `stream`：attempt 的 start、text/reasoning delta、end，delta 按 40 ms 合并；
   - `status`：idle/running；
+  - `turnFailed`：已登记的根代理在 `turn/start` 后报告 `agent/error` 或以错误结束。按会话和轮次匹配，不用子代理或旧轮的错误结束当前轮；
   - `projection`：plan/goal/todos/permissions/agentPreset 的 client view，与 DSH Web 同源；
   - `question` / `question-cancelled`。
 - Rust 用 `answer` 回复问题。
 
 **语义映射：**
 
-- **模型：** ACP config options 是可选项的真相源。bridge 只补充每个模型自己的推理档位和 provider 名称。切换模型后列表重新计算。
+- **模型：** ACP config options 是可选项的真相源。bridge 只补充每个模型自己的推理档位和 provider 名称。切换模型后列表重新计算。设置模型必须在返回的 `configOptions` 中确认目标路由；不确认时不向旧模型发送提示。
 - **切换时的压缩**。DSH 的 `BasicCompactionEngine` 按目标模型窗口检查历史长度，默认却用上一次请求的模型生成摘要。bridge 在 `compactPressure` 检查切换时为本次调用单独指定目标路由，避免旧模型下线后摘要请求返回 404。纯 ACP 使用全局压缩服务；Web 组合在新建、恢复会话或切换运行模式后通过 `agentPresets.serviceFor` 获取该模式独立的压缩服务。共用一个引擎的会话只挂接一次，最后一个会话释放时还原。显式指定的摘要路由优先。普通压缩、手动压缩、取消和历史写入仍由 DSH 管理。没有对应接口的版本沿用原生行为。升级 DSH 时要检查此接口的签名和摘要路由，并在 Web 组合中恢复长会话后切换模型，验证摘要与正式请求都到达目标路由。
 - **上游模型事实：** 应用连接时，Pockymoe 把上游声明的每个模型（名称、上下文窗口、输入模态、推理档位）写进 pi-ai 路由的 `models`；上游说不推理的写 `reasoningEfforts: false`，`none` 写成 `off: none`。上游没声明的事实才用 Codex 模型目录补。规则见 [upstream-connections.md](upstream-connections.md#upstream-metadata)。
 - **权限：** 产品的 sandbox 映射为 `read-only` / `workspace-write` / `danger-full-access`。每次应用前读 `permissions` projection，不一致才执行 `/permission`，执行后再读回校验。必须读回，是因为用户的 `permission.defaultPreset` 会覆盖启动 env。
@@ -93,7 +95,9 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 - **回合：** 回合以 DSH 空闲为结束，而不是以 ACP prompt 返回为结束。
   - bridge 上报的忙碌状态覆盖根会话及其后台子代理：根空闲、子代理仍在跑时也算忙。
   - goal 激活期间的空闲判定窗口为 3 秒。
-  - broadcast 丢事件时重新读取状态；bridge 断开视为空闲。
+  - broadcast 丢事件时重新读取状态。根轮次明确失败时不再无限等待 ACP；故障会话退出复用，下次从原会话 ID 重新加载，不停止仍服务其他会话的进程。
+  - bridge 断开不代表成功。已确认的 ACP 结果仍有效；若 ACP 也没给出结果，最多再等 2 秒，然后转为「确认状态中」。连接正常且没有终止信号的长任务不设总时限。
+  - 选模型时，若原轮次状态待确认且本机没有仍在执行的轮次，用目标模型重连并确认空闲后才放行队列。只投递未开始的消息，原轮次不会重发。详见 [执行与队列](execution-reliability.md#durable-input)。
   - interrupt 先 `session/cancel`；有激活 goal 时再尽力执行 `/goal pause`。DSH 可能已自行暂停，那时失败也不影响停止结果。
   - 模式命令在全局会话锁之外执行，超时 20 秒。
 - **goal / compact：** 产品的 goal 流程把 `/goal …` 作为一个回合执行；`set_goal` 映射为 edit/pause/clear；compact 走 `/compact`，不再发 prompt。
@@ -152,7 +156,7 @@ relay ACL（`crates/protocol/src/access.rs`）显式拒绝所有非设备主人�
 | 会话标题 | ✓ 线程标题同步到 DSH | `sessionTitle.rename` |
 | 工具富展示（diff、位置） | 未做 | bridge 转发 presentation |
 | MCP 透传、子代理/后台任务面板 | 未做 | 目前 `mcpServers: []` |
-| fork（最新轮次或任一已完成轮次） | ✓ 需原生组合 | bridge 种子会话，见 [acp-slash-fork-and-usage.md](acp-slash-fork-and-usage.md#fork-support) |
+| fork（最新轮次或指定轮次） | 原生分叉需原生组合；故障恢复可使用已保存的历史 | 正常时用 bridge 种子会话。失败或中断导致轮次边界不可靠时，从所选位置复制对话，下一条消息携带有长度限制的历史文本，不复制 DSH 内部状态或待发消息。见 [分叉规则](acp-slash-fork-and-usage.md#fork-support) |
 | load/回放 | DSH ACP 不支持 | — |
 
 ## 运行模式（preset）

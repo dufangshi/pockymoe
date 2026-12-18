@@ -3747,17 +3747,19 @@ impl Supervisor {
         Ok(())
     }
 
+    async fn inbox_lock(&self, thread_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.steer_locks.lock().await;
+        let key = format!("inbox:{thread_id}");
+        let lock = locks
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| Arc::new(Mutex::new(())));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
     pub(crate) async fn drain_steers(&self, thread_id: &str) -> Result<()> {
-        let lock = {
-            let mut locks = self.steer_locks.lock().await;
-            let key = format!("inbox:{thread_id}");
-            let lock = locks
-                .get(&key)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_else(|| Arc::new(Mutex::new(())));
-            locks.insert(key, Arc::downgrade(&lock));
-            lock
-        };
+        let lock = self.inbox_lock(thread_id).await;
         let Ok(_delivery) = lock.try_lock() else {
             return Ok(());
         };
@@ -4172,8 +4174,15 @@ impl Supervisor {
         Ok(())
     }
 
+    fn dsh_needs_recovery(thread: &ThreadDto) -> bool {
+        Self::thread_harness_id(thread) == "deepseek"
+            && thread.status != "running"
+            && (matches!(thread.status.as_str(), "recovering" | "failed")
+                || thread.last_error.is_some())
+    }
+
     pub async fn update_settings(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         model: Option<String>,
         effort: Option<String>,
@@ -4181,8 +4190,36 @@ impl Supervisor {
         collab: Option<String>,
         sandbox: Option<String>,
     ) -> Result<ThreadDto> {
-        let thread = self.get_thread(id)?;
+        let initial = self.get_thread(id)?;
+        let recovery = if model.as_deref().is_some_and(|name| !name.trim().is_empty())
+            && Self::dsh_needs_recovery(&initial)
+            && !self.live.lock().await.contains_key(id)
+        {
+            self.ensure_not_updating()?;
+            let delivery = self
+                .inbox_lock(id)
+                .await
+                .try_lock_owned()
+                .map_err(|_| anyhow!("conflict: A queued message is being delivered."))?;
+            let gate = self
+                .claim(
+                    std::slice::from_ref(&initial.id),
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .ok_or_else(|| anyhow!("conflict: The session is busy."))?;
+            Some((delivery, gate))
+        } else {
+            None
+        };
+        let harness = if recovery.is_none() {
+            Some(self.hold_harness(id).await)
+        } else {
+            None
+        };
+        let mut thread = self.get_thread(id)?;
         self.ensure_thread_profile(&thread)?;
+        let recover = recovery.is_some() && Self::dsh_needs_recovery(&thread);
         let approval = sandbox.as_deref().map(|mode| {
             if mode == "danger-full-access" {
                 "yolo".to_string()
@@ -4190,7 +4227,24 @@ impl Supervisor {
                 "guarded".to_string()
             }
         });
-        let _harness = self.hold_harness(id).await;
+        if recover && thread.status == "recovering" {
+            let session = thread
+                .provider_session_id
+                .as_deref()
+                .ok_or_else(|| anyhow!("thread has no provider session"))?;
+            let mut target = thread.clone();
+            target.model = model.clone();
+            target.reasoning_effort = effort.clone().or(target.reasoning_effort);
+            thread.provider_session_id = Some(
+                self.resume_thread_session(
+                    &target,
+                    session,
+                    self.session_cwd(&target).as_deref(),
+                    HarnessLoadReason::Resume,
+                )
+                .await?,
+            );
+        }
         if let Some(session) = thread.provider_session_id.as_deref() {
             let runtime = self.runtime(thread.provider)?;
             if fast == Some(true)
@@ -4217,8 +4271,19 @@ impl Supervisor {
             )
             .await?;
         }
-        self.db.with(|conn| {
+        self.db.with(|connection| {
+            let conn = connection.unchecked_transaction()?;
             if let Some(model) = model {
+                if recover && thread.model.as_ref() != Some(&model) {
+                    conn.execute(
+                        "UPDATE thread_pending_steers SET payload_json=json_set(payload_json,'$.model',?1,'$.reasoningEffort',?2)
+                         WHERE thread_id=?3 AND delivery='continuation' AND payload_json IS NOT NULL
+                           AND json_extract(payload_json,'$.model')=?4
+                           AND (json_extract(payload_json,'$.reasoningEffort') IS NULL
+                                OR json_extract(payload_json,'$.reasoningEffort')=?5)",
+                        params![model,effort.as_ref().or(thread.reasoning_effort.as_ref()),id,thread.model,thread.reasoning_effort],
+                    )?;
+                }
                 conn.execute(
                     "UPDATE threads SET model=?1 WHERE id=?2",
                     params![model, id],
@@ -4232,7 +4297,7 @@ impl Supervisor {
                 // The live session took it for its next model call, so the running
                 // turn now runs at it too. Usage reports correct the model the same
                 // way, but Claude's do not carry the effort.
-                if let (Some(_), Some(turn)) = (&thread.provider_session_id, &thread.active_turn_id)
+                if let (false, Some(_), Some(turn)) = (recover, &thread.provider_session_id, &thread.active_turn_id)
                 {
                     conn.execute(
                         "UPDATE thread_turns SET reasoning_effort=?1 WHERE thread_id=?2 AND id=?3",
@@ -4262,8 +4327,18 @@ impl Supervisor {
                 "UPDATE threads SET updated_at=?1 WHERE id=?2",
                 params![now_rfc3339(), id],
             )?;
+            conn.commit()?;
             Ok(())
         })?;
+        if recover && thread.status == "recovering" {
+            self.settle_reconnected_execution(id).await?;
+            ensure!(self.get_thread(id)?.status != "recovering",
+                "conflict: Model saved, but DSH has not confirmed an idle session. Reconnect or fork from saved history.");
+        }
+        drop((recovery, harness));
+        if recover {
+            self.dispatch_inbox(id.to_owned());
+        }
         self.get_thread(id)
     }
 
@@ -4315,85 +4390,53 @@ impl Supervisor {
         if detail.thread.status == "running" && !(while_running && mode == "turn") {
             bail!("conflict: Cannot fork a thread while it is still running.");
         }
-        let turn_options = self.list_fork_turn_options(id)?;
-        let selected = if mode == "turn" {
+        let count = if mode == "turn" {
             let requested_turn_id = requested_turn_id
                 .filter(|turn_id| !turn_id.trim().is_empty())
                 .ok_or_else(|| anyhow!("turnId is required when mode is turn"))?;
-            turn_options
+            detail
+                .turns
                 .iter()
-                .find(|turn| turn.turn_id == requested_turn_id)
+                .position(|turn| turn.id == requested_turn_id)
                 .ok_or_else(|| anyhow!("The selected fork turn was not found."))?
-        } else if let Some(latest) = turn_options.last() {
-            latest
+                + 1
         } else {
-            return self.fork_empty_thread(&detail).await;
+            detail.turns.len()
         };
-        let runtime = self.runtime(detail.thread.provider)?;
-        let session = detail
-            .thread
-            .provider_session_id
-            .as_deref()
-            .ok_or_else(|| anyhow!("thread has no provider session"))?;
+        let selected = detail.turns[..count].last();
+        let through = selected.map(|turn| turn.id.clone());
+        let index = selected.map(|_| u32::try_from(count).unwrap_or(u32::MAX));
         // Until the fork is saved, its session shares the source's process.
         let _harness = self.hold_harness(&detail.thread.id).await;
-        let session = self
-            .resume_thread_session(
-                &detail.thread,
-                session,
-                Some(&detail.workspace.abs_path),
-                HarnessLoadReason::Fork,
-            )
-            .await?;
-        let caps = runtime.session_negotiated_caps(detail.thread.agent_id.as_deref(), &session);
-        if !caps.branching.fork {
-            if let Some(reason) = runtime.fork_unsupported_reason(&session) {
-                bail!("{reason}");
-            }
-            bail!("this harness does not support session/fork");
+        if !while_running
+            && Self::thread_harness_id(&detail.thread) == "deepseek"
+            && (Self::dsh_needs_recovery(&detail.thread)
+                || detail.turns[count.saturating_sub(1)..].iter().any(|turn| {
+                    matches!(
+                        turn.status.as_str(),
+                        "failed" | "recovering" | "interrupted"
+                    )
+                }))
+        {
+            self.ensure_thread_profile(&detail.thread)?;
+            ensure!(
+                !self.live.lock().await.contains_key(id),
+                "conflict: Cannot fork an active turn."
+            );
+            let fork = self.fork_portable_snapshot(&detail, count, None).await?;
+            return Ok((fork, through, index));
         }
-        let rollback_count = u32::try_from(turn_options.len())
-            .unwrap_or(u32::MAX)
-            .saturating_sub(selected.turn_index);
-        let point = crate::actor::ForkPoint {
-            rollback_count,
-            reply: fork_reply(&detail.turns, &selected.turn_id),
-        };
-        let forked = self
-            .with_thread_profile(Some(id), runtime.fork_session_at(&session, &point))
-            .await?;
-        let release_source = forked.release_source;
-        let saved = self.persist_forked_thread(
-            &detail,
-            forked.session,
-            usize::try_from(selected.turn_index).unwrap_or(usize::MAX),
-            Some(selected.turn_id.clone()),
-            Some(selected.turn_index),
-        )?;
-        self.host_thread_created(
-            &saved.0,
-            crate::host_hooks::ThreadOrigin::Fork {
-                source_thread_id: id.into(),
-            },
-        )
-        .await?;
-        self.announce_fork_load(&saved.0).await;
-        if release_source {
-            drop(_harness);
-            self.release_fork_source(id).await;
-        }
-        Ok(saved)
-    }
-
-    async fn fork_empty_thread(
-        &self,
-        detail: &ThreadDetailDto,
-    ) -> Result<(ThreadDto, Option<String>, Option<u32>)> {
         let runtime = self.runtime(detail.thread.provider)?;
-        let _harness = self.hold_harness(&detail.thread.id).await;
-        let session = self
-            .ensure_thread_session(&self.get_thread(&detail.thread.id)?)
-            .await?;
+        let session = if detail.turns.is_empty() {
+            self.ensure_thread_session(&self.get_thread(&detail.thread.id)?)
+                .await?
+        } else {
+            detail
+                .thread
+                .provider_session_id
+                .clone()
+                .ok_or_else(|| anyhow!("thread has no provider session"))?
+        };
         let session = self
             .resume_thread_session(
                 &detail.thread,
@@ -4409,15 +4452,17 @@ impl Supervisor {
             }
             bail!("this harness does not support session/fork");
         }
-        let point = crate::actor::ForkPoint::default();
+        let point = selected
+            .map(|turn| crate::actor::ForkPoint {
+                rollback_count: u32::try_from(detail.turns.len() - count).unwrap_or(u32::MAX),
+                reply: fork_reply(&detail.turns, &turn.id),
+            })
+            .unwrap_or_default();
         let forked = self
-            .with_thread_profile(
-                Some(&detail.thread.id),
-                runtime.fork_session_at(&session, &point),
-            )
+            .with_thread_profile(Some(id), runtime.fork_session_at(&session, &point))
             .await?;
         let release_source = forked.release_source;
-        let saved = self.persist_forked_thread(detail, forked.session, 0, None, None)?;
+        let saved = self.persist_forked_thread(&detail, forked.session, count, through, index)?;
         self.host_thread_created(
             &saved.0,
             crate::host_hooks::ThreadOrigin::Fork {
@@ -5093,21 +5138,40 @@ impl Supervisor {
         };
         let thread = self.get_thread(id)?;
         let runtime = self.runtime(thread.provider)?;
-        let Some(session) = thread.provider_session_id.as_deref() else {
-            return runtime.capabilities(thread.agent_key().as_deref()).await;
-        };
-        if !load {
-            return runtime
-                .session_capabilities(thread.agent_id.as_deref(), session)
-                .await;
+        let portable =
+            Self::dsh_needs_recovery(&thread) && !self.live.lock().await.contains_key(id);
+        let mut session_id = thread.provider_session_id.clone();
+        if let (true, Some(session)) = (load, session_id.as_deref()) {
+            let cwd = self.session_cwd(&thread);
+            match self
+                .resume_thread_session(&thread, session, cwd.as_deref(), HarnessLoadReason::View)
+                .await
+            {
+                Ok(resumed) => session_id = Some(resumed),
+                Err(error) if portable && !error.to_string().starts_with("conflict:") => {
+                    self.ensure_thread_profile(&thread)?;
+                    tracing::info!(
+                        thread = id,
+                        "DSH could not load; offering a fork from saved history"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let cwd = self.session_cwd(&thread);
-        let session = self
-            .resume_thread_session(&thread, session, cwd.as_deref(), HarnessLoadReason::View)
-            .await?;
-        runtime
-            .session_capabilities(thread.agent_id.as_deref(), &session)
-            .await
+        let mut snapshot = if let Some(session) = session_id.as_deref() {
+            runtime
+                .session_capabilities(thread.agent_id.as_deref(), session)
+                .await?
+        } else {
+            runtime.capabilities(thread.agent_key().as_deref()).await?
+        };
+        if portable {
+            if let Some(caps) = snapshot.effective_capabilities.as_mut() {
+                caps.branching.fork = true;
+                caps.branching.fork_at = true;
+            }
+        }
+        Ok(snapshot)
     }
 
     pub async fn harness_catalog(

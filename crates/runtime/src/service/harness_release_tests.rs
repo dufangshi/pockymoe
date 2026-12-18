@@ -420,6 +420,245 @@ async fn prompt(s: &Supervisor, id: &str, text: &str) {
     .unwrap();
 }
 
+async fn broken_dsh(dir: &Path, status: &str) -> (Arc<Supervisor>, String) {
+    let (supervisor, fake) = supervisor_with(dir, Provider::Acp);
+    fake.set_slow_turn(Duration::ZERO);
+    let id = thread_for(&supervisor, dir, None, Provider::Acp).await;
+    supervisor
+        .db
+        .with(|conn| {
+            conn.execute(
+                "UPDATE threads SET agent_id='deepseek', model='missing' WHERE id=?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    prompt(&supervisor, &id, "original").await;
+    supervisor.db.with(|conn| {
+        conn.execute("UPDATE thread_turns SET status=?2,error='model unavailable',completed_at=CASE WHEN ?2='recovering' THEN NULL ELSE completed_at END WHERE thread_id=?1", params![id,status])?;
+        conn.execute("UPDATE threads SET status=?2,last_error='model unavailable' WHERE id=?1", params![id,status])?;
+        Ok(())
+    }).unwrap();
+    (supervisor, id)
+}
+
+#[tokio::test]
+async fn dsh_model_switch_verifies_idle_and_delivers_waiting_input_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, id) = broken_dsh(dir.path(), "recovering").await;
+    supervisor
+        .db
+        .with(|conn| {
+            conn.execute(
+                "UPDATE threads SET reasoning_effort='low' WHERE id=?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let original = supervisor.get_thread(&id).unwrap();
+    let input = pockymoe_protocol::SendThreadPromptInput {
+        prompt: "follow up".into(),
+        client_request_id: Some("retry".into()),
+        model: original.model.clone(),
+        reasoning_effort: None,
+        collaboration_mode: None,
+        images: Vec::new(),
+    };
+    supervisor.prompt(&id, input.clone()).await.unwrap();
+    assert_eq!(supervisor.load_steers(&id).unwrap().len(), 1);
+    let updated = supervisor
+        .update_settings(
+            &id,
+            Some("available".into()),
+            Some("high".into()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(updated.status, "recovering");
+    assert_eq!(updated.provider_session_id, original.provider_session_id);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while supervisor.get_thread(&id).unwrap().status != "idle" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    supervisor.prompt(&id, input).await.unwrap();
+    let detail = supervisor.get_thread_detail(&id, None).await.unwrap();
+    assert!(detail.pending_steers.is_empty());
+    assert_eq!(detail.turns.len(), 2);
+    assert_eq!(detail.turns[0].status, "interrupted");
+    assert_ne!(detail.turns[0].reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(detail.turns[1].model.as_deref(), Some("available"));
+    assert_eq!(detail.turns[1].reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(detail.turns[1].items[0].text, "follow up");
+}
+
+#[tokio::test]
+async fn dsh_model_switch_unblocks_preflight_without_retargeting_other_queued_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, id) = broken_dsh(dir.path(), "failed").await;
+    supervisor.db.with(|conn| {
+        conn.execute("UPDATE threads SET status='idle', last_error='Message saved, but delivery could not start: missing model' WHERE id=?1", [&id])?;
+        Ok(())
+    }).unwrap();
+    for model in ["missing", "other"] {
+        supervisor
+            .accept_prompt(
+                &id,
+                &pockymoe_protocol::SendThreadPromptInput {
+                    prompt: model.into(),
+                    client_request_id: Some(model.into()),
+                    model: Some(model.into()),
+                    reasoning_effort: None,
+                    collaboration_mode: None,
+                    images: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    supervisor
+        .update_settings(&id, Some("available".into()), None, None, None, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !supervisor.load_steers(&id).unwrap().is_empty()
+            || supervisor.get_thread(&id).unwrap().status != "idle"
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let turns = supervisor.get_thread_detail(&id, None).await.unwrap().turns;
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].status, "failed");
+    assert_eq!(turns[1].model.as_deref(), Some("available"));
+    assert_eq!(turns[2].model.as_deref(), Some("other"));
+}
+
+#[tokio::test]
+async fn dsh_unloadable_session_keeps_its_queue_and_offers_a_portable_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, id) = broken_dsh(dir.path(), "recovering").await;
+    let unavailable = supervisor
+        .runtime(Provider::Acp)
+        .unwrap()
+        .start_session(crate::actor::StartSessionInput {
+            agent_id: Some(crate::fake::MISSING_HARNESS.into()),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model: "missing".into(),
+            reasoning_effort: None,
+            approval_mode: "guarded".into(),
+            sandbox_mode: None,
+        })
+        .await
+        .unwrap();
+    supervisor
+        .db
+        .with(|conn| {
+            conn.execute(
+                "UPDATE threads SET provider_session_id=?1 WHERE id=?2",
+                params![unavailable.provider_session_id, id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    prompt(&supervisor, &id, "wait for me").await;
+    assert!(supervisor
+        .update_settings(&id, Some("available".into()), None, None, None, None)
+        .await
+        .is_err());
+    let caps = supervisor
+        .thread_capabilities(&id, true)
+        .await
+        .unwrap()
+        .effective_capabilities
+        .unwrap();
+    assert!(caps.branching.fork && caps.branching.fork_at);
+    let fork = supervisor.fork_thread(&id).await.unwrap();
+    assert!(fork.provider_session_id.is_none());
+    assert!(supervisor.load_steers(&fork.id).unwrap().is_empty());
+    assert_eq!(supervisor.load_steers(&id).unwrap().len(), 1);
+    assert_eq!(supervisor.get_thread(&id).unwrap().status, "recovering");
+}
+
+#[tokio::test]
+async fn dsh_failed_turn_can_fork_without_a_native_fork_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, id) = broken_dsh(dir.path(), "failed").await;
+    let source = supervisor.get_thread(&id).unwrap();
+    let caps = supervisor
+        .thread_capabilities(&id, false)
+        .await
+        .unwrap()
+        .effective_capabilities
+        .unwrap();
+    assert!(caps.branching.fork && caps.branching.fork_at);
+    let turn = supervisor.list_fork_turn_options(&id).unwrap().remove(0);
+    let (fork, through, count) = supervisor
+        .fork_thread_at(&id, "latest", None)
+        .await
+        .unwrap();
+    assert_eq!(through.as_ref(), Some(&turn.turn_id));
+    assert_eq!(count, Some(1));
+    assert!(fork.provider_session_id.is_none());
+    let handoff = supervisor
+        .pending_handoff(&fork, "continue")
+        .unwrap()
+        .unwrap();
+    assert!(handoff.text.contains("original"));
+    assert_eq!(
+        supervisor.get_thread(&id).unwrap().provider_session_id,
+        source.provider_session_id
+    );
+    prompt(&supervisor, &fork.id, "continue").await;
+    assert_eq!(
+        supervisor.list_fork_turn_options(&fork.id).unwrap().len(),
+        2
+    );
+    assert_eq!(supervisor.list_fork_turn_options(&id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn dsh_recovery_fork_keeps_the_selected_prefix_and_never_owns_the_source_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, id) = broken_dsh(dir.path(), "failed").await;
+    let first = supervisor.list_fork_turn_options(&id).unwrap().remove(0);
+    prompt(&supervisor, &id, "later").await;
+    supervisor.db.with(|conn| {
+        conn.execute("UPDATE thread_turns SET status='recovering',completed_at=NULL WHERE thread_id=?1 AND ordinal=2", [&id])?;
+        conn.execute("UPDATE threads SET status='recovering' WHERE id=?1", [&id])?;
+        Ok(())
+    }).unwrap();
+    let (early, through, count) = supervisor
+        .fork_thread_at(&id, "turn", Some(&first.turn_id))
+        .await
+        .unwrap();
+    assert_eq!(through.as_ref(), Some(&first.turn_id));
+    assert_eq!(count, Some(1));
+    assert_eq!(
+        supervisor.list_fork_turn_options(&early.id).unwrap().len(),
+        1
+    );
+    let latest = supervisor.fork_thread(&id).await.unwrap();
+    assert_eq!(
+        supervisor.list_fork_turn_options(&latest.id).unwrap()[1].status,
+        "interrupted"
+    );
+    assert_eq!(
+        supervisor.list_fork_turn_options(&id).unwrap()[1].status,
+        "recovering"
+    );
+    assert_eq!(supervisor.get_thread(&id).unwrap().status, "recovering");
+}
+
 async fn next_runtime_event(
     events: &mut broadcast::Receiver<ThreadEventEnvelope>,
     kind: &str,

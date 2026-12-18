@@ -61,6 +61,14 @@ the source's process (the source loads again on its next use), so the fork opens
 in its own process. `forkAt` needs DSH's composed process (agents and session
 query); the bridge reports it in its `hello` features.
 
+An unsuccessful or unfinished request may have no closed DSH user turn. If the
+thread needs recovery, or the selected turn or the suffix being removed includes
+a failed, interrupted or unconfirmed turn, a normal fork instead copies the saved
+conversation through the selected turn. This needs no live source session. The
+new thread starts independently with a bounded text handoff on its next prompt,
+not DSH's internal state. Unconfirmed copies are interrupted; the original turn
+and any queued messages belong only to the source.
+
 `agy acp` (verified on 1.5.20) exposes `session/load` and `session/resume`, not
 `session/fork`. For `agy` 1.5.15 or newer advertising `session/load` or
 `session/resume` (the release that fixed `session/load` history replay
