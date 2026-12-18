@@ -204,7 +204,45 @@ impl AcpRuntime {
             .filter_map(|key| sessions.remove(key).map(|live| (key.clone(), live)))
             .collect();
         drop(sessions);
-        for (_, live) in &removed {
+        self.finish_release(&process, &removed, stop_process)
+            .await?;
+        drop(guards);
+        let removed: Vec<_> = removed.into_iter().map(|(key, _)| key).collect();
+        Ok(before
+            .into_iter()
+            .filter(|session| removed.contains(&session.session_id))
+            .collect())
+    }
+
+    pub(super) async fn retire_dsh(&self, key: &str, process: &Arc<AcpProcess>) {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        let mut sessions = self.inner.sessions.lock().await;
+        if !sessions
+            .get(key)
+            .is_some_and(|live| Arc::ptr_eq(&live.process, process))
+        {
+            return;
+        }
+        let live = sessions.remove(key).unwrap();
+        let stop_process = !sessions
+            .values()
+            .any(|other| Arc::ptr_eq(&other.process, process));
+        drop(sessions);
+        if let Err(error) = self
+            .finish_release(process, &[(key.into(), live)], stop_process)
+            .await
+        {
+            tracing::warn!(%error, session = key, "Failed to retire DSH session");
+        }
+    }
+
+    async fn finish_release(
+        &self,
+        process: &AcpProcess,
+        removed: &[(String, LiveSession)],
+        stop_process: bool,
+    ) -> Result<()> {
+        for (_, live) in removed {
             if live.negotiated.close {
                 // codex-acp unsubscribes the native thread, which drops its writer
                 // lock. Bound the whole exchange: a stuck adapter can block the
@@ -231,16 +269,10 @@ impl AcpRuntime {
             self.inner.terminals.release_owner(&process.id);
         }
         let mut commands = self.inner.commands.lock().await;
-        for (_, live) in &removed {
+        for (_, live) in removed {
             commands.remove(&(process.id.clone(), live.session_id.clone()));
         }
-        drop(commands);
-        drop(guards);
-        let removed: Vec<_> = removed.into_iter().map(|(key, _)| key).collect();
-        Ok(before
-            .into_iter()
-            .filter(|session| removed.contains(&session.session_id))
-            .collect())
+        Ok(())
     }
 }
 

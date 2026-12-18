@@ -188,10 +188,28 @@ export function apply(ctx, config) {
     }
     bindPreset(agent, registry);
   });
+  const turnWatches = new WeakMap();
+  const reportFailure = (agent, turn, error) => {
+    const watch = turnWatches.get(agent);
+    if (!watch || !Number.isInteger(turn) || watch.turn !== turn || !root(agent)) return;
+    turnWatches.delete(agent);
+    const { message } = remoteErrorInfo('turn', error);
+    send({ event: 'turnFailed', sessionId: String(agent.id), turnId: watch.turnId, message });
+  };
+  ctx.on('agent/error', ({ agent, turn, error }) => reportFailure(agent, turn, error));
   // Billing usage: DSH's ACP reports only context occupancy. Each model
   // call's tokens count toward the root session's turn, subagents included.
   let usageReports = 0;
   ctx.on('session/event', (session, event) => {
+    if (event?.type === 'turn/start' || event?.type === 'turn/end') {
+      const owner = liveList().find(agent => agent.session === session);
+      const watch = turnWatches.get(owner);
+      if (!watch || !Number.isInteger(event.data?.turn)) return;
+      if (event.type === 'turn/start') watch.turn = event.data.turn;
+      else if (event.data.reason?.kind === 'error') reportFailure(owner, event.data.turn, event.data.reason.error);
+      else if (watch.turn === event.data.turn) watch.turn = null;
+      return;
+    }
     const usage = event?.type === 'assistant/message' ? event.data?.usage : undefined;
     if (!usage) return;
     const owner = liveList().find(agent => agent.session === session);
@@ -388,6 +406,11 @@ export function apply(ctx, config) {
         return { outcome: 'injected' };
       }
       case 'snapshot': return snapshot(ctx, invoker);
+      case 'watchTurn': {
+        const agent = liveRoot(params.sessionId);
+        turnWatches.set(agent, { turnId: params.turnId, turn: null });
+        return {};
+      }
       case 'session': return session(params.sessionId);
       case 'context': return inspectContext ? contextReader(liveRoot(params.sessionId)) : null;
       case 'invoke': {

@@ -307,6 +307,51 @@ test('background subagents keep their root session busy', async () => {
   } finally { await stop(server, dsh); }
 });
 
+test('only terminal root failures cross the bridge, without raw upstream payloads', async () => {
+  const { server, port, connection } = await supervisor();
+  const dsh = fakeDsh();
+  const child = { id: 'child-1', session: { id: 'child-session' } };
+  dsh.ctx.agents.list = () => [dsh.agent, child];
+  dsh.ctx.agents.isOwnedBy = (id, owner) => id === child.id && owner === dsh.agent;
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const socket = await connection;
+    const next = lines(socket);
+    await next();
+    const onError = dsh.listeners.get('agent/error');
+    const onEvent = dsh.listeners.get('session/event');
+    const watch = async turnId => {
+      socket.write(JSON.stringify({ id: 1, method: 'watchTurn', params: { sessionId: dsh.agent.id, turnId } }) + '\n');
+      assert.deepEqual(await next(), { id: 1, result: {} });
+    };
+    const start = turn => onEvent(dsh.agent.session, { type: 'turn/start', data: { turn } });
+    const fail = { kind: 'error', error: { message: 'model not found', details: 'private' } };
+    start(0);
+    onError({ agent: dsh.agent, turn: 0, error: fail.error });
+    await watch('first');
+    start(1);
+    onError({ agent: child, turn: 1, error: fail.error });
+    onEvent(child.session, { type: 'turn/end', data: { turn: 1, reason: fail } });
+    onEvent(dsh.agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } });
+    await watch('second');
+    start(2);
+    onError({ agent: dsh.agent, turn: 1, error: fail.error });
+    onEvent({ id: 'unknown' }, { type: 'turn/end', data: { turn: 2, reason: fail } });
+    onEvent(dsh.agent.session, { type: 'turn/end', data: { turn: 2, reason: fail } });
+    assert.deepEqual(await next(), { event: 'turnFailed', sessionId: 'session-1', turnId: 'second', message: 'model not found' });
+    await watch('third');
+    start(3);
+    onError({ agent: dsh.agent, turn: 3, error: new Error('upstream failed') });
+    onEvent(dsh.agent.session, { type: 'turn/end', data: { turn: 3, reason: fail } });
+    assert.equal((await next()).message, 'upstream failed');
+    await watch('fourth');
+    start(4);
+    onError({ agent: dsh.agent, turn: 4, error: new Error('x'.repeat(900)) });
+    assert.equal((await next()).message.length, 501);
+  } finally { await stop(server, dsh); }
+});
+
 test('replies keep multibyte text split across reads', async () => {
   const { server, port, connection } = await supervisor();
   const dsh = fakeDsh();
