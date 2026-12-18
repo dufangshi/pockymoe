@@ -498,7 +498,7 @@ impl Supervisor {
     }
 
     /// Polls instead of queueing a writer, which would block nested readers.
-    async fn claim(
+    pub(super) async fn claim(
         &self,
         threads: &[String],
         wait: Duration,

@@ -1653,6 +1653,9 @@ impl AcpRuntime {
 
     /// Keep a bridge `session` reply: projection views plus panel metadata.
     fn store_dsh_session(live: &mut LiveSession, state: &Value) {
+        if let Some(running) = state["running"].as_bool() {
+            live.dsh_running = running;
+        }
         if let Some(projections) = state["projections"].as_object() {
             live.dsh_projections.extend(projections.clone());
         }
@@ -2700,6 +2703,11 @@ impl AgentRuntime for AcpRuntime {
         let Some(live) = sessions.get(session_id) else {
             return crate::actor::ExecutionState::Unknown;
         };
+        if live.dsh.as_ref().is_some_and(|bridge| bridge.is_closed())
+            || (live.dsh_running && live.active.is_none())
+        {
+            return crate::actor::ExecutionState::Unknown;
+        }
         adapter_for(&live.adapter_id).execution_state(
             live.process.connection_open().await,
             live.active.as_ref().map(|turn| turn.turn_id.as_str()),
@@ -3633,9 +3641,11 @@ impl AgentRuntime for AcpRuntime {
             }
         };
         continuation_rx.close();
-        if dsh.is_some()
-            && (discard_session || dsh_prompt && matches!(outcome, TurnOutcome::Failed(_)))
-        {
+        if dsh.as_ref().is_some_and(|bridge| {
+            bridge.is_closed()
+                || discard_session
+                || dsh_prompt && matches!(outcome, TurnOutcome::Failed(_))
+        }) {
             self.retire_dsh(&input.provider_session_id, &process).await;
             discard_session = false;
         }

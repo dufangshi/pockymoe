@@ -21,7 +21,8 @@ def serve():
         request = json.loads(raw)
         if request['method'] == 'watchTurn':
             turn = request['params']['turnId']
-        emit({'id':request['id'], 'result':{}})
+        result = {'running':request['params']['sessionId'] == 'busy'} if request['method'] == 'session' else {}
+        emit({'id':request['id'], 'result':result})
 threading.Thread(target=serve, daemon=True).start()
 def options():
     return {'configOptions':[{'category':'model', 'id':'model', 'currentValue':model}]}
@@ -155,12 +156,33 @@ async fn unconfirmed_model_switch_never_sends_the_prompt_to_the_old_route() {
 }
 
 #[tokio::test]
+async fn resumed_dsh_with_background_work_is_not_confirmed_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AcpRuntime::bound(Provider::Acp, "deepseek", 5000);
+    let _busy = load(&runtime, dir.path(), GOOD, Some("busy")).await;
+    let _idle = load(&runtime, dir.path(), GOOD, Some("idle")).await;
+    assert_eq!(
+        runtime.execution_state("deepseek::busy").await,
+        crate::actor::ExecutionState::Unknown
+    );
+    assert_eq!(
+        runtime.execution_state("deepseek::idle").await,
+        crate::actor::ExecutionState::Idle
+    );
+}
+
+#[tokio::test]
 async fn disconnected_bridge_prevents_reuse_even_with_open_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = AcpRuntime::bound(Provider::Acp, "deepseek", 5000);
-    let _cleanup = load(&runtime, dir.path(), GOOD, None).await;
+    let first = load(&runtime, dir.path(), GOOD, None).await;
     prompt(&runtime, "disconnect", GOOD).await.unwrap();
     assert!(!runtime.session_loaded("deepseek::source"));
+    assert!(first.0.as_ref().unwrap().exited().await.unwrap());
+    assert_eq!(
+        runtime.execution_state("deepseek::source").await,
+        crate::actor::ExecutionState::Unknown
+    );
 }
 
 #[tokio::test]
