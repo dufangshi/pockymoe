@@ -94,50 +94,44 @@ export function RelayNotifications() {
       </div>
     </section>
   );
+  // A browser that blocked notifications, or cannot use Web Push here, keeps the
+  // button in place, disabled, with the reason behind an unavailable mark (§11).
+  const blocked = supported && Notification.permission === 'denied' && !enabled;
+  const unavailable = !supported
+    ? translate("workbench.thisBrowserCannotEnableWebPushHere")
+    : blocked ? translate("workbench.notificationsAreBlockedAllowThemInThis") : null;
   return (
-    <section className="grid gap-5 py-6 sm:grid-cols-[11rem_minmax(0,1fr)] sm:gap-8">
-      <header>
-        <h2 className="text-base font-semibold">{translate("settings.notificationsBrowser")}</h2>
-        <p className="mt-1 text-sm text-[var(--theme-fg-muted)]">
-          {translate("workbench.yourRelayAccount")}</p>
-      </header>
-      <div className="space-y-3 text-sm">
-        <p>
-          {translate("workbench.notifyThisBrowserWhenAThreadTurn")}</p>
-        <p className="text-[var(--theme-fg-muted)]">
-          {translate("workbench.pagesCanBeClosedClickingANotification")}</p>
-        {!supported ? (
-          <p>
-            {translate("workbench.thisBrowserCannotEnableWebPushHere")}</p>
-        ) : (
-          <>
-            <p>
+    <div className="relay-browser-notifications grid gap-2">
+      <div className="settings-row">
+        <div className="settings-row-copy">
+          <h3 className="settings-section-title">{translate("settings.notificationsBrowser")}</h3>
+          <p className="settings-row-desc">{translate("workbench.notifyThisBrowserWhenAThreadTurn")}</p>
+          <p className="settings-hint settings-row-desc">{translate("workbench.pagesCanBeClosedClickingANotification")}</p>
+        </div>
+        <div className="settings-row-control">
+          {supported ? (
+            <span role="status" className="text-xs text-[var(--theme-fg-muted)]">
               {busy
                 ? translate("workbench.checkingNotifications")
                 : enabled
                   ? translate("workbench.enabledInThisBrowser")
                   : translate("workbench.disabledInThisBrowser")}
-            </p>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className="relay-button-primary min-h-11"
-                disabled={busy || !settings}
-                onClick={toggle}
-              >
-                {enabled ? translate("workbench.disableNotifications") : translate("workbench.enableNotifications")}
-              </button>
-              {mark}
-            </div>
-            {Notification.permission === 'denied' && (
-              <p>
-                {translate("workbench.notificationsAreBlockedAllowThemInThis")}</p>
-            )}
-          </>
-        )}
-        <p className="text-[var(--theme-fg-muted)]">
-          {translate("workbench.enableSeparatelyInEachBrowserSigningOut")}</p>
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className={`${enabled ? 'relay-button-secondary' : 'relay-button-primary'} min-h-10`}
+            disabled={busy || !settings || Boolean(unavailable)}
+            onClick={toggle}
+          >
+            {enabled ? translate("workbench.disableNotifications") : translate("workbench.enableNotifications")}
+          </button>
+          {mark}
+          {unavailable && !busy ? <ErrorMark kind="unavailable" message={unavailable} /> : null}
+        </div>
       </div>
-    </section>
+      {/* Where the subscription lives: a note, never hidden by a pack (§15). */}
+      <p className="settings-note settings-section-desc">{translate("workbench.enableSeparatelyInEachBrowserSigningOut")}</p>
+    </div>
   );
 }

@@ -281,7 +281,7 @@ test('shared Claude families keep provider models, effort controls and consisten
             .reasoningEffort,
       )
       .toBe('medium');
-    const tabs = page.getByRole('navigation', { name: 'Workspace threads' });
+    const tabs = page.getByRole('navigation', { name: 'Open threads' });
     await expect(
       tabs.getByRole('button', { name: /^Claude coordinator: 3 agent threads/ }),
     ).toBeVisible();

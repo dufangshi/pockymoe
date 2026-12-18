@@ -424,38 +424,42 @@ export function ConnectionForm({
               onChange={(e) => update({ name: e.target.value })}
             />
           </label>
-          <label className={label}>
-            {translate('settings.connProtocol')}
-            <Select
-              className={field}
-              value={form.protocol}
-              aria-describedby={`${id}-protocol`}
-              onValueChange={(selectedValue) =>
-                update({ protocol: selectedValue as ConnectionProtocol })
-              }
+          {/* The note explains the API format: it sits under that field, not under the
+              name beside it on a wide form (UI §12). */}
+          <div>
+            <label className={label}>
+              {translate('settings.connProtocol')}
+              <Select
+                className={field}
+                value={form.protocol}
+                aria-describedby={`${id}-protocol`}
+                onValueChange={(selectedValue) =>
+                  update({ protocol: selectedValue as ConnectionProtocol })
+                }
+              >
+                {allConnectionProtocols
+                  .filter((p) => allowed.includes(p) || p === form.protocol)
+                  .map((p) => (
+                    <option key={p} value={p} disabled={!allowed.includes(p)}>
+                      {protocolLabel(p)}
+                    </option>
+                  ))}
+              </Select>
+            </label>
+            <p
+              id={`${id}-protocol`}
+              className={`mt-1 text-xs ${protocolOutside ? 'text-[var(--status-danger-fg)]' : 'text-[var(--theme-fg-muted)]'}`}
             >
-              {allConnectionProtocols
-                .filter((p) => allowed.includes(p) || p === form.protocol)
-                .map((p) => (
-                  <option key={p} value={p} disabled={!allowed.includes(p)}>
-                    {protocolLabel(p)}
-                  </option>
-                ))}
-            </Select>
-          </label>
+              {translate(
+                protocolOutside
+                  ? 'settings.connProtocolNotHere'
+                  : plane
+                    ? 'settings.connPlaneHint'
+                    : 'settings.connProtocolHint',
+              )}
+            </p>
+          </div>
         </div>
-        <p
-          id={`${id}-protocol`}
-          className={`-mt-1 text-xs ${protocolOutside ? 'text-[var(--status-danger-fg)]' : 'text-[var(--theme-fg-muted)]'}`}
-        >
-          {translate(
-            protocolOutside
-              ? 'settings.connProtocolNotHere'
-              : plane
-                ? 'settings.connPlaneHint'
-                : 'settings.connProtocolHint',
-          )}
-        </p>
         <label className={label}>
           {translate('settings.connBaseUrl')}
           <input

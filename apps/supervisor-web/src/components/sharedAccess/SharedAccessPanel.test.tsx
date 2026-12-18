@@ -53,6 +53,23 @@ describe('SharedAccessPanel', () => {
     expect(screen.getByRole('button', { name: /Video pipeline/ })).toBeTruthy();
   });
 
+  it('offers only the direction switch when nothing is shared that way', () => {
+    const empty = { ...portal, sharedByMe: [] } as unknown as RelayPortalSummaryDto;
+    const { onDirectionChange } = renderPanel('out', new Map(), undefined, empty);
+    expect(screen.getByText(/You have not shared anything yet/)).toBeTruthy();
+    // Search, views and filters counting 0 have nothing to act on.
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Show' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'View' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Shared with me/ }));
+    expect(onDirectionChange).toHaveBeenCalledWith('in');
+  });
+
+  it('keeps search and filters while something is shared', () => {
+    renderPanel('out');
+    expect(screen.getByRole('searchbox')).toBeTruthy();
+  });
+
   it('opens what was shared with me, and not while its device is offline', () => {
     const { actions, onDirectionChange } = renderPanel('in');
     const open = screen.getByRole('button', { name: 'Open infra' }) as HTMLButtonElement;

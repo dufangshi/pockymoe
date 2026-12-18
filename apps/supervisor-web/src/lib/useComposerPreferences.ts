@@ -25,11 +25,19 @@ export function useComposerPreferences() {
   const revision = useRef(0);
   const savingRef = useRef(false);
   const loadedRef = useRef(false);
+  const shortcutRef = useRef(sendShortcut);
+  shortcutRef.current = sendShortcut;
 
   const refresh = useCallback(async () => {
     if (!enabled || savingRef.current) return;
     const current = ++revision.current;
-    setLoading(true);
+    // Only the first read shows "Loading…" and holds the choices; a refresh on
+    // focus or visibility runs quietly behind the choices already shown.
+    // A retry after a failed first read shows "Loading…" again, not the old failure.
+    if (!loadedRef.current) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const preferences = await fetchComposerPreferences();
       if (current !== revision.current) return;
@@ -71,15 +79,21 @@ export function useComposerPreferences() {
     async (shortcut: ComposerSendShortcut) => {
       if (!enabled || !ready || savingRef.current) return;
       const current = ++revision.current;
+      const previous = shortcutRef.current;
       savingRef.current = true;
       setLoading(false);
       setSaving(true);
       setError(null);
+      // The choice moves at once; a refused save puts the saved one back.
+      setShortcut(shortcut);
       try {
         const preferences = await saveComposerPreferences(shortcut);
-        if (current === revision.current) setShortcut(preferences.sendShortcut);
+        if (current === revision.current) {
+          setShortcut(preferences.sendShortcut);
+        }
       } catch (caught) {
         if (current === revision.current) {
+          setShortcut(previous);
           setError(
             caught instanceof Error
               ? caught.message
@@ -103,7 +117,9 @@ export function useComposerPreferences() {
     sendShortcut,
     sendShortcutScope: enabled ? 'account' as const : 'browser' as const,
     ...(enabled ? { setSendShortcut: save, refreshSendShortcut: refresh } : { setSendShortcut: saveLocal }),
-    sendShortcutLoading: enabled && (loading || !ready),
+    // A first read that failed is not loading: it waits for Retry (sendShortcutUnread).
+    sendShortcutLoading: enabled && (loading || (!ready && !error)),
+    sendShortcutUnread: enabled && !ready && !loading && Boolean(error),
     sendShortcutSaving: saving,
     sendShortcutError: error,
   };

@@ -933,7 +933,8 @@ with its details, the signed-share state and its actions (open, edit, access
 history, revoke). The list can be viewed as a filtered list (all, devices,
 workspaces, threads, to review, with search), grouped by device (whole device,
 then each workspace with the threads shared in it), or by person; the browser
-remembers the view. My shares are checked like the row's signed details: one
+remembers the view. With nothing shared in a direction, the tab shows only the
+direction switch and the reason, without view, search or filters. My shares are checked like the row's signed details: one
 waiting for the recipient's safety code (**Waiting for safety code**), and, on
 online protected devices, a grant the device does not hold (**Can't open: not
 signed on device**) or holds with other permissions (**Old permissions on

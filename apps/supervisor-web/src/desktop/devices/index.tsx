@@ -20,6 +20,7 @@ import { SiteInboxTrigger } from '../../components/inbox/SiteInboxTrigger';
 import { useDeviceActionHost } from '../../components/managed/useDeviceActionHost';
 import { fetchAgentIsolation } from '../../lib/api';
 import { prefetchDeviceSettings } from '../../lib/deviceSettingsPrefetch';
+import { deviceSetupText } from '../../lib/deviceSetupI18n';
 import { devicePageHref, deviceSettingsHref, type DevicePageTab } from '../../lib/devicesRoute';
 import { workspacesHref } from '../../lib/relayRoutes';
 import { useMediaQuery } from '../../lib/useMediaQuery';
@@ -289,7 +290,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   if (selected) {
     if (!current) return <div className="pd-page" data-page="device" data-testid="desktop-devices">
       <nav className="pd-breadcrumb"><Link to="/desktop/devices"><ArrowLeft size={14} aria-hidden />{t('desktopDevices.allDevices')}</Link></nav>
-      {index.hydrated && !index.refreshing ? <div className="pd-empty"><Monitor size={28} /><h2>{t('desktopDevices.deviceMissing')}</h2><Link to="/desktop/devices">{t('desktopDevices.backToDevices')}</Link></div> : <div className="product-skeleton h-24 w-full" role="status" aria-busy="true" />}
+      {index.hydrated && !index.refreshing ? <div className="pd-empty">{/* The breadcrumb above is the way back; a second link to the same list said it twice. */}<Monitor size={28} aria-hidden /><h2>{t('desktopDevices.deviceMissing')}</h2><p>{deviceSetupText('missingHint')}</p></div> : <div className="product-skeleton h-24 w-full" role="status" aria-busy="true" />}
     </div>;
     const portalDevice = portal?.devices.find(device => device.id === current.id);
     const chooseTab = (next: DevicePageTab) => navigate(next === 'overview' && params.get('range') ? devicePageHref(current.id) + statsQuery : devicePageHref(current.id, next));
@@ -337,14 +338,15 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     </div>);
   }
 
+  const emptyList = !devices.length && index.hydrated && !index.refreshing;
   const tabs = <DevicesPageTabs devices={devices.length} shared={sharedItems(portal, 'in').length + sharedItems(portal, 'out').length} pending={attention.size} orgs={orgList?.orgs.length} orgsWaiting={orgAttention(orgList)} />;
   if (params.get('tab') === 'shared') return <div className="pd-page" data-testid="desktop-devices">{tabs}<DeviceManagement sharingOnly /></div>;
   return colours(<div className="pd-page" data-page="devices" data-testid="desktop-devices">
     {tabs}
     <div role="tabpanel" id="devices-page-panel-devices" aria-labelledby="devices-page-tab-devices">
-    <header className="pd-page-header"><h1>{t('desktopDevices.devices')}</h1><span className="pd-device-count" title={t('desktopDevices.deviceCount', { online: devices.filter(d => d.connected).length, total: devices.length })}>{devices.filter(d => d.connected).length}/{devices.length}</span>{statsControlsInHeader && scoped.length ? <>{scopeControl}{rangeControls}</> : null}<div className="pd-header-actions"><SiteInboxTrigger mode="permanent" /><UnprotectedDevicesButton devices={portal?.devices ?? []} /><UpdateAllDevicesButton ownedDevices={ownedBatchDevices} classification={batch.classification} checking={batch.checking} checkedAt={batch.checkedAt} run={batch.run} onOpenDialog={() => { setUpdateAllOpen(true); void batch.recheckAll(); }} onFocusSummary={() => { document.getElementById('pd-batch-update-summary')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }} onCheckAgain={() => { void batch.recheckAll(); }} /><button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button>{nameSaved ? <span role="status">{t('desktopDevices.nameSaved')}</span> : null}{statusInfo}{refreshButton}</div></header>
+    <header className="pd-page-header"><h1>{t('desktopDevices.devices')}</h1><span className="pd-device-count" title={t('desktopDevices.deviceCount', { online: devices.filter(d => d.connected).length, total: devices.length })}>{devices.filter(d => d.connected).length}/{devices.length}</span>{statsControlsInHeader && scoped.length ? <>{scopeControl}{rangeControls}</> : null}<div className="pd-header-actions"><SiteInboxTrigger mode="permanent" /><UnprotectedDevicesButton devices={portal?.devices ?? []} /><UpdateAllDevicesButton ownedDevices={ownedBatchDevices} classification={batch.classification} checking={batch.checking} checkedAt={batch.checkedAt} run={batch.run} onOpenDialog={() => { setUpdateAllOpen(true); void batch.recheckAll(); }} onFocusSummary={() => { document.getElementById('pd-batch-update-summary')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }} onCheckAgain={() => { void batch.recheckAll(); }} />{emptyList ? null : <button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button>}{nameSaved ? <span role="status">{t('desktopDevices.nameSaved')}</span> : null}{statusInfo}{refreshButton}</div></header>
     <BatchUpdateSummary run={batch.run} onRetryFailed={() => batch.retryDevices()} onDismiss={batch.dismissSummary} />
-    <section className="pd-device-grid" aria-label={t('desktopDevices.overview')}>{devices.map(d => card(d))}{!devices.length && index.hydrated && !index.refreshing ? <div className="pd-empty"><Monitor size={28} /><h2>{t('desktopDevices.noDevices')}</h2><p>{t('desktopDevices.noDevicesHint')}</p>{/* An empty list offers its first step, as the workspace list does. */}<button className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button></div> : null}</section>
+    <section className="pd-device-grid" aria-label={t('desktopDevices.overview')}>{devices.map(d => card(d))}{emptyList ? <div className="pd-empty"><Monitor size={28} aria-hidden /><h2>{t('desktopDevices.noDevices')}</h2><p>{t('desktopDevices.noDevicesHint')}</p>{/* An empty list offers its first step, as the workspace list does; it is then the page's only "Add device" (the header drops its copy), and the tour points at it. */}<button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button></div> : null}</section>
     {/* Regular devices reached directly through organizations. */}
     <OrgDevicesList entries={index.orgDevices} />
     {/* Devices of others the account reaches through projects, each via its project (issue #193). */}

@@ -28,6 +28,10 @@ test('file toolbar stays compact, tabs swipe independently and icon actions inhe
     localStorage.setItem('pockymoe.onboarding.v1:' + JSON.stringify([location.origin, 'local:owner']), JSON.stringify({ welcomeDismissed: true, completed: [] }));
   });
   await page.emulateMedia({ colorScheme: 'dark' });
+  for (const id of ids.slice(1)) {
+    await page.goto(`/threads/${id}`);
+    await expect(page.locator('.matter-thread-tabs a[aria-current="page"]')).toHaveAttribute('href', `/threads/${id}`);
+  }
   await page.goto(`/threads/${ids[0]}`);
   await page.locator(isMobile ? '.matter-topbar' : '.matter-rail').getByRole('button', { name: 'Toggle Explorer', exact: true }).click();
   const files = page.getByTestId('workspace-panel');
@@ -71,7 +75,7 @@ test('file toolbar stays compact, tabs swipe independently and icon actions inhe
   const lastClose = files.getByRole('button', { name: `Close ${names.at(-1)}`, exact: true });
   await expect(lastClose).toBeInViewport();
   expect((await lastClose.boundingBox())!.x).toBeGreaterThan((await lastTab.boundingBox())!.x + 60);
-  const threadStrip = page.getByRole('navigation', { name: 'Workspace threads', exact: true });
+  const threadStrip = page.getByRole('navigation', { name: 'Open threads', exact: true });
   await threadStrip.evaluate(el => { el.scrollLeft = 0; });
   await expect(page.locator('.matter-tab-scroll')).toHaveAttribute('data-overflow-end', 'true');
   await more.click();

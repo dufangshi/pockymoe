@@ -2670,6 +2670,55 @@ input:not(:where(.settings-workspace, .host-dialog, .plugin-settings-dialog) *) 
   opacity: 0.55;
 }
 
+/* Light themes: fading by opacity also fades the label into the light page (white on
+   pale green measured 1.4:1 in Classic). An unavailable primary keeps its colour as a
+   tint with a darkened label, and secondary buttons dim their label instead of the
+   whole button, so every disabled label stays at least 3:1 (UI §11, §15). Packs that
+   draw their own disabled primary (Plum Pocket) keep it, now at full strength; the
+   secondary rule outranks a pack's resting colour, which would otherwise look enabled. */
+:where(:root[data-theme-effective='light']) .relay-button-primary:disabled {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--theme-accent-solid) 38%, transparent);
+  background: color-mix(in srgb, var(--theme-accent-solid) 13%, transparent);
+  color: color-mix(in srgb, var(--theme-accent-solid) 55%, var(--theme-fg));
+}
+:root[data-theme-effective='light'] :is(.relay-button-secondary, .host-secondary-button):disabled {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--theme-border-strong, var(--theme-border)) 60%, transparent);
+  color: color-mix(in srgb, var(--theme-fg) 58%, transparent);
+}
+
+/* Device settings window with no owned device: its header line and 「添加设备」, so the
+   window fits them instead of keeping the 700px tab layout (UI §4, §15). */
+.thread-graph-dialog.thread-graph-settings-dialog.device-settings-dialog.is-empty[data-slot='dialog-content'] {
+  width: min(460px, calc(100vw - 56px));
+  height: auto;
+}
+.device-settings-empty.is-none { display: flex; justify-content: flex-end; flex: none; }
+@media (max-width: 639px) {
+  .thread-graph-dialog.thread-graph-settings-dialog.device-settings-dialog.is-empty[data-slot='dialog-content'] {
+    width: 100%;
+    height: auto;
+  }
+  .device-settings-empty.is-none { padding-bottom: max(1.5rem, env(safe-area-inset-bottom)); }
+}
+
+/* Phone settings tabs: the 「+N」 chip sits over the end of the row (8px in, about 40px
+   wide). The shared fade ran out only 8px from the edge, so the last label ran under the
+   chip (Terminal cut 「上游」 in half). Fade the labels out just before the chip's left
+   edge; a selected tab is scrolled to end 52px from the edge, so it stays clear.
+   Belongs in the shared settings.css; kept here while that bundle is pinned (UI §15). */
+@media (max-width: 639px) {
+  .settings-navigation[data-more-after] {
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 54px), transparent calc(100% - 42px));
+    mask-image: linear-gradient(90deg, #000 calc(100% - 54px), transparent calc(100% - 42px));
+  }
+  .settings-navigation[data-more-before][data-more-after] {
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 28px, #000 calc(100% - 54px), transparent calc(100% - 42px));
+    mask-image: linear-gradient(90deg, transparent, #000 28px, #000 calc(100% - 54px), transparent calc(100% - 42px));
+  }
+}
+
 /* Password actions must show their busy state without fading through disabled colors. */
 .account-key-action { transition: none; }
 .owner-locked-notice {
@@ -2862,6 +2911,14 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 .new-thread-device-detail { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--theme-fg-muted); font-size: 12px; }
 /* The workspace window names the device it adds to beside its title. */
 .workspace-window-device { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--theme-fg-muted); font-size: 12px; font-weight: 400; }
+
+/* Sign-in, setup and Help pages tuck their whole content into the safe area, like the workbench:
+   the status bar in a home-screen app, the sensor housing on either side in landscape, the home
+   indicator. The insets are 0 in a native shell whose web view already sits inside the safe area,
+   so the margin is added once either way. */
+.auth-shell, .help-shell {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
 
 /* Account sign-in pages: the language picker keeps its accessible name but shows only the select. */
 .auth-topbar .auth-language > span {

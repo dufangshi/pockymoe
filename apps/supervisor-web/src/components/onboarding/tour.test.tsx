@@ -35,6 +35,22 @@ describe('tour card placement', () => {
     expect(placeCard({ top: 170, left: 0, width: 393, height: 400 }, phoneCard, phone).placement).toBe('dock-top');
     expect(placeCard(null, phoneCard, phone, 'bottom')).toMatchObject({ placement: 'dock-bottom', left: 8 });
   });
+
+  it('keeps the card out of the safe-area insets of a phone in landscape', () => {
+    const landscape = { width: 874, height: 402 };
+    const safe = { top: 0, right: 62, bottom: 20, left: 62 };
+    const welcome = placeCard(null, card, landscape, 'top', safe);
+    expect(welcome.left + card.width).toBeLessThanOrEqual(landscape.width - safe.right - 8);
+    // A target near the right edge: the card stays clear of the sensor housing.
+    const beside = placeCard({ top: 10, left: 780, width: 30, height: 30 }, card, landscape, 'top', safe);
+    expect(beside.left + card.width).toBeLessThanOrEqual(landscape.width - safe.right - 8);
+    expect(beside.top + card.height).toBeLessThanOrEqual(landscape.height - safe.bottom);
+    // A tall left sidebar puts the card beside it, still left of the right inset.
+    const side = placeCard({ top: 0, left: 62, width: 240, height: 402 }, card, landscape, 'top', safe);
+    expect(side).toMatchObject({ placement: 'right', left: 62 + 240 + 12 });
+    // No insets: the same result as before.
+    expect(placeCard(null, card, landscape, 'top', { top: 0, right: 0, bottom: 0, left: 0 })).toEqual(placeCard(null, card, landscape));
+  });
 });
 
 describe('tour progress', () => {

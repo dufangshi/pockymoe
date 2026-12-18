@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import type { WorkspaceDto } from '@pockymoe/shared';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { createRelayGrant, deleteWorkspace, fetchRelayPortal, fetchRuntimeConfig, fetchStorageOverview, fetchThreads, fetchWorkspaces, readSelectedRelayDeviceId, relayModeActive, setWorkspaceIsolation } from '../lib/api';
+import { fetchDevicePresence } from '../lib/devicePresence';
 import { WorkspacesPage } from './WorkspacesPage';
 
 vi.mock('../lib/api', () => ({
@@ -13,6 +14,7 @@ vi.mock('../lib/api', () => ({
   updateWorkspaceFavorite: vi.fn(), relayModeActive: vi.fn(), readSelectedRelayDeviceId: vi.fn(),
   createRelayGrant: vi.fn(), updateRelayGrant: vi.fn(), revokeRelayGrant: vi.fn(),
 }));
+vi.mock('../lib/devicePresence', () => ({ fetchDevicePresence: vi.fn() }));
 vi.mock('../components/SignedShareDetails', () => ({ SignedShareDetails: () => null }));
 vi.mock('../components/DeviceEncryptionStatus', () => ({ DeviceEncryptionStatus: () => null }));
 vi.mock('../components/ProductHeader', () => ({ ProductHeader: () => null }));
@@ -198,5 +200,35 @@ describe('workspace times and order', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Sort workspaces: Date added' }));
     fireEvent.click(screen.getByRole('menuitemradio', { name: 'Name' }));
     expect(names()).toEqual(['Gamma', 'Alpha', 'Beta']);
+  });
+});
+
+// Opening an offline device: one line says so, with Retry, and the page loads by
+// itself once the device is back (no three marks for one cause).
+describe('an offline device', () => {
+  it('says offline once, offers Retry there, and loads when the device returns', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.mocked(relayModeActive).mockReturnValue(true);
+      vi.mocked(readSelectedRelayDeviceId).mockReturnValue('dev-1');
+      vi.mocked(fetchRelayPortal).mockResolvedValue({ devices: [{ id: 'dev-1', name: 'Laptop', connected: false }], sharedDevicesWithMe: [], grantsByMe: [], sharedByMe: [] } as never);
+      vi.mocked(fetchWorkspaces).mockRejectedValue(new Error('Device is offline'));
+      vi.mocked(fetchDevicePresence).mockResolvedValue({ connected: false });
+      render(<MemoryRouter><WorkspacesPage /></MemoryRouter>);
+      await waitFor(() => expect(document.querySelector('.workspaces-offline button')).not.toBeNull());
+      const offline = document.querySelector('.workspaces-offline') as HTMLElement;
+      expect(offline).toHaveTextContent('Offline');
+      expect(within(offline).getByRole('button', { name: 'Retry' })).toBeTruthy();
+      expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+      expect(screen.queryByText('Unable to load workspaces.')).toBeNull();
+      // Back online: the next presence read reloads the list without a press.
+      vi.mocked(fetchDevicePresence).mockResolvedValue({ connected: true });
+      vi.mocked(fetchWorkspaces).mockResolvedValue([workspace]);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await screen.findByText('Payroll')).toBeTruthy();
+      expect(document.querySelector('.workspaces-offline')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

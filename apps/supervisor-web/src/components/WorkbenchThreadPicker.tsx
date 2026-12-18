@@ -301,7 +301,8 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
   const title =
     location?.workspace?.label ??
     location?.deviceName ??
-    (props.selectScope ? t('settings.notificationsChooseDevice') : t('workbench.splitSession'));
+    // A notification scope picker is named by its action, like the button that opens it.
+    (props.selectScope ? t(props.selectScope === 'device' ? 'settings.notificationsAddDevice' : 'settings.notificationsAddWorkspace') : t('workbench.splitSession'));
   const popup = open ? (
           <>
           {sheet && !props.selectScope && <div className="workbench-thread-picker-scrim" aria-hidden="true" />}
@@ -364,6 +365,9 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
                 >
                   <ArrowLeft size={17} />
                 </button>
+              ) : props.selectScope ? (
+                // Not the split icon: this picker adds a device or workspace to notify about.
+                props.selectScope === 'device' ? <Laptop size={18} aria-hidden="true" /> : <Folder size={18} aria-hidden="true" />
               ) : (
                 <Columns2 size={18} />
               )}

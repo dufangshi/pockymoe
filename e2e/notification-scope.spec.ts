@@ -14,7 +14,7 @@ async function notifications(page: Page) {
   await page.goto('/workspaces');
   await page.getByRole('button', { name: '打开导航', exact: true }).click();
   await page.getByRole('button', { name: '设置', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+  const dialog = page.getByRole('dialog', { name: /^设置( · .+)?$/ });
   await dialog.getByRole('tab', { name: /^通知/ }).click();
   await expect(dialog.getByRole('radio', { name: /仅订阅的轮次/ })).toBeEnabled();
   return dialog;

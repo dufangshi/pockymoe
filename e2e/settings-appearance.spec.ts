@@ -4,6 +4,8 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
 test.use({ actionTimeout: 15_000 });
+// The window is titled 「Settings · <device>」 when it knows the device.
+const SETTINGS = /^Settings( · .+)?$/;
 // A fresh browser shows the guided tour's welcome card, which covers the navigation.
 async function dismissTour(page: Page) {
   const later = page.getByRole('button', { name: 'Later', exact: true });
@@ -30,7 +32,7 @@ test('settings retain centered geometry through theme switches and share their s
   await dismissTour(page);
   await page.getByRole('button', { name: 'Open Navigation' }).click();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  let dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  let dialog = page.getByRole('dialog', { name: SETTINGS });
   await expect(dialog).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
   await expect(dialog).toHaveCSS('opacity', '1');
@@ -44,7 +46,7 @@ test('settings retain centered geometry through theme switches and share their s
   await page.keyboard.press('Escape');
   await page.goto(`/threads/${thread.id}`);
   await page.getByRole('button', { name: 'Open settings', exact: true }).click();
-  dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  dialog = page.getByRole('dialog', { name: SETTINGS });
   await expect(dialog).toBeVisible();
   await expect(dialog).toHaveCSS('opacity', '1');
   const inside = await geometry(dialog);
@@ -72,7 +74,7 @@ test('theme presets restyle the app, combine with color modes and persist across
   await dismissTour(page);
   await page.getByRole('button', { name: 'Open Navigation' }).click();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  const dialog = page.getByRole('dialog', { name: SETTINGS });
   await dialog.getByRole('radio', { name: 'Light', exact: true }).locator('..').click();
   const presets = dialog.getByRole('radiogroup', { name: 'Theme' });
   await expect(presets.getByRole('radio', { name: /^Classic/ })).toBeChecked();
@@ -102,7 +104,7 @@ test('theme presets restyle the app, combine with color modes and persist across
   await page.screenshot({ path: testInfo.outputPath('plum-pocket-dark.png') });
 
   await page.getByRole('button', { name: 'Open settings', exact: true }).click();
-  const inside = page.getByRole('dialog', { name: 'Settings', exact: true });
+  const inside = page.getByRole('dialog', { name: SETTINGS });
   await inside.getByRole('radiogroup', { name: 'Theme' }).locator('label').filter({ hasText: 'Classic' }).click();
   await expect(root).toHaveAttribute('data-theme-preset', 'classic');
   expect(await inside.evaluate(node => node.scrollTop)).toBe(0);

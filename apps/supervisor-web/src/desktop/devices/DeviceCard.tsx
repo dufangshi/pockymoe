@@ -17,7 +17,7 @@ import { Info } from './UsagePanel';
 import { Sparkline } from './Charts';
 import { DeviceCardUpdateStatus } from './UpdateAllDevices';
 import type { BatchDeviceProgress } from './batchUpdate';
-import { compact, newerVersion, type DeviceMetrics, type StatsSummary } from './model';
+import { age, compact, newerVersion, type DeviceMetrics, type StatsSummary } from './model';
 
 export interface DeviceCardProps {
   device: DesktopDevice;
@@ -69,6 +69,12 @@ export function DeviceCard({ device, metric, today, history, counts, cacheLabel,
   const update = canShowUpdateBadge && newerVersion(runningVersion, latestVersion) && (!batchProgress || batchProgress.phase === 'done');
   const updateBadge = update ? <button className="pd-update-badge" disabled={!device.connected} onClick={onUpdate} aria-label={t('desktopDevices.updateAvailable', { version: latestVersion })} title={t('desktopDevices.updateAvailable', { version: latestVersion })}>{runningVersion}<ArrowUpRight size={10} aria-hidden /></button> : null;
   const showBatchInline = Boolean(!bare && batchProgress);
+  // An offline device this browser never read has no counts to show: a 0 would
+  // claim it has no threads. Its marks say "unknown" and its figures a dash (§6).
+  const countsKnown = device.connected || Boolean(device.cachedAt);
+  const figure = (value: number) => countsKnown ? value : '—';
+  // Offline, the place of the latency says since when, in words (not only the hollow mark).
+  const lastSeen = device.lastSeenAt && Number.isFinite(Date.parse(device.lastSeenAt)) ? device.lastSeenAt : null;
   return <article className={`pd-device-card ${device.connected ? '' : 'is-offline'} ${bare ? 'is-bare' : ''} ${showBatchInline ? 'has-batch-update' : ''}`} aria-label={device.name} {...(bare ? {} : menu.rowProps)}>
     {bare ? (protectionPending && device.connected) || update ? <header className="pd-card-heading">
       {protectionPending && device.connected ? <FinishProtectionButton compact deviceId={device.id} /> : null}
@@ -78,14 +84,14 @@ export function DeviceCard({ device, metric, today, history, counts, cacheLabel,
       <Link to={`/desktop/devices/${encodeURIComponent(device.id)}`} className="pd-device-title" title={`${device.name} · Pockymoe ${runningVersion ?? '—'}`}><strong>{device.name}</strong></Link>
       {isolated ? <IsolationMark kind="device" /> : null}
       {protectionPending && device.connected ? <FinishProtectionButton compact deviceId={device.id} /> : null}
-      <span className="pd-presence">{device.connected && metric?.latencyMs != null ? <small>{metric.latencyMs}ms</small> : null}</span>
+      <span className="pd-presence">{device.connected ? metric?.latencyMs != null ? <small>{metric.latencyMs}ms</small> : null : <small className="pd-last-seen" title={lastSeen ? new Date(lastSeen).toLocaleString() : undefined}>{lastSeen ? `${t('desktopDevices.offline')} · ${age(lastSeen)}` : t('desktopDevices.offline')}</small>}</span>
       {updateBadge}
       <Link className="pd-icon-button pd-workspaces-arrow" to={`/devices/${encodeURIComponent(device.id)}/workspaces`} aria-label={t('desktopDevices.openDeviceWorkspaces', { device: device.name })} title={t('desktopDevices.openDeviceWorkspaces', { device: device.name })}><ArrowRight size={14} aria-hidden /></Link>
       <ManagedObjectMenu ref={menu.ref} name={device.name} items={menuItems} className="pd-icon-button" />
     </header>}
     {/* An org sandbox: "Sandbox · Acme", and "Finish setup" while it waits for me (design §6). */}
     {!bare && device.sandbox ? <div className="pd-card-sandbox"><SandboxDeviceLabel compact device={device} /></div> : null}
-    <div className="pd-card-readings"><div className="pd-counts"><span title={t('desktopDevices.running')}><StatusMark status={counts.running ? 'running' : 'idle'} label={counts.running ? t('desktopDevices.running') : t('desktopDevices.noneRunning')} /><b>{counts.running}</b></span><span title={t('desktopDevices.needsYou')}><StatusMark status={counts.attention ? 'waiting' : 'idle'} label={counts.attention ? t('desktopDevices.needsYou') : t('desktopDevices.noneWaiting')} /><b>{counts.attention}</b></span><span title={t('desktopDevices.workspaces', { count: counts.workspaces })}><Folder size={11} aria-hidden /><b>{counts.workspaces}</b><span className="sr-only">{t('desktopDevices.workspaces', { count: counts.workspaces })}</span></span><span title={t('desktopDevices.threads', { count: counts.threads })}><List size={11} aria-hidden /><b>{counts.threads}</b><span className="sr-only">{t('desktopDevices.threads', { count: counts.threads })}</span></span></div><div className="pd-monitor">{/* The overview's cards read slowly and only while in view; a device's own page reads at the usual cadence. */}{device.connected ? <DeviceMonitor key={device.id} deviceId={device.id} {...(bare ? {} : { idlePollMs: CARD_POLL_MS })} /> : null}</div></div>
+    <div className="pd-card-readings"><div className="pd-counts"><span title={t('desktopDevices.running')}><StatusMark status={!countsKnown ? 'unknown' : counts.running ? 'running' : 'idle'} label={!countsKnown ? undefined : counts.running ? t('desktopDevices.running') : t('desktopDevices.noneRunning')} /><b>{figure(counts.running)}</b></span><span title={t('desktopDevices.needsYou')}><StatusMark status={!countsKnown ? 'unknown' : counts.attention ? 'waiting' : 'idle'} label={!countsKnown ? undefined : counts.attention ? t('desktopDevices.needsYou') : t('desktopDevices.noneWaiting')} /><b>{figure(counts.attention)}</b></span><span title={t('desktopDevices.workspaces', { count: counts.workspaces })}><Folder size={11} aria-hidden /><b>{figure(counts.workspaces)}</b><span className="sr-only">{t('desktopDevices.workspaces', { count: counts.workspaces })}</span></span><span title={t('desktopDevices.threads', { count: counts.threads })}><List size={11} aria-hidden /><b>{figure(counts.threads)}</b><span className="sr-only">{t('desktopDevices.threads', { count: counts.threads })}</span></span></div><div className="pd-monitor">{/* The overview's cards read slowly and only while in view; a device's own page reads at the usual cadence. */}{device.connected ? <DeviceMonitor key={device.id} deviceId={device.id} {...(bare ? {} : { idlePollMs: CARD_POLL_MS })} /> : null}</div></div>
     <div className="pd-card-bottom"><Sparkline days={history} color={deviceColor(device.id)} label={t('desktopDevices.deviceActivity14d', { device: device.name })} />{loading ? <span className={`pd-today ${skeleton ? 'pd-skeleton' : ''}`} aria-label={t('desktopDevices.loadingToday')} /> : <span className="pd-today" title={rangeLabel ?? t('desktopDevices.today')}><b>{compact(today.totals.turns)}</b>{t('desktopDevices.turnUnit', { count: today.totals.turns })}</span>}{metric?.partial ? <button className="pd-icon-button pd-update-required" aria-label={t('desktopDevices.updateRequired')} title={t('desktopDevices.updateRequired')} disabled={!device.connected} onClick={onUpdate}><ArrowUpCircle size={13} aria-hidden /></button> : null}{cacheLabel || partial ? <Info label={cacheLabel || t('desktopDevices.partialRecent')} message={cacheLabel || t('desktopDevices.partialNote')} /> : null}</div>
     {showBatchInline && batchProgress ? <DeviceCardUpdateStatus progress={batchProgress} onRetry={onRetryBatch} /> : null}
   </article>;

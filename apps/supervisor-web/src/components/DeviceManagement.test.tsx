@@ -107,6 +107,16 @@ async function verify() {
 function Where() { const location = useLocation(); return <p data-testid="where">{location.pathname + location.search}</p>; }
 
 describe('device setup reauthentication', () => {
+  it('lays out Add device as a form window: the field, then Cancel and the primary at the end (§4)', async () => {
+    await openAdd();
+    const form = screen.getByRole('form', { name: 'Add device' });
+    // No second heading inside the window that already says "Add device".
+    expect(within(form).queryByRole('heading')).toBeNull();
+    const actions = form.querySelector('.form-dialog-actions')!;
+    expect(actions).not.toBeNull();
+    expect(Array.from(actions.querySelectorAll('button')).map(button => button.textContent?.trim())).toEqual(['Cancel', 'Create token']);
+    expect(within(form).getByRole('button', { name: 'Create token' })).toBeDisabled();
+  });
   it('offers Protect all devices for the owned device list and confirms before starting the batch', async () => {
     render(<MemoryRouter><UnprotectedDevicesButton devices={[device]} /></MemoryRouter>);
     await screen.findByRole('button', { name: 'Protect all devices' });
@@ -134,7 +144,18 @@ describe('device setup reauthentication', () => {
     expect(securityRequest).toHaveBeenCalledWith('/reauth', 'POST', { authKey: 'test-proof' }, 'default');
     expect(screen.queryByRole('dialog', { name: 'Verify your identity' })).toBeNull();
     // The window that asked now holds the new device's commands.
-    expect(await screen.findByText(/Token created for/)).toBeVisible();
+    const heading = await screen.findByRole('heading', { name: 'Run this command on Test laptop' });
+    expect(heading).toBeVisible();
+    // One step: what the command does, the platform, the command, then the wait;
+    // where to copy it again comes last, and no shouted caption repeats the block's label.
+    const step = heading.closest('section')!;
+    expect(within(step).getByRole('group', { name: 'Supervisor command platform' })).toBeVisible();
+    expect(within(step).queryByText('Supervisor command')).toBeNull();
+    const paragraphs = Array.from(step.querySelectorAll(':scope > p'));
+    expect(paragraphs.map(node => node.textContent)).toEqual([
+      expect.stringContaining('installs or updates'),
+      expect.stringContaining('copy this setup again'),
+    ]);
   });
   it.each(['unix', 'windows'] as const)('reverifies %s setup copying without replacing the pending secret', async (platform) => {
     vi.mocked(request).mockRejectedValueOnce(reauthenticationRequired());

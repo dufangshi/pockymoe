@@ -7,6 +7,7 @@ import type { RelayPortalSummaryDto } from '@pockymoe/shared';
 import { fetchRelayPortal, relayModeActive } from '../lib/api';
 import { devicesHref } from '../lib/devicesRoute';
 import { chooseSettingsDevice, useSettingsDevice } from '../lib/settingsDevice';
+import { preferencesText } from '../lib/preferencesI18n';
 import { useDeviceResource } from '../lib/useDeviceResource';
 import { useAppShellNav } from './AppShellNavContext';
 import { DeviceStateMark } from './DeviceStateMark';
@@ -144,10 +145,17 @@ export function DeviceSettingsLink({ onCloseSettings }: { onCloseSettings: () =>
   useI18n();
   const shellNav = useAppShellNav();
   const target = useSettingsDevice();
-  const { data: devices } = usePortalDevices(true);
+  const { data: devices, error } = usePortalDevices(true);
   const owned = devices?.filter(device => device.owned) ?? [];
   // A page of someone else's device has no settings of yours: the line lists yours.
   const device = owned.find(entry => entry.id === target.deviceId) ?? (owned.length === 1 ? owned[0] : undefined);
+  // The scope says only what is known: still reading, not readable, none of your own
+  // (devices shared with you are set by their owners), or the device(s) the window opens on.
+  // "All devices" before the list arrives, or with none, would promise a list the window lacks.
+  const scope = device?.name
+    ?? (!devices
+      ? translate(error ? 'devices.unavailable' : 'files.loading')
+      : !owned.length ? preferencesText('noDevicesYet') : translate('desktopDevices.allDevices'));
   return (
     <button
       type="button"
@@ -160,7 +168,7 @@ export function DeviceSettingsLink({ onCloseSettings }: { onCloseSettings: () =>
       data-testid="settings-device-link"
     >
       {device ? <DeviceStateMark showLabel={false} state={device.connected ? 'online' : 'offline'} /> : null}
-      <span className="settings-device-link-text">{translate('settings.deviceSettingsLink', { device: device?.name ?? translate('desktopDevices.allDevices') })}</span>
+      <span className="settings-device-link-text">{translate('settings.deviceSettingsLink', { device: scope })}</span>
       <ArrowRight aria-hidden="true" />
     </button>
   );

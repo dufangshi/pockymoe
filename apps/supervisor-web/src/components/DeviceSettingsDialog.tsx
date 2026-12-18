@@ -141,14 +141,17 @@ export function DeviceSettingsDialog() {
     ? (loadError instanceof Error ? loadError.message : translate('devices.unableToLoadDevices'))
     : null;
 
+  // No owned device: the header says so once and the body holds only the way to
+  // add one (the window's default description would describe other tabs).
+  const none = !activeDevice && Boolean(devices);
   const description = activeDevice ? (
     <DeviceStateMark state={activeDevice.connected ? 'online' : 'offline'} />
-  ) : devices ? (
+  ) : none ? (
     translate('settings.deviceScopeNone')
-  ) : loading ? (
-    translate('files.loading')
-  ) : (
+  ) : errorMessage && !loading ? (
     translate('devices.unavailable')
+  ) : (
+    translate('files.loading')
   );
 
   const extraContent = activeDevice ? (
@@ -180,21 +183,22 @@ export function DeviceSettingsDialog() {
     </div>
   ) : null;
 
+  // Only a list that arrived can say "none": before it (including the frame before the
+  // read starts) the window shows the skeleton, and a failed read says so with Retry.
   const body = activeDevice
     ? undefined
-    : !devices && loading
-      ? <div className="device-settings-empty"><SettingsSkeleton rows={3} /></div>
-      : !devices && errorMessage
-        ? (
-          <div className="device-settings-empty flex items-center gap-2">
-            <span>{translate('devices.unavailable')}</span>
-            <ErrorMark message={errorMessage} onRetry={() => void reload()} />
-          </div>
-        )
+    : !devices && errorMessage && !loading
+      ? (
+        <div className="device-settings-empty flex items-center gap-2">
+          <span>{translate('devices.unavailable')}</span>
+          <ErrorMark message={errorMessage} onRetry={() => void reload()} />
+        </div>
+      )
+      : !none
+        ? <div className="device-settings-empty" aria-busy="true"><SettingsSkeleton rows={3} /></div>
         : (
-          <div className="device-settings-empty">
-            {translate('settings.deviceScopeNone')}{' '}
-            <Link className="underline" to={devicesHref()} onClick={closeAll}>
+          <div className="device-settings-empty is-none">
+            <Link className="relay-button-primary min-h-10" to={devicesHref()} onClick={closeAll}>
               {translate('devices.addDevice')}
             </Link>
           </div>
@@ -214,7 +218,8 @@ export function DeviceSettingsDialog() {
       section={activeSection}
       onSectionChange={setSection}
       body={body}
-      dialogClassName="device-settings-dialog"
+      // Nothing to set yet: the window shrinks to its one line and button.
+      dialogClassName={none ? 'device-settings-dialog is-empty' : 'device-settings-dialog'}
       overlayClassName="device-settings-overlay"
       contentProps={{
         'data-testid': 'deviceSettingsDialog',
