@@ -537,6 +537,32 @@
       "longContextInputMultiplier": 2,
       "longContextOutputMultiplier": 2
     },
+    "minimax-m4": {
+      "displayName": "MiniMax M4",
+      "inputUsdPerMillion": 0.8,
+      "cachedInputUsdPerMillion": 0.05,
+      "outputUsdPerMillion": 3.1,
+      "sourceUrl": "https://platform.minimax.io/docs/pricing/overview",
+      "verifiedAt": "2026-12-18"
+    },
+    "minimax-m4-highspeed": {
+      "displayName": "MiniMax M4 Highspeed",
+      "inputUsdPerMillion": 1.6,
+      "cachedInputUsdPerMillion": 0.1,
+      "outputUsdPerMillion": 6.2,
+      "sourceUrl": "https://platform.minimax.io/docs/pricing/overview",
+      "verifiedAt": "2026-12-18"
+    },
+    "deepseek-v4.1-flash-1214": {
+      "displayName": "DeepSeek V4.1 Flash 1214",
+      "inputUsdPerMillion": 0.3,
+      "cachedInputUsdPerMillion": 0.006,
+      "outputUsdPerMillion": 1.2,
+      "offPeakMultiplier": 0.5,
+      "input": ["text", "image"],
+      "sourceUrl": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "verifiedAt": "2026-12-18"
+    },
     "deepseek-v4-flash": {
       "inputUsdPerMillion": 0.44,
       "cachedInputUsdPerMillion": 0.014,

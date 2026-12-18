@@ -11,6 +11,11 @@ Relay checks the persisted feed age on startup and hourly, refreshing it when it
 is six hours old. Failed or invalid downloads preserve the last good catalog and
 retry on the next hourly check. The bundled catalog below remains the fallback
 for models absent from the feed and before the first successful refresh.
+Third-party listings alone do not supply a global price. For example, MiniMax M4
+and M4 Highspeed use separate verified defaults. DeepSeek V4.1 Flash 1214 has
+its own dated fallback so that a later change to `deepseek-flash` does not
+silently change that version's price. A matching first-party entry supersedes
+the fallback even when the feed capitalizes the model ID differently.
 `POCKYMOE_MODEL_PRICING_URL` optionally points a self-hosted Relay at a compatible
 LiteLLM JSON mirror; the default is the public GitHub raw file. LiteLLM's cost map
 is covered by its [MIT license](https://github.com/BerriAI/litellm/blob/main/LICENSE).

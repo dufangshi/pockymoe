@@ -996,6 +996,24 @@ mod tests {
     }
 
     #[test]
+    fn prices_m4_and_dated_flash_from_dsh_with_cache_and_time_of_day() {
+        let usage = json!({"total":{"inputTokens":2000000,"cachedInputTokens":1000000,"outputTokens":1000000}});
+        for (model, hour, expected) in [
+            ("MiniMax-M4", "02", 3.95),
+            ("minimax-m4-highspeed", "02", 7.9),
+            ("deepseek-v4.1-flash-1214", "02", 1.506),
+            ("deepseek-v4.1-flash-1214", "12", 0.753),
+        ] {
+            let wire = json!(["dsh", model]).to_string();
+            let at = format!("2026-12-18T{hour}:00:00Z");
+            let price =
+                estimate_price_with_catalog(&usage, Some(&wire), None, pricing(), Some(&at))
+                    .unwrap();
+            assert!((price["totalUsd"].as_f64().unwrap() - expected).abs() < 1e-10);
+        }
+    }
+
+    #[test]
     fn prices_cached_tokens_and_fast_mode_without_double_charging() {
         let usage = json!({"total":{"inputTokens":1000000,"cachedInputTokens":600000,"outputTokens":10000},"last":{"inputTokens":200000}});
         let price = estimate_price(&usage, Some("openai/gpt-6-astra"), Some("fast")).unwrap();

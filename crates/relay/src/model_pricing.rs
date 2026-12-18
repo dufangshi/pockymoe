@@ -49,6 +49,14 @@ fn snapshot(c: &Connection, user: &str) -> Result<Value> {
     if let Some((raw, at)) = row {
         let live: Value = serde_json::from_str(&raw)?;
         for (id, rates) in live["models"].as_object().into_iter().flatten() {
+            let lowercase = id.to_ascii_lowercase();
+            let id = if catalog["models"].get(id).is_none()
+                && catalog["models"].get(&lowercase).is_some()
+            {
+                &lowercase
+            } else {
+                id
+            };
             let mut rates = rates.clone();
             if let Some(aliases) = catalog["models"][id]["aliases"].as_array() {
                 let imported = rates["aliases"].as_array_mut().expect("imported aliases");
@@ -519,6 +527,43 @@ async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_pricing_uses_verified_fallbacks_until_first_party_rates_arrive() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        let install = |source: Value| {
+            let imported = import_litellm(&source).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO relay_model_pricing VALUES(1, ?1, '2026-12-18T00:00:00Z')",
+                [imported.to_string()],
+            )
+            .unwrap();
+            snapshot(&conn, "owner").unwrap()
+        };
+        conn.execute_batch(
+            "CREATE TABLE relay_users (id TEXT PRIMARY KEY);
+             INSERT INTO relay_users VALUES ('owner');
+             INSERT INTO relay_unpriced_models VALUES ('owner','minimax-m4'),('owner','deepseek-v4.1-flash-1214');",
+        ).unwrap();
+        let catalog = install(json!({
+            "deepseek-flash":{"litellm_provider":"deepseek","mode":"chat","input_cost_per_token":3e-7,"output_cost_per_token":1.2e-6},
+            "tencent/minimax-m4":{"litellm_provider":"tencent","mode":"chat","input_cost_per_token":9e-6,"output_cost_per_token":9e-6}
+        }));
+        let models = &catalog["models"];
+        let flash = match_model(&catalog, r#"["dsh","deepseek-v4-1-flash-1214"]"#).unwrap();
+        assert_eq!(models[&flash]["cachedInputUsdPerMillion"], 0.006);
+        assert_eq!(models[&flash]["offPeakMultiplier"], 0.5);
+        assert_eq!(models["minimax-m4"]["inputUsdPerMillion"], 0.8);
+        assert_eq!(models["minimax-m4-highspeed"]["outputUsdPerMillion"], 6.2);
+        let refreshed = install(json!({
+            "minimax/MiniMax-M4":{"litellm_provider":"minimax","mode":"chat","input_cost_per_token":1e-6,"output_cost_per_token":4e-6}
+        }));
+        let key = match_model(&refreshed, "minimax/MiniMax-M4").unwrap();
+        assert_eq!(key, "minimax-m4");
+        assert_eq!(refreshed["models"][&key]["inputUsdPerMillion"], 1.0);
+        assert_ne!(catalog["version"], refreshed["version"]);
+    }
 
     #[test]
     fn model_pricing_import_uses_official_rates_and_preserves_context_and_cache_rules() {
