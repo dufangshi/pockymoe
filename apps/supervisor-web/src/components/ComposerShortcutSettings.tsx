@@ -1,18 +1,50 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark, formatShortcut, isMacPlatform } from '@pockymoe/thread-ui';
+import { useEffect, useRef, useState } from 'react';
 import { useAppShellNav } from './AppShellNavContext';
+import { preferencesText } from '../lib/preferencesI18n';
+
+const SAVED_VISIBLE_MS = 4000;
+
+// Web-side field of the shell context (the shared type is pinned): the first account
+// read failed, so the choices stay locked until Retry reads them (useComposerPreferences).
+type ShortcutNav = (NonNullable<ReturnType<typeof useAppShellNav>> & { sendShortcutUnread?: boolean }) | null;
 
 export function ComposerShortcutSettings() {
   useI18n();
-  const nav = useAppShellNav();
+  const nav: ShortcutNav = useAppShellNav();
+  const unread = Boolean(nav?.sendShortcutUnread);
+  // Only the first read holds the choices; a save moves the choice at once and
+  // the next one waits for it to finish.
   const disabled =
-    !nav?.setSendShortcut || nav.sendShortcutLoading || nav.sendShortcutSaving;
+    !nav?.setSendShortcut || nav.sendShortcutLoading || nav.sendShortcutSaving || unread;
+  // An account save that finished without an error says so in place (§15).
+  const saving = Boolean(nav?.sendShortcutSaving);
+  const failed = Boolean(nav?.sendShortcutError);
+  const [saved, setSaved] = useState(false);
+  const wasSaving = useRef(false);
+  useEffect(() => {
+    if (saving) setSaved(false);
+    else if (wasSaving.current && !failed) setSaved(true);
+    wasSaving.current = saving;
+  }, [saving, failed]);
+  // The confirmation gives the line back to the steer hint after a moment.
+  useEffect(() => {
+    if (!saved) return;
+    const timer = window.setTimeout(() => setSaved(false), SAVED_VISIBLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
   const status = (space: string) => (
-    <p className={`${nav?.setSendShortcut && !nav.sendShortcutSaving && !nav.sendShortcutLoading ? 'settings-hint ' : ''}${space}text-xs text-[var(--theme-fg-muted)]`}>
+    // Saving and saved are states, not help: never hidden by a pack's hint rule.
+    <p role="status" aria-live="polite" className={`${nav?.setSendShortcut && !nav.sendShortcutSaving && !nav.sendShortcutLoading && !unread && !(saved && !failed) ? 'settings-hint ' : ''}${space}text-xs text-[var(--theme-fg-muted)]`}>
       {nav?.sendShortcutSaving
         ? translate("settings.saving")
-        : nav?.sendShortcutLoading
+        : saved && !failed
+          ? preferencesText('shortcutSaved')
+          : nav?.sendShortcutLoading
           ? translate("settings.loading")
+          : unread
+          ? preferencesText('shortcutUnread')
           : !nav?.setSendShortcut
             ? translate("settings.signInThroughRelayToChangeYour")
             : translate("settings.steerDeliversToTheRunningTurnImmediately")}

@@ -157,3 +157,17 @@ it('shows a skeleton on first load and renders cached notification preferences i
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
   expect(screen.getByRole('radio', { name: /所有轮次/ })).toBeChecked();
 });
+
+it('names the scope picker by its action, not by the split-screen picker it reuses', async () => {
+  settings = { scope: 'selected', devices: [], workspaces: [] };
+  render(<NotificationSettings />);
+  fireEvent.click(await screen.findByRole('button', { name: '添加设备' }));
+  const dialog = screen.getByRole('dialog');
+  // Title says what the picker does; the line under it says the step, not the same words again.
+  expect(within(dialog).getByText('添加设备', { selector: 'strong' })).toBeVisible();
+  expect(within(dialog).getAllByText('选择设备')).toHaveLength(1);
+  expect(dialog.querySelector('[data-icon="split"], .lucide-columns-2')).toBeNull();
+  fireEvent.keyDown(dialog.querySelector('[data-testid="workbench-thread-picker"]')!, { key: 'Escape' });
+  fireEvent.click(await screen.findByRole('button', { name: '添加工作区' }));
+  expect(within(screen.getByRole('dialog')).getByText('添加工作区', { selector: 'strong' })).toBeVisible();
+});

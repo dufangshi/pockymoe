@@ -48,6 +48,7 @@ import {
   updateWorkspaceFavorite,
 } from '../lib/api';
 import { fetchCachedRuntimeConfig } from '../lib/hostCapabilities';
+import { fetchDevicePresence } from '../lib/devicePresence';
 import {
   currentRelayScopedPath,
   currentThreadsHref,
@@ -115,6 +116,28 @@ export function WorkspacesPage() {
     }).catch(() => { /* An unavailable name must not block the workspace list. */ });
     return () => { active = false; };
   }, [deviceId]);
+  // An offline device the reader opened: the page says so once and comes back by
+  // itself. While it is offline its (cached, relay-side) presence is read every few
+  // seconds the page is visible, and again when the browser comes online; once the
+  // device is back the list loads without a press of Retry.
+  const knownOffline = Boolean(deviceId && deviceName?.deviceId === deviceId && deviceName.connected === false);
+  useEffect(() => {
+    if (!knownOffline || !deviceId) return;
+    let alive = true;
+    const check = () => {
+      if (document.visibilityState !== 'visible') return;
+      void fetchDevicePresence(deviceId).then(presence => {
+        if (!alive || !presence.connected) return;
+        setDeviceName(current => current && current.deviceId === deviceId ? { ...current, connected: true } : current);
+        setError(null);
+        setLoadAttempt(attempt => attempt + 1);
+      }).catch(() => { /* Still unreachable: keep saying offline. */ });
+    };
+    const timer = window.setInterval(check, 5000);
+    window.addEventListener('online', check);
+    document.addEventListener('visibilitychange', check);
+    return () => { alive = false; window.clearInterval(timer); window.removeEventListener('online', check); document.removeEventListener('visibilitychange', check); };
+  }, [knownOffline, deviceId]);
   // Only the device's owner shares its workspaces, through the relay.
   const shareDeviceId = deviceId && deviceName?.deviceId === deviceId && deviceName.owned ? deviceId : null;
   const [sharingWorkspace, setSharingWorkspace] = useState<WorkspaceDto | null>(null);
@@ -292,7 +315,8 @@ export function WorkspacesPage() {
                 {runtimeSummary}
               </span>
             )}
-            {runtimeError ? <ErrorMark message={runtimeError} /> : null}
+            {/* Offline, the page's one offline line already says why; no second mark here. */}
+            {runtimeError && !knownOffline ? <ErrorMark message={runtimeError} /> : null}
           </span>
           <span className="hidden shrink-0 text-xs tabular-nums text-[var(--theme-fg-muted)] sm:inline">
             {workspaces.length} {workspaces.length === 1 ? translate("files.workspace_a279fe") : translate("files.workspaces_e6f0a0")}
@@ -329,7 +353,14 @@ export function WorkspacesPage() {
       </>} />}
 
       {/* An offline device opens like any other and says so here, with the device connection mark (§6). */}
-      {deviceName?.deviceId === deviceId && deviceName.connected === false ? <p className="flex items-center gap-2 text-sm text-[var(--theme-fg-muted)]"><DeviceStateMark state="offline" label={translate('desktopDevices.offline')} /><ErrorMark kind="unavailable" message={translate('devices.manageOffline')} /></p> : null}
+      {/* One line for one cause: the failed reads below do not repeat it, and Retry sits here. */}
+      {knownOffline ? <div className="workspaces-offline flex min-h-11 flex-wrap items-center gap-2 text-sm text-[var(--theme-fg-muted)]" role="status"><DeviceStateMark state="offline" label={translate('desktopDevices.offline')} /><ErrorMark kind="unavailable" message={translate('devices.manageOffline')} />{!loading && error?.at === 'load' ? <button
+            className="host-secondary-button ml-1 inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-md border px-3 text-xs font-semibold sm:min-h-9"
+            onClick={() => { setError(null); setLoadAttempt((attempt) => attempt + 1); }}
+            type="button"
+          >
+            <RefreshCw data-icon="refresh" aria-hidden="true" className="h-3.5 w-3.5" />
+            {translate("files.retry")}</button> : null}</div> : null}
       {!desktopLayout && supervisorDetails}
 
       {/* A device whose protection is unfinished blocks every request: say the step that unblocks it. */}
@@ -341,7 +372,7 @@ export function WorkspacesPage() {
         />
       ) : null}
       {/* The list could not load: a short label, the reason behind a mark, and a visible Retry. */}
-      {!loading && error?.at === 'load' ? (
+      {!loading && error?.at === 'load' && !knownOffline ? (
         <div className="flex min-h-11 flex-wrap items-center gap-3 text-sm">
           <span className="flex items-center gap-1.5 text-[var(--theme-fg-muted)]">
             {translate("files.unableToLoadWorkspaces")}

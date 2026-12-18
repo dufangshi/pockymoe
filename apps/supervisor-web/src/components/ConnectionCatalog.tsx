@@ -1,5 +1,5 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { CopyButton, ErrorMark } from '@pockymoe/thread-ui';
+import { CopyButton, ErrorMark, useMenuKeyboard } from '@pockymoe/thread-ui';
 import {
   Bot,
   Check,
@@ -11,12 +11,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import {
-  useEffect,
-  useRef,
-  useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-} from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   connectionErrorMessage,
   connectionState,
@@ -539,7 +534,9 @@ function ConnectionRow({
       aria-label={c.name}
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-        <div className="min-w-0 flex-1 basis-36">
+        {/* At least 15rem of text before the actions sit beside it: on a phone they wrap
+            to their own line instead of squeezing the formats and address to a few letters. */}
+        <div className="min-w-0 flex-1 basis-60">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <h4
               className="line-clamp-2 min-w-0 max-w-full break-words text-[13px] font-semibold leading-5"
@@ -592,7 +589,9 @@ function ConnectionRow({
           <div className="mt-0.5 flex min-w-0 items-start gap-1">
             <button
               type="button"
-              className="flex min-w-0 flex-1 items-baseline gap-1 text-left text-[11px] leading-4 text-[var(--theme-fg-muted)]"
+              // Clipped at its own edge: on a phone the line never runs under the row's
+              // actions (「管理模型」, ⋯); a tap shows all of it.
+              className="flex min-w-0 flex-1 items-baseline gap-1 overflow-hidden text-left text-[11px] leading-4 text-[var(--theme-fg-muted)]"
               aria-expanded={fullMeta}
               aria-label={meta}
               title={meta}
@@ -609,16 +608,20 @@ function ConnectionRow({
               ) : (
                 <>
                   {/* The spaces keep the line's text whole ("A · url · model") for copy and find. */}
-                  <span className="shrink-0">{protocols}</span>{' '}
+                  {/* On a phone the formats and the model give way before the address, whose
+                      start and end identify it; the formats keep their first one (UI §14).
+                      The wide window has room for every format, as before. */}
+                  <span className="min-w-[5em] shrink-[4] truncate sm:shrink-0">{protocols}</span>{' '}
                   <span className="shrink-0">·</span>{' '}
-                  <span className="flex min-w-0 font-mono">
-                    <span className="min-w-0 truncate">{urlHead}</span>
+                  <span className="flex min-w-0 overflow-hidden font-mono">
+                    {/* The host's start always shows (UI §14), even beside a long tail. */}
+                    <span className="min-w-[3ch] truncate">{urlHead}</span>
                     <span className="shrink-0">{urlTail}</span>
                   </span>
                   {rest && (
                     <>
                       {' '}
-                      <span className="min-w-0 max-w-[40%] shrink truncate">
+                      <span className="min-w-0 max-w-[40%] shrink-[4] truncate">
                         · {rest}
                       </span>
                     </>
@@ -756,50 +759,32 @@ function RowMenu({
   const menu = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const items = () =>
-    Array.from(
-      list.current?.querySelectorAll<HTMLButtonElement>(
-        ':is([role="menuitem"], [role="menuitemcheckbox"]):not(:disabled)',
-      ) ?? [],
-    );
+  const close = useCallback((restore: boolean) => {
+    setOpen(false);
+    if (restore) trigger.current?.focus();
+  }, []);
+  // The shared menu keyboard (UI §3): first item on open, arrows, Home/End, Esc back to ⋯.
+  useMenuKeyboard(list, open, close);
   useEffect(() => {
     if (!open) return;
-    // Opening focuses the first item; Esc closes and returns focus.
-    items()[0]?.focus();
     const outside = (e: PointerEvent) => {
       if (!menu.current?.contains(e.target as Node)) setOpen(false);
     };
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setOpen(false);
-        trigger.current?.focus();
-      }
+    // The Settings window takes Esc on the document in the capture phase, before the
+    // menu sees it, and closed the whole window. Claim an Esc from inside this menu
+    // first: the window leaves a handled Esc alone, and the menu keyboard closes only
+    // the menu and returns focus to ⋯ (UI §3, §4).
+    const claimEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && list.current?.contains(e.target as Node))
+        e.preventDefault();
     };
     document.addEventListener('pointerdown', outside);
-    document.addEventListener('keydown', escape, true);
+    window.addEventListener('keydown', claimEscape, true);
     return () => {
       document.removeEventListener('pointerdown', outside);
-      document.removeEventListener('keydown', escape, true);
+      window.removeEventListener('keydown', claimEscape, true);
     };
   }, [open]);
-  function move(e: ReactKeyboardEvent) {
-    const all = items();
-    const index = all.indexOf(document.activeElement as HTMLButtonElement);
-    const next =
-      e.key === 'ArrowDown'
-        ? all[(index + 1) % all.length]
-        : e.key === 'ArrowUp'
-          ? all[(index - 1 + all.length) % all.length]
-          : e.key === 'Home'
-            ? all[0]
-            : e.key === 'End'
-              ? all.at(-1)
-              : undefined;
-    if (!next) return;
-    e.preventDefault();
-    next.focus();
-  }
   function choose(action: () => void) {
     setOpen(false);
     trigger.current?.focus();
@@ -826,7 +811,6 @@ function RowMenu({
           className="absolute right-0 top-11 z-10 min-w-44 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-panel)] p-1 shadow-lg sm:top-10"
           role="menu"
           aria-label={translate('settings.upstreamsMoreActions', { name })}
-          onKeyDown={move}
         >
           <button
             type="button"

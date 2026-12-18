@@ -18,11 +18,11 @@ async function fixture(request: import('@playwright/test').APIRequestContext, fi
   const value = await response.json(); return value.id ?? value.thread.id as string;
 }
 
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    localStorage.setItem('remote-codex.locale', 'en');
+test.beforeEach(async ({ page, locale }) => {
+  await page.addInitScript(language => {
+    localStorage.setItem('remote-codex.locale', language);
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [] }));
-  });
+  }, locale === 'zh-CN' ? locale : 'en');
 });
 
 for (const submit of ['tap', 'Enter'] as const) test(`phone file ask bar sends from the list and viewer, keeps the composer draft, and hides at 640px (${submit})`, async ({ page, request }, testInfo) => {
@@ -140,12 +140,46 @@ test('mobile toolbar opens full-width files; tap, preview, return, upload and ac
   await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toBeVisible();
 });
 
-test('turn metrics keep the live footer compact and the finished average in its receipt in both themes', async ({ page, request }, testInfo) => {
-  await page.setViewportSize(testInfo.project.name === 'mobile-chromium' ? { width: 390, height: 844 } : { width: 1440, height: 1000 });
+test.describe('Chinese turn metrics', () => {
+  test.use({ locale: 'zh-CN' });
+
+  test('the Terminal footer keeps the model suffix and elapsed unit inside the transcript', async ({ page, request }) => {
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.addInitScript(() => localStorage.setItem('pockymoe-theme-preset', 'terminal'));
+    const id = await fixture(request);
+    const detail = await (await request.get(base + `/api/threads/${id}`)).json();
+    const now = Date.now();
+    await page.clock.setFixedTime(now);
+    const name = 'deepseek-v4.1-flash-1214';
+    const turn = { id: 'running', status: 'inProgress', startedAt: new Date(now - 38000).toISOString(),
+      model: JSON.stringify([`remote-codex-${randomUUID()}`, name]), reasoningEffort: 'high',
+      items: [{ id: 'prompt', kind: 'userMessage', text: '检查模型' }] };
+    await page.routeWebSocket(/\/ws(?:\?.*)?$/, socket => socket.send(JSON.stringify({ type: 'supervisor.connected' })));
+    await page.route(`**/api/threads/${id}?**`, route => route.fulfill({ json: {
+      ...detail, totalTurnCount: 1, thread: { ...detail.thread, status: 'running', activeTurnId: turn.id }, turns: [turn],
+    } }));
+    await page.goto(`/threads/${id}`);
+    const footer = page.locator('.thread-graph-turn-footer');
+    await expect(footer.locator('.thread-graph-turn-footer-meta')).toHaveText('38 秒');
+    const rightEdge = await footer.evaluate(element => {
+      const text = new Range();
+      text.selectNodeContents(element.querySelector('.thread-graph-turn-footer-meta span')!);
+      return text.getBoundingClientRect().right - Math.min(innerWidth, element.parentElement!.getBoundingClientRect().right);
+    });
+    expect(rightEdge).toBeLessThanOrEqual(0.5);
+    await expect(footer.locator('.thread-turn-usage-model-name')).toHaveText(name);
+    const suffix = footer.locator('.middle-name-tail');
+    await expect(suffix).toContainText('1214');
+    expect(await suffix.evaluate(element => element.clientWidth >= element.scrollWidth)).toBe(true);
+  });
+});
+
+test('turn metrics keep the live footer compact and the finished average in the turn head in both themes', async ({ page, request, isMobile }, testInfo) => {
+  await page.setViewportSize(isMobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 });
   const id = await fixture(request);
   const detail = await (await request.get(base + `/api/threads/${id}`)).json();
   const startedAt = new Date(Date.now() - 147_000).toISOString();
-  const turn = { id: 'metric-turn', status: 'inProgress', startedAt, model: 'gpt-6.1-sol', reasoningEffort: 'high',
+  const turn = { id: 'metric-turn', status: 'inProgress', startedAt, model: `pmroute-${randomUUID()}-gpt-6.1-sol`, reasoningEffort: 'high',
     tokenUsage: { total: { totalTokens: 1800000, inputTokens: 1795000, cachedInputTokens: 1700000, outputTokens: 5000 }, generationSpeed: { averageOutputTokensPerSecond: 28.1, latestOutputTokensPerSecond: 48.3 } },
     priceEstimate: { currency: 'USD', totalUsd: 0.61 }, items: [{ id: 'prompt', kind: 'userMessage', text: 'Review this work.' }, { id: 'command', kind: 'commandExecution', text: 'Check layout', status: 'completed' }, { id: 'reply', kind: 'agentMessage', text: 'Checking the implementation.' }] };
   await page.routeWebSocket(/\/ws(?:\?.*)?$/, socket => { socket.send(JSON.stringify({ type: 'supervisor.connected' })); socket.onMessage(() => socket.send(JSON.stringify({ type: 'supervisor.pong' }))); });
@@ -158,22 +192,38 @@ test('turn metrics keep the live footer compact and the finished average in its 
     const footer = page.locator('.thread-graph-turn-footer');
     await expect(footer).toBeVisible(); await expect(footer.locator('time')).toHaveCount(0);
     await expect(footer.locator('.thread-graph-turn-footer-meta')).toHaveText(/2m \d+s/);
+    await expect(footer.locator('.thread-turn-usage-model-name')).toHaveText('gpt-6.1-sol');
     await expect(footer.getByTestId('turn-token-speed')).toHaveText('48.3');
     await expect(page.locator('.thread-graph-worked-summary').getByTestId('turn-token-speed')).toHaveCount(0);
     await expect(footer.locator('.thread-token-metric-icon')).toHaveCount(2);
     await expect(footer.locator('.thread-turn-usage-tokens')).toHaveAttribute('aria-label', 'Total tokens: 1,800,000');
-    const geometry = await footer.evaluate(e => { const boxes = [...e.querySelectorAll('.thread-turn-usage-tokens,.thread-turn-usage-price,.thread-turn-token-speed,.thread-graph-turn-footer-meta')].map(n => n.getBoundingClientRect()); return { tops: boxes.map(r => r.top), right: Math.max(...boxes.map(r => r.right)), height: e.getBoundingClientRect().height }; });
+    const geometry = await footer.evaluate(element => {
+      const metrics = [...element.querySelectorAll('.thread-turn-usage-tokens,.thread-turn-usage-price,.thread-turn-token-speed')]
+        .map(node => node.getBoundingClientRect());
+      const elapsed = element.querySelector('.thread-graph-turn-footer-meta')!.getBoundingClientRect();
+      return {
+        tops: metrics.map(rect => rect.top),
+        gap: elapsed.left - Math.max(...metrics.map(rect => rect.right)),
+        right: elapsed.right,
+        height: element.getBoundingClientRect().height,
+      };
+    });
+    expect(geometry.tops).toHaveLength(3);
     expect(Math.max(...geometry.tops) - Math.min(...geometry.tops)).toBeLessThan(6);
+    expect(geometry.gap).toBeGreaterThan(0);
     expect(geometry.right).toBeLessThanOrEqual(page.viewportSize()!.width);
-    expect(geometry.height).toBeLessThan(35);
+    expect(geometry.height).toBeLessThanOrEqual(isMobile ? 46 : 35);
     await page.screenshot({ path: testInfo.outputPath(`token-metrics-${theme}.png`) });
     completed = true;
     await page.reload();
     await expect(footer).toHaveCount(0);
-    const receipt = page.locator('.thread-turn-receipt');
-    await expect(receipt.getByTestId('turn-token-speed')).toHaveText('28.1');
-    await expect(receipt.locator('.thread-turn-usage-tokens')).toHaveAttribute('aria-label', 'Total tokens: 1,800,000');
-    const bounds = (await receipt.boundingBox())!;
+    const head = page.locator('.thread-turn-head-block');
+    if (isMobile) await head.locator('.thread-turn-head-main').click();
+    await expect(head.locator('.thread-turn-head-model')).toHaveText('6.1 sol · high');
+    await expect(head.locator('.thread-turn-head-speed')).toHaveText('28.1 tok/s');
+    await head.locator('.thread-turn-usage-price').click();
+    await expect(page.getByRole('tooltip')).toHaveAccessibleName(/Total input: 1,795,000 tokens.*Output: 5,000 tokens/);
+    const bounds = (await head.boundingBox())!;
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(page.viewportSize()!.width);
   }
 });

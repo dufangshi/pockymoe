@@ -4,7 +4,8 @@ import { prText } from './git/pr/text';
 import { NotificationSettings } from './NotificationSettings';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { LanguageSwitcher } from '@pockymoe/thread-ui/i18n';
-import { useFontSize } from '../lib/fontSize';
+import { DEFAULT_FONT_SIZE, useFontSize } from '../lib/fontSize';
+import { preferencesText } from '../lib/preferencesI18n';
 import { RuntimeManagement } from './RuntimeManagement';
 import { LocalPasscodeSettings } from './LocalPasscodeSettings';
 import { UpstreamsSettings } from './UpstreamsSettings';
@@ -165,12 +166,14 @@ export function AppShellSettingsDialog({
               <div className="settings-row">
                 <div className="settings-row-copy">
                   <label htmlFor="settings-font-size" className="settings-section-title">{translate("files.textSize")}</label>
-                  <p className="settings-hint settings-row-desc">{translate("files.adjustConversationComposerAndActivityTextChanges")}</p>
+                  <p className="settings-hint settings-row-desc">{preferencesText('textSizeHint')}</p>
+                  {/* Where it is saved (§15): a note, which a theme pack may restyle but never hide. */}
+                  <p className="settings-note settings-row-desc">{preferencesText('textSizeScope')}</p>
                 </div>
                 <div className="settings-row-control flex-wrap">
                   <input id="settings-font-size" aria-label={translate("files.textSize")} type="range" min="12" max="22" step="1" value={fontSize} onChange={(event) => setFontSize(Number(event.currentTarget.value))} className="w-40 accent-[var(--theme-accent-solid)] sm:w-44" />
                   <output htmlFor="settings-font-size" className="min-w-[2.5rem] text-right text-sm tabular-nums">{fontSize}px</output>
-                  <button type="button" onClick={() => setFontSize(16)} className="relay-button-secondary">{translate("files.reset")}</button>
+                  <button type="button" onClick={() => setFontSize(DEFAULT_FONT_SIZE)} disabled={fontSize === DEFAULT_FONT_SIZE} className="relay-button-secondary">{translate("files.reset")}</button>
                 </div>
               </div>
             </section>
@@ -204,7 +207,7 @@ export function AppShellSettingsDialog({
                       <span className="settings-section-title">
                         {translate("files.threadTimeline")}</span>
                       <span className="settings-hint settings-row-desc">
-                        {translate("files.collapseCompletedTurnsToKeepConversationsEasy")}</span>
+                        {preferencesText('timelineHint')}</span>
                     </span>
                     <input
                       type="checkbox"

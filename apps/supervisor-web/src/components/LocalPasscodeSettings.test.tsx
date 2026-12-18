@@ -68,3 +68,19 @@ it('renders cached passcode status immediately on remount without waiting for an
   render(<LocalPasscodeSettings />);
   expect(screen.getByText(translate('settings.passcodeOnDescription'))).toBeVisible();
 });
+
+it('states the minimum length before a submit and marks the field when it is too short', async () => {
+  api.session.mockResolvedValue(session(false));
+  render(<LocalPasscodeSettings />);
+  const input = await screen.findByLabelText(translate('settings.passcodeLabel'));
+  // The rule is readable before anything goes wrong, and belongs to the field.
+  expect(input).toHaveAccessibleDescription('At least 4 characters.');
+  expect(input).not.toHaveAttribute('aria-invalid');
+  expect(screen.queryByRole('alert')).toBeNull();
+  fireEvent.change(input, { target: { value: 'abc' } });
+  fireEvent.click(screen.getByRole('button', { name: translate('settings.passcodeEnable') }));
+  expect(screen.getByRole('alert')).toHaveTextContent(translate('settings.passcodeTooShort'));
+  expect(input).toHaveAttribute('aria-invalid', 'true');
+  fireEvent.change(input, { target: { value: 'abcd' } });
+  expect(input).not.toHaveAttribute('aria-invalid');
+});

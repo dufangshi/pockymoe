@@ -4,6 +4,7 @@ import { confirmAsync, ErrorMark } from '@pockymoe/thread-ui';
 import { type FormEvent, useState } from 'react';
 
 import { ApiError, fetchAuthSession, relayModeActive, removeLocalPasscode, setLocalPasscode } from '../lib/api';
+import { preferencesText } from '../lib/preferencesI18n';
 import { useDeviceResource } from '../lib/useDeviceResource';
 
 /**
@@ -71,12 +72,17 @@ export function LocalPasscodeSettings() {
               autoComplete="new-password"
               className="host-input h-10 w-full rounded-md border px-3 text-sm"
               disabled={busy}
+              aria-describedby="local-passcode-rule"
+              aria-invalid={tooShort || undefined}
               onChange={event => { setDraft(event.target.value); setError(null); setTooShort(false); }}
               type="password"
               value={draft}
             />
           </div>
-          {tooShort && <p className="text-xs text-[var(--status-danger-fg)]" role="alert">{translate('settings.passcodeTooShort')}</p>}
+          {/* The rule is shown before it is broken; a too-short submit turns the same line red (§11). */}
+          <p id="local-passcode-rule" className={`text-xs ${tooShort ? 'text-[var(--status-danger-fg)]' : 'settings-note text-[var(--theme-fg-muted)]'}`} role={tooShort ? 'alert' : undefined}>
+            {tooShort ? translate('settings.passcodeTooShort') : preferencesText('passcodeMinimum')}
+          </p>
           {enabled && <p className="settings-note text-xs text-[var(--theme-fg-muted)]">{translate('settings.passcodeForgot')}</p>}
         </div>
         <div className="settings-form-footer">

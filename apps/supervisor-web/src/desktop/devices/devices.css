@@ -88,11 +88,12 @@
 .pd-chart-panel header { display: flex; align-items: center; gap: 6px; height: 30px; }
 .pd-chart-panel h3 { font-size: 11px; font-weight: 500; }
 .pd-chart-empty { display: flex; align-items: center; justify-content: center; height: 140px; color: var(--theme-fg-muted); font-size: 11px; }
-.pd-empty { grid-column: 1 / -1; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; color: var(--theme-fg-muted); }
-.pd-empty h2 { font-size: 13px; font-weight: 500; }
-.pd-empty p { font-size: 11px; }
-.pd-empty { flex-wrap: wrap; }
-.pd-empty .pd-add-device { min-height: 30px; margin-left: 8px; padding: 0 10px; color: var(--theme-accent-solid-fg); }
+/* An empty list reads top to bottom: what is missing, why it matters, the first step. */
+.pd-empty { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 40px 16px; color: var(--theme-fg-muted); text-align: center; }
+.pd-empty h2 { font-size: 14px; font-weight: 600; color: var(--theme-fg); }
+.pd-empty p { max-width: 36ch; font-size: 12px; line-height: 1.5; }
+.pd-empty .pd-add-device { min-height: 36px; margin-top: 8px; padding: 0 14px; color: var(--theme-accent-solid-fg); }
+@media (max-width: 639px) { .pd-empty .pd-add-device { min-height: 44px; } }
 .pd-skeleton { width: 50px; height: 12px; border-radius: var(--pd-radius); background: var(--theme-hover); }
 @media (hover: hover) { .pd-page .pd-icon-button:hover, .pd-select:hover, .pd-usage-device-row:hover, .pd-workspace-usage a:hover { background: var(--theme-hover); } }
 @media (max-width: 1000px) { .pd-page { padding-inline: 10px; } .pd-account-models { grid-template-columns: 145px minmax(0,1fr); gap: 10px; }  .pd-usage-table th:first-child { width: 29%; } .pd-usage-table th,.pd-usage-table td { padding-inline: 2px; } }
@@ -873,7 +874,8 @@
 :root[data-theme-preset='terminal'] :is(.pd-batch-summary, .pd-batch-summary-pill, .pd-batch-progress-track, .pd-batch-item, .pd-batch-empty-note, .pd-batch-skipped-row) { border-radius: 0; }
 
 @media (max-width: 639px) {
-  .pd-header-actions { flex-wrap: wrap; }
+  /* Wrapped rows end at the right edge, so "Add device" does not sit alone at the start of a second row. */
+  .pd-header-actions { flex-wrap: wrap; justify-content: flex-end; }
   .pd-header-actions .pd-update-all-button { min-height: 44px; }
   .pd-batch-retry-btn { min-height: 40px; }
   .pd-batch-row { min-height: 44px; }

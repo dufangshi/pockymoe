@@ -70,6 +70,46 @@ test('a scrolled prompt stays steady between frames of a last-line edit', async 
   await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBeLessThan(offsets[0]);
 });
 
+test('a last-line paste after a photo keeps the prompt at the caret through late scrolls', async ({ page, request }) => {
+  const { editor } = await openComposer(page, request);
+  await editor.focus();
+  await expect(editor.locator('xpath=ancestor::form')).toHaveAttribute('data-composer-layout', 'expanded');
+  await editor.fill('较长的中文输入内容\n'.repeat(16) + '末行');
+  await editor.evaluate(element => {
+    getSelection()!.collapse(element, element.childNodes.length);
+    element.scrollTop = element.scrollHeight;
+  });
+  await page.locator('input[type=file][accept]').setInputFiles({
+    name: 'image.png', mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'),
+  });
+  await expect(editor.locator('[data-segment-type="attachment"]')).toBeVisible();
+  const bottomGap = () => editor.evaluate(async element => {
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    return element.scrollHeight - element.clientHeight - element.scrollTop;
+  });
+  await editor.evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', '粘贴\n第一行\n第二行\n语音输入');
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  });
+  await expect(editor).toContainText('语音输入');
+  expect.soft(Math.abs(await bottomGap())).toBeLessThanOrEqual(1);
+  await editor.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await page.keyboard.insertText('法');
+  await expect(editor).toContainText('语音输入法');
+  await bottomGap();
+  await editor.evaluate(element => { element.scrollTop -= 48; });
+  expect.soft(Math.abs(await bottomGap())).toBeLessThanOrEqual(1);
+  await editor.evaluate(element => {
+    element.dispatchEvent(new Event('touchstart', { bubbles: true }));
+    element.scrollTop -= 48;
+  });
+  expect(await bottomGap()).toBeGreaterThan(40);
+});
+
 test('an empty photo keeps the draft until the user replaces it', async ({ page, request }) => {
   const { editor, base, id, absPath } = await openComposer(page, request);
   const picker = page.locator('input[type=file][accept]');

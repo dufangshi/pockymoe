@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { useRef, useState } from 'react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { setLocale } from '@pockymoe/thread-ui/i18n';
+import { setLocale, translate } from '@pockymoe/thread-ui/i18n';
 import { AppShellNavContext, PluginProvider, SettingsDialog } from '@pockymoe/thread-ui';
 import { AppShellSettingsDialog, appSettingsSections, DEVICE_SETTINGS_SECTIONS, deviceSettingsSections } from './AppShellSettingsDialog';
 import { DeviceSettingsDialog } from './DeviceSettingsDialog';
@@ -337,6 +337,87 @@ it('skips a shared device page and shows an add-device notice when the account o
   fireEvent.click(screen.getByRole('button', { name: 'Open workspace settings' }));
   const emptyDialog = await screen.findByTestId('deviceSettingsDialog');
   expect(await within(emptyDialog).findByRole('link', { name: 'Add device' })).toBeVisible();
+  // The header says it once; the window shrinks to that line and its one action.
+  expect(within(emptyDialog).getAllByText('No device to manage yet.')).toHaveLength(1);
+  expect(within(emptyDialog).queryByText('Your workspace, connected device, and personal preferences.')).toBeNull();
+  expect(emptyDialog).toHaveClass('is-empty');
+});
+
+it('names the empty scope on the Settings row when the account owns no device', async () => {
+  portalDevices = [];
+  const { clearDeviceResourceCache } = await import('../lib/useDeviceResource');
+  clearDeviceResourceCache();
+  render(<ShellHarness initialPath="/desktop/devices" initialSettingsOpen />);
+  const row = await within(screen.getByTestId('settingsDialog')).findByTestId('settings-device-link');
+  await waitFor(() => expect(row).toHaveTextContent('Device settings · No devices of your own yet'));
+  expect(row).not.toHaveTextContent('All devices');
+});
+
+// The row and the window tell apart: still reading, not readable, and none of your own.
+it('says the list is loading on the Settings row and in the window, never "All devices" or Add device', async () => {
+  let finish!: () => void;
+  vi.mocked(fetchRelayPortal).mockImplementation(() => new Promise(resolve => {
+    finish = () => resolve({ user: { id: 'u', username: 'alex' }, devices: [], sharedWithMe: [], sharedByMe: [] } as never);
+  }));
+  const { clearDeviceResourceCache } = await import('../lib/useDeviceResource');
+  clearDeviceResourceCache();
+  render(<ShellHarness initialPath="/desktop/devices" initialSettingsOpen />);
+  const row = await within(screen.getByTestId('settingsDialog')).findByTestId('settings-device-link');
+  expect(row).toHaveTextContent(`Device settings · ${translate('files.loading')}`);
+  expect(row).not.toHaveTextContent('All devices');
+  fireEvent.click(row);
+  const dialog = await screen.findByTestId('deviceSettingsDialog');
+  expect(within(dialog).queryByRole('link', { name: 'Add device' })).toBeNull();
+  expect(dialog.querySelector('[aria-busy="true"]')).not.toBeNull();
+  expect(dialog).not.toHaveClass('is-empty');
+  await act(async () => { finish(); });
+  expect(await within(dialog).findByRole('link', { name: 'Add device' })).toBeVisible();
+  expect(dialog).toHaveClass('is-empty');
+  await waitFor(() => expect(row).toHaveTextContent('Device settings · No devices of your own yet'));
+});
+
+it('says the list could not be read, without Add device, and reads it again on Retry', async () => {
+  vi.mocked(fetchRelayPortal)
+    .mockRejectedValueOnce(new Error('Relay unreachable'))
+    .mockRejectedValueOnce(new Error('Relay unreachable'))
+    .mockImplementation(async () => ({ user: { id: 'u', username: 'alex' }, devices, sharedWithMe: [], sharedByMe: [] }) as never);
+  const { clearDeviceResourceCache } = await import('../lib/useDeviceResource');
+  clearDeviceResourceCache();
+  render(<ShellHarness initialPath="/desktop/devices" initialSettingsOpen />);
+  const row = await within(screen.getByTestId('settingsDialog')).findByTestId('settings-device-link');
+  await waitFor(() => expect(row).toHaveTextContent('Device settings · Unavailable'));
+  fireEvent.click(row);
+  const dialog = await screen.findByTestId('deviceSettingsDialog');
+  await waitFor(() => expect(within(dialog).getAllByText('Unavailable').length).toBeGreaterThan(0));
+  expect(within(dialog).queryByRole('link', { name: 'Add device' })).toBeNull();
+  expect(dialog).not.toHaveClass('is-empty');
+  fireEvent.click(within(dialog).getByRole('button', { expanded: false }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+  expect(await within(dialog).findByRole('heading', { name: /^Device settings · / })).toBeVisible();
+  expect(within(dialog).queryByRole('link', { name: 'Add device' })).toBeNull();
+});
+
+it('treats an account with only shared devices as having none of its own and returns focus to the row on Escape', async () => {
+  vi.mocked(fetchRelayPortal).mockImplementation(async () => ({
+    user: { id: 'u', username: 'alex' }, devices: [], sharedWithMe: [], sharedByMe: [],
+    sharedDevicesWithMe: [{ deviceId: 'shared-9', deviceName: 'Bob Studio', deviceConnected: true }],
+  }) as never);
+  const { clearDeviceResourceCache } = await import('../lib/useDeviceResource');
+  clearDeviceResourceCache();
+  render(<ShellHarness initialPath="/desktop/devices" initialSettingsOpen />);
+  const row = await within(screen.getByTestId('settingsDialog')).findByTestId('settings-device-link');
+  await waitFor(() => expect(row).toHaveTextContent('Device settings · No devices of your own yet'));
+  expect(row).not.toHaveTextContent('Bob Studio');
+  fireEvent.click(row);
+  const dialog = await screen.findByTestId('deviceSettingsDialog');
+  expect(await within(dialog).findByRole('link', { name: 'Add device' })).toBeVisible();
+  expect(within(dialog).queryByText('Bob Studio')).toBeNull();
+  expect(devicesAsked()).not.toContain('shared-9');
+  // Escape closes only the device window; Settings stays and the row has focus again.
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByTestId('deviceSettingsDialog')).toBeNull());
+  expect(screen.getByTestId('settingsDialog')).toBeVisible();
+  await waitFor(() => expect(row).toHaveFocus());
 });
 
 it('renders cached workspace defaults on remount without overwriting unsaved edits during background refresh', async () => {

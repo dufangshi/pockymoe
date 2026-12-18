@@ -139,6 +139,10 @@ export function SharedAccessPanel({
   const visible = useMemo(() => filterItems(all, filter, query, attention), [all, filter, query, attention]);
   const counts = scopeCounts(all);
   const attentionCount = all.filter(item => attention.has(item.key)).length;
+  // With nothing shared in this direction, views, search and filters (all
+  // counting 0) have nothing to act on: show the direction switch and the
+  // empty line only.
+  const bare = !all.length;
   useEffect(() => { setExpanded(null); }, [direction, view]);
   useEffect(() => {
     if (filter === 'attention' && !attentionCount) setFilter('all');
@@ -176,26 +180,30 @@ export function SharedAccessPanel({
             </button>
           ))}
         </div>
-        <div className="shared-panel-segment shared-panel-views" role="group" aria-label={translate('sharing.viewLabel')}>
-          {views.map(({ id, label, Icon }) => (
-            <button key={id} type="button" aria-pressed={view === id} onClick={() => setView(id)} title={label}>
-              <Icon size={15} aria-hidden="true" /><span className="shared-panel-view-label">{label}</span>
+        {bare ? null : <>
+          <div className="shared-panel-segment shared-panel-views" role="group" aria-label={translate('sharing.viewLabel')}>
+            {views.map(({ id, label, Icon }) => (
+              <button key={id} type="button" aria-pressed={view === id} onClick={() => setView(id)} title={label}>
+                <Icon size={15} aria-hidden="true" /><span className="shared-panel-view-label">{label}</span>
+              </button>
+            ))}
+          </div>
+          <label className="shared-panel-search">
+            <Search size={15} aria-hidden="true" />
+            <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder={translate('sharing.searchShares')} aria-label={translate('sharing.searchShares')} />
+            {query ? <button type="button" aria-label={translate('sharing.clearSearch')} onClick={() => setQuery('')}><X size={14} /></button> : null}
+          </label>
+        </>}
+      </div>
+      {bare ? null : (
+        <div className="shared-panel-filters" role="group" aria-label={translate('sharing.filterLabel')}>
+          {filters.map(({ id, label, count, Icon }) => (
+            <button key={id} type="button" aria-pressed={filter === id} data-tone={id === 'attention' ? 'warn' : undefined} onClick={() => setFilter(id)}>
+              {Icon ? <Icon size={13} aria-hidden="true" /> : null}{label}{count !== undefined ? <span>{count}</span> : null}
             </button>
           ))}
         </div>
-        <label className="shared-panel-search">
-          <Search size={15} aria-hidden="true" />
-          <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder={translate('sharing.searchShares')} aria-label={translate('sharing.searchShares')} />
-          {query ? <button type="button" aria-label={translate('sharing.clearSearch')} onClick={() => setQuery('')}><X size={14} /></button> : null}
-        </label>
-      </div>
-      <div className="shared-panel-filters" role="group" aria-label={translate('sharing.filterLabel')}>
-        {filters.map(({ id, label, count, Icon }) => (
-          <button key={id} type="button" aria-pressed={filter === id} data-tone={id === 'attention' ? 'warn' : undefined} onClick={() => setFilter(id)}>
-            {Icon ? <Icon size={13} aria-hidden="true" /> : null}{label}{count !== undefined ? <span>{count}</span> : null}
-          </button>
-        ))}
-      </div>
+      )}
       {direction === 'out' ? outgoingNotice : null}
       {loading && !portal ? (
         <p className="shared-panel-empty">{translate('sharing.loadingShares')}</p>

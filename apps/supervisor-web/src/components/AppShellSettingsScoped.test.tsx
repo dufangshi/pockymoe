@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
@@ -11,7 +11,7 @@ vi.mock('../lib/hostCapabilities', async (original) => ({
   useHostScope: () => scope.value,
 }));
 
-beforeEach(() => { setLocale('en', false); scope.value = null; });
+beforeEach(() => { setLocale('en', false); scope.value = null; localStorage.removeItem('remote-codex-font-size'); });
 
 function open(scoped: boolean, initialId = 'preferences') {
   render(<MemoryRouter><PluginProvider adapter={{ fetchPlugins: () => [] }} builtinPlugins={[]}>
@@ -73,4 +73,18 @@ it.each(['preferences', 'notifications', 'harnesses', 'sourceControl', 'upstream
   const body = panel.querySelector(':scope > header + *');
   expect(body).not.toBeNull();
   expect(body?.textContent?.trim().length).toBeGreaterThan(0);
+});
+
+it('keeps Reset off at the default text size and says the size is kept by this browser', () => {
+  scope.value = { kind: 'treerAgent' };
+  open(true);
+  const reset = screen.getByRole('button', { name: 'Reset' });
+  expect(reset).toBeDisabled();
+  // The save scope is a note (§15), which a theme pack may restyle but never hide.
+  expect(screen.getByText('Saved in this browser.')).toHaveClass('settings-note');
+  fireEvent.change(screen.getByLabelText('Text size'), { target: { value: '18' } });
+  expect(reset).toBeEnabled();
+  fireEvent.click(reset);
+  expect(screen.getByLabelText('Text size')).toHaveValue('16');
+  expect(reset).toBeDisabled();
 });

@@ -1,0 +1,1 @@
+New: Open `.html` and `.htm` files in the file browser to see a static preview with local images and stylesheets. Use **File actions** to switch to the original source. Scripts and external resources stay blocked.

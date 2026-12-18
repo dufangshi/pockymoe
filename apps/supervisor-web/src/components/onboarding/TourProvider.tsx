@@ -31,6 +31,7 @@ import {
   type TourThread,
 } from './tourChapters';
 import { placeCard, sameRect, unionRect, type TourRect } from './tourPlacement';
+import { useSafeInsets } from './useSafeInsets';
 import './tour.css';
 import { EMPTY_PROGRESS, progressStorageKey, readProgress, writeProgress, type TourProgress } from './tourStorage';
 import { useCreateWindows } from '../create/CreateWindows';
@@ -438,10 +439,14 @@ function useEscape(onEscape: () => void, cardRef: React.RefObject<HTMLElement | 
 function usePlacedCard(target: TourRect | null, dock: 'top' | 'bottom' = 'top') {
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [position, setPosition] = useState<{ top: number; left: number; placement: string } | null>(null);
+  // Follows the insets themselves: a turn from one landscape to the other can move the
+  // sensor housing to the other side with no resize, and before or after the orientation
+  // event. Declared before the placement below so its first value is in place before paint.
+  const safe = useSafeInsets();
   useLayoutEffect(() => {
     const card = cardRef.current;
     if (!card) return;
-    const next = placeCard(target, { width: card.offsetWidth, height: card.offsetHeight }, { width: window.innerWidth, height: window.innerHeight }, dock);
+    const next = placeCard(target, { width: card.offsetWidth, height: card.offsetHeight }, { width: window.innerWidth, height: window.innerHeight }, dock, safe);
     setPosition((current) =>
       current && current.top === next.top && current.left === next.left && current.placement === next.placement ? current : next,
     );

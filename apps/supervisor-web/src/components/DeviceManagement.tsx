@@ -87,6 +87,8 @@ import { hasPreparedThread } from '../pages/threadCaches';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { SHARING_CHANGED_EVENT, sharePendingHref } from '../lib/sharePending';
 import { controlShares, SharedControlReasons, type ControlShare } from '../components/SharedControlReasons';
+import { age } from '../desktop/devices/model';
+import { deviceSetupText } from '../lib/deviceSetupI18n';
 
 /** The shown lists' refresh. The portal is the relay's own data, presence
     included (its cached view of each tunnel), so it never reaches a device. */
@@ -936,7 +938,9 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
               deviceName={deviceName}
               onChangeDeviceName={setDeviceName}
               error={error?.at === 'create' ? error.message : null}
-              onClose={closeAdd.requestClose}
+              // In the Add device window, Cancel closes the window (asking first about a typed
+              // name); closing only the form left an empty window behind.
+              onClose={onClose ? closeManagement.requestClose : closeAdd.requestClose}
               onSubmit={addDevice}
             />
           ) : null}
@@ -1118,51 +1122,48 @@ export function AddDeviceForm({
   onClose: () => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
 }) {
-  const { locale: i18nLocale } = useI18n();
+  useI18n();
+  // The add-device window's own form (§4): what the name is for, the field, then
+  // the one action row of every form window (Cancel, then the primary, at the end;
+  // equal widths on a phone). The window's title already says "Add device".
   return (
     <form
-      aria-labelledby="add-device-heading"
-      className="mt-4 border-y border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-4 sm:px-4"
+      aria-label={translate('devices.addDevice')}
+      className="add-device-form"
       id="add-device-form"
       onSubmit={onSubmit}
     >
-      <h3
-        className="text-sm font-semibold text-[var(--theme-fg)]"
-        id="add-device-heading"
-      >
-        {translate("devices.createADeviceToken")}</h3>
-      <p className="mt-1 text-sm text-[var(--theme-fg-muted)]">
+      <p className="text-sm text-[var(--theme-fg-muted)]">
         {translate("devices.nameThePrivateSupervisorThatWillUse")}</p>
-      <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
-        <label className="block min-w-0 flex-1 text-sm text-[var(--theme-fg-soft)]">
-          {translate("devices.deviceName")}<input
-            autoFocus
-            className="relay-input mt-2 min-h-11 w-full"
-            disabled={busy}
-            onChange={(event) => onChangeDeviceName(event.target.value)}
-            placeholder="MacBook Pro"
-            required
-            value={deviceName}
-          />
-        </label>
-        <div className="flex shrink-0 items-center gap-2">
-          <button
-            className="relay-button-secondary min-h-11"
-            disabled={busy}
-            onClick={onClose}
-            type="button"
-          >
-            {translate("devices.cancel")}</button>
-          <button
-            className="relay-button-primary inline-flex min-h-11 items-center gap-2"
-            disabled={busy || !deviceName.trim()}
-            type="submit"
-          >
-            <MonitorSmartphone className="h-4 w-4" />
-            {busy ? translate("devices.creating_28ea76") : translate("devices.createToken")}
-          </button>
-          {error ? <ErrorMark message={error} /> : null}
-        </div>
+      <label className="mt-4 block text-sm font-medium text-[var(--theme-fg)]">
+        {translate("devices.deviceName")}<input
+          autoFocus
+          className="relay-input mt-2 min-h-11 w-full font-normal"
+          disabled={busy}
+          onChange={(event) => onChangeDeviceName(event.target.value)}
+          placeholder="MacBook Pro"
+          required
+          value={deviceName}
+        />
+      </label>
+      <div className="form-dialog-actions">
+        <button
+          className="relay-button-secondary min-h-11 sm:min-h-10"
+          disabled={busy}
+          onClick={onClose}
+          type="button"
+        >
+          {translate("devices.cancel")}</button>
+        <button
+          aria-busy={busy || undefined}
+          className="relay-button-primary inline-flex min-h-11 items-center justify-center gap-2 sm:min-h-10"
+          disabled={busy || !deviceName.trim()}
+          type="submit"
+        >
+          <MonitorSmartphone aria-hidden className="h-4 w-4" />
+          {busy ? translate("devices.creating_28ea76") : translate("devices.createToken")}
+        </button>
+        {error ? <ErrorMark message={error} /> : null}
       </div>
     </form>
   );
@@ -1669,18 +1670,21 @@ export function DeviceStatusLine({ device, portal, isolated }: {
   useI18n();
   const transportStatus = useTransportStatus(device.id);
   const protection = useDeviceProtection(device.id, transportStatus);
+  // Offline, how long ago reads at a glance ("Last seen 3 hours ago"); the exact
+  // time stays on hover. Online without a known start is simply "Online".
+  const lastSeen = !device.connected && device.lastSeenAt && Number.isFinite(Date.parse(device.lastSeenAt)) ? device.lastSeenAt : null;
   const activityText = device.connected
     ? device.connectedAt
       ? translate('devices.onlineSince', { value1: formatRelayTimestamp(device.connectedAt) })
-      : translate("devices.onlineConnectedTimeUnavailable")
-    : device.lastSeenAt
-      ? translate('devices.lastSeen', { value1: formatRelayTimestamp(device.lastSeenAt) })
+      : translate('desktopDevices.online')
+    : lastSeen
+      ? translate('devices.lastSeen', { value1: age(lastSeen) })
       : translate("devices.noHeartbeatRecorded");
   return (
     <div className="device-meta device-status-line flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--theme-fg-muted)]">
       {/* The one online mark of a device, as on its card and in the device switcher (§6); the words follow it. */}
       <DeviceStateMark showLabel={false} state={device.connected ? 'online' : 'offline'} />
-      <span>{activityText}</span>
+      <span title={lastSeen ? formatRelayTimestamp(lastSeen) : undefined}>{activityText}</span>
       <DeviceEncryptionStatus deviceId={device.id} online={device.connected} />
       <DeviceProtectionBadge device={device} protection={protection} />
       {device.connected ? <ClockSkewMark skewMs={device.clockSkewMs} /> : null}
@@ -1931,16 +1935,15 @@ function DeviceTokenPanel({ result, binding, onOpen }: {
       aria-live="polite"
       className="mt-4 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] p-4"
     >
+      {/* The next step, not the bookkeeping: the token exists so this command can run there. */}
       <h2 className="text-base font-semibold text-[var(--theme-fg)]">
-        {translate("devices.tokenCreatedFor")} {result.device.name}
+        {deviceSetupText('runOn', { name: result.device.name })}
       </h2>
-      <p className="mt-1 text-sm text-[var(--theme-fg-muted)]">
-        {translate("devices.youCanCopyThisSetupAgainFrom")}</p>
-      <p className="mt-2 text-xs text-[var(--theme-fg-muted)]">{translate("devices.theCommandInstallsOrUpdatesTheLatest")}</p>
+      <p className="mt-1 text-xs text-[var(--theme-fg-muted)]">{translate("devices.theCommandInstallsOrUpdatesTheLatest")}</p>
       <div className="mt-3">
-        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs font-medium uppercase tracking-[0.14em] text-[var(--theme-fg-muted)]">
-            {translate("devices.supervisorCommand")}</p>
+        {/* The platform switch names itself (its group label is "Supervisor command
+            platform"); a shouted caption above it repeated the code block's own label. */}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
           <div
             aria-label={translate("devices.supervisorCommandPlatform")}
             className="inline-flex rounded-lg border border-[var(--theme-border)] bg-[var(--theme-panel)] p-0.5"
@@ -1961,13 +1964,15 @@ function DeviceTokenPanel({ result, binding, onOpen }: {
           </div>
         </div>
         <CodeBlock
-          copyLabel={`Copy ${platform === 'windows' ? 'Windows PowerShell' : 'macOS and Linux'} supervisor command`}
+          copyLabel={translate(platform === 'windows' ? 'devices.copySetupForWindows' : 'devices.copySetupForMacOSLinux')}
           label={platform === 'windows' ? 'PowerShell' : translate("devices.shell")}
           nested
           value={command}
         />
       </div>
       <DeviceSetupProgress deviceId={result.device.id} {...(onOpen ? { onOpen } : {})} />
+      {/* Said last: it matters once the person is about to close this window. */}
+      <p className="mt-2 text-xs text-[var(--theme-fg-muted)]">{translate("devices.youCanCopyThisSetupAgainFrom")}</p>
     </section>
   );
 }

@@ -100,7 +100,7 @@ test('cross-device recent chats preserve complete agent families and navigation 
       await expect(page).toHaveURL(relay + href(record));
       await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
       await expect(family.locator('summary')).toHaveText('8 agent threads');
-      await expect(page.getByRole('navigation', { name: 'Workspace threads', exact: true }).locator('a[aria-current="page"]')).toHaveAttribute('href', href(record));
+      await expect(page.getByRole('navigation', { name: 'Open threads', exact: true }).locator('a[aria-current="page"]')).toHaveAttribute('href', href(record));
       const name = record.title.split(' ')[0];
       await expect(page.getByText(`Private ${name} prompt: reply hello`, { exact: true })).toBeVisible();
       await expect(page.getByText(`Private ${name === 'Mac' ? 'WSL' : 'Mac'} prompt: reply hello`, { exact: true })).toHaveCount(0);

@@ -116,8 +116,12 @@ export function LoginPage({
           </label>
 
           <div className="flex items-center gap-2">
+            {/* The same primary button as the relay sign-in (AuthSubmit): until a passcode is
+                typed it fades but stays readable; `ui-action-primary` turned the label white on
+                grey in light themes. */}
             <button
-              className="ui-action-primary h-11 w-full min-w-0 rounded-md px-4 text-sm font-semibold transition disabled:cursor-not-allowed"
+              aria-busy={submitting || undefined}
+              className="relay-button-primary auth-submit h-11 w-full min-w-0 rounded-md px-4 text-sm font-semibold"
               disabled={submitting || (!passcode && !username.trim()) || !password}
               type="submit"
             >

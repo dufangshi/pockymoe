@@ -14,18 +14,31 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
 
+export interface SafeInsets { top: number; right: number; bottom: number; left: number }
+
 /**
  * Places the card next to the target without covering it. When no side has
  * room (large targets on a phone) the card docks to the screen edge farther
  * from the target's centre, or to the bottom for a tall target. Without a target it sits in a corner, clear of
  * the page header (`top`) or of lists and links (`bottom`).
+ *
+ * All of this happens inside the safe area (`safe`, from `useSafeInsets`):
+ * on a phone in landscape the sensor housing sits on one side and the card must
+ * not end under it, so the layout works in safe-area coordinates.
  */
 export function placeCard(
   target: TourRect | null,
   card: { width: number; height: number },
   viewport: { width: number; height: number },
   dock: 'top' | 'bottom' = 'top',
+  safe: SafeInsets = { top: 0, right: 0, bottom: 0, left: 0 },
 ): { top: number; left: number; placement: TourPlacement } {
+  if (safe.top || safe.right || safe.bottom || safe.left) {
+    const inner = { width: viewport.width - safe.left - safe.right, height: viewport.height - safe.top - safe.bottom };
+    const shifted = target && { ...target, top: target.top - safe.top, left: target.left - safe.left };
+    const placed = placeCard(shifted, card, inner, dock);
+    return { ...placed, top: placed.top + safe.top, left: placed.left + safe.left };
+  }
   const maxLeft = Math.max(MARGIN, viewport.width - card.width - MARGIN);
   const maxTop = Math.max(MARGIN, viewport.height - card.height - MARGIN);
   if (!target) {

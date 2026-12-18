@@ -426,6 +426,9 @@
 @media (max-width: 639px) {
   :theme .thread-graph-dialog.thread-graph-settings-dialog > [data-slot='dialog-header'] { padding: 14px 54px 12px 18px; }
   :theme .thread-graph-dialog.thread-graph-settings-dialog.device-settings-dialog > [data-slot='dialog-header'] { padding: 24px 54px 12px 18px; }
+  /* The pack hides the window's description, so its header is one line: centre the close
+     key on the title. Lower, it hung over the 「设备设置」 row below and took its taps. */
+  :theme .thread-graph-dialog.thread-graph-settings-dialog > [data-slot='dialog-close'] { top: 4px; margin-top: 0; }
   :theme .settings-navigation { gap: 0; padding: 4px 8px; overflow-x: hidden; }
   :theme .settings-navigation [role='tab'] {
     position: relative;

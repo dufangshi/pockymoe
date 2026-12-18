@@ -587,7 +587,7 @@ test('execution timeline expands deferred work and keeps the last reply above th
   await expect(rows.first()).not.toContainText('completed');
   expect((await rows.first().boundingBox())!.height).toBeLessThanOrEqual(36);
   expect((await page.locator('.matter-thread-tabs').boundingBox())!.height).toBeLessThanOrEqual(36);
-  await expect(page.getByRole('navigation', { name: 'Workspace threads', exact: true }).locator('[aria-current="page"]')).toContainText('A calmer coding workspace');
+  await expect(page.getByRole('navigation', { name: 'Open threads', exact: true }).locator('[aria-current="page"]')).toContainText('A calmer coding workspace');
   await page.locator('.thread-graph-scroll-container').evaluate((e) => {
     e.scrollTop = e.scrollHeight;
   });

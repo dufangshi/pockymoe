@@ -12,7 +12,8 @@ import {
   builtinFrontendPlugins,
   CONTENT_QUALITY_PLUGIN_ID,
 } from '@pockymoe/thread-ui/builtin-plugins';
-import type { UpstreamConnectionPickerProps } from '@pockymoe/thread-ui';
+import { SettingsDialog, type UpstreamConnectionPickerProps } from '@pockymoe/thread-ui';
+import { useState } from 'react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import { ApiError, request } from '../lib/api';
@@ -1075,7 +1076,8 @@ it('opens the row menu as a keyboard menu and confirms removal with Cancel focus
   expect(items[0]).toHaveFocus();
   fireEvent.keyDown(menu, { key: 'ArrowDown' });
   expect(items[1]).toHaveFocus();
-  fireEvent.keyDown(document, { key: 'Escape' });
+  // Keys go to the focused item, where the menu's keyboard listens.
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
   expect(screen.queryByRole('menu')).toBeNull();
   expect(trigger).toHaveFocus();
   fireEvent.click(trigger);
@@ -1086,6 +1088,38 @@ it('opens the row menu as a keyboard menu and confirms removal with Cancel focus
     name: 'Remove connection from this device?',
   });
   expect(within(confirm).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+});
+
+// §3/§4: inside the Settings window (a Radix dialog that takes Esc on the document in
+// the capture phase) Esc closes only the row menu and returns focus to its ⋯; the next
+// Esc closes the window.
+it('closes only the row menu on Escape inside the Settings window and gives focus back to ⋯', async () => {
+  server(({ path, method }) => {
+    if (path === 'api/management/connections' && method === 'GET')
+      return catalog([local()]);
+    throw Error(`unexpected ${method} ${path}`);
+  });
+  function Window() {
+    const [open, setOpen] = useState(true);
+    return (
+      <MemoryRouter>
+        <SettingsDialog open={open} onOpenChange={setOpen} sections={[]} body={<UpstreamsSettings />} />
+      </MemoryRouter>
+    );
+  }
+  render(<Window />);
+  const dialog = await screen.findByRole('dialog');
+  const trigger = await within(dialog).findByRole('button', { name: 'More actions for Work API' });
+  fireEvent.click(trigger);
+  const menu = screen.getByRole('menu', { name: 'More actions for Work API' });
+  const first = within(menu).getAllByRole('menuitem')[0]!;
+  expect(first).toHaveFocus();
+  fireEvent.keyDown(first, { key: 'Escape' });
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(screen.getByRole('dialog')).toBe(dialog);
+  await waitFor(() => expect(trigger).toHaveFocus());
+  fireEvent.keyDown(trigger, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 });
 
 it('offers a harness its own sign-in to restore, apart from saved connections', async () => {
@@ -1305,7 +1339,8 @@ it('lets the owner open a connection to agents from its menu, where the device s
   expect(calls.at(-1)).toMatchObject({ method: 'PUT', body: { enabled: true } });
   fireEvent.click(within(alpha()).getByRole('button', { name: 'More actions for Alpha' }));
   expect(screen.getByRole('menuitemcheckbox', { name: 'Agents can call it' })).toHaveAttribute('aria-checked', 'true');
-  fireEvent.keyDown(document, { key: 'Escape' });
+  // Keys go to the focused item, where the menu's keyboard listens.
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
   // No item where the device cannot do it.
   fireEvent.click(
     within(screen.getByRole('listitem', { name: 'Beta' })).getByRole('button', { name: 'More actions for Beta' }),

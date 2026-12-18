@@ -28,7 +28,7 @@ test.beforeEach(async ({ page }) => {
   ));
 });
 
-test('workspace tabs include unvisited threads, keep their order and truncate long titles', async ({ page, request }, testInfo) => {
+test('open tabs cross workspaces while the sidebar keeps unvisited threads and long titles truncate', async ({ page, request, isMobile }, testInfo) => {
   const id = await createThread(request);
   const detail = await (await request.get(`${base}/api/threads/${id}`)).json();
   const titles = Array.from({ length: 13 }, (_, i) => `Workspace thread ${i + 1} with a deliberately long descriptive title`);
@@ -43,11 +43,27 @@ test('workspace tabs include unvisited threads, keep their order and truncate lo
   await page.goto(`/threads/${outside}`);
   await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
   await page.goto(`/threads/${id}`);
-  const tabs = page.getByRole('navigation', { name: 'Workspace threads', exact: true });
-  await expect(tabs.locator('a')).toHaveCount(14);
-  await expect(tabs.locator(`a[href="/threads/${outside}"]`)).toHaveCount(0);
+  const tabs = page.getByRole('navigation', { name: 'Open threads', exact: true });
+  await expect(tabs.locator('a')).toHaveCount(2);
+  await expect(tabs.locator(`a[href="/threads/${outside}"]`)).toHaveCount(1);
+  if (isMobile) await page.locator('.matter-topbar [data-icon="sidebar"]').click();
+  const workspace = page.locator('.matter-sidebar [data-testid="workspace-threads"]');
+  await expect(workspace.locator('a.matter-thread-row')).toHaveCount(ids.length);
+  await expect(workspace.locator(`a[href="/threads/${outside}"]`)).toHaveCount(0);
+  const target = `/threads/${ids.at(-1)}`;
+  await workspace.locator(`a[href="${target}"]`).click();
+  await expect(tabs.locator('a')).toHaveCount(3);
+  await expect(tabs.locator(`a[href="${target}"]`)).toHaveAttribute('aria-current', 'page');
   const order = await tabs.locator('a').evaluateAll(elements => elements.map(e => e.getAttribute('href')));
-  const last = tabs.locator('a').last();
+  if (isMobile) {
+    await page.getByRole('button', { name: 'Open threads (3)' }).click();
+    const sheet = page.getByTestId('open-conversations');
+    await expect(sheet.locator('.matter-thread-row')).toHaveCount(3);
+    await sheet.locator(`a[href="/threads/${outside}"]`).click();
+    await expect(sheet).not.toBeVisible();
+  } else await tabs.locator(`a[href="/threads/${outside}"]`).click();
+  await expect(tabs.locator(`a[href="/threads/${outside}"]`)).toHaveAttribute('aria-current', 'page');
+  const last = tabs.locator(`a[href="${target}"]`);
   await last.click();
   await expect(last).toHaveAttribute('aria-current', 'page');
   expect(await tabs.locator('a').evaluateAll(elements => elements.map(e => e.getAttribute('href')))).toEqual(order);
@@ -57,6 +73,55 @@ test('workspace tabs include unvisited threads, keep their order and truncate lo
     await page.emulateMedia({ colorScheme });
     await page.screenshot({ path: testInfo.outputPath(`workspace-tabs-${colorScheme}.png`) });
   }
+});
+
+test('a growing draft does not keep scrolling the conversation after typing stops', async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name.startsWith('mobile'), 'Desktop turn arrows');
+  const id = await createThread(request);
+  const detail = await (await request.get(`${base}/api/threads/${id}`)).json();
+  const at = new Date().toISOString();
+  const turn = {
+    id: `${id}-single`, threadId: id, status: 'completed', startedAt: at, completedAt: at,
+    items: [
+      { id: 'prompt', kind: 'userMessage', text: 'Check the layout', status: 'completed', createdAt: at },
+      { id: 'answer', kind: 'agentMessage', text: Array.from({ length: 8 }, (_, index) => `Paragraph ${index + 1}`).join('\n\n'), responsePhase: 'final', status: 'completed', createdAt: at },
+    ],
+  };
+  await page.route(`**/api/threads/${id}?*`, route => route.fulfill({ json: { ...detail, turns: [turn], totalTurnCount: 1 } }));
+  await page.setViewportSize({ width: 1280, height: 1000 });
+  await page.goto(`/threads/${id}`);
+  const editor = page.getByRole('textbox', { name: 'Prompt', exact: true });
+  const scroll = page.getByTestId('thread-scroll-container');
+  const navigation = page.locator('.thread-jump-nav');
+  await expect(scroll).toContainText('Paragraph 8');
+  await editor.fill('First line');
+  await expect(page.getByTestId('chat-composer')).toHaveAttribute('data-composer-layout', 'expanded');
+  await expect(navigation).toBeVisible();
+  const extraLines = 4;
+  const height = await editor.evaluate(async (node, lines) => {
+    await document.fonts.ready;
+    const end = document.querySelector('[data-timeline-turn]')!.getBoundingClientRect().bottom;
+    const strip = document.querySelector('.thread-jump-latest-cluster')!.getBoundingClientRect().top;
+    return Math.round(innerHeight + end - strip + lines * parseFloat(getComputedStyle(node).lineHeight));
+  }, extraLines);
+  await page.setViewportSize({ width: 1280, height });
+  await expect.poll(() => scroll.evaluate(node => node.scrollTop)).toBe(0);
+  await editor.press('End');
+  await page.keyboard.insertText('\nMore text'.repeat(extraLines));
+  await expect(navigation).toBeHidden();
+  const samples = await scroll.evaluate(async node => {
+    const offsets = [];
+    for (let frame = 0; frame < 24; frame++) {
+      await new Promise(requestAnimationFrame);
+      offsets.push(node.scrollTop);
+    }
+    return offsets;
+  });
+  expect(new Set(samples.slice(4)).size, JSON.stringify(samples)).toBe(1);
+  expect(samples.at(-1)).toBeGreaterThan(0);
+  await page.keyboard.insertText('\nNext line');
+  await expect(page.getByRole('button', { name: 'Jump to previous turn' })).toBeVisible();
+  await expect.poll(() => scroll.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
 });
 
 test('turn navigation changes direction reliably and tool details load only on click', async ({ page, request }, testInfo) => {

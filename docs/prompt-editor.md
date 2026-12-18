@@ -27,6 +27,10 @@ place: the rough text stays and the tidied text is added again.
   `compositionend` the editor is neither read nor written.
 - **A rebuild never leaves the caret at the start.** With a known position it is
   restored; without one the caret goes to the end.
+- **Keep the last line visible while editing.** When an edit or paste leaves the
+  caret on the final line, follow the current scroll extent, including after a
+  wrap or a delayed keyboard scroll. Do not move the selection. A touch, wheel,
+  pointer press, navigation key or loss of focus ends this following behavior.
 - **Nothing is laid out next to the prompt while it is being typed in.** The
   folded composer measures a hidden copy of the prompt to decide its overflow
   mark; that runs only while the composer is folded
@@ -40,8 +44,9 @@ Input problems often happen on one phone with one keyboard and cannot be
 reproduced elsewhere. Opening a thread with `?inputtrace=1` (kept for the
 browser session; `?inputtrace=0` turns it off) shows a strip above the prompt
 with a count, **Copy** and **Clear**. It records the editor's `beforeinput`,
-`input`, composition, focus, selection and editing-key events and every rebuild
-or skipped rebuild of the prompt, each with the time, the text length, the caret
+`input`, paste, scroll (offset and maximum), composition, focus, selection and
+editing-key events and every rebuild or skipped rebuild of the prompt, each
+with the time, the text length, the caret
 position and the number of child nodes. It never records text: only lengths and
 positions (`composer/inputTrace.ts`). The copied report is one event per line.
 

@@ -87,11 +87,14 @@ test('an open thread stays within its request budget while idle, running and hid
   expect((await request.post(`${base}/api/threads/${main.id}/prompt`, { data: { prompt: 'hello' } })).ok()).toBeTruthy();
   await waitForIdle(request, main.id);
 
+  await page.addInitScript(() => localStorage.setItem('pockymoe.phoneDock', 'off'));
+  await page.goto(`/threads/${other.id}`);
+  await expect(page.locator('.matter-thread-tabs a[aria-current="page"]')).toHaveAttribute('href', `/threads/${other.id}`);
   const tally = trackNetwork(page, [main.id, other.id]);
   await page.goto(`/threads/${main.id}`);
   const later = page.getByRole('button', { name: 'Later', exact: true });
   if (await later.isVisible({ timeout: 3000 }).catch(() => false)) await later.click();
-  const tabs = page.getByRole('navigation', { name: 'Workspace threads' });
+  const tabs = page.getByRole('navigation', { name: 'Open threads' });
   const mainStatus = tabs.locator(`a[href="/threads/${main.id}"] [role="img"]`).first();
   const otherStatus = tabs.locator(`a[href="/threads/${other.id}"] [role="img"]`).first();
   await expect(page.locator('[data-turn-id]').first()).toBeVisible();
