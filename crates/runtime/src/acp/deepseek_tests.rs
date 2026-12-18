@@ -41,6 +41,14 @@ for raw in sys.stdin:
         text = params['prompt'][-1]['text']
         with open('submitted', 'a') as log:
             print(model, text, file=log)
+        if text == 'large-tool':
+            def update(body):
+                print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'source','update':body}}), flush=True)
+            update({'sessionUpdate':'tool_call','toolCallId':'capture','kind':'other','title':'Screenshot','status':'in_progress'})
+            update({'sessionUpdate':'tool_call_update','toolCallId':'capture','status':'completed','content':[
+                {'type':'content','content':{'type':'image','mimeType':'image/png','data':'A'*(4*1024*1024)}},
+                {'type':'content','content':{'type':'text','text':'saved capture'}}]})
+            update({'sessionUpdate':'agent_message_chunk','messageId':'answer','content':{'type':'text','text':'finished capture'}})
         if text.startswith('disconnect'):
             bridge.shutdown(socket.SHUT_RDWR)
             if text == 'disconnect-hung':
@@ -115,6 +123,25 @@ async fn prompt(
     )
     .await
     .expect("DSH turn never settled")
+}
+
+#[tokio::test]
+async fn large_tool_image_keeps_the_reply_and_the_next_turn_on_the_same_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AcpRuntime::bound(Provider::Acp, "deepseek", 5000);
+    let first = load(&runtime, dir.path(), GOOD, None).await;
+    let items = prompt(&runtime, "large-tool", GOOD).await.unwrap();
+    let capture = items.iter().find(|item| item.id == "capture").unwrap();
+    assert_eq!(capture.status.as_deref(), Some("completed"));
+    let detail = capture.detail_text.as_deref().unwrap();
+    assert!(detail.contains("saved capture") && detail.contains("image/png"));
+    assert!(items.iter().any(|item| item.text == "finished capture"));
+    assert!(first.0.as_ref().unwrap().connection_open().await);
+    prompt(&runtime, "recover", GOOD).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("submitted")).unwrap(),
+        format!("{GOOD} large-tool\n{GOOD} recover\n")
+    );
 }
 
 #[tokio::test]
