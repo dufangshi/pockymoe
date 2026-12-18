@@ -16,6 +16,7 @@ pub(crate) mod codex_permissions;
 pub(crate) mod context;
 pub use codex_bridge::run as run_codex_app_server_bridge;
 mod deepseek;
+mod deepseek_frame;
 pub use deepseek::{
     resolve_dsh_executable, route as deepseek_route, spawn_standalone_console,
     visible_models as visible_deepseek_models, StandaloneConsole as DshStandaloneConsole,

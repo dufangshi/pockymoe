@@ -360,8 +360,21 @@ impl AcpProcess {
         let reader_process_id = process_id.clone();
         let reader_guard = host_guard.clone();
         let reader_tail = stderr_tail.clone();
+        let frame_limit = if harness == Some("deepseek") {
+            super::deepseek_frame::WIRE_LIMIT
+        } else {
+            MAX_ACP_FRAME
+        };
         tokio::spawn(async move {
-            let reason = match read_loop(stdout, reader_state.clone(), updates_tx, req_tx).await {
+            let reason = match read_loop(
+                stdout,
+                reader_state.clone(),
+                updates_tx,
+                req_tx,
+                frame_limit,
+            )
+            .await
+            {
                 Ok(()) => {
                     // An adapter that cannot start (no Node, a crash) closes stdout as
                     // it exits; name the exit and its last stderr instead of only this.
@@ -597,38 +610,61 @@ async fn read_loop(
     state: Arc<Mutex<RpcState>>,
     updates: mpsc::Sender<Value>,
     requests: mpsc::Sender<(i64, String, Value)>,
+    frame_limit: usize,
 ) -> Result<()> {
     let mut reader = BufReader::new(stdout);
-    while let Some(message) = read_message(&mut reader).await? {
-        dispatch(message, &state, &updates, &requests).await?;
+    while let Some(frame) = read_frame(&mut reader, frame_limit).await? {
+        if frame.len() > MAX_ACP_FRAME {
+            let messages =
+                tokio::task::spawn_blocking(move || super::deepseek_frame::decode(&frame))
+                    .await??;
+            for message in messages {
+                dispatch(message, &state, &updates, &requests).await?;
+            }
+        } else {
+            let message = serde_json::from_slice(&frame)?;
+            drop(frame);
+            dispatch(message, &state, &updates, &requests).await?;
+        }
     }
     Ok(())
 }
 const MAX_ACP_FRAME: usize = 4 * 1024 * 1024;
-async fn read_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<Value>> {
+async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
         line.clear();
         let n = (&mut *reader)
-            .take((MAX_ACP_FRAME + 1) as u64)
+            .take((limit + 1) as u64)
             .read_until(b'\n', &mut line)
             .await?;
         if n == 0 {
             return Ok(None);
         }
-        ensure!(n <= MAX_ACP_FRAME, "ACP frame exceeds transport limit");
-        let text = std::str::from_utf8(&line)?;
-        if text.trim().is_empty() {
+        ensure!(
+            n <= limit,
+            "ACP frame exceeds transport limit ({limit} bytes, newline framing)"
+        );
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if text.to_ascii_lowercase().starts_with("content-length:") {
+        const CONTENT_LENGTH: &[u8] = b"content-length:";
+        if line
+            .get(..CONTENT_LENGTH.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CONTENT_LENGTH))
+        {
+            ensure!(n <= 16384, "ACP headers exceed transport limit");
+            let text = std::str::from_utf8(&line)?;
             let len: usize = text
                 .split_once(':')
                 .and_then(|(_, v)| v.trim().parse().ok())
                 .context("invalid ACP Content-Length")?;
             ensure!(
-                len > 0 && len <= MAX_ACP_FRAME,
-                "ACP frame exceeds transport limit"
+                len > 0 && len <= limit,
+                "ACP frame exceeds transport limit (Content-Length: {len}, limit: {limit} bytes)"
             );
             let mut total = 0;
             loop {
@@ -646,11 +682,11 @@ async fn read_message<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Res
                     break;
                 }
             }
-            let mut body = vec![0; len];
-            reader.read_exact(&mut body).await?;
-            return Ok(Some(serde_json::from_slice(&body)?));
+            line.clear();
+            let received = reader.take(len as u64).read_to_end(&mut line).await?;
+            ensure!(received == len, "unexpected EOF in ACP frame");
         }
-        return Ok(Some(serde_json::from_str(text.trim())?));
+        return Ok(Some(line));
     }
 }
 
@@ -1089,6 +1125,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dsh_length_framing_preserves_the_following_response_and_enforces_its_ceiling() {
+        use super::super::deepseek_frame::{decode, WIRE_LIMIT};
+
+        let update = json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"source", "update":{"sessionUpdate":"tool_call_update",
+                "toolCallId":"read", "status":"failed", "content":[
+                    {"type":"content","content":{"type":"text","text":"x".repeat(MAX_ACP_FRAME)}},
+                    {"type":"content","content":{"type":"text","text":"permission denied"}}
+                ]}
+        }})
+        .to_string();
+        let wire = format!(
+            "Content-Length: {}\r\n\r\n{update}{{\"id\":42,\"result\":{{}}}}\n",
+            update.len()
+        );
+        let mut reader = BufReader::new(wire.as_bytes());
+        let frame = read_frame(&mut reader, WIRE_LIMIT).await.unwrap().unwrap();
+        let messages = decode(&frame).unwrap();
+        assert_eq!(messages.len(), 1);
+        let tool = &messages[0]["params"]["update"];
+        assert_eq!(tool["status"], "failed");
+        assert_eq!(tool["toolCallId"], "read");
+        let preview = tool["content"][0]["content"]["text"].as_str().unwrap();
+        assert!(preview.contains("omitted") && preview.contains("permission denied"));
+        assert!(preview.len() < 1024);
+        let reply = read_frame(&mut reader, WIRE_LIMIT).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply).unwrap(),
+            json!({"id":42,"result":{}})
+        );
+
+        let header = format!("Content-Length: {}\r\n\r\n", WIRE_LIMIT + 1);
+        let mut reader = BufReader::new(header.as_bytes());
+        let error = read_frame(&mut reader, WIRE_LIMIT).await.unwrap_err();
+        assert!(error.to_string().contains("transport limit"));
+    }
+
+    #[tokio::test]
     async fn transport_rejects_oversized_lengths_and_lines_before_dispatch() {
         for bytes in [
             b"Content-Length: 999999999999999\r\n\r\n".to_vec(),
@@ -1096,7 +1170,7 @@ mod tests {
             [b"Content-Length: 2\r\n".as_slice(), &vec![b'x'; 16385]].concat(),
         ] {
             let mut reader = BufReader::new(bytes.as_slice());
-            let error = read_message(&mut reader).await.unwrap_err();
+            let error = read_frame(&mut reader, MAX_ACP_FRAME).await.unwrap_err();
             assert!(error.to_string().contains("transport limit"));
         }
         for bytes in [
@@ -1104,11 +1178,15 @@ mod tests {
             b"Content-Length: 13\r\nContent-Type: application/json\r\n\r\n{\"result\":42}".to_vec(),
         ] {
             let mut reader = BufReader::new(bytes.as_slice());
+            let frame = read_frame(&mut reader, MAX_ACP_FRAME)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
-                read_message(&mut reader).await.unwrap(),
-                Some(json!({"result":42}))
+                serde_json::from_slice::<Value>(&frame).unwrap(),
+                json!({"result":42})
             );
-            assert_eq!(read_message(&mut reader).await.unwrap(), None);
+            assert_eq!(read_frame(&mut reader, MAX_ACP_FRAME).await.unwrap(), None);
         }
     }
 
