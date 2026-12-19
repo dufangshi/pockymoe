@@ -349,6 +349,38 @@ test('only terminal root failures cross the bridge, without raw upstream payload
     start(4);
     onError({ agent: dsh.agent, turn: 4, error: new Error('x'.repeat(900)) });
     assert.equal((await next()).message.length, 501);
+    await watch('fifth');
+    onError({ agent: dsh.agent, turn: '5', error: new Error('string turn') });
+    assert.deepEqual(await next(), { event: 'turnFailed', sessionId: 'session-1', turnId: 'fifth', message: 'string turn' });
+    await watch('sixth');
+    onError({ agent: dsh.agent, error: new Error('before turn start') });
+    assert.deepEqual(await next(), { event: 'turnFailed', sessionId: 'session-1', turnId: 'sixth', message: 'before turn start' });
+    await watch('seventh');
+    onEvent(dsh.agent.session, { type: 'turn/end', data: { turn: '7', reason: fail } });
+    assert.deepEqual(await next(), { event: 'turnFailed', sessionId: 'session-1', turnId: 'seventh', message: 'model not found' });
+  } finally { await stop(server, dsh); }
+});
+
+test('steering injection failures finish the watched turn', async () => {
+  const { server, port, connection } = await supervisor();
+  const dsh = fakeDsh({ agentLoop: {} });
+  dsh.agent.status = 'running';
+  dsh.agent.inject = () => { throw new Error('steering rejected'); };
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const socket = await connection;
+    const next = lines(socket);
+    await next();
+    socket.write(JSON.stringify({ id: 1, method: 'watchTurn', params: { sessionId: 'session-1', turnId: 'steered' } }) + '\n');
+    assert.deepEqual(await next(), { id: 1, result: {} });
+    socket.write(JSON.stringify({ id: 2, method: 'steer', params: { sessionId: 'session-1', prompt: 'Continue' } }) + '\n');
+    const messages = [await next(), await next()];
+    assert.ok(messages.some(message => /steering rejected/.test(message.error?.message ?? '')));
+    assert.ok(messages.some(message => message.event === 'turnFailed'
+      && message.sessionId === 'session-1'
+      && message.turnId === 'steered'
+      && message.message === 'steering rejected'));
   } finally { await stop(server, dsh); }
 });
 

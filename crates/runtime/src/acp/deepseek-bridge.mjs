@@ -189,9 +189,17 @@ export function apply(ctx, config) {
     bindPreset(agent, registry);
   });
   const turnWatches = new WeakMap();
+  const turnNumber = value => {
+    if (Number.isInteger(value)) return value;
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value);
+    return null;
+  };
   const reportFailure = (agent, turn, error) => {
     const watch = turnWatches.get(agent);
-    if (!watch || !Number.isInteger(turn) || watch.turn !== turn || !root(agent)) return;
+    if (!watch || !root(agent)) return;
+    const number = turnNumber(turn);
+    if (watch.turn !== null && number !== null && watch.turn !== number) return;
+    if (number !== null) watch.turn = number;
     turnWatches.delete(agent);
     const { message } = remoteErrorInfo('turn', error);
     send({ event: 'turnFailed', sessionId: String(agent.id), turnId: watch.turnId, message });
@@ -204,10 +212,11 @@ export function apply(ctx, config) {
     if (event?.type === 'turn/start' || event?.type === 'turn/end') {
       const owner = liveList().find(agent => agent.session === session);
       const watch = turnWatches.get(owner);
-      if (!watch || !Number.isInteger(event.data?.turn)) return;
-      if (event.type === 'turn/start') watch.turn = event.data.turn;
-      else if (event.data.reason?.kind === 'error') reportFailure(owner, event.data.turn, event.data.reason.error);
-      else if (watch.turn === event.data.turn) watch.turn = null;
+      const turn = turnNumber(event.data?.turn);
+      if (!watch || turn === null) return;
+      if (event.type === 'turn/start') watch.turn = turn;
+      else if (event.data.reason?.kind === 'error') reportFailure(owner, turn, event.data.reason.error);
+      else if (watch.turn === turn) watch.turn = null;
       return;
     }
     const usage = event?.type === 'assistant/message' ? event.data?.usage : undefined;
@@ -401,8 +410,13 @@ export function apply(ctx, config) {
         // No await between checking the loop and admission. inject targets the
         // next step without wakeup, so a finishing loop cannot start a new turn.
         if (agent.status !== 'running') return { outcome: 'promptRequired', reason: 'noRunningTurn' };
-        agent.inject(Object.freeze({ id: randomUUID(), role: 'user', source: Object.freeze({ kind: 'user' }),
-          content: Object.freeze([Object.freeze({ type: 'text', text: params.prompt })]) }));
+        try {
+          agent.inject(Object.freeze({ id: randomUUID(), role: 'user', source: Object.freeze({ kind: 'user' }),
+            content: Object.freeze([Object.freeze({ type: 'text', text: params.prompt })]) }));
+        } catch (error) {
+          reportFailure(agent, null, error);
+          throw error;
+        }
         return { outcome: 'injected' };
       }
       case 'snapshot': return snapshot(ctx, invoker);
