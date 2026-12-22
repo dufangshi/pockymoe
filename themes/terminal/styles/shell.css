@@ -57,17 +57,17 @@
 :theme .thread-ui-shell .matter-workbench .matter-thread-row[aria-current='page'] small { opacity: 0.75; }
 /* The row's agent count and menu sit beside the inverted row, on its fill: they
    take its inverted text colour so they stay readable. */
-:theme .thread-ui-shell .matter-workbench .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > :is(.matter-agent-toggle, .recent-thread-actions) { color: var(--theme-bg); }
+:theme .thread-ui-shell .matter-workbench .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > :is(.matter-agent-toggle, .recent-thread-actions, .matter-thread-close) { color: var(--theme-bg); }
 /* Pressed, hovered or (the menu) open, they stay on the row's fill: a tint of its text
    colour, never the page's hover fill (which would put inverted text on a
    page-coloured patch). A running robot takes the other mode's ok colour. */
-:theme .thread-ui-shell .matter-workbench .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > :is(.matter-agent-toggle, .recent-thread-actions):active,
+:theme .thread-ui-shell .matter-workbench .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > :is(.matter-agent-toggle, .recent-thread-actions, .matter-thread-close):active,
 :theme .thread-ui-shell .matter-workbench .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > .recent-thread-actions[aria-expanded='true'] {
   background: color-mix(in srgb, var(--theme-bg) 16%, transparent);
   color: var(--theme-bg);
 }
 @media (hover: hover) {
-  :theme .thread-ui-shell .matter-workbench .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > :is(.matter-agent-toggle, .recent-thread-actions):hover {
+  :theme .thread-ui-shell .matter-workbench .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > :is(.matter-agent-toggle, .recent-thread-actions, .matter-thread-close):hover {
     background: color-mix(in srgb, var(--theme-bg) 16%, transparent);
     color: var(--theme-bg);
   }

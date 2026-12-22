@@ -6,11 +6,11 @@ import { DatabaseSync } from 'node:sqlite';
 
 const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}`;
 test.use({ actionTimeout: 10_000 });
-async function createThread(request: APIRequestContext) {
+async function createThread(request: APIRequestContext, title = 'Timeline interactions') {
   const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, randomUUID());
   await mkdir(absPath, { recursive: true });
   const workspace = await (await request.post(`${base}/api/workspaces`, { data: { absPath, label: 'Timeline regression' } })).json();
-  const response = await request.post(`${base}/api/threads/start`, { data: { workspaceId: workspace.id, title: 'Timeline interactions', provider: 'acp', agentId: 'codex', model: 'ios-e2e-stream', approvalMode: 'yolo' } });
+  const response = await request.post(`${base}/api/threads/start`, { data: { workspaceId: workspace.id, title, provider: 'acp', agentId: 'codex', model: 'ios-e2e-stream', approvalMode: 'yolo' } });
   expect(response.ok()).toBeTruthy();
   const value = await response.json();
   return value.id ?? value.thread.id as string;
@@ -73,6 +73,29 @@ test('open tabs cross workspaces while the sidebar keeps unvisited threads and l
     await page.emulateMedia({ colorScheme });
     await page.screenshot({ path: testInfo.outputPath(`workspace-tabs-${colorScheme}.png`) });
   }
+});
+
+test('phone open threads can close tabs beside the menu without deleting threads', async ({ page, request, isMobile }) => {
+  test.skip(!isMobile, 'Phone open threads sheet');
+  const ids = [];
+  const tabs = page.locator('.matter-thread-tabs');
+  for (const title of ['First', 'Second', 'Third']) {
+    const id = await createThread(request, title);
+    ids.push(id);
+    await page.goto(`/threads/${id}`);
+    await expect(tabs.locator('a[aria-current=page]')).toHaveAttribute('href', `/threads/${id}`);
+  }
+  await page.getByRole('button', { name: 'Open threads (3)' }).tap();
+  const sheet = page.getByTestId('open-conversations');
+  const first = sheet.locator('.matter-thread-entry').filter({ hasText: 'First' });
+  await expect(first.locator('.recent-thread-actions')).toBeVisible();
+  await first.getByRole('button', { name: 'Close First', exact: true }).tap();
+  await expect(sheet.locator('.matter-thread-row')).toHaveCount(2);
+  await expect(tabs.locator('a[aria-current=page]')).toHaveAttribute('href', `/threads/${ids[2]}`);
+  await sheet.getByRole('button', { name: 'Close Third', exact: true }).tap();
+  await expect(tabs.locator('a')).toHaveCount(1);
+  await expect(tabs.locator('a[aria-current=page]')).toHaveAttribute('href', `/threads/${ids[1]}`);
+  for (const id of [ids[0], ids[2]]) expect((await request.get(`${base}/api/threads/${id}`)).ok()).toBeTruthy();
 });
 
 test('a growing draft does not keep scrolling the conversation after typing stops', async ({ page, request }, testInfo) => {
