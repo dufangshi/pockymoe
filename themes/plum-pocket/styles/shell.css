@@ -994,6 +994,8 @@
   :theme .thread-ui-shell .matter-workbench .matter-phone-sheet .matter-thread-row:not([aria-current='page']):has(> .matter-status-dot[data-status='unread']) .matter-thread-copy > span { color: var(--theme-fg); }
   :theme .thread-ui-shell .matter-workbench .matter-phone-sheet .matter-agent-threads-summary { background: var(--theme-accent-soft); color: var(--theme-fg-soft) !important; }
   :theme .thread-ui-shell .matter-workbench .matter-phone-sheet .matter-thread-entry > .recent-thread-actions { color: var(--theme-fg-muted); }
+  :theme .thread-ui-shell .matter-workbench .matter-phone-sheet .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > :is(.recent-thread-actions, .matter-thread-close) { color: var(--plum-chrome-fg); }
+  :theme .thread-ui-shell .matter-workbench .matter-phone-sheet .matter-thread-entry:has(> .matter-thread-row[aria-current='page']) > .matter-thread-close:active { background: var(--plum-chrome-hover); }
   /* The agent count beside a cream row takes the row's ink; on the plum pocket it keeps the chrome's. */
   :theme .thread-ui-shell .matter-workbench .matter-phone-sheet .matter-thread-entry:not(:has(> .matter-thread-row[aria-current='page'])) > .matter-agent-toggle { color: var(--theme-fg-soft); }
   :theme .thread-ui-shell .matter-workbench .matter-phone-sheet .matter-thread-entry:not(:has(> .matter-thread-row[aria-current='page'])) > .matter-agent-toggle:is(:active, [aria-expanded='true']) { color: var(--theme-fg); }
