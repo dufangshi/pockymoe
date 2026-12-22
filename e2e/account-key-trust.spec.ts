@@ -210,6 +210,43 @@ test('preview leases authorize bound Web, CLI and thread-recipient previews whil
   }
 });
 
+async function resetWithAdmin(relay: Awaited<ReturnType<typeof fixture>>, userId: string) {
+  const response = await fetch(relay.base + '/relay/auth/login', { method: 'POST',
+    headers: { 'content-type': 'application/json', origin: relay.base },
+    body: JSON.stringify({ identifier: 'sharing-admin', password: relay.password }) });
+  expect(response.status).toBe(200);
+  const cookie = response.headers.get('set-cookie')!.split(';')[0];
+  const temporary = randomBytes(24).toString('hex');
+  relay.secrets.push(cookie, cookie.split('=')[1], temporary);
+  ok(await relay.api(`/relay/admin/users/${userId}/reset-password`, 'POST', { password: temporary }, cookie), 'Admin temporary reset');
+  return temporary;
+}
+
+test('ordinary sign-in accepts a temporary password and recovers the original vault', async ({ browser }, info) => {
+  const relay = await fixture(browser, info);
+  try {
+    const owner = await relay.account('temporary-login');
+    const temporary = await resetWithAdmin(relay, owner.userId);
+    const { page } = await relay.context();
+    await page.goto(relay.base + '/relay-portal?returnTo=%2Frelay-account');
+    await page.getByLabel('Email or username', { exact: true }).fill(`${owner.username}@example.test`);
+    await page.getByLabel('Password', { exact: true }).fill(temporary);
+    const login = page.waitForRequest(request => request.url().endsWith('/relay/auth/login'));
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    expect(Object.keys((await login).postDataJSON()).sort()).toEqual(['authKey', 'identifier']);
+    await expect(page.getByRole('heading', { name: 'Set a new password', exact: true })).toBeVisible();
+    const replacement = randomBytes(24).toString('hex');
+    relay.secrets.push(replacement);
+    await page.getByLabel('Recovery code', { exact: true }).fill(owner.recovery);
+    await page.getByLabel('New password', { exact: true }).fill(replacement);
+    await page.getByLabel('Confirm password', { exact: true }).fill(replacement);
+    await page.getByRole('button', { name: 'Reset password', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Sign-in and security', exact: true })).toBeVisible();
+    const restored = await relay.login({ ...owner, password: replacement });
+    expect(restored.accountKeyId).toBe(owner.accountKeyId);
+  } finally { await relay.close(); }
+});
+
 test('account key registration, enrollment, browser trust and recovery', async ({ browser }, info) => {
   test.setTimeout(300_000);
   const mobile = info.project.name === 'mobile-chromium';
@@ -404,13 +441,7 @@ test('account key registration, enrollment, browser trust and recovery', async (
     f.events.push('Legacy account upgraded with forced long password and confirmed recovery');
 
     // Admin reset changes the relay credential but cannot decrypt the vault.
-    const adminLogin = await fetch(f.base + '/relay/auth/login', { method: 'POST',
-      headers: { 'content-type': 'application/json', origin: f.base },
-      body: JSON.stringify({ identifier: 'sharing-admin', password: f.password }) });
-    expect(adminLogin.status).toBe(200);
-    const adminCookie = adminLogin.headers.get('set-cookie')!.split(';')[0]; f.secrets.push(adminCookie, adminCookie.split('=')[1]);
-    const temporaryPassword = f.password + '-temporary'; f.secrets.push(temporaryPassword);
-    ok(await f.api(`/relay/admin/users/${owner.userId}/reset-password`, 'POST', { password: temporaryPassword }, adminCookie), 'Admin temporary reset');
+    const temporaryPassword = await resetWithAdmin(f, owner.userId);
     const reset = await f.context();
     await reset.page.goto(f.base + '/relay-portal?returnTo=%2Frelay-account');
     await reset.page.getByRole('button', { name: 'Forgot password?', exact: true }).click();

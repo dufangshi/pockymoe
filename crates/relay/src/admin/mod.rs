@@ -754,6 +754,29 @@ pub(crate) struct ResetPasswordInput {
     password: String,
 }
 
+pub(super) fn temporary_login_key(
+    password: &str,
+    salt: &[u8; 16],
+) -> Result<zeroize::Zeroizing<String>> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    use unicode_normalization::UnicodeNormalization;
+    use zeroize::Zeroizing;
+
+    let normalized = Zeroizing::new(password.nfc().collect::<String>());
+    let params = Params::new(65536, 3, 1, Some(32)).map_err(|error| anyhow::anyhow!(error))?;
+    let mut master = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(normalized.as_bytes(), salt, &mut *master)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<Sha256>::new(None, &*master)
+        .expand(b"pockymoe-relay-auth-v1", &mut *key)
+        .map_err(|_| anyhow::anyhow!("Temporary login key derivation failed"))?;
+    Ok(Zeroizing::new(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.as_slice()),
+    ))
+}
+
 pub(crate) async fn admin_reset_password(
     Path(user_id): Path<String>,
     headers: HeaderMap,
@@ -784,20 +807,57 @@ pub(crate) async fn admin_reset_password(
         )
             .into_response();
     }
-    let oauth_only = crate::account::oauth_only(&conn, &user_id);
-    let Ok((salt, hash)) = hash_password(&body.password) else {
+    let Ok(vault) = account::vault(&conn, &user_id) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    drop(conn);
+    let encoding = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut kdf_salt = [0u8; 16];
+    let standard_salt = vault.as_ref().and_then(|value| {
+        let salt = value["kdf"]["salt"].as_str()?;
+        (value["kdf"] == account::default_kdf(salt)).then_some(salt)
+    });
+    if let Some(salt) = standard_salt {
+        if encoding.decode_slice(salt, &mut kdf_salt) != Ok(16) {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    } else {
+        OsRng.fill_bytes(&mut kdf_salt);
+    }
+    let Ok(permit) = ANONYMOUS_PASSWORD_WORK.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let hashes = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
+        let password = zeroize::Zeroizing::new(body.password);
+        let login_key = temporary_login_key(&password, &kdf_salt)?;
+        Ok((hash_password(&password)?, hash_password(&login_key)?))
+    })
+    .await;
+    let Ok(Ok(((salt, hash), (auth_salt, auth_hash)))) = hashes else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let conn = state.store.conn.lock().await;
+    if !authenticated_admin_user(&conn, &state.store.session_secret, &headers, &query)
+        .is_some_and(|current| current.id == admin.id)
+    {
+        return unauthorized();
+    }
+    let oauth_only = account::oauth_only(&conn, &user_id);
     let result = (|| -> Result<()> {
         let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE relay_users SET password_salt=?1,password_hash=?2 WHERE id=?3",
+        if tx.execute(
+            "UPDATE relay_users SET password_salt=?1,password_hash=?2 WHERE id=?3 AND role<>'admin'",
             params![salt, hash, user_id],
-        )?;
+        )? != 1 {
+            bail!("Reset target changed");
+        }
         // Every non-admin reset is a one-time temporary password, including
         // accounts that still need first-vault setup with legacy upgrade disabled.
-        tx.execute("INSERT INTO relay_account_auth(user_id,oauth_only,reset_pending,reset_consumed) VALUES (?1,?2,1,0)
-            ON CONFLICT(user_id) DO UPDATE SET reset_pending=1,reset_consumed=0,auth_salt=NULL,auth_hash=NULL",params![user_id,oauth_only])?;
+        tx.execute("INSERT INTO relay_account_auth(user_id,oauth_only,reset_pending,reset_consumed,reset_kdf_salt,reset_auth_salt,reset_auth_hash) VALUES (?1,?2,1,0,?3,?4,?5)
+            ON CONFLICT(user_id) DO UPDATE SET reset_pending=1,reset_consumed=0,auth_salt=NULL,auth_hash=NULL,
+            reset_kdf_salt=excluded.reset_kdf_salt,reset_auth_salt=excluded.reset_auth_salt,reset_auth_hash=excluded.reset_auth_hash",
+            params![user_id,oauth_only,encoding.encode(kdf_salt),auth_salt,auth_hash])?;
         tx.commit()?;
         Ok(())
     })();

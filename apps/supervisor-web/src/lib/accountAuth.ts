@@ -84,6 +84,12 @@ export async function finishAccountLogin(userId: string, user?: { username?: str
   }
   try {
     if (attempt.expires <= Date.now()) throw new AccountTrustError('accountUnlockExpired');
+    if (!attempt.recovery) {
+      const session = await accountSessionState();
+      if (session?.recovery || session?.setupRequired) {
+        return { setup: session.setupRequired, recovery: session.recovery };
+      }
+    }
     const vault = await accountRequest<Vault>('relay/account/vault'); await checkVault(vault, userId);
     if (attempt.kdf && (['name', 'memoryKiB', 'iterations', 'parallelism', 'salt'] as const).some(k => attempt.kdf![k] !== vault.kdf[k])) throw new AccountTrustError('accountVaultInvalid');
     const data = await decryptVault(vault, attempt.wrapKey, attempt.recovery ? 'recovery' : 'password', userId);

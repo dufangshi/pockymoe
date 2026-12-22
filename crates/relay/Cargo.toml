@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -26,6 +27,8 @@ subtle = "2"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+unicode-normalization = "0.1"
+zeroize = "1"
 url.workspace = true
 uuid.workspace = true
 totp-rs = { version = "5.7", features = ["otpauth", "gen_secret", "serde_support"] }

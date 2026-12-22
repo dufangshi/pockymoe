@@ -20,6 +20,7 @@ fn recovery_key() -> String {
         .into()
 }
 const PASSWORD: &str = "synthetic legacy test password";
+const TEMPORARY_WEB_AUTH_KEY: &str = "o13b1c7czxOaZdfjhdccAZiGZIxHzML6k8j3TC7E4q0";
 // Saturation tests and endpoint-rule tests share the production work pools.
 static LOGIN_TESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -1882,6 +1883,107 @@ async fn admin_reset(f: &Fixture) {
     );
 }
 #[tokio::test]
+async fn admin_reset_accepts_web_login_once_and_only_for_recovery() {
+    let fixture = Fixture::new("reset-web-login").await;
+    fixture.register().await;
+    admin_reset(&fixture).await;
+    let login = |body| fixture.json(Method::POST, "/relay/auth/login", None, body);
+    let derived = json!({"identifier":"VECTOR@example.test","authKey":TEMPORARY_WEB_AUTH_KEY});
+    let explicit = json!({"identifier":"vector-user","password":PASSWORD});
+    let (status, result) = login(derived.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["account"]["recovery"], true);
+    assert_eq!(result["account"]["hasVault"], true);
+    assert_eq!(login(derived.clone()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(login(explicit.clone()).await.0, StatusCode::UNAUTHORIZED);
+    admin_reset(&fixture).await;
+    assert_eq!(login(explicit).await.0, StatusCode::OK);
+    assert_eq!(login(derived).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn admin_reset_web_login_replaces_both_credentials_and_normalizes_unicode() {
+    let fixture = Fixture::new("reset-web-replacement").await;
+    fixture.register().await;
+    admin_reset(&fixture).await;
+    let admin = fixture.token("admin", FULL).await;
+    let (status, _) = fixture
+        .json(
+            Method::POST,
+            &format!("/relay/admin/users/{ACCOUNT_USER}/reset-password"),
+            Some(&admin),
+            json!({"password":"synthetic cafe\u{301} reset password"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let login = |body| fixture.json(Method::POST, "/relay/auth/login", None, body);
+    for stale in [
+        json!({"identifier":"vector-user","password":PASSWORD}),
+        json!({"identifier":"vector-user","authKey":TEMPORARY_WEB_AUTH_KEY}),
+    ] {
+        assert_eq!(login(stale).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (status, result) = login(
+        json!({"identifier":"vector-user","authKey":"uX9T5o3B-44d45fbVuqQlVUcH-llrC4vALaQZtqFpSg"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["account"]["recovery"], true);
+}
+
+#[tokio::test]
+async fn admin_reset_web_login_without_vault_uses_same_kdf_for_email_and_username() {
+    let fixture = Fixture::new("reset-web-no-vault").await;
+    let user = "a45aed3e-2f46-4b9c-93c1-e6f9d80c51e4";
+    let admin = fixture.token("admin", FULL).await;
+    let (status, _) = fixture
+        .json(
+            Method::POST,
+            &format!("/relay/admin/users/{user}/reset-password"),
+            Some(&admin),
+            json!({"password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let email = format!("{user}@example.test");
+    let mut responses = Vec::new();
+    for login in [user, email.as_str()] {
+        let response: Value = fixture
+            .req(Method::GET, &format!("/relay/auth/kdf?login={login}"), None)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        responses.push(response);
+    }
+    assert_eq!(responses[0], responses[1]);
+    let salt = responses[0]["kdf"]["salt"].as_str().unwrap();
+    assert_eq!(
+        responses[0],
+        json!({"mode":"account","kdf":account::default_kdf(salt)})
+    );
+    let bytes: [u8; 16] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(salt)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let key = admin::temporary_login_key(PASSWORD, &bytes).unwrap();
+    let (status, result) = fixture
+        .json(
+            Method::POST,
+            "/relay/auth/login",
+            None,
+            json!({"identifier":email,"authKey":key.as_str()}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["account"]["setupRequired"], true);
+    assert_eq!(result["account"]["hasVault"], false);
+}
+
+#[tokio::test]
 async fn admin_reset_preserves_vault_replaces_login_once_and_limits_session_until_slot_repair() {
     let f = Fixture::new("account-admin-reset").await;
     let original = f.register().await;
@@ -2058,6 +2160,16 @@ async fn reset_session_can_delete_vault_without_current_key_and_temporary_passwo
 
 #[tokio::test]
 async fn temporary_reset_password_requires_second_factor_and_preserves_recovery_mode() {
+    check_reset_second_factor(json!({"login":"vector-user","password":PASSWORD})).await;
+}
+
+#[tokio::test]
+async fn temporary_reset_web_login_requires_second_factor_and_preserves_recovery_mode() {
+    check_reset_second_factor(json!({"identifier":"vector-user","authKey":TEMPORARY_WEB_AUTH_KEY}))
+        .await;
+}
+
+async fn check_reset_second_factor(credentials: Value) {
     let f = Fixture::new("account-reset-factor").await;
     f.register().await;
     admin_reset(&f).await;
@@ -2081,7 +2193,7 @@ async fn temporary_reset_password_requires_second_factor_and_preserves_recovery_
                 format!("remote_codex_trusted_browser={trusted}"),
             )
             .header(header::ORIGIN, &f.base)
-            .json(&json!({"login":"vector-user","password":PASSWORD}))
+            .json(&credentials)
             .send()
             .await
             .unwrap()

@@ -1202,6 +1202,17 @@ struct LoginRefusal {
     code: &'static str,
 }
 
+fn login_key_verifier(conn: &Connection, user: &str, reset: bool) -> Option<(String, String)> {
+    let sql = if reset {
+        "SELECT reset_auth_salt,reset_auth_hash FROM relay_account_auth
+         WHERE user_id=?1 AND reset_pending=1 AND reset_consumed=0 AND reset_auth_hash IS NOT NULL"
+    } else {
+        "SELECT auth_salt,auth_hash FROM relay_account_auth WHERE user_id=?1 AND auth_hash IS NOT NULL"
+    };
+    conn.query_row(sql, [user], |row| Ok((row.get(0)?, row.get(1)?)))
+        .ok()
+}
+
 /// Finds why `login` cannot sign in (disabled, waiting for approval, not
 /// approved). The reason is told only after the secret matches this hash, so
 /// a caller without the password learns nothing beyond the generic 401.
@@ -1221,15 +1232,7 @@ fn login_refusal(conn: &Connection, login: &str, key_login: bool) -> Option<Logi
             return None;
         }
         let (salt, hash) = if key_login {
-            conn.query_row(
-                "SELECT auth_salt,auth_hash FROM relay_account_auth
-                 WHERE user_id=?1 AND auth_hash IS NOT NULL",
-                [&id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()?
+            login_key_verifier(conn, &id, account::reset_available(conn, &id))?
         } else {
             (salt, hash)
         };
@@ -1312,15 +1315,26 @@ async fn login(
         "SELECT id,password_salt,password_hash FROM relay_users WHERE (username=?1 OR email=?1) AND enabled=1",[&ident],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().ok().flatten();
     // Only an existing account's ID is audited on failure, never the name tried.
     let attempted = row.as_ref().map(|(id, _, _)| id.clone());
-    let row = row.and_then(|(id,salt,hash)| {
-        let user = load_user_by_id(&conn,&id)?;
-        if !key_login && body.upgrade && account::has_vault(&conn,&id) {return None;}
-        if user.role == "admin" { return (!key_login).then_some((id,salt,hash)); }
-        if !key_login && account::reset_available(&conn,&id) { return Some((id,salt,hash)); }
-        if account::oauth_only(&conn,&id) { return None; }
+    let reset = attempted
+        .as_deref()
+        .is_some_and(|user| account::reset_available(&conn, user));
+    let row = row.and_then(|(id, salt, hash)| {
+        let user = load_user_by_id(&conn, &id)?;
+        if !key_login && body.upgrade && account::has_vault(&conn, &id) {
+            return None;
+        }
+        if user.role == "admin" {
+            return (!key_login).then_some((id, salt, hash));
+        }
+        if !reset && account::oauth_only(&conn, &id) {
+            return None;
+        }
         if key_login {
-            conn.query_row("SELECT auth_salt,auth_hash FROM relay_account_auth WHERE user_id=?1 AND auth_hash IS NOT NULL",[&id],|r|Ok((id.clone(),r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().ok().flatten()
-        } else if body.upgrade && account::legacy_password_allowed(&conn,&id) { Some((id,salt,hash)) } else { None }
+            let (salt, hash) = login_key_verifier(&conn, &id, reset)?;
+            return Some((id, salt, hash));
+        }
+        (reset || (body.upgrade && account::legacy_password_allowed(&conn, &id)))
+            .then_some((id, salt, hash))
     });
     let refusal = if row.is_none() {
         login_refusal(&conn, &ident, key_login)
@@ -1379,7 +1393,9 @@ async fn login(
         }
     };
     // Recheck the exact credential after the slow hash; reset/disable may have raced it.
-    let table_check = if key_login {
+    let table_check = if key_login && reset {
+        "SELECT EXISTS(SELECT 1 FROM relay_account_auth a JOIN relay_users u ON u.id=a.user_id WHERE a.user_id=?1 AND a.reset_auth_salt=?2 AND a.reset_auth_hash=?3 AND a.reset_pending=1 AND a.reset_consumed=0 AND u.enabled=1 AND u.role<>'admin')"
+    } else if key_login {
         "SELECT EXISTS(SELECT 1 FROM relay_account_auth a JOIN relay_users u ON u.id=a.user_id WHERE a.user_id=?1 AND a.auth_salt=?2 AND a.auth_hash=?3 AND u.enabled=1 AND a.oauth_only=0)"
     } else {
         "SELECT EXISTS(SELECT 1 FROM relay_users WHERE id=?1 AND password_salt=?2 AND password_hash=?3 AND enabled=1)"
@@ -1395,7 +1411,9 @@ async fn login(
     let Some(user) = load_user_by_id(&conn, &id) else {
         return unauthorized();
     };
-    let reset = !key_login && account::reset_available(&conn, &id);
+    if reset != account::reset_available(&conn, &id) {
+        return unauthorized();
+    }
     if !key_login && !reset && user.role != "admin" && !account::legacy_password_allowed(&conn, &id)
     {
         return unauthorized();

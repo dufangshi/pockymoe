@@ -32,7 +32,7 @@
 
 丢失手机时使用二步验证恢复码或已登记 Passkey 登录，重新设置因素并生成新恢复码。如果同时丢失全部因素和恢复码，UI 不提供绕过验证的入口，管理员重置密码也仍要求二步验证；需要可信运维恢复流程。没有邮件重置 MFA 的捷径，也不应直接删除 session-secret“修复”登录。
 
-忘记账户密码时，在登录页选择「Forgot password?」→「Recovery code」，输入账户恢复码并设置新密码。管理员在管理面板重置已有 vault 的账户时，设置的是一次性临时密码，旧密码随即不能登录；用户在登录页选择「Forgot password?」→「Admin password」登录后，仍须输入账户恢复码并设置新密码，或者选择「I don't have my recovery code」用新账户密钥重新开始（Start over，每台已绑定设备都要在本机重新绑定）。Start over 之后、新 vault 建好之前，旧的账户恢复码仍可登录（进入待保护会话），密码则不能。对尚未保护的账户，用临时密码登录后直接进入「Secure your account」。
+忘记账户密码时，在登录页选择「Forgot password?」→「Recovery code」，输入账户恢复码并设置新密码。管理员在管理面板重置已有 vault 的账户时，设置的是一次性临时密码，旧密码随即不能登录；用户可在登录页直接输入临时密码（旧版 Relay 签发的临时密码从「Forgot password?」→「Admin password」登录）。登录后仍须输入账户恢复码并设置新密码，或者选择「I don't have my recovery code」用新账户密钥重新开始（Start over，每台已绑定设备都要在本机重新绑定）。Start over 之后、新 vault 建好之前，旧的账户恢复码仍可登录（进入待保护会话），密码则不能。对尚未保护的账户，用临时密码登录后直接进入「Secure your account」。
 
 ## 设备身份与更换
 
