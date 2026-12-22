@@ -33,7 +33,7 @@ On the sign-in page choose **Forgot password?** → **Recovery code**, and enter
 
 ## Admin password {#admin-reset}
 
-Without a recovery code, ask the relay administrator for a temporary password, then sign in with **Forgot password?** → **Admin password**. Afterwards:
+You can enter a temporary password from the relay administrator on the regular sign-in page. For a password issued by an older relay, use **Forgot password?** → **Admin password**. The password works once, and you still need your second factor if you set one up. After signing in:
 
 - With your recovery code: enter it and a new password; all devices and data stay.
 - Without it: you can only **Start over** with a new account key.

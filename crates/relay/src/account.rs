@@ -98,6 +98,9 @@ pub(crate) fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     for (column, definition) in [
         ("reset_pending", "INTEGER NOT NULL DEFAULT 0"),
         ("reset_consumed", "INTEGER NOT NULL DEFAULT 0"),
+        ("reset_kdf_salt", "TEXT"),
+        ("reset_auth_salt", "TEXT"),
+        ("reset_auth_hash", "TEXT"),
     ] {
         if conn
             .prepare(&format!("SELECT {column} FROM relay_account_auth LIMIT 0"))
@@ -118,7 +121,7 @@ pub(crate) fn legacy_password_allowed(conn: &Connection, user: &str) -> bool {
     !has_vault(conn,user) && !conn.query_row("SELECT EXISTS(SELECT 1 FROM relay_account_auth WHERE user_id=?1 AND reset_consumed=1)",[user],|r|r.get::<_,bool>(0)).unwrap_or(true)
 }
 pub(crate) fn consume_reset(conn: &Connection, user: &str) -> Result<(), Failure> {
-    let changed = conn.execute("UPDATE relay_account_auth SET reset_consumed=1 WHERE user_id=?1 AND reset_pending=1 AND reset_consumed=0",[user]).map_err(internal)?;
+    let changed = conn.execute("UPDATE relay_account_auth SET reset_consumed=1,reset_kdf_salt=NULL,reset_auth_salt=NULL,reset_auth_hash=NULL WHERE user_id=?1 AND reset_pending=1 AND reset_consumed=0",[user]).map_err(internal)?;
     if changed == 1 {
         Ok(())
     } else {
@@ -131,7 +134,7 @@ pub(crate) fn consume_reset(conn: &Connection, user: &str) -> Result<(), Failure
 }
 fn clear_reset(conn: &Connection, user: &str) -> Result<(), Failure> {
     conn.execute(
-        "UPDATE relay_account_auth SET reset_consumed=CASE WHEN reset_pending=1 THEN 1 ELSE reset_consumed END,reset_pending=0 WHERE user_id=?1",
+        "UPDATE relay_account_auth SET reset_consumed=CASE WHEN reset_pending=1 THEN 1 ELSE reset_consumed END,reset_pending=0,reset_kdf_salt=NULL,reset_auth_salt=NULL,reset_auth_hash=NULL WHERE user_id=?1",
         [user],
     )
     .map_err(internal)?;
@@ -442,6 +445,9 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 struct KdfQuery {
     login: String,
 }
+pub(crate) fn default_kdf(salt: &str) -> Value {
+    json!({"name":"argon2id","memoryKiB":65536,"iterations":3,"parallelism":1,"salt":salt})
+}
 async fn kdf(
     State(state): State<Arc<AppState>>,
     Query(query): Query<KdfQuery>,
@@ -460,7 +466,16 @@ async fn kdf(
         .optional()
         .map_err(internal)?;
     let known = match user.as_deref() {
-        Some(user) => vault(&conn, user)?.map(|v| v["kdf"].clone()),
+        Some(user) => {
+            let reset_salt: Option<String> = conn.query_row(
+                "SELECT reset_kdf_salt FROM relay_account_auth WHERE user_id=?1 AND reset_pending=1 AND reset_consumed=0 AND reset_kdf_salt IS NOT NULL",
+                [user], |row| row.get(0),
+            ).optional().map_err(internal)?;
+            match reset_salt {
+                Some(salt) => Some(default_kdf(&salt)),
+                None => vault(&conn, user)?.map(|value| value["kdf"].clone()),
+            }
+        }
         // A waiting or rejected registration answers with its own KDF, like an
         // account; its owner's sign-in then learns the outcome (`login`).
         None => crate::registration_kdf(&conn, &login),
@@ -470,7 +485,7 @@ async fn kdf(
     mac.update(b"pockymoe-fake-kdf-v1\n");
     mac.update(login.as_bytes());
     let salt = B64.encode(&mac.finalize().into_bytes()[..16]);
-    let value = json!({"mode":"account","kdf":known.unwrap_or_else(|| json!({"name":"argon2id","memoryKiB":65536,"iterations":3,"parallelism":1,"salt":salt}))});
+    let value = json!({"mode":"account","kdf":known.unwrap_or_else(|| default_kdf(&salt))});
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 async fn read_vault(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {

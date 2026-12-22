@@ -245,6 +245,19 @@ it('blocks a relay downgrade to legacy for a previously verified login identifie
   await expect(auth.startAccountLogin('USER', 'local')).rejects.toMatchObject({ code: 'accountLoginDowngrade' });
   expect(state.fetch.mock.calls.slice(before)).toHaveLength(1);
 });
+it.each([true, false])('discards the regular login key after a temporary password challenge (vault: %s)', async hasVault => {
+  const wrapKey = c.decode64(vectors.derivation.wrapKey);
+  state.derive.mockResolvedValueOnce({ authKey: vectors.derivation.authKey, wrapKey });
+  state.fetch.mockResolvedValueOnce(Response.json({ mode: 'account', kdf: v.kdf }))
+    .mockResolvedValueOnce(Response.json({ challengeRequired: true }));
+  await auth.startAccountLogin('user', 'temporary password from administrator');
+  await auth.setAccountSession(v.userId, { mode: hasVault ? 'account' : 'legacy', setupRequired: !hasVault,
+    recovery: hasVault, hasVault, accountKeyId: hasVault ? v.accountKeyId : null });
+  expect(await auth.finishAccountLogin(v.userId)).toEqual({ setup: !hasVault, recovery: hasVault });
+  expect(wrapKey.every(byte => byte === 0)).toBe(true);
+  expect(state.fetch).toHaveBeenCalledTimes(2);
+  expect(vault.isAccountUnlocked()).toBe(false);
+});
 it('uses an explicit temporary reset login then requires recovery rather than creating a replacement vault', async () => {
   await auth.startTemporaryResetLogin('user', 'temporary password from administrator');
   expect(JSON.parse(state.fetch.mock.calls.at(-1)![1].body)).toEqual({ identifier: 'user', password: 'temporary password from administrator' });

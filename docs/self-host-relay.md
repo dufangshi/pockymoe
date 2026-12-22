@@ -182,8 +182,9 @@ you, can recover it.
 Resetting a user's password in the admin panel sets a temporary password of at
 least 12 characters. It works once, still requires the user's second factor if
 they have one (even on a trusted browser), and stops the old password from
-signing in. The user chooses **Forgot password?** → **Admin password** on the
-sign-in page, then enters their recovery code and a new password. Without the
+signing in. The user signs in with the temporary password on the regular sign-in
+page, then enters their recovery code and a new password. **Forgot password?** →
+**Admin password** also accepts temporary passwords issued by older relays. Without the
 recovery code they can only start over with a new account key and bind each device
 again (`pockymoe bind --reset` on the device, then **Protect this device**). For
 an account that was not yet secured, the same sign-in leads straight to **Secure

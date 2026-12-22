@@ -166,8 +166,9 @@ with Cancel focused in the password/recovery-session confirmation form.
 
 ## Password, vault and recovery code
 
-The browser derives everything; for an account with a vault the relay never
-receives the password.
+The browser derives the keys for the user's own password. The relay never
+receives that password. A temporary password set by the administrator is a
+separate, one-time credential, not a password for the vault.
 
 - `master = Argon2id(NFC(password), salt, memoryKiB, iterations, parallelism)`,
   32 bytes (RFC 9106, version 1.3, run as WebAssembly). New vaults use 65536 KiB,
@@ -182,8 +183,9 @@ receives the password.
 - New and changed passwords, including those of OAuth accounts, need at least 12
   characters (Unicode code points after NFC).
 
-`GET /relay/auth/kdf` returns the vault's real parameters for every sign-in name
-whose account has a vault (also when it is disabled or an admin reset is pending),
+`GET /relay/auth/kdf` returns the one-time credential's parameters during an
+[admin reset](#account-flows), otherwise the vault's real parameters for every
+sign-in name whose account has a vault (also when it is disabled),
 the parameters of the newest password registration for a name that has no account
 but a request waiting for approval or rejected (kept in
 `relay_pending_registrations.kdf_json`, so a rejection that drops the vault keeps
@@ -727,7 +729,7 @@ after which their certificates no longer verify.
 | Security upgrade | For an account without a vault. After a sign-in fails with "Incorrect login or password.", the sign-in page offers **Continue with this password**, which posts `{login, password, upgrade: true}`; the relay accepts it only for password accounts without a vault that have not used an admin reset password. Browsers never offer it for names they have opened a vault for; a browser that has opened any vault warns and requires the box "I am upgrading a different account that has never been secured." Web builds with `VITE_POCKYMOE_LEGACY_UPGRADE=0` do not offer it. A stored SHA-256 password hash is upgraded to scrypt at this sign-in. The session stays restricted until **Secure your account** creates the vault, which needs this sign-in to be less than 10 minutes old. A password of at least 12 characters is reused right away; a shorter one asks for a new password. The vault is stored before the recovery code is shown, and the code must be confirmed by typing its last 4 characters. Creating the vault deletes the relay's login password hash, signs out the account's other sessions and forgets its trusted (two-step) browsers. A setup session whose sign-in is older than 10 minutes, such as one from before the update, shows **Please sign in again** instead of the setup form. |
 | OAuth account | An account created with Google or GitHub starts OAuth-only, without a login password. At the first sign-in the user chooses a password (**Create a password**); the browser sends its `authKey` with the new vault, so from then on the account is a password account with an OAuth identity: it signs in with the email or username and that password, or with OAuth. An account that is still OAuth-only (its vault was created before password sign-in existed, or by an older Web) becomes one the same way when its password changes, or silently the first time a browser opens its vault with the password within 10 minutes of an OAuth sign-in or second factor (`POST /relay/account/login-key`, the `authKey` signed by the account key); without such a sign-in the browser tries again at the next unlock. Adding the key that way signs nothing out: no secret changed. While OAuth-only, every vault write (including recording a bound device) and starting over need an OAuth sign-in or second factor within 10 minutes (otherwise 403 `reauthentication_required`); after that, the rules of password accounts apply. |
 | Forgot password | **Forgot password?** on the sign-in page, **Recovery code** tab: the recovery code and a new password. The relay checks `recoveryAuthKey` (10 attempts per 5 minutes per name) and always asks for the configured second factor, even on trusted browsers. The browser opens the recovery slot, writes a new password slot and `authKey`, and registers itself. |
-| Admin reset | **Forgot password?**, **Admin password** tab, with a temporary password from the relay administrator (one use; the configured second factor is asked even on trusted browsers). For an account with a vault, **Set a new password** then asks for the recovery code and a new password; **I don't have my recovery code** leads to **Start over**. For an account without a vault (including OAuth-only accounts), the sign-in opens a setup session that leads to **Secure your account** (or **Create a password**); this works in every Web build. |
+| Admin reset | Sign in with the temporary password on the regular sign-in page or under **Forgot password?** → **Admin password** (one use across both paths; the configured second factor is asked even on trusted browsers). For an account with a vault, **Set a new password** then asks for the recovery code and a new password; **I don't have my recovery code** leads to **Start over**. For an account without a vault (including OAuth-only accounts), the sign-in opens a setup session that leads to **Secure your account** (or **Create a password**); this works in every Web build. |
 | Change password | Account settings, unlock window. Proves the current `authKey`, or the recovery code when the window was opened with it. New random salt. Signs out other sessions and forgets trusted browsers; browser keys and device registrations stay valid. |
 | Regenerate recovery code | Shows a new code once; the old one stops working. Signs out other sessions and forgets trusted browsers. |
 | Start over | In Account settings; outside a recovery or reset session it first asks for the current password ("Confirm your current password to start over."). Deletes the vault, the account's browser certificates and the relay copies of its device certificates, and signs out other sessions. The session becomes a setup session, and the browser asks for a new password and shows a new recovery code to create a new account key. Until the new vault exists, the old recovery code still signs in (into a setup session); the password does not work in the Web, because the relay then answers fake KDF parameters. Every bound device refuses the new key until `pockymoe bind --reset` on that device, which then shows **Protect this device**. The account's safety code changes, and a recipient browser that pinned the old owner key blocks the owner's devices until it uses **Forget pinned owner account**. |
@@ -736,8 +738,14 @@ after which their certificates no longer verify.
 The relay administrator signs in at `/relay-admin` with the configured password,
 holds no account key and cannot use the portal.
 
-Every admin reset sets a one-time temporary password. For an account with a vault
-it also invalidates the old `authKey`; the vault is unchanged, so only the
+An admin reset stores a separate scrypt verifier of the temporary password's
+`authKey` for normal sign-in, alongside the verifier used by **Admin password**.
+The relay uses the standard Argon2id parameters above, reusing the vault salt
+when the parameters match, otherwise generating a fresh salt. It never runs
+arbitrary vault-supplied cost parameters. Both paths consume the same reset
+after any second factor. Resets issued without the derived verifier still work
+through **Admin password**. The regular sign-in form never retries in plaintext.
+For an account with a vault, a reset invalidates the old `authKey`; the vault is unchanged, so only the
 recovery code (or starting over) restores device access. For an account without a
 vault, the temporary-password sign-in yields a setup session in which the user
 secures the account; afterwards neither the temporary password nor the security
@@ -796,7 +804,7 @@ the Web with `VITE_POCKYMOE_LEGACY_UPGRADE=0` to remove the security upgrade
 (for the public site, add it to the build environment in `pages-deploy.yml`).
 The relay still accepts the request, but no browser running that build sends a
 password. An account that still has no vault then signs in only after an
-[admin reset](#account-flows): **Forgot password?** → **Admin password** leads
+[admin reset](#account-flows): signing in with the temporary password leads
 to **Secure your account**. After **Start over**, the recovery code still
 signs in until the new vault exists.
 
