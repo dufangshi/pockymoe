@@ -580,16 +580,13 @@ mod tests {
         );
         write(
             &store,
-            "UPDATE relay_access_grants SET pending=1 WHERE id='grant'",
+            "UPDATE relay_access_grants SET acceptance_state='pending' WHERE id='grant'",
         )
         .await;
-        assert!(
-            check().await.is_none(),
-            "a grant back to the safety-code check"
-        );
+        assert!(check().await.is_none(), "a grant not accepted");
         write(
             &store,
-            "UPDATE relay_access_grants SET pending=0 WHERE id='grant'",
+            "UPDATE relay_access_grants SET acceptance_state='accepted' WHERE id='grant'",
         )
         .await;
         assert!(check().await.is_some());

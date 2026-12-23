@@ -1,4 +1,4 @@
-//! UI and sharing preferences belong to the authenticated account, independently of devices.
+//! UI preferences belong to the authenticated account, independently of devices.
 use super::*;
 
 pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
@@ -8,16 +8,6 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
             send_shortcut TEXT NOT NULL CHECK (send_shortcut IN ('ctrlEnter','enter'))
         );",
     )?;
-    // NULL keeps the default (on) for accounts that never changed it.
-    if conn
-        .prepare("SELECT require_safety_code FROM relay_account_preferences LIMIT 0")
-        .is_err()
-    {
-        conn.execute(
-            "ALTER TABLE relay_account_preferences ADD COLUMN require_safety_code INTEGER",
-            [],
-        )?;
-    }
     // NULL means the account never chose: browsers keep their own setting until one does.
     if conn
         .prepare("SELECT show_reasoning_summaries FROM relay_account_preferences LIMIT 0")
@@ -84,9 +74,6 @@ enum SendShortcut {
 #[serde(rename_all = "camelCase")]
 struct Preferences {
     send_shortcut: SendShortcut,
-    /// New shares wait until the owner confirms the recipient's safety code
-    /// (docs/account-key-trust.md#safety-code-check).
-    require_safety_code: bool,
     /// Whether conversations show the agents' thinking summaries; null until
     /// the account chooses, so a browser's earlier local choice can be adopted.
     show_reasoning_summaries: Option<bool>,
@@ -100,24 +87,9 @@ struct Preferences {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PreferencesChange {
     send_shortcut: Option<SendShortcut>,
-    require_safety_code: Option<bool>,
     show_reasoning_summaries: Option<bool>,
     /// Replaces the whole list.
     pinned_schedules: Option<Vec<PinnedSchedule>>,
-}
-
-/// Whether the owner's new shares wait for the safety-code check (default on).
-pub(super) fn require_safety_code(conn: &Connection, user_id: &str) -> bool {
-    conn.query_row(
-        "SELECT require_safety_code FROM relay_account_preferences WHERE user_id=?1",
-        [user_id],
-        |row| row.get::<_, Option<i64>>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .flatten()
-    .is_none_or(|value| value != 0)
 }
 
 fn snapshot(conn: &Connection, user_id: &str) -> Result<Preferences> {
@@ -134,7 +106,6 @@ fn snapshot(conn: &Connection, user_id: &str) -> Result<Preferences> {
         } else {
             SendShortcut::CtrlEnter
         },
-        require_safety_code: require_safety_code(conn, user_id),
         show_reasoning_summaries: conn
             .query_row(
                 "SELECT show_reasoning_summaries FROM relay_account_preferences WHERE user_id=?1",
@@ -198,17 +169,15 @@ async fn save(
         None => None,
     };
     let saved = conn.execute(
-        "INSERT INTO relay_account_preferences(user_id,send_shortcut,require_safety_code,show_reasoning_summaries,pinned_schedules)
-         VALUES (?1,COALESCE(?2,'ctrlEnter'),?3,?4,?5)
+        "INSERT INTO relay_account_preferences(user_id,send_shortcut,show_reasoning_summaries,pinned_schedules)
+         VALUES (?1,COALESCE(?2,'ctrlEnter'),?3,?4)
          ON CONFLICT(user_id) DO UPDATE SET
            send_shortcut=COALESCE(?2,send_shortcut),
-           require_safety_code=COALESCE(?3,require_safety_code),
-           show_reasoning_summaries=COALESCE(?4,show_reasoning_summaries),
-           pinned_schedules=COALESCE(?5,pinned_schedules)",
+           show_reasoning_summaries=COALESCE(?3,show_reasoning_summaries),
+           pinned_schedules=COALESCE(?4,pinned_schedules)",
         params![
             user.id,
             shortcut,
-            change.require_safety_code,
             change.show_reasoning_summaries,
             pinned
         ],
@@ -258,7 +227,7 @@ mod tests {
         assert_eq!(
             client
                 .patch(&url)
-                .json(&json!({"sendShortcut":"enter","requireSafetyCode":true}))
+                .json(&json!({"sendShortcut":"enter"}))
                 .send()
                 .await
                 .unwrap()
@@ -284,14 +253,14 @@ mod tests {
         let saved = client
             .patch(&url)
             .bearer_auth(&owner)
-            .json(&json!({"sendShortcut":"enter","requireSafetyCode":true}))
+            .json(&json!({"sendShortcut":"enter"}))
             .send()
             .await
             .unwrap();
         assert_eq!(saved.status(), StatusCode::OK);
         assert_eq!(
             saved.json::<Value>().await.unwrap(),
-            json!({"sendShortcut":"enter","requireSafetyCode":true,"showReasoningSummaries":null,"pinnedSchedules":[]})
+            json!({"sendShortcut":"enter","showReasoningSummaries":null,"pinnedSchedules":[]})
         );
         // A later change names one preference; the others stay.
         let shown = client
@@ -303,7 +272,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             shown.json::<Value>().await.unwrap(),
-            json!({"sendShortcut":"enter","requireSafetyCode":true,"showReasoningSummaries":true,"pinnedSchedules":[]})
+            json!({"sendShortcut":"enter","showReasoningSummaries":true,"pinnedSchedules":[]})
         );
         let other_session = client
             .get(&url)
@@ -314,7 +283,7 @@ mod tests {
         assert_eq!(other_session.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             other_session.json::<Value>().await.unwrap(),
-            json!({"sendShortcut":"enter","requireSafetyCode":true,"showReasoningSummaries":true,"pinnedSchedules":[]})
+            json!({"sendShortcut":"enter","showReasoningSummaries":true,"pinnedSchedules":[]})
         );
         assert_eq!(
             client
@@ -326,7 +295,7 @@ mod tests {
                 .json::<Value>()
                 .await
                 .unwrap(),
-            json!({"sendShortcut":"ctrlEnter","requireSafetyCode":true,"showReasoningSummaries":null,"pinnedSchedules":[]})
+            json!({"sendShortcut":"ctrlEnter","showReasoningSummaries":null,"pinnedSchedules":[]})
         );
         // Pins follow the account; a change replaces the list, keeps order and drops repeats.
         let pins = json!([
@@ -400,7 +369,7 @@ mod tests {
         let conn = reopened.conn.lock().await;
         assert_eq!(
             serde_json::to_value(snapshot(&conn, "owner").unwrap()).unwrap(),
-            json!({"sendShortcut":"enter","requireSafetyCode":true,"showReasoningSummaries":true,"pinnedSchedules":[]})
+            json!({"sendShortcut":"enter","showReasoningSummaries":true,"pinnedSchedules":[]})
         );
         conn.execute("DELETE FROM relay_users WHERE id='owner'", [])
             .unwrap();

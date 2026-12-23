@@ -90,12 +90,12 @@ fn shared_for_control(conn: &Connection, device_id: &str, projects: bool) -> boo
                SELECT 1 FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
                WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
                  AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
-                 AND s.pending=0 AND s.acceptance_state='accepted' AND s.thread_access='control'
+                 AND s.acceptance_state='accepted' AND s.thread_access='control'
                UNION ALL
                SELECT 1 FROM relay_access_grants g JOIN relay_devices d ON d.id=g.device_id
                WHERE g.device_id=?1 AND g.target_user_id<>d.owner_user_id
                  AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
-                 AND g.pending=0 AND g.acceptance_state='accepted' AND (g.thread_access='control' OR g.can_create_threads=1)
+                 AND g.acceptance_state='accepted' AND (g.thread_access='control' OR g.can_create_threads=1)
                UNION ALL
                SELECT 1 {PROJECT_CONTROL} AND ?4)"
         )
@@ -132,14 +132,14 @@ pub(super) fn control_shares(conn: &Connection, device_id: &str) -> Vec<Value> {
          FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
          WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
            AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
-           AND s.pending=0 AND s.acceptance_state='accepted' AND s.thread_access='control'
+           AND s.acceptance_state='accepted' AND s.thread_access='control'
          UNION ALL
          SELECT 'grant',g.scope,g.thread_id,g.thread_title,g.workspace_id,g.workspace_label,
                 g.target_username,g.thread_access,g.can_create_threads,g.created_at,NULL,NULL
          FROM relay_access_grants g JOIN relay_devices d ON d.id=g.device_id
          WHERE g.device_id=?1 AND g.target_user_id<>d.owner_user_id
            AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
-           AND g.pending=0 AND g.acceptance_state='accepted' AND (g.thread_access='control' OR g.can_create_threads=1)
+           AND g.acceptance_state='accepted' AND (g.thread_access='control' OR g.can_create_threads=1)
          UNION ALL
          SELECT 'project',a.scope,NULL,NULL,a.workspace_id,a.workspace_label,
                 u.username,'control',a.can_create_threads,a.created_at,a.project_id,p.name
@@ -1023,16 +1023,16 @@ mod tests {
         }
         grant(&conn, "creator", "device", "read", true);
         assert!(shared(&conn));
-        // A grant that waits for the owner's safety-code check gives no control yet.
+        // A grant its recipient has not accepted gives no control yet.
         conn.execute(
-            "UPDATE relay_access_grants SET pending=1 WHERE id='creator'",
+            "UPDATE relay_access_grants SET acceptance_state='pending' WHERE id='creator'",
             [],
         )
         .unwrap();
         assert!(!shared(&conn));
         assert!(control_shares(&conn, "a").is_empty());
         conn.execute(
-            "UPDATE relay_access_grants SET pending=0 WHERE id='creator'",
+            "UPDATE relay_access_grants SET acceptance_state='accepted' WHERE id='creator'",
             [],
         )
         .unwrap();

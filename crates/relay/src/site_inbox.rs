@@ -1,5 +1,5 @@
 //! Unified account-scoped Site Inbox on Relay: aggregates actionable invitations,
-//! safety-code confirmations, org genesis/admin promotions, sandbox assignments,
+//! answers to what I shared, org genesis/admin promotions, sandbox assignments,
 //! and project member approvals alongside their history.
 //!
 //! Unread count rule: every `actionable: true` item ALWAYS counts toward
@@ -150,11 +150,11 @@ fn collect_items(conn: &Connection, user_id: &str) -> Vec<SiteInboxItemDto> {
     let decisions = load_decisions(conn, user_id);
     let mut items = Vec::new();
 
-    collect_incoming_shares(conn, user_id, &now, &read_ids, &mut items);
-    collect_incoming_grants(conn, user_id, &now, &read_ids, &mut items);
-    collect_owner_share_confirms(conn, user_id, &now, &read_ids, &mut items);
+    collect_incoming_shares(conn, user_id, &now, &mut items);
+    collect_incoming_grants(conn, user_id, &now, &mut items);
+    collect_owner_share_answers(conn, user_id, &now, &read_ids, &mut items);
     collect_org_invites(conn, user_id, &now, &read_ids, &mut items);
-    collect_org_invite_approvals(conn, user_id, &now, &mut items);
+    collect_org_invite_approvals(conn, user_id, &now, &read_ids, &mut items);
     collect_org_genesis(conn, user_id, &mut items);
     collect_org_admin_invites(conn, user_id, &now, &read_ids, &mut items);
     collect_sandbox_invites(conn, user_id, &mut items);
@@ -196,14 +196,13 @@ fn collect_incoming_shares(
     conn: &Connection,
     user_id: &str,
     now: &str,
-    read_ids: &HashSet<String>,
     items: &mut Vec<SiteInboxItemDto>,
 ) {
     let Ok(mut stmt) = conn.prepare(
         "SELECT s.id,s.owner_user_id,s.owner_username,s.device_id,COALESCE(d.name,s.device_name),
                 s.thread_id,s.thread_title,s.workspace_id,s.workspace_label,s.label,
                 s.thread_access,s.workspace_access,s.created_at,s.revoked_at,s.expires_at,
-                s.pending,s.verified_at,s.acceptance_state,s.accepted_at,s.declined_at
+                s.acceptance_state,s.accepted_at,s.declined_at
          FROM relay_shares s LEFT JOIN relay_devices d ON d.id=s.device_id
          WHERE s.target_user_id=?1
          ORDER BY (s.acceptance_state='pending' AND s.revoked_at IS NULL) DESC, s.created_at DESC
@@ -228,11 +227,9 @@ fn collect_incoming_shares(
             row.get::<_, String>(12)?,
             row.get::<_, Option<String>>(13)?,
             row.get::<_, Option<String>>(14)?,
-            row.get::<_, i64>(15)? != 0,
+            row.get::<_, String>(15)?,
             row.get::<_, Option<String>>(16)?,
-            row.get::<_, String>(17)?,
-            row.get::<_, Option<String>>(18)?,
-            row.get::<_, Option<String>>(19)?,
+            row.get::<_, Option<String>>(17)?,
         ))
     }) else {
         return;
@@ -254,17 +251,12 @@ fn collect_incoming_shares(
             created_at,
             revoked_at,
             expires_at,
-            pending,
-            verified_at,
             acceptance_state,
             accepted_at,
             declined_at,
         ) = row;
         let expired = expires_at.as_deref().is_some_and(|exp| exp <= now);
         let item_id = format!("share_invite:{id}");
-        // The owner's safety-code check finishing is news the recipient did
-        // not cause: it stays unread until they look at it.
-        let started = acceptance_state == "accepted" && !pending && verified_at.is_some();
         let (status, actionable, updated_at) = if acceptance_state == "pending" {
             if revoked_at.is_some() || expired {
                 continue;
@@ -280,18 +272,11 @@ fn collect_incoming_shares(
                     .unwrap_or_else(|| created_at.clone()),
             )
         } else if accepted_at.is_some() && revoked_at.is_none() && !expired {
-            let status = if pending {
-                "accepted_waiting_confirm"
-            } else {
-                "accepted"
-            };
+            // The recipient's own answer is never news to them.
             (
-                status,
+                "accepted",
                 false,
-                verified_at
-                    .clone()
-                    .or_else(|| accepted_at.clone())
-                    .unwrap_or_else(|| created_at.clone()),
+                accepted_at.clone().unwrap_or_else(|| created_at.clone()),
             )
         } else {
             // Skip legacy pre-acceptance rows or silently revoked rows without acceptance history.
@@ -306,7 +291,7 @@ fn collect_incoming_shares(
             .unwrap_or_else(|| thread_id.chars().take(8).collect());
         let access = access_summary_text(&thread_access, &workspace_access, false);
         items.push(SiteInboxItemDto {
-            unread: actionable || (started && !read_ids.contains(&item_id)),
+            unread: actionable,
             id: item_id,
             kind: "share_invite".to_string(),
             status: status.to_string(),
@@ -338,8 +323,6 @@ fn collect_incoming_shares(
                 "label": label,
                 "threadAccess": thread_access,
                 "workspaceAccess": workspace_access,
-                "pending": pending,
-                "requireSafetyCode": pending,
                 "acceptanceState": acceptance_state,
                 "acceptedAt": accepted_at,
                 "declinedAt": declined_at,
@@ -353,7 +336,6 @@ fn collect_incoming_grants(
     conn: &Connection,
     user_id: &str,
     now: &str,
-    read_ids: &HashSet<String>,
     items: &mut Vec<SiteInboxItemDto>,
 ) {
     let Ok(mut stmt) = conn.prepare(
@@ -361,7 +343,7 @@ fn collect_incoming_grants(
                 g.scope,g.thread_id,g.thread_title,g.workspace_id,g.workspace_label,
                 g.workspace_scope,g.workspace_ids,g.label,g.thread_access,g.workspace_access,
                 g.can_create_threads,g.created_at,g.revoked_at,g.expires_at,
-                g.pending,g.verified_at,g.acceptance_state,g.accepted_at,g.declined_at
+                g.acceptance_state,g.accepted_at,g.declined_at
          FROM relay_access_grants g LEFT JOIN relay_devices d ON d.id=g.device_id
          WHERE g.target_user_id=?1
          ORDER BY (g.acceptance_state='pending' AND g.revoked_at IS NULL) DESC, g.created_at DESC
@@ -390,11 +372,9 @@ fn collect_incoming_grants(
             row.get::<_, String>(16)?,
             row.get::<_, Option<String>>(17)?,
             row.get::<_, Option<String>>(18)?,
-            row.get::<_, i64>(19)? != 0,
+            row.get::<_, String>(19)?,
             row.get::<_, Option<String>>(20)?,
-            row.get::<_, String>(21)?,
-            row.get::<_, Option<String>>(22)?,
-            row.get::<_, Option<String>>(23)?,
+            row.get::<_, Option<String>>(21)?,
         ))
     }) else {
         return;
@@ -420,17 +400,12 @@ fn collect_incoming_grants(
             created_at,
             revoked_at,
             expires_at,
-            pending,
-            verified_at,
             acceptance_state,
             accepted_at,
             declined_at,
         ) = row;
         let expired = expires_at.as_deref().is_some_and(|exp| exp <= now);
         let item_id = format!("grant_invite:{id}");
-        // The owner's safety-code check finishing is news the recipient did
-        // not cause: it stays unread until they look at it.
-        let started = acceptance_state == "accepted" && !pending && verified_at.is_some();
         let (status, actionable, updated_at) = if acceptance_state == "pending" {
             if revoked_at.is_some() || expired {
                 continue;
@@ -446,18 +421,11 @@ fn collect_incoming_grants(
                     .unwrap_or_else(|| created_at.clone()),
             )
         } else if accepted_at.is_some() && revoked_at.is_none() && !expired {
-            let status = if pending {
-                "accepted_waiting_confirm"
-            } else {
-                "accepted"
-            };
+            // The recipient's own answer is never news to them.
             (
-                status,
+                "accepted",
                 false,
-                verified_at
-                    .clone()
-                    .or_else(|| accepted_at.clone())
-                    .unwrap_or_else(|| created_at.clone()),
+                accepted_at.clone().unwrap_or_else(|| created_at.clone()),
             )
         } else {
             continue;
@@ -485,7 +453,7 @@ fn collect_incoming_grants(
             _ => format!("{owner} shared thread \"{resource}\""),
         };
         items.push(SiteInboxItemDto {
-            unread: actionable || (started && !read_ids.contains(&item_id)),
+            unread: actionable,
             id: item_id,
             kind: "grant_invite".to_string(),
             status: status.to_string(),
@@ -520,8 +488,6 @@ fn collect_incoming_grants(
                 "threadAccess": thread_access,
                 "workspaceAccess": workspace_access,
                 "canCreateThreads": can_create_threads,
-                "pending": pending,
-                "requireSafetyCode": pending,
                 "acceptanceState": acceptance_state,
                 "acceptedAt": accepted_at,
                 "declinedAt": declined_at,
@@ -531,7 +497,8 @@ fn collect_incoming_grants(
     }
 }
 
-fn collect_owner_share_confirms(
+/// What the people I shared with answered; only for reading.
+fn collect_owner_share_answers(
     conn: &Connection,
     user_id: &str,
     now: &str,
@@ -543,15 +510,12 @@ fn collect_owner_share_confirms(
         "SELECT s.id,s.owner_user_id,s.owner_username,s.target_user_id,s.target_username,
                 s.device_id,COALESCE(d.name,s.device_name),s.thread_id,s.thread_title,
                 s.workspace_id,s.workspace_label,s.label,s.thread_access,s.workspace_access,
-                s.created_at,s.revoked_at,s.expires_at,s.pending,s.verified_at,
-                s.acceptance_state,s.accepted_at,s.declined_at,
-                v.account_key_id,v.account_public_key
+                s.created_at,s.revoked_at,s.expires_at,
+                s.acceptance_state,s.accepted_at,s.declined_at
          FROM relay_shares s
          LEFT JOIN relay_devices d ON d.id=s.device_id
-         LEFT JOIN relay_account_vaults v ON v.user_id=s.target_user_id
          WHERE s.owner_user_id=?1
-         ORDER BY (s.acceptance_state='accepted' AND s.pending=1 AND s.revoked_at IS NULL) DESC,
-                  s.created_at DESC
+         ORDER BY COALESCE(s.accepted_at,s.declined_at,s.created_at) DESC
          LIMIT 100",
     ) {
         if let Ok(rows) = stmt.query_map([user_id], |row| {
@@ -573,13 +537,9 @@ fn collect_owner_share_confirms(
                 row.get::<_, String>(14)?,
                 row.get::<_, Option<String>>(15)?,
                 row.get::<_, Option<String>>(16)?,
-                row.get::<_, i64>(17)? != 0,
+                row.get::<_, String>(17)?,
                 row.get::<_, Option<String>>(18)?,
-                row.get::<_, String>(19)?,
-                row.get::<_, Option<String>>(20)?,
-                row.get::<_, Option<String>>(21)?,
-                row.get::<_, Option<String>>(22)?,
-                row.get::<_, Option<String>>(23)?,
+                row.get::<_, Option<String>>(19)?,
             ))
         }) {
             for row in rows.flatten() {
@@ -601,13 +561,9 @@ fn collect_owner_share_confirms(
                     created_at,
                     revoked_at,
                     expires_at,
-                    pending,
-                    verified_at,
                     acceptance_state,
                     accepted_at,
                     declined_at,
-                    recipient_key_id,
-                    recipient_public_key,
                 ) = row;
                 let expired = expires_at.as_deref().is_some_and(|exp| exp <= now);
                 let target = target_username.unwrap_or_else(|| "unknown".to_string());
@@ -620,27 +576,13 @@ fn collect_owner_share_confirms(
                     .unwrap_or_else(|| thread_id.chars().take(8).collect());
                 let access = access_summary_text(&thread_access, &workspace_access, false);
 
-                let (item_id, status, actionable, unread, updated_at, title) = if acceptance_state
-                    == "accepted"
-                    && pending
-                    && revoked_at.is_none()
-                    && !expired
+                let (item_id, status, unread, updated_at, title) = if acceptance_state == "declined"
                 {
-                    (
-                        format!("share_confirm:share:{id}"),
-                        "pending",
-                        true,
-                        true,
-                        accepted_at.clone().unwrap_or_else(|| created_at.clone()),
-                        format!("Confirm safety code for {target}"),
-                    )
-                } else if acceptance_state == "declined" {
                     let item_id = format!("share_confirm:share:{id}:declined");
                     let unread = !read_ids.contains(&item_id);
                     (
                         item_id,
                         "declined",
-                        false,
                         unread,
                         declined_at
                             .clone()
@@ -649,32 +591,19 @@ fn collect_owner_share_confirms(
                         format!("{target} declined thread \"{resource}\""),
                     )
                 } else if acceptance_state == "accepted"
-                    && !pending
                     && accepted_at.is_some()
                     && revoked_at.is_none()
                     && !expired
                 {
-                    if verified_at.is_some() {
-                        (
-                            format!("share_confirm:share:{id}"),
-                            "approved",
-                            false,
-                            false,
-                            verified_at.clone().unwrap_or_else(|| created_at.clone()),
-                            format!("Confirmed safety code for {target}"),
-                        )
-                    } else {
-                        let item_id = format!("share_confirm:share:{id}:accepted");
-                        let unread = !read_ids.contains(&item_id);
-                        (
-                            item_id,
-                            "accepted",
-                            false,
-                            unread,
-                            accepted_at.clone().unwrap_or_else(|| created_at.clone()),
-                            format!("{target} accepted thread \"{resource}\""),
-                        )
-                    }
+                    let item_id = format!("share_confirm:share:{id}:accepted");
+                    let unread = !read_ids.contains(&item_id);
+                    (
+                        item_id,
+                        "accepted",
+                        unread,
+                        accepted_at.clone().unwrap_or_else(|| created_at.clone()),
+                        format!("{target} accepted thread \"{resource}\""),
+                    )
                 } else {
                     continue;
                 };
@@ -697,8 +626,6 @@ fn collect_owner_share_confirms(
                     "createdAt": created_at,
                     "revokedAt": revoked_at,
                     "expiresAt": expires_at,
-                    "pending": pending,
-                    "verifiedAt": verified_at,
                     "acceptanceState": acceptance_state,
                     "acceptedAt": accepted_at,
                     "declinedAt": declined_at,
@@ -709,7 +636,7 @@ fn collect_owner_share_confirms(
                     id: item_id,
                     kind: "share_confirm".to_string(),
                     status: status.to_string(),
-                    actionable,
+                    actionable: false,
                     unread,
                     created_at,
                     updated_at,
@@ -728,9 +655,6 @@ fn collect_owner_share_confirms(
                         "shareId": id,
                         "recipientUserId": target_user_id,
                         "recipientUsername": target,
-                        "recipientHasAccountKey": recipient_key_id.is_some(),
-                        "recipientAccountKeyId": recipient_key_id,
-                        "recipientAccountPublicKey": recipient_public_key,
                         "row": share_row,
                     }),
                 });
@@ -744,15 +668,12 @@ fn collect_owner_share_confirms(
                 g.device_id,COALESCE(d.name,g.device_name),g.scope,g.thread_id,g.thread_title,
                 g.workspace_id,g.workspace_label,g.workspace_scope,g.workspace_ids,g.label,
                 g.thread_access,g.workspace_access,g.can_create_threads,
-                g.created_at,g.revoked_at,g.expires_at,g.pending,g.verified_at,
-                g.acceptance_state,g.accepted_at,g.declined_at,
-                v.account_key_id,v.account_public_key
+                g.created_at,g.revoked_at,g.expires_at,
+                g.acceptance_state,g.accepted_at,g.declined_at
          FROM relay_access_grants g
          LEFT JOIN relay_devices d ON d.id=g.device_id
-         LEFT JOIN relay_account_vaults v ON v.user_id=g.target_user_id
          WHERE g.owner_user_id=?1
-         ORDER BY (g.acceptance_state='accepted' AND g.pending=1 AND g.revoked_at IS NULL) DESC,
-                  g.created_at DESC
+         ORDER BY COALESCE(g.accepted_at,g.declined_at,g.created_at) DESC
          LIMIT 100",
     ) {
         if let Ok(rows) = stmt.query_map([user_id], |row| {
@@ -778,13 +699,9 @@ fn collect_owner_share_confirms(
                 row.get::<_, String>(18)?,
                 row.get::<_, Option<String>>(19)?,
                 row.get::<_, Option<String>>(20)?,
-                row.get::<_, i64>(21)? != 0,
+                row.get::<_, String>(21)?,
                 row.get::<_, Option<String>>(22)?,
-                row.get::<_, String>(23)?,
-                row.get::<_, Option<String>>(24)?,
-                row.get::<_, Option<String>>(25)?,
-                row.get::<_, Option<String>>(26)?,
-                row.get::<_, Option<String>>(27)?,
+                row.get::<_, Option<String>>(23)?,
             ))
         }) {
             for row in rows.flatten() {
@@ -810,13 +727,9 @@ fn collect_owner_share_confirms(
                     created_at,
                     revoked_at,
                     expires_at,
-                    pending,
-                    verified_at,
                     acceptance_state,
                     accepted_at,
                     declined_at,
-                    recipient_key_id,
-                    recipient_public_key,
                 ) = row;
                 let expired = expires_at.as_deref().is_some_and(|exp| exp <= now);
                 let target = target_username.unwrap_or_else(|| "unknown".to_string());
@@ -838,27 +751,13 @@ fn collect_owner_share_confirms(
                 let access =
                     access_summary_text(&thread_access, &workspace_access, can_create_threads);
 
-                let (item_id, status, actionable, unread, updated_at, title) = if acceptance_state
-                    == "accepted"
-                    && pending
-                    && revoked_at.is_none()
-                    && !expired
+                let (item_id, status, unread, updated_at, title) = if acceptance_state == "declined"
                 {
-                    (
-                        format!("share_confirm:grant:{id}"),
-                        "pending",
-                        true,
-                        true,
-                        accepted_at.clone().unwrap_or_else(|| created_at.clone()),
-                        format!("Confirm safety code for {target}"),
-                    )
-                } else if acceptance_state == "declined" {
                     let item_id = format!("share_confirm:grant:{id}:declined");
                     let unread = !read_ids.contains(&item_id);
                     (
                         item_id,
                         "declined",
-                        false,
                         unread,
                         declined_at
                             .clone()
@@ -867,32 +766,19 @@ fn collect_owner_share_confirms(
                         format!("{target} declined access to \"{resource}\""),
                     )
                 } else if acceptance_state == "accepted"
-                    && !pending
                     && accepted_at.is_some()
                     && revoked_at.is_none()
                     && !expired
                 {
-                    if verified_at.is_some() {
-                        (
-                            format!("share_confirm:grant:{id}"),
-                            "approved",
-                            false,
-                            false,
-                            verified_at.clone().unwrap_or_else(|| created_at.clone()),
-                            format!("Confirmed safety code for {target}"),
-                        )
-                    } else {
-                        let item_id = format!("share_confirm:grant:{id}:accepted");
-                        let unread = !read_ids.contains(&item_id);
-                        (
-                            item_id,
-                            "accepted",
-                            false,
-                            unread,
-                            accepted_at.clone().unwrap_or_else(|| created_at.clone()),
-                            format!("{target} accepted access to \"{resource}\""),
-                        )
-                    }
+                    let item_id = format!("share_confirm:grant:{id}:accepted");
+                    let unread = !read_ids.contains(&item_id);
+                    (
+                        item_id,
+                        "accepted",
+                        unread,
+                        accepted_at.clone().unwrap_or_else(|| created_at.clone()),
+                        format!("{target} accepted access to \"{resource}\""),
+                    )
                 } else {
                     continue;
                 };
@@ -919,8 +805,6 @@ fn collect_owner_share_confirms(
                     "createdAt": created_at,
                     "revokedAt": revoked_at,
                     "expiresAt": expires_at,
-                    "pending": pending,
-                    "verifiedAt": verified_at,
                     "acceptanceState": acceptance_state,
                     "acceptedAt": accepted_at,
                     "declinedAt": declined_at,
@@ -931,7 +815,7 @@ fn collect_owner_share_confirms(
                     id: item_id,
                     kind: "share_confirm".to_string(),
                     status: status.to_string(),
-                    actionable,
+                    actionable: false,
                     unread,
                     created_at,
                     updated_at,
@@ -950,9 +834,6 @@ fn collect_owner_share_confirms(
                         "shareId": id,
                         "recipientUserId": target_user_id,
                         "recipientUsername": target,
-                        "recipientHasAccountKey": recipient_key_id.is_some(),
-                        "recipientAccountKeyId": recipient_key_id,
-                        "recipientAccountPublicKey": recipient_public_key,
                         "row": grant_row,
                     }),
                 });
@@ -1020,7 +901,9 @@ fn collect_org_invites(
                     pin,
                 )
             } else if raw_status == "approved" {
-                let unread = !read_ids.contains(&item_id);
+                // Joining by one's own acceptance is not news; an admin's
+                // approval that came later is.
+                let unread = accepted_at != approved_at && !read_ids.contains(&item_id);
                 (
                     "approved",
                     false,
@@ -1085,7 +968,6 @@ fn collect_org_invites(
                 "status": raw_status,
                 "invitedByUsername": by,
                 "expiresAt": expires_at,
-                "requireSafetyCode": org.require_code,
                 "admins": admins,
                 "rosterPin": roster_pin,
             }),
@@ -1097,10 +979,11 @@ fn collect_org_invite_approvals(
     conn: &Connection,
     user_id: &str,
     now: &str,
+    read_ids: &HashSet<String>,
     items: &mut Vec<SiteInboxItemDto>,
 ) {
     let Ok(mut stmt) = conn.prepare(
-        "SELECT i.id,i.org_id,o.name,o.require_safety_code,i.role,i.status,
+        "SELECT i.id,i.org_id,o.name,i.role,i.status,
                 i.invited_user_id,u.username,i.created_at,i.accepted_at,i.approved_at,i.expires_at,
                 v.account_key_id,v.account_public_key
          FROM relay_org_invitations i
@@ -1120,17 +1003,16 @@ fn collect_org_invite_approvals(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)? == 1,
+            row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(5)?,
             row.get::<_, Option<String>>(6)?,
-            row.get::<_, Option<String>>(7)?,
-            row.get::<_, String>(8)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, Option<String>>(8)?,
             row.get::<_, Option<String>>(9)?,
-            row.get::<_, Option<String>>(10)?,
-            row.get::<_, String>(11)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, Option<String>>(11)?,
             row.get::<_, Option<String>>(12)?,
-            row.get::<_, Option<String>>(13)?,
         ))
     }) else {
         return;
@@ -1140,7 +1022,6 @@ fn collect_org_invite_approvals(
             id,
             org_id,
             org_name,
-            require_code,
             role,
             raw_status,
             invited_user_id,
@@ -1174,15 +1055,23 @@ fn collect_org_invite_approvals(
         let invitee = invited_username
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
+        // A member joins by accepting, which the admins have not seen yet; what
+        // an admin approved by hand is not news to them.
+        let joined = raw_status == "approved" && accepted_at == approved_at;
+        let item_id = format!("org_invite_approve:{id}");
         items.push(SiteInboxItemDto {
-            id: format!("org_invite_approve:{id}"),
+            unread: actionable || (joined && !read_ids.contains(&item_id)),
+            id: item_id,
             kind: "org_invite_approve".to_string(),
-            status: status.to_string(),
+            status: if joined { "joined" } else { status }.to_string(),
             actionable,
-            unread: actionable,
             created_at,
             updated_at,
-            title: format!("Approve {invitee} to join \"{org_name}\""),
+            title: if joined {
+                format!("{invitee} joined \"{org_name}\"")
+            } else {
+                format!("Approve {invitee} to join \"{org_name}\"")
+            },
             summary: format!("Role: {role}"),
             actor_username: Some(invitee.clone()),
             org_id: Some(org_id.clone()),
@@ -1200,7 +1089,6 @@ fn collect_org_invite_approvals(
                 "invitedUserId": invited_user_id,
                 "invitedUsername": invitee,
                 "acceptedAt": accepted_at,
-                "requireSafetyCode": require_code,
                 "accountKeyId": key_id,
                 "accountPublicKey": public_key,
             }),

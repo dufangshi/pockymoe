@@ -144,10 +144,6 @@ pub(crate) fn v<T: Serialize>(record: &T) -> Value {
     serde_json::to_value(record).unwrap()
 }
 
-pub(crate) fn code(name: &str) -> String {
-    share_verification::safety_code(&kid(name))
-}
-
 pub(crate) const PEOPLE: [&str; 4] = ["founder", "admin2", "member", "outsider"];
 
 pub(crate) struct Fixture {
@@ -395,8 +391,7 @@ impl Fixture {
         (id, genesis)
     }
 
-    /// The founder invites `who`, who accepts with the founder's code, and the
-    /// founder approves with theirs.
+    /// The founder invites `who`, who joins by accepting.
     pub(crate) async fn join(&self, org: &str, who: &str) {
         self.ok(
             Method::POST,
@@ -411,14 +406,7 @@ impl Fixture {
             Method::POST,
             &format!("/relay/invitations/{id}/accept"),
             who,
-            Some(json!({"adminAccountKeyId": kid("founder"), "safetyCode": code("founder")})),
-        )
-        .await;
-        self.ok(
-            Method::POST,
-            &format!("/relay/orgs/{org}/invitations/{id}/approve"),
-            "founder",
-            Some(json!({"safetyCode": code(who)})),
+            Some(json!({})),
         )
         .await;
     }
@@ -689,7 +677,7 @@ async fn sessions_without_a_full_account_are_refused() {
 }
 
 #[tokio::test]
-async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
+async fn a_member_joins_by_accepting_and_invitations_do_not_reveal_accounts() {
     let f = Fixture::new("orgs-invitations").await;
     let (org, _) = f.org().await;
     let invitations = format!("/relay/orgs/{org}/invitations");
@@ -735,7 +723,7 @@ async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // The invitee sees the org's admins to compare a code with.
+    // The invitee sees who runs the org.
     let mine = f
         .ok(Method::GET, "/relay/invitations", "member", None)
         .await;
@@ -753,111 +741,38 @@ async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, body) = f
-        .call(Method::POST, &accept, "member", Some(json!({})))
-        .await;
-    assert_eq!(
-        (status, code_of(&body)),
-        (StatusCode::BAD_REQUEST, Some("safety_code_required"))
-    );
-    let (status, body) = f
         .call(
             Method::POST,
             &accept,
             "member",
-            Some(json!({"adminAccountKeyId": kid("founder"), "safetyCode": code("member")})),
-        )
-        .await;
-    assert_eq!(
-        (status, code_of(&body)),
-        (StatusCode::CONFLICT, Some("safety_code_mismatch"))
-    );
-    let (status, body) = f
-        .call(
-            Method::POST,
-            &accept,
-            "member",
-            Some(json!({"adminAccountKeyId": kid("member"), "safetyCode": code("member")})),
-        )
-        .await;
-    assert_eq!(
-        (status, code_of(&body)),
-        (StatusCode::BAD_REQUEST, Some("not_an_admin"))
-    );
-    let (status, body) = f
-        .call(
-            Method::POST,
-            &accept,
-            "member",
-            Some(json!({"adminAccountKeyId": kid("founder"), "safetyCode": code("founder"),
-                        "rosterPin": {"revision": 1, "rosterHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}})),
+            Some(json!({"rosterPin": {"revision": 1, "rosterHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}})),
         )
         .await;
     assert_eq!(
         (status, code_of(&body)),
         (StatusCode::CONFLICT, Some("roster_changed"))
     );
+    // Accepting is the last step: nobody approves a member.
     let accepted = f
         .ok(
             Method::POST,
             &accept,
             "member",
-            Some(json!({"adminAccountKeyId": kid("founder"),
-                        "safetyCode": code("founder").to_lowercase().replace(' ', "-"),
-                        "rosterPin": pin})),
+            Some(json!({"rosterPin": pin})),
         )
         .await;
+    assert_eq!(accepted["status"], "approved");
     assert_eq!(accepted["rosters"].as_array().unwrap().len(), 1);
     assert_eq!(accepted["rosterPin"]["revision"], 1);
-
-    // The admin reads the invitee's key and confirms their code.
-    let account = f
-        .ok(
-            Method::GET,
-            &format!("{invitations}/{id}/recipient-account"),
-            "founder",
-            None,
-        )
-        .await;
-    assert_eq!(account["accountKeyId"], kid("member"));
-    let approve = format!("{invitations}/{id}/approve");
     let (status, _) = f
         .call(
             Method::POST,
-            &approve,
-            "member",
-            Some(json!({"safetyCode": code("member")})),
+            &format!("{invitations}/{id}/approve"),
+            "founder",
+            Some(json!({})),
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, body) = f
-        .call(Method::POST, &approve, "founder", Some(json!({})))
-        .await;
-    assert_eq!(
-        (status, code_of(&body)),
-        (StatusCode::BAD_REQUEST, Some("safety_code_required"))
-    );
-    let (status, body) = f
-        .call(
-            Method::POST,
-            &approve,
-            "founder",
-            Some(json!({"safetyCode": code("founder")})),
-        )
-        .await;
-    assert_eq!(
-        (status, code_of(&body)),
-        (StatusCode::CONFLICT, Some("safety_code_mismatch"))
-    );
-    let approved = f
-        .ok(
-            Method::POST,
-            &approve,
-            "founder",
-            Some(json!({"safetyCode": code("member")})),
-        )
-        .await;
-    assert_eq!(approved["role"], "member");
-    assert!(approved["verifiedAt"].is_string());
     let list = f.ok(Method::GET, &invitations, "founder", None).await;
     let row = list["invitations"]
         .as_array()
@@ -870,7 +785,6 @@ async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
         (row["status"].as_str(), row["username"].as_str()),
         (Some("approved"), Some("member"))
     );
-    assert!(row["inviteeVerifiedAt"].is_string());
     // Members see names and roles only; admins also see keys.
     let members = f
         .ok(
@@ -931,9 +845,19 @@ async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
         Method::POST,
         &format!("/relay/invitations/{id2}/accept"),
         "admin2",
-        Some(json!({"adminAccountKeyId": kid("founder"), "safetyCode": code("founder")})),
+        Some(json!({})),
     )
     .await;
+    // Only an admin approves.
+    let (status, _) = f
+        .call(
+            Method::POST,
+            &format!("{invitations}/{id2}/approve"),
+            "member",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     f.state
         .store
         .conn
@@ -949,7 +873,7 @@ async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
             Method::POST,
             &format!("{invitations}/{id2}/approve"),
             "founder",
-            Some(json!({"safetyCode": code("outsider")})),
+            Some(json!({})),
         )
         .await;
     assert_eq!(
@@ -981,7 +905,7 @@ async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
             Method::POST,
             &format!("/relay/invitations/{id3}/accept"),
             "outsider",
-            Some(json!({"adminAccountKeyId": kid("founder"), "safetyCode": code("founder")})),
+            Some(json!({})),
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1204,7 +1128,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
                 Method::POST,
                 &format!("/relay/invitations/{id}/accept"),
                 who,
-                Some(json!({"adminAccountKeyId": kid("founder"), "safetyCode": code("founder")})),
+                Some(json!({})),
             )
             .await;
             format!("/relay/orgs/{org}/invitations/{id}/approve")
@@ -1227,15 +1151,26 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
     };
     let members_path = format!("/relay/orgs/{org}/members");
 
-    // A member-role invitation cannot carry an admin revision.
-    let approve_member = invite("member", "member").await;
+    // An older relay left accepted member invitations waiting for an admin:
+    // one still finishes, and cannot carry an admin revision.
+    let approve_member = invite("member", "admin").await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE relay_org_invitations SET role='member' WHERE status='accepted'",
+            [],
+        )
+        .unwrap();
     let r2_member = roster(&org, 2, Some(&r1), &["founder", "member"], "founder");
     let (status, body) = f
         .call(
             Method::POST,
             &approve_member,
             "founder",
-            Some(json!({"safetyCode": code("member"), "roster": v(&r2_member)})),
+            Some(json!({"roster": v(&r2_member)})),
         )
         .await;
     assert_eq!(
@@ -1243,12 +1178,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
         (StatusCode::CONFLICT, Some("admin_invitation_required"))
     );
     let joined = f
-        .ok(
-            Method::POST,
-            &approve_member,
-            "founder",
-            Some(json!({"safetyCode": code("member")})),
-        )
+        .ok(Method::POST, &approve_member, "founder", Some(json!({})))
         .await;
     assert_eq!(
         (joined["role"].clone(), joined["invitedRole"].clone()),
@@ -1269,7 +1199,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
                 Method::POST,
                 &approve_admin,
                 "founder",
-                Some(json!({"safetyCode": code("admin2"), "roster": v(&wider)})),
+                Some(json!({"roster": v(&wider)})),
             )
             .await;
         assert_eq!(
@@ -1285,7 +1215,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
             Method::POST,
             &approve_admin,
             "founder",
-            Some(json!({"safetyCode": code("admin2"), "roster": v(&swap)})),
+            Some(json!({"roster": v(&swap)})),
         )
         .await;
     assert_eq!(
@@ -1320,7 +1250,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
             Method::POST,
             &approve_admin,
             "founder",
-            Some(json!({"safetyCode": code("admin2"), "roster": v(&r2)})),
+            Some(json!({"roster": v(&r2)})),
         )
         .await;
     assert_eq!(approved["role"], "admin");
@@ -1363,7 +1293,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
             Method::POST,
             &approve_outsider,
             "founder",
-            Some(json!({"safetyCode": code("outsider"), "roster": v(&stale)})),
+            Some(json!({"roster": v(&stale)})),
         )
         .await;
     assert_eq!(
@@ -1398,7 +1328,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
             Method::POST,
             &approve_outsider,
             "founder",
-            Some(json!({"safetyCode": code("outsider"), "roster": v(&r3)})),
+            Some(json!({"roster": v(&r3)})),
         )
         .await;
     assert_eq!(
@@ -1417,7 +1347,7 @@ async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
         Method::POST,
         &approve_outsider,
         "founder",
-        Some(json!({"safetyCode": code("outsider"), "roster": v(&r3)})),
+        Some(json!({"roster": v(&r3)})),
     )
     .await;
     let audit = f
@@ -2307,7 +2237,7 @@ async fn members_leave_and_are_removed_with_signed_records() {
         .await;
     assert_eq!(members["members"].as_array().unwrap().len(), 1);
 
-    // A member re-joins after a key change once an admin confirms the new code.
+    // A member re-joins after a key change once an admin confirms the new key.
     f.join(&org, "member").await;
     f.state
         .store
@@ -2346,19 +2276,19 @@ async fn members_leave_and_are_removed_with_signed_records() {
             Method::POST,
             &confirm,
             "founder",
-            Some(json!({"safetyCode": code("member")})),
+            Some(json!({"accountKeyId": kid("member")})),
         )
         .await;
     assert_eq!(
         (status, code_of(&body)),
-        (StatusCode::CONFLICT, Some("safety_code_mismatch"))
+        (StatusCode::CONFLICT, Some("account_key_changed"))
     );
     let confirmed = f
         .ok(
             Method::POST,
             &confirm,
             "founder",
-            Some(json!({"safetyCode": code("outsider")})),
+            Some(json!({"accountKeyId": kid("outsider")})),
         )
         .await;
     assert_eq!(confirmed["accountKeyId"], kid("outsider"));
@@ -2390,7 +2320,7 @@ async fn the_audit_log_is_for_admins_and_holds_no_secrets() {
         Method::PATCH,
         &format!("/relay/orgs/{org}"),
         "founder",
-        Some(json!({"name": "Acme Inc", "requireSafetyCode": true})),
+        Some(json!({"name": "Acme Inc"})),
     )
     .await;
     let (status, _) = f
@@ -2439,7 +2369,6 @@ async fn the_audit_log_is_for_admins_and_holds_no_secrets() {
         "roster.genesis",
         "invitation.sent",
         "invitation.accepted",
-        "invitation.approved",
         "member.added",
         "project.created",
         "project.member_added",
@@ -2466,12 +2395,7 @@ async fn the_audit_log_is_for_admins_and_holds_no_secrets() {
         .await;
     assert_eq!(next["items"].as_array().unwrap().len(), events.len() - 2);
     let text = log.to_string();
-    for secret in [
-        code("member"),
-        code("founder"),
-        c.signature.clone(),
-        "member@test".into(),
-    ] {
+    for secret in [c.signature.clone(), "member@test".into()] {
         assert!(!text.contains(&secret), "audit holds {secret}");
     }
     // The operator's security events carry org IDs only.

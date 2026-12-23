@@ -1,5 +1,5 @@
 use super::*;
-use crate::orgs::tests::{account, certificate, code, kid, roster, sign, uid, v, PEOPLE};
+use crate::orgs::tests::{account, certificate, kid, roster, sign, uid, v, PEOPLE};
 use pockymoe_protocol::org::{
     attachment_signing_input, membership_hash, roster_hash, Attachment, AttachmentScope,
     ProjectRole, RosterPin,
@@ -67,7 +67,7 @@ impl InboxFixture {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
             .merge(routes())
-            .merge(crate::share_verification::routes())
+            .merge(crate::share_invitations::routes())
             .merge(crate::preferences::routes())
             .merge(crate::orgs::routes())
             .merge(crate::org_access::routes())
@@ -155,7 +155,7 @@ impl InboxFixture {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
-        // Invite member, accept, and approve.
+        // Invite member, who joins by accepting.
         let (status, inv) = self
             .call(
                 Method::POST,
@@ -175,16 +175,7 @@ impl InboxFixture {
                 Method::POST,
                 &format!("/relay/invitations/{inv_id}/accept"),
                 "member",
-                Some(json!({ "adminAccountKeyId": kid("founder"), "safetyCode": code("founder") })),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (status, body) = self
-            .call(
-                Method::POST,
-                &format!("/relay/orgs/{org_id}/invitations/{inv_id}/approve"),
-                "founder",
-                Some(json!({ "safetyCode": code("member") })),
+                Some(json!({})),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -196,7 +187,6 @@ impl InboxFixture {
 async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rules() {
     let f = InboxFixture::new("inbox-shares").await;
 
-    // Default preference: requireSafetyCode is true.
     let (status, created) = f
         .call(
             Method::POST,
@@ -214,7 +204,6 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
         .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["acceptanceState"], "pending");
-    assert_eq!(created["pending"], true);
     let share_id = created["id"].as_str().unwrap().to_string();
 
     // Unaccepted share grants NO access and does not appear in portal sharedWithMe;
@@ -246,18 +235,6 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
     assert_eq!(portal["sharedWithMe"].as_array().unwrap().len(), 0);
     assert_eq!(portal["sharedThreadsWithMe"].as_array().unwrap().len(), 0);
 
-    // Owner cannot approve before recipient accepts.
-    let (status, body) = f
-        .call(
-            Method::POST,
-            &format!("/relay/shares/{share_id}/approve"),
-            "founder",
-            Some(json!({ "safetyCode": code("member") })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "share_not_accepted");
-
     // Recipient sees actionable share_invite in inbox; marking all read MUST NOT clear it!
     let inbox = f.inbox("member").await;
     assert_eq!(inbox["unreadCount"], 1);
@@ -280,11 +257,11 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
     );
     assert_eq!(after_read["actionableCount"], 1);
 
-    // Owner does not see share_confirm yet (recipient hasn't accepted).
+    // The owner has nothing to do, before or after the answer.
     let owner_inbox = f.inbox("founder").await;
     assert_eq!(owner_inbox["actionableCount"], 0);
 
-    // Recipient accepts -> still waiting for owner safety code confirmation; now owner sees share_confirm!
+    // Recipient accepts -> live at once.
     let (status, accepted) = f
         .call(
             Method::POST,
@@ -295,48 +272,29 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
         .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(accepted["acceptanceState"], "accepted");
-    assert_eq!(accepted["pending"], true);
-    assert_eq!(accepted["live"], false);
 
-    // Recipient's actionable count is now 0, owner's actionable count is 1 (share_confirm).
+    // It is no news to the recipient; the owner reads who accepted.
     let member_inbox = f.inbox("member").await;
     assert_eq!(member_inbox["actionableCount"], 0);
+    assert_eq!(member_inbox["unreadCount"], 0);
+    assert_eq!(member_inbox["items"][0]["status"], "accepted");
     let owner_inbox = f.inbox("founder").await;
-    assert_eq!(owner_inbox["actionableCount"], 1);
+    assert_eq!(owner_inbox["actionableCount"], 0);
     assert_eq!(owner_inbox["unreadCount"], 1);
-    assert_eq!(owner_inbox["items"][0]["kind"], "share_confirm");
-    assert_eq!(owner_inbox["items"][0]["actionable"], true);
-
-    // Owner approves with safety code -> live!
-    let (status, approved) = f
-        .call(
-            Method::POST,
-            &format!("/relay/shares/{share_id}/approve"),
-            "founder",
-            Some(json!({ "safetyCode": code("member") })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
-    assert_eq!(approved["pending"], false);
-
-    // The owner's check finishing is news to the recipient: unread until read.
-    let member_inbox = f.inbox("member").await;
-    assert_eq!(member_inbox["unreadCount"], 1, "{member_inbox}");
-    assert_eq!(member_inbox["actionableCount"], 0);
-    let started = &member_inbox["items"][0];
-    assert_eq!(started["kind"], "share_invite");
-    assert_eq!(started["status"], "accepted");
-    assert_eq!(started["unread"], true);
+    let answer = &owner_inbox["items"][0];
+    assert_eq!(answer["kind"], "share_confirm");
+    assert_eq!(answer["status"], "accepted");
+    assert_eq!(answer["actorUsername"], "member");
     let (status, _) = f
         .call(
             Method::POST,
             "/relay/inbox/read",
-            "member",
-            Some(json!({ "itemIds": [started["id"]] })),
+            "founder",
+            Some(json!({ "itemIds": [answer["id"]] })),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(f.inbox("member").await["unreadCount"], 0);
+    assert_eq!(f.inbox("founder").await["unreadCount"], 0);
 
     let (status, access) = f
         .call(
@@ -348,17 +306,6 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
         .await;
     assert_eq!(status, StatusCode::OK, "{access}");
     assert_eq!(access["threadAccess"], "read");
-
-    // Disable requireSafetyCode -> grant accept becomes immediately live!
-    let (status, _) = f
-        .call(
-            Method::PATCH,
-            "/relay/account/preferences",
-            "founder",
-            Some(json!({ "requireSafetyCode": false })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
 
     let (status, grant) = f
         .call(
@@ -376,7 +323,6 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
         .await;
     assert_eq!(status, StatusCode::OK, "{grant}");
     assert_eq!(grant["acceptanceState"], "pending");
-    assert_eq!(grant["pending"], false);
     let grant_id = grant["id"].as_str().unwrap().to_string();
 
     // Before acceptance: admin2 has no access and portal sharedDevicesWithMe is empty.
@@ -402,7 +348,7 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
-    assert_eq!(accepted["live"], true);
+    assert_eq!(accepted["acceptanceState"], "accepted");
 
     let (status, _) = f
         .call(
@@ -534,14 +480,14 @@ async fn org_genesis_invites_and_admin_promotion_invitations_flow_through_site_i
     assert_eq!(declined_genesis["status"], "declined");
     assert_eq!(declined_genesis["actionable"], false);
 
-    // 2. Active org with founder + member; test org_invite + org_invite_approve (with safety code).
+    // 2. Active org with founder + member; test org_invite + org_invite_approve.
     let (org_id, r1) = f.setup_org_with_member().await;
     let (status, inv) = f
         .call(
             Method::POST,
             &format!("/relay/orgs/{org_id}/invitations"),
             "founder",
-            Some(json!({ "login": "admin2", "role": "member" })),
+            Some(json!({ "login": "admin2", "role": "admin" })),
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{inv}");
@@ -554,15 +500,34 @@ async fn org_genesis_invites_and_admin_promotion_invitations_flow_through_site_i
         .iter()
         .find(|i| i["kind"] == "org_invite" && i["actionable"] == true)
         .expect("admin2 sees org_invite");
+    // The member who joined by accepting reads nothing new; the admin does.
+    let joined = |inbox: &Value, kind: &str| {
+        inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == kind)
+            .map(|i| (i["status"].clone(), i["unread"].clone()))
+            .unwrap()
+    };
+    assert_eq!(
+        joined(&f.inbox("member").await, "org_invite"),
+        (json!("approved"), json!(false))
+    );
+    assert_eq!(
+        joined(&f.inbox("founder").await, "org_invite_approve"),
+        (json!("joined"), json!(true))
+    );
     let inv_id = org_inv_item["payload"]["id"].as_str().unwrap().to_string();
 
+    // An invitation to join as an admin needs an admin's signature:
     // admin2 accepts -> now founder sees org_invite_approve!
     let (status, body) = f
         .call(
             Method::POST,
             &format!("/relay/invitations/{inv_id}/accept"),
             "admin2",
-            Some(json!({ "adminAccountKeyId": kid("founder"), "safetyCode": code("founder") })),
+            Some(json!({})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -580,7 +545,7 @@ async fn org_genesis_invites_and_admin_promotion_invitations_flow_through_site_i
             Method::POST,
             &format!("/relay/orgs/{org_id}/invitations/{inv_id}/approve"),
             "founder",
-            Some(json!({ "safetyCode": code("admin2") })),
+            Some(json!({})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
