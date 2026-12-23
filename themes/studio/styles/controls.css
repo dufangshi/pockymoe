@@ -1,0 +1,25 @@
+/* Studio: dialogs, menus, buttons and the pages around the workbench. Tokens do
+   most of it; these rules set the pack's radius, hairlines and flat bars. */
+
+:theme :is(.relay-button-primary, .relay-button-secondary, .host-secondary-button) { border-radius: 8px; }
+:theme :is(.relay-button-secondary, .host-secondary-button) { box-shadow: none; }
+
+/* ── Dialogs and menus ────────────────────────────────────────────────── */
+
+:theme :is(.recent-thread-menu, .managed-menu) { border-color: var(--theme-border); border-radius: 12px; box-shadow: var(--studio-menu-shadow); }
+@media (min-width: 640px) {
+  :theme :is(.product-dialog.product-dialog, .host-dialog.host-dialog, .thread-graph-dialog.matter-settings-dialog) {
+    border-color: var(--theme-border);
+    border-radius: 14px;
+    box-shadow: 0 24px 64px rgb(0 0 0 / 18%);
+  }
+}
+
+/* ── Outer pages ──────────────────────────────────────────────────────── */
+
+/* The page bar is part of the page: no grey band, no line. */
+:theme .product-topbar.product-topbar.product-navigation { border-bottom-color: transparent; background: var(--theme-bg); }
+:theme .product-navigation.product-navigation svg { stroke-width: 1.5; }
+:theme .product-title.product-title { font-weight: 600; letter-spacing: -0.02em; }
+:theme .pd-page { --pd-radius: 8px; }
+:theme .desktop-window-titlebar { border-bottom-color: transparent; }

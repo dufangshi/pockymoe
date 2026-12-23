@@ -1,7 +1,7 @@
 # Theme presets
 
 Settings → Preferences → Appearance offers a **Theme** and a **Color mode**
-(Light, Dark, System). Both are stored per browser. Classic, Plum Pocket and
+(Light, Dark, System). Both are stored per browser. Classic, Plum Pocket, Studio and
 Terminal support both modes; an imported pack may support only one, and then the color
 mode is fixed while it is applied (see [theme packs](theme-packs.md#color-modes)).
 
@@ -9,12 +9,12 @@ mode is fixed while it is applied (see [theme packs](theme-packs.md#color-modes)
 | --- | --- |
 | Classic (default) | Quiet green-neutral workbench |
 | Plum Pocket | Plum chrome, mustard felt accents and cream content, rounded fonts, agent mascot avatars and the pocket sticker |
+| Studio (静界) | Soft neutral navigation, a separate reading surface, quiet user bubbles and a forest-green send button |
 | Terminal | Monospace, square corners and hairlines; the transcript reads like a terminal log |
 
-Every theme other than Classic is a [theme pack](theme-packs.md): Plum Pocket and
-Terminal are the built-in packs in `themes/plum-pocket/` and `themes/terminal/`,
-and more packs can be imported in
-Settings. The choice is stored in `localStorage['pockymoe-theme-preset']`.
+Every theme other than Classic is a [theme pack](theme-packs.md). Built-in packs
+live in `themes/<id>/`, and more packs can be imported in Settings. The choice
+is stored in `localStorage['pockymoe-theme-preset']`.
 
 ## Classic
 

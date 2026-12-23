@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "id": "studio",
+  "name": { "en": "Studio", "zh-CN": "静界" },
+  "description": {
+    "en": "A quiet desk: warm grey navigation, one white canvas, hairline edges and ink green for the action that matters.",
+    "zh-CN": "安静的工作台：浅暖灰导航、一整块白色画布、极细的边线，墨绿只留给主要操作。"
+  },
+  "version": "1.0.0",
+  "author": "Pockymoe",
+  "license": "MIT",
+  "engine": ">=0.14.50",
+  "modes": ["light", "dark"],
+  "swatches": ["#ebeae7", "#ffffff", "#dddcd8", "#3f6b53", "#1c1c1a"],
+  "chrome": { "light": "#ebeae7", "dark": "#121211" },
+  "styles": [
+    "styles/tokens.css",
+    "styles/shell.css",
+    "styles/transcript.css",
+    "styles/composer.css",
+    "styles/controls.css"
+  ],
+  "features": ["composer.modelAvatar", "composer.richMenus"]
+}
