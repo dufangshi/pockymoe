@@ -13,7 +13,11 @@
   --studio-pill: #2c2c29;
   --studio-bubble: #2b2b28;
   --studio-table-head: #282826;
+  /* A chosen part on a grey track, and the three floating layers (surfaces.css). */
+  --studio-raised: #3b3b37;
   --studio-menu-shadow: 0 12px 32px rgb(0 0 0 / 42%), 0 2px 6px rgb(0 0 0 / 24%);
+  --studio-window-shadow: 0 24px 64px rgb(0 0 0 / 52%), 0 4px 12px rgb(0 0 0 / 24%);
+  --studio-sheet-shadow: 0 -8px 32px rgb(0 0 0 / 40%);
   font-family: var(--studio-font);
   --app-bg: #1c1c1a;
   --app-fg: #ecebe6;
@@ -34,7 +38,16 @@
   --theme-accent-strong: #8fc4a7;
   --theme-accent-border: #3f6350;
   --matter-chrome: #121211;
-  --theme-shadow: 0 12px 32px rgb(0 0 0 / 42%);
+  --theme-shadow: var(--studio-menu-shadow);
+  /* Focus rings drawn with this token stay at 3:1 on every surface. */
+  --theme-accent-ring: color-mix(in srgb, var(--theme-accent-solid) 85%, transparent);
+  /* Danger stays red; a brick red that sits with the ink green. */
+  --action-danger-bg: #b5453d;
+  --action-danger-bg-hover: #a63c35;
+  --action-danger-fg: #ffffff;
+  --action-success-bg: var(--theme-accent-solid);
+  --action-success-bg-hover: var(--theme-accent-solid-hover);
+  --action-success-fg: var(--theme-accent-solid-fg);
   --overlay-scrim: rgb(0 0 0 / 58%);
   --scrollbar-thumb-idle: rgb(236 235 230 / 10%);
   --scrollbar-thumb: rgb(236 235 230 / 22%);
@@ -56,7 +69,10 @@
   --studio-pill: #eeedea;
   --studio-bubble: #eeedeb;
   --studio-table-head: #f0efec;
+  --studio-raised: #ffffff;
   --studio-menu-shadow: 0 12px 32px rgb(38 37 32 / 12%), 0 2px 6px rgb(38 37 32 / 6%);
+  --studio-window-shadow: 0 24px 64px rgb(38 37 32 / 18%), 0 4px 12px rgb(38 37 32 / 6%);
+  --studio-sheet-shadow: 0 -8px 32px rgb(38 37 32 / 14%);
   --app-bg: #ffffff;
   --app-fg: #1b1b19;
   --theme-panel: #ffffff;
@@ -76,7 +92,8 @@
   --theme-accent-strong: #2f5a44;
   --theme-accent-border: #b4cbbe;
   --matter-chrome: #ebeae7;
-  --theme-shadow: 0 12px 32px rgb(38 37 32 / 12%);
+  --action-danger-bg: #b23a35;
+  --action-danger-bg-hover: #9a302c;
   --overlay-scrim: rgb(27 27 25 / 30%);
   --scrollbar-thumb-idle: rgb(27 27 25 / 9%);
   --scrollbar-thumb: rgb(27 27 25 / 20%);
@@ -113,7 +130,7 @@
   --thread-gc-accent-soft: #e9f0ec;
   --thread-gc-accent-strong: #2f5a44;
   --thread-gc-accent-border: #b4cbbe;
-  --thread-gc-shadow: 0 12px 32px rgb(38 37 32 / 12%);
+  --thread-gc-shadow: 0 12px 32px rgb(38 37 32 / 12%), 0 2px 6px rgb(38 37 32 / 6%);
   --matter-chrome: #ebeae7;
   --matter-composer-shadow: 0 12px 32px rgb(38 37 32 / 12%), 0 2px 6px rgb(38 37 32 / 6%);
   --matter-glass-highlight: transparent;
@@ -147,7 +164,7 @@
   --thread-gc-accent-soft: #23332b;
   --thread-gc-accent-strong: #8fc4a7;
   --thread-gc-accent-border: #3f6350;
-  --thread-gc-shadow: 0 12px 32px rgb(0 0 0 / 42%);
+  --thread-gc-shadow: 0 12px 32px rgb(0 0 0 / 42%), 0 2px 6px rgb(0 0 0 / 24%);
   --matter-chrome: #121211;
   --matter-composer-shadow: 0 12px 32px rgb(0 0 0 / 42%), 0 2px 6px rgb(0 0 0 / 24%);
   --tlog-rule: #3a3a36;

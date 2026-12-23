@@ -1,25 +1,64 @@
-/* Studio: dialogs, menus, buttons and the pages around the workbench. Tokens do
-   most of it; these rules set the pack's radius, hairlines and flat bars. */
+/* Studio: buttons, fields and segmented choices, in the workbench, in windows
+   and on the pages around it.
 
-:theme :is(.relay-button-primary, .relay-button-secondary, .host-secondary-button) { border-radius: 8px; }
-:theme :is(.relay-button-secondary, .host-secondary-button) { box-shadow: none; }
+   Most rules hand the shared control a different token instead of restating its
+   colours: hover, pressed, focus and disabled keep the shared rules, and so
+   does every variant that builds on them. */
 
-/* ── Dialogs and menus ────────────────────────────────────────────────── */
+/* ── Buttons ──────────────────────────────────────────────────────────── */
 
-:theme :is(.recent-thread-menu, .managed-menu) { border-color: var(--theme-border); border-radius: 12px; box-shadow: var(--studio-menu-shadow); }
+/* One radius for every action, whichever component draws it. */
+:theme :is(.relay-button-primary, .relay-button-secondary, .host-secondary-button, .host-icon-button, .sandbox-danger-button, .device-danger-button, .pm-res-button, .pm-res-primary, .pr-button, .pr-primary, .pr-dialog-danger, .thread-git-button) { border-radius: 8px; }
+:theme :is(.ui-action-primary, .ui-action-success, .ui-action-info, .ui-action-danger):not(.thread-graph-composer-stop-button) { border-radius: 8px; box-shadow: none; }
+/* Secondary: the panel's own surface inside a line that can be seen. */
+:theme :is(.relay-button-secondary, .host-secondary-button) {
+  --theme-surface: var(--theme-panel);
+  --theme-border: var(--theme-border-strong);
+}
+/* A window's close button is a bare mark until it is pointed at. */
+:theme .host-icon-button { --theme-border: transparent; --theme-border-strong: transparent; --theme-surface-strong: transparent; }
+
+/* ── Fields ───────────────────────────────────────────────────────────── */
+
+/* White in light mode, recessed in dark mode; focused, the line itself turns
+   green inside the shared soft ring. */
+:theme :is(.relay-input, .host-form-control) {
+  --theme-surface-strong: var(--theme-bg);
+  --theme-accent-border: var(--theme-accent-solid);
+  border-radius: 8px;
+}
+:theme .pm-select { --theme-panel: var(--theme-bg); --theme-border: var(--theme-border-strong); border-radius: 8px; }
+:theme .plugin-settings-field { --theme-panel: var(--theme-bg); --theme-border: var(--theme-border-strong); }
+
+/* ── Segmented choices ────────────────────────────────────────────────── */
+
+/* A grey track with the chosen part raised on it: white, or a lighter grey in
+   dark mode, where the panel colour would sink below the track. */
+:theme :is(.product-segmented, .shared-panel-segment, .thread-plugins-choice, .env-mode-toggle) {
+  --theme-panel: var(--studio-raised);
+  border-color: transparent;
+  border-radius: 9px;
+  background: var(--theme-surface-strong);
+}
+:theme :is(.product-segment, .shared-panel-segment > button, .thread-plugins-choice label, .env-mode-btn) { border-radius: 7px; }
+:theme .product-segment:is([aria-selected='true'], [aria-pressed='true'], [aria-checked='true'], :has(input:checked)) { box-shadow: 0 1px 2px rgb(27 27 25 / 12%); }
+
+/* ── Settings ─────────────────────────────────────────────────────────── */
+
+/* The same desk and grey selection as the workbench's own navigation. */
+:theme .settings-navigation button { border-radius: 8px; }
+/* The grey column starts at the header's line; the shared gap above it only shows once the column has a colour. */
+:theme .thread-graph-settings-dialog > .settings-workspace { margin-top: 0; }
+:theme .settings-navigation button[aria-selected='true'] { background: var(--studio-pill); color: var(--theme-fg); box-shadow: none; }
 @media (min-width: 640px) {
-  :theme :is(.product-dialog.product-dialog, .host-dialog.host-dialog, .thread-graph-dialog.matter-settings-dialog) {
-    border-color: var(--theme-border);
-    border-radius: 14px;
-    box-shadow: 0 24px 64px rgb(0 0 0 / 18%);
-  }
+  :theme .settings-navigation { --theme-hover: var(--studio-nav-hover); border-right-color: transparent; background: var(--matter-chrome); }
+  :theme .settings-navigation button[aria-selected='true'] { background: var(--studio-nav-current); }
 }
 
 /* ── Outer pages ──────────────────────────────────────────────────────── */
 
 /* The page bar is part of the page: no grey band, no line. */
 :theme .product-topbar.product-topbar.product-navigation { border-bottom-color: transparent; background: var(--theme-bg); }
-:theme .product-navigation.product-navigation svg { stroke-width: 1.5; }
 :theme .product-title.product-title { font-weight: 600; letter-spacing: -0.02em; }
 :theme .pd-page { --pd-radius: 8px; }
 :theme .desktop-window-titlebar { border-bottom-color: transparent; }

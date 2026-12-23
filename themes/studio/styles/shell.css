@@ -11,7 +11,6 @@
   --theme-hover: var(--studio-nav-hover);
 }
 :theme .thread-ui-shell .matter-workbench :is(.matter-rail, .matter-sidebar) { border-right: 0; background: var(--matter-chrome); }
-:theme .thread-ui-shell .matter-workbench :is(.matter-rail, .matter-nav-strip) svg { stroke-width: 1.5; }
 :theme .thread-ui-shell .matter-workbench .matter-rail > button[aria-pressed='true'] {
   background: var(--studio-nav-current);
   color: var(--theme-fg);
@@ -170,7 +169,6 @@
   font-weight: 500;
 }
 :theme .thread-ui-shell .matter-workbench .matter-toolbar-toggle { border-radius: 8px; }
-:theme .thread-ui-shell .matter-workbench .matter-breadcrumb { background: var(--theme-bg); border-top-color: var(--theme-border); }
 
 /* ── Conversation column ──────────────────────────────────────────────── */
 
@@ -194,9 +192,9 @@
 :theme .thread-ui-shell .workbench-bottom-panel { border-top-color: var(--theme-border); background: var(--theme-bg); }
 :theme .thread-ui-shell .workbench-tool-drawer > header { border-bottom-color: transparent; }
 :theme .thread-ui-shell .workbench-tool-drawer > header button svg { stroke-width: 1.6; }
-:theme .workbench-inspector > header > .inspector-switch { gap: 2px; padding: 0; border: 0; border-radius: 0; background: none; }
-:theme .workbench-inspector > header .inspector-switch button { flex: 0 1 auto; border-radius: 7px; padding-inline: 10px; }
-:theme .workbench-inspector > header .inspector-switch button[aria-pressed='true'] { background: var(--studio-pill); font-weight: 500; box-shadow: none; }
+:theme .workbench-tool-drawer > header > .inspector-switch { gap: 2px; padding: 0; border: 0; border-radius: 0; background: none; }
+:theme .workbench-tool-drawer > header .inspector-switch button { border-radius: 7px; }
+:theme .workbench-tool-drawer > header .inspector-switch button[aria-pressed='true'] { background: var(--studio-pill); font-weight: 500; box-shadow: none; }
 :theme .thread-ui-shell .matter-explorer-heading { border-bottom-color: transparent; }
 :theme .workbench-files-restore { border-color: var(--theme-border); box-shadow: none; }
 
@@ -221,12 +219,11 @@
   :theme .thread-ui-shell .matter-workbench .matter-topbar { border-bottom-color: transparent; background: var(--theme-bg); }
   :theme .thread-ui-shell .matter-workbench .matter-sidebar { border-right: 0; }
   :theme .thread-ui-shell .matter-workbench .matter-drawer-foot { border-top-color: transparent; }
-  :theme .thread-ui-shell .matter-workbench :is(.matter-drawer-foot > :is(a, button), .matter-drawer-home) { border-color: transparent; background: var(--studio-nav-hover); }
+  :theme .thread-ui-shell .matter-workbench .matter-drawer-foot > :is(a, button) { border-color: transparent; background: var(--studio-nav-hover); }
   :theme .matter-drawer-brand b { background: var(--studio-nav-current); }
   :theme .thread-ui-shell .matter-workbench .matter-phone-dock .matter-phone-thread { border-color: transparent; background: var(--theme-surface-strong); font-weight: 500; }
   :theme .thread-ui-shell .matter-workbench :is(.matter-phone-pins, .matter-phone-panes) { border-color: transparent; background: var(--theme-surface-strong); }
   :theme .thread-ui-shell .matter-workbench .matter-phone-dock :is(.matter-phone-pin, .matter-phone-panes button)[aria-pressed='true'] { background: var(--theme-panel); }
-  :theme .thread-ui-shell .matter-workbench .matter-phone-sheet { border-radius: 18px 18px 0 0; box-shadow: var(--studio-menu-shadow); }
   /* In a white sheet the same rows use the canvas greys. */
   :theme .matter-phone-sheet { --studio-nav-hover: var(--theme-hover); --studio-nav-current: var(--studio-pill); }
 }

@@ -9,7 +9,7 @@ mode is fixed while it is applied (see [theme packs](theme-packs.md#color-modes)
 | --- | --- |
 | Classic (default) | Quiet green-neutral workbench |
 | Plum Pocket | Plum chrome, mustard felt accents and cream content, rounded fonts, agent mascot avatars and the pocket sticker |
-| Studio (静界) | Soft neutral navigation, a separate reading surface, quiet user bubbles and a forest-green send button |
+| Studio (静界) | Warm neutral navigation, soft line icons, quiet user bubbles, layered menus and sheets, forest-green actions and brick-red confirmations for destructive actions |
 | Terminal | Monospace, square corners and hairlines; the transcript reads like a terminal log |
 
 Every theme other than Classic is a [theme pack](theme-packs.md). Built-in packs

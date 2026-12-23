@@ -98,6 +98,7 @@
   backdrop-filter: none;
 }
 :theme .thread-ui-shell [data-composer-menu-surface='true']:not(.is-sheet) { border-radius: 12px; }
+:theme .thread-ui-shell [data-composer-menu-surface='true'].is-sheet { box-shadow: var(--studio-sheet-shadow) !important; }
 :theme .thread-ui-shell [data-composer-menu-surface='true'] .thread-graph-composer-menu-item:has(> .composer-attach-icon) { display: flex; align-items: center; gap: 10px; border-radius: 8px; }
 :theme .thread-ui-shell .composer-attach-icon { flex: none; width: 16px; height: 16px; color: var(--theme-fg-muted); stroke-width: 1.6; }
 :theme .thread-ui-shell .composer-toolbox-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 20px; height: 20px; color: var(--theme-fg-muted); }

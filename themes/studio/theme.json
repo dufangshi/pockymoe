@@ -6,7 +6,7 @@
     "en": "A quiet desk: warm grey navigation, one white canvas, hairline edges and ink green for the action that matters.",
     "zh-CN": "安静的工作台：浅暖灰导航、一整块白色画布、极细的边线，墨绿只留给主要操作。"
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Pockymoe",
   "license": "MIT",
   "engine": ">=0.14.50",
@@ -18,7 +18,9 @@
     "styles/shell.css",
     "styles/transcript.css",
     "styles/composer.css",
-    "styles/controls.css"
+    "styles/controls.css",
+    "styles/surfaces.css",
+    "styles/icons.css"
   ],
   "features": ["composer.modelAvatar", "composer.richMenus"]
 }

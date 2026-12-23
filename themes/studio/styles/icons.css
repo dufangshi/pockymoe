@@ -1,0 +1,43 @@
+/* Studio: icons. The shared UI's line icons, drawn with one weight wherever they
+   appear. Inside the workbench the shared weight is already 1.65; menus and
+   windows are portaled outside it and fell back to the icon set's own 2, so the
+   same mark was heavier in a menu than on the button that opened it.
+
+   Only line weight and, in the file tree, hue change here. The rules name
+   `.lucide` (the line-icon set), so status marks, agent tiles, brand marks,
+   charts and file badges are never touched; `:where()` lets any mark that is
+   deliberately bolder or lighter keep its own weight. */
+
+:theme :where(
+  .product-page, .product-navigation, .pd-page, .host-dialog, .thread-graph-dialog, .managed-menu, .recent-thread-menu, .pr-menu, .pm-res-menu,
+  .terminal-menu, .workspace-node-menu, .thread-git-popover, .thread-message-sender-card, .thread-workspace-link-menu,
+  .site-inbox-panel, .quick-ask-panel, .native-agents-dialog, .terminal-details-window, .git-wt-sheet, .workbench-thread-picker-popover,
+  .anchored-popover, body > [role='menu']
+) :where(svg.lucide) { stroke-width: 1.65; }
+/* The bars that are icons only: a lighter line, so they frame the page quietly. */
+:theme .thread-ui-shell .matter-workbench :is(.matter-rail, .matter-nav-strip, .matter-phone-dock) svg.lucide { stroke-width: 1.5; }
+
+/* ── Menus ────────────────────────────────────────────────────────────── */
+
+/* Icons step back from their labels, as in the other menus … */
+:theme .recent-thread-menu > button:not(.recent-thread-delete, [data-copy-state]) > svg.lucide,
+:theme body > [role='menu']:not([class*='-menu']) > [role='menuitem'] > svg.lucide { color: var(--theme-fg-muted); }
+/* … and a destructive row is red as a whole, its icon included. */
+:theme .workspace-node-menu > button.is-danger > svg.lucide,
+:theme .pr-menu > [data-danger] svg.lucide { color: inherit; }
+
+/* ── File tree ────────────────────────────────────────────────────────── */
+
+/* Kinds keep a hue each, in the theme's own muted set; folders get a little
+   body so they read apart from files. The selected row is grey, like the
+   conversation list, and its icon keeps its hue. */
+:theme .thread-ui-shell .thread-graph-tree-row .workspace-node-icon { color: var(--theme-fg-muted); }
+:theme .thread-ui-shell .thread-graph-tree-row .workspace-node-icon.is-code,
+:theme .thread-ui-shell .thread-graph-editor-tab [data-icon='code'] { color: var(--git-lane-1); }
+:theme .thread-ui-shell .thread-graph-tree-row .workspace-node-icon.is-image { color: var(--git-lane-2); }
+:theme .thread-ui-shell .thread-graph-tree-row .workspace-node-icon.is-archive { color: var(--git-lane-3); }
+:theme .thread-ui-shell .thread-graph-tree-row .workspace-node-icon:is([data-icon='folder'], [data-icon='folder-open']) { fill: color-mix(in srgb, currentColor 14%, transparent); }
+:theme .thread-ui-shell .thread-graph-tree-row { border-radius: 7px; }
+:theme .thread-ui-shell .thread-graph-tree-row.is-selected { --thread-graph-tree-row-background: var(--studio-pill); }
+/* The preview's empty state is a fixed blue-grey in the shared UI, too faint on this surface. */
+:theme .thread-ui-shell .thread-graph-viewer .text-slate-400 { color: var(--theme-fg-muted); }
