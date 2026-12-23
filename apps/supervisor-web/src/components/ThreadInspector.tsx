@@ -1,11 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { AppWindow, CalendarClock, Code2, GitBranch, PanelRight, RotateCw } from 'lucide-react';
+import { AppWindow, CalendarClock, Code2, Eye, FolderOpen, Frame, GitBranch, Globe, PanelRight, RotateCw } from 'lucide-react';
 import type { WebPanelContribution, WorkbenchInspector, WorkbenchToolPanel } from '@pockymoe/thread-ui';
 import { StatusMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto } from '@pockymoe/shared';
 import { environmentText as et } from '../lib/environmentI18n';
+import { threadFileLabel } from '../lib/threadFilesI18n';
+import { SitePreview, type SitePreviewControls } from './SitePreview';
 import { useSchedulesAttention } from '../lib/schedules/data';
 import { DshConsoleEmbed } from './DshConsoleEmbed';
 import type { DshConsoleTarget } from './DshHarnessPanel';
@@ -17,7 +19,8 @@ const ThreadGitPanel = lazy(() => import('./git/ThreadGitPanel').then(module => 
 const SchedulesContent = lazy(() => import('../pages/SchedulesPage').then(module => ({ default: module.SchedulesContent })));
 const PullRequestsPanel = lazy(() => import('./git/pr/PullRequestsPanel').then(module => ({ default: module.PullRequestsPanel })));
 
-export type DockBuiltInView = 'git' | 'schedules';
+export type DockBuiltInView = 'git' | 'schedules' | 'web';
+export type FileView = 'files' | 'preview' | 'canvas';
 export type InspectorView = DockBuiltInView | 'dsh-console' | `panel:${string}`;
 
 // Open state and last-used built-in view are stored separately (per browser):
@@ -28,7 +31,7 @@ const STORAGE_KEY = 'pockymoe.workbench.inspector';
 const LAST_VIEW_KEY = 'pockymoe.workbench.inspector.last';
 
 const isBuiltInView = (value: string | null | undefined): value is DockBuiltInView =>
-  value === 'git' || value === 'schedules';
+  value === 'git' || value === 'schedules' || value === 'web';
 
 const readOpenView = (): DockBuiltInView | null => {
   try {
@@ -72,6 +75,8 @@ export function useThreadInspector({
   dshConsoleExternalUrl,
   webPanels = [],
   filesOpen,
+  fileDock,
+  webPreview,
   closeFiles,
   onReviewQuote,
   onAskAgent,
@@ -94,14 +99,18 @@ export function useThreadInspector({
   /** Plugin web panels this reader may open here (`visibleWebPanels`). */
   webPanels?: WebPanelContribution[];
   filesOpen: boolean;
+  fileDock?: { view: FileView; open(view: FileView): void } | undefined;
+  webPreview?: SitePreviewControls | undefined;
   /** False when closing Files was refused (unsaved documents in another workspace). */
   closeFiles(): boolean | void;
 }): {
   toolPanels: WorkbenchToolPanel[];
   inspector: WorkbenchInspector | null;
+  filesHeaderActions: ReactNode;
   openDshConsole(): void;
 } {
-  useI18n();
+  const { locale } = useI18n();
+  const label = threadFileLabel(locale);
   const navigate = useNavigate();
   const [dshConsoleReload, setDshConsoleReload] = useState(0);
   // `?pr=URL` (from a PR review's "Open beside thread") opens the
@@ -141,14 +150,17 @@ export function useThreadInspector({
     }
   }, [pullRequest]);
 
+  const allowWeb = Boolean(canManage && deviceId && webPreview);
   const builtInViews: DockBuiltInView[] = [
     ...(gitAvailable ? (['git'] as const) : []),
     ...(schedulesAvailable ? (['schedules'] as const) : []),
+    ...(allowWeb ? (['web'] as const) : []),
   ];
 
   const panel = webPanels.find(entry => webPanelView(entry) === view);
   const shown: InspectorView | null =
     view === 'git' && gitAvailable ? 'git'
+      : view === 'web' && allowWeb ? 'web'
       : view === 'schedules' && schedulesAvailable ? 'schedules'
           : view === 'dsh-console' && dshConsoleAvailable && openDshConsoleAction ? 'dsh-console'
             : panel ? webPanelView(panel) : null;
@@ -180,7 +192,7 @@ export function useThreadInspector({
   const schedulesLabel = schedulesAttention ? schedulesAttention.label : translate('schedules.title');
 
   const viewSummary = builtInViews
-    .map(item => (item === 'git' ? 'Git' : translate('schedules.title')))
+    .map(item => item === 'git' ? 'Git' : item === 'web' ? label('Web preview') : translate('schedules.title'))
     .join(' · ');
   const attentionReasons = schedulesAttention ? schedulesAttention.label : '';
   const dockShortLabel = translate('workbench.threadDock');
@@ -214,6 +226,7 @@ export function useThreadInspector({
   ];
 
   const switchItems: InspectorSwitchItem[] = builtInViews.map(id => {
+    if (id === 'web') return { id, label: label('Web preview'), icon: <Globe aria-hidden="true" /> };
     if (id === 'git') {
       return { id, label: 'Git', ariaLabel: 'Git', title: 'Git', icon: <GitBranch aria-hidden="true" /> };
     }
@@ -226,12 +239,23 @@ export function useThreadInspector({
       attention: schedulesAttention?.status,
     };
   });
+  if (fileDock) switchItems.unshift(
+    { id: 'files', label: label('Files'), icon: <FolderOpen aria-hidden="true" /> },
+    { id: 'preview', label: label('Preview'), icon: <Eye aria-hidden="true" /> },
+    { id: 'canvas', label: label('Canvas'), icon: <Frame aria-hidden="true" /> },
+  );
+  const switchView = (next: FileView | DockBuiltInView) => {
+    if (!isBuiltInView(next)) { fileDock?.open(next); return; }
+    if (filesOpen && closeFiles() === false) return;
+    setView(next);
+  };
 
   const scope = `${deviceId ?? 'local'}:${thread?.id ?? ''}`;
   const inspector: WorkbenchInspector | null = shown && thread ? {
     id: shown,
     title: shown === 'git'
       ? 'Git'
+      : shown === 'web' ? label('Web preview')
       : shown === 'schedules'
         ? translate('schedules.title')
         : shown === 'dsh-console'
@@ -240,7 +264,7 @@ export function useThreadInspector({
     subtitle: thread.title,
     compactHeader: Boolean(shownBuiltIn && switchItems.length > 1),
     actions: shownBuiltIn && switchItems.length > 1
-      ? <InspectorSwitch items={switchItems} value={shownBuiltIn} onChange={setView} />
+      ? <InspectorSwitch items={switchItems} value={shownBuiltIn} onChange={switchView} />
       : shown === 'dsh-console'
         ? (
           <button
@@ -259,6 +283,8 @@ export function useThreadInspector({
     content: <Suspense fallback={<div className="product-skeleton h-24" aria-busy="true" />}>
       {shown === 'git'
       ? <ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
+      : shown === 'web' && deviceId && webPreview
+        ? <SitePreview key={scope} deviceId={deviceId} {...webPreview} />
       : shown === 'schedules'
         ? <SchedulesContent key={`schedules:${scope}`} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
         : shown === 'dsh-console' && openDshConsoleAction
@@ -282,6 +308,8 @@ export function useThreadInspector({
   return {
     toolPanels,
     inspector,
+    filesHeaderActions: fileDock && filesOpen
+      ? <InspectorSwitch items={switchItems} value={fileDock.view} onChange={switchView} /> : null,
     openDshConsole: () => {
       if (!dshConsoleAvailable || !openDshConsoleAction) return;
       if (filesOpen && closeFiles() === false) return;
@@ -302,10 +330,10 @@ function DockRailIcon({ attention }: { attention: string | undefined }) {
 }
 
 interface InspectorSwitchItem {
-  id: DockBuiltInView;
+  id: DockBuiltInView | FileView;
   label: string;
-  ariaLabel: string;
-  title: string;
+  ariaLabel?: string;
+  title?: string;
   icon: ReactNode;
   attention?: string | undefined;
 }
@@ -318,8 +346,8 @@ function InspectorSwitch({
   onChange,
 }: {
   items: InspectorSwitchItem[];
-  value: DockBuiltInView;
-  onChange(view: DockBuiltInView): void;
+  value: DockBuiltInView | FileView;
+  onChange(view: DockBuiltInView | FileView): void;
 }) {
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -339,8 +367,12 @@ function InspectorSwitch({
     if (nextIndex < 0) return;
     event.preventDefault();
     const target = items[nextIndex]!;
+    const panels = event.currentTarget.closest('.workbench-panels');
     buttonRefs.current[nextIndex]?.focus();
     onChange(target.id);
+    if (panels) requestAnimationFrame(() => {
+      panels.querySelector<HTMLButtonElement>(`.workbench-tool-drawer:not([hidden]) [data-dock-view="${target.id}"][aria-pressed="true"]`)?.focus({ preventScroll: true });
+    });
   };
 
   return (
@@ -359,8 +391,8 @@ function InspectorSwitch({
           data-dock-view={item.id}
           data-attention={item.attention}
           aria-pressed={value === item.id}
-          aria-label={item.ariaLabel}
-          title={item.title}
+          aria-label={item.ariaLabel ?? item.label}
+          title={item.title ?? item.label}
           onClick={() => onChange(item.id)}
         >
           <span className="inspector-switch-icon" aria-hidden="true">

@@ -20,7 +20,7 @@ async function openAppearance(page: Page) {
   if (await later.isVisible()) await later.click();
   await page.getByRole('button', { name: 'Open Navigation' }).click();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  const dialog = page.getByRole('dialog', { name: /^Settings(?: · .+)?$/ });
   await expect(dialog).toBeVisible();
   return dialog;
 }
@@ -37,6 +37,22 @@ async function importPack(page: Page, dialog: Locator, name: string, entries: Zi
 function edit(entries: ZipEntry[], name: string, change: (text: string) => string): ZipEntry[] {
   return entries.map((entry) => (entry.name === name ? { name, bytes: encoder.encode(change(decoder.decode(entry.bytes))) } : entry));
 }
+
+test('Studio persists across reloads and switches back to Classic', async ({ page }) => {
+  const root = page.locator('html');
+  let dialog = await openAppearance(page);
+  await expect(themes(dialog).getByRole('radio', { name: /^Classic/ })).toBeChecked();
+  await themes(dialog).locator('label[data-preset="studio"]').click();
+  await expect(root).toHaveAttribute('data-theme-preset', 'studio');
+  await page.reload();
+  await expect(root).toHaveAttribute('data-theme-preset', 'studio');
+  await expect(page.locator('style[data-theme-pack="studio"]')).not.toBeEmpty();
+  dialog = await openAppearance(page);
+  await expect(themes(dialog).getByRole('radio', { name: /^Studio/ })).toBeChecked();
+  await themes(dialog).locator('label[data-preset="classic"]').click();
+  await expect(root).toHaveAttribute('data-theme-preset', 'classic');
+  await expect(page.locator('style[data-theme-pack="studio"]')).toHaveCount(0);
+});
 
 test('exports Plum Pocket, imports a modified copy, applies it across reloads and removes it', async ({ page }) => {
   const root = page.locator('html');

@@ -152,6 +152,32 @@ it('switches views with arrow keys, Home and End inside the header switch', () =
   expect(document.activeElement).toBe(schedBtn);
 });
 
+it('offers file views on both headers but keeps mapped sites owner-only and respects an unsaved file veto', () => {
+  const open = vi.fn();
+  const closeFiles = vi.fn(() => false);
+  function Dock({ owner, files }: { owner: boolean; files: boolean }) {
+    const { filesHeaderActions, inspector, toolPanels } = useThreadInspector({
+      thread: thread('one'), deviceId: 'device', canManage: owner, gitAvailable: true,
+      filesOpen: files, closeFiles, fileDock: { view: 'canvas', open },
+      webPreview: { managerOpen: false, manage: vi.fn() },
+    });
+    return <><button onClick={toolPanels[0]!.onToggle}>Dock</button>{files ? filesHeaderActions : inspector?.actions}</>;
+  }
+  const view = render(<Dock files={false} owner={false} />);
+  fireEvent.click(screen.getByText('Dock'));
+  expect(screen.queryByText('Web preview')).toBeNull();
+  fireEvent.click(screen.getByText('Canvas'));
+  expect(open).toHaveBeenCalledWith('canvas');
+  view.rerender(<Dock files owner />);
+  expect(screen.getByRole('button', { name: 'Canvas' })).toHaveAttribute('aria-pressed', 'true');
+  fireEvent.click(screen.getByText('Preview'));
+  expect(open).toHaveBeenCalledWith('preview');
+  expect(closeFiles).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Web preview'));
+  expect(closeFiles).toHaveBeenCalledOnce();
+  expect(localStorage.getItem('pockymoe.workbench.inspector')).toBeNull();
+});
+
 it('shows schedules attention on the single rail entry and on its view in the header switch', async () => {
   vi.mocked(schedulesData.useSchedulesAttention).mockReturnValue({ status: 'failed', label: 'Schedules · run failed' });
 

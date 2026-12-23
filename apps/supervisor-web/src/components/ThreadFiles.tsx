@@ -109,7 +109,7 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
   const recent = label('Recent outputs');
   const readOnly = label('Read only');
   return <>
-    <div className="thread-files" onKeyDown={event => { if (event.key === 'Escape' && panel) { event.stopPropagation(); setPanel(null); } }}>
+    <div className="thread-files" hidden={Boolean(props.renderPreview)} onKeyDown={event => { if (event.key === 'Escape' && panel) { event.stopPropagation(); setPanel(null); } }}>
       <div className="tf-row">
         <button type="button" className="tf-name" title={active.path} aria-expanded={panel === 'folders'} onClick={() => toggle('folders')}>
           <FolderOpen /><MiddleName name={nameOf(active.path)} />{external && !editable && <Lock aria-label={readOnly} />}<ChevronDown />
@@ -144,6 +144,7 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
       </div>}
     </div>
     <ThreadGraphWorkspacePanel {...props} key={external} workspaceAdapter={adapter ?? null} focusPathRequest={focus ?? null}
+      renderPreview={props.renderPreview && ((content, path) => props.renderPreview!(content, path && external && !absolute(path) ? `${external}/${path}` : path))}
       detail={external ? { ...detail, workspace: { ...detail.workspace, id: JSON.stringify([device, detail.workspace.id, external]), label: nameOf(external), absPath: external } } : detail}
       onActiveFileChange={path => props.onActiveFileChange?.(path && external ? `${external}/${path}` : path)} />
   </>;

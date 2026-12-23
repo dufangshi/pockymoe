@@ -7,7 +7,7 @@ const api = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}`;
 
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); });
 
-async function openPlum(page: Page, request: APIRequestContext, mode: 'light' | 'dark' = 'light', running = false, preset: 'classic' | 'plum-pocket' = 'plum-pocket') {
+async function openPlum(page: Page, request: APIRequestContext, mode: 'light' | 'dark' = 'light', running = false, preset: 'classic' | 'plum-pocket' | 'studio' = 'plum-pocket') {
   // A subscription and a reported context window, so the usage meter and the bar render.
   const reportedContext = { availability: 'available', remainingPercent: 60, tokensInContextWindow: 1000, modelContextWindow: 2500, updatedAt: new Date().toISOString() };
   let usageAvailable = true;
@@ -91,9 +91,16 @@ test('plum composer keeps compact geometry, touch targets and the mascot', async
   }
 });
 
-test('plum menus open by pointer and keyboard and keep their items', async ({ page, request }, info) => {
+for (const preset of ['plum-pocket', 'studio'] as const) test(`${preset} menus open by pointer and keyboard and keep their items`, async ({ page, request }, info) => {
   const mobile = info.project.name === 'mobile-chromium';
-  const { composer, editor } = await openPlum(page, request, 'dark');
+  await page.route(/\/api\/threads\/[0-9a-f-]+\/models(?:\?|$)/, route => route.fulfill({ json: [{
+    id: 'ios-e2e-stream', model: 'ios-e2e-stream', displayName: 'Stream', description: '', isDefault: true, hidden: false,
+    defaultReasoningEffort: 'medium', supportedReasoningEfforts: ['low', 'medium', 'high'].map(reasoningEffort => ({ reasoningEffort, description: '' })),
+  }] }));
+  const { composer, editor } = await openPlum(page, request, 'dark', false, preset);
+  await expect(page.locator('html')).toHaveAttribute('data-theme-preset', preset);
+  await expect(editor).toBeEditable();
+  if (mobile) await editor.tap(); else await editor.click();
   const slash = composer.getByRole('button', { name: 'Open slash toolbox', exact: true });
   if (mobile) await slash.tap(); else await slash.click();
   const goal = page.locator('[data-toolbox-action="goal"]');
@@ -104,6 +111,7 @@ test('plum menus open by pointer and keyboard and keep their items', async ({ pa
   await page.keyboard.press('Escape');
   await expect(goal).toBeHidden();
 
+  await editor.focus();
   const attach = composer.getByRole('button', { name: 'Add attachment', exact: true });
   await attach.focus();
   await page.keyboard.press('Enter');
@@ -111,17 +119,25 @@ test('plum menus open by pointer and keyboard and keep their items', async ({ pa
   await expect(page.locator('.composer-attach-icon')).toHaveCount(2);
   await dismiss(page);
 
+  await editor.focus();
   const model = composer.getByTestId('composer-model-label');
   await model.click();
   await expect(model).toHaveAttribute('aria-expanded', 'true');
   await expect(page.getByRole('slider', { name: 'Effort' })).toHaveAttribute('aria-valuetext', 'medium');
   await expect(page.getByRole('menuitemradio', { checked: true })).toBeVisible();
-  await dismiss(page);
+  if (mobile) await page.getByRole('dialog', { name: 'Model', exact: true }).getByRole('button', { name: 'Close model picker' }).tap();
+  else await dismiss(page);
+  await expect(model).toHaveAttribute('aria-expanded', 'false');
 
   await editor.click();
-  await page.keyboard.type('hello from plum');
-  await expect(composer.locator('.thread-graph-composer-send-button .composer-send-plane')).toBeVisible();
-  await page.keyboard.press('Control+Enter');
+  await page.keyboard.type(`hello from ${preset}`);
+  const send = composer.locator('.thread-graph-composer-send-button');
+  await expect(send).toBeEnabled();
+  await expect(send.locator(preset === 'studio' ? 'svg' : '.composer-send-plane')).toBeVisible();
+  const sent = page.waitForResponse(response => response.url().endsWith('/prompt') && response.request().method() === 'POST');
+  if (mobile) await send.tap();
+  else await page.keyboard.press('Control+Enter');
+  expect((await sent).ok()).toBe(true);
   await expect(editor).toHaveText('');
 });
 
@@ -252,7 +268,7 @@ test('plum composer shows a quiet stop ring and a labelled send-after-turn key w
   }
 });
 
-for (const preset of ['classic', 'plum-pocket'] as const) test(`${preset} model settings and context open separately`, async ({ page, request }, info) => {
+for (const preset of ['classic', 'plum-pocket', 'studio'] as const) test(`${preset} model settings and context open separately`, async ({ page, request }, info) => {
   await page.route(/\/api\/(agent-runtimes\/[^/]+|threads\/[0-9a-f-]+)\/models(?:\?|$)/, route => route.fulfill({ json:
     ['Opus 5.5', '6.1 Sol', '6 Astra', '6 Sol', '6 Luna', '5.6 Sol'].map((displayName, index) => ({
       id: index ? `model-${index}` : 'ios-e2e-stream', model: index ? `model-${index}` : 'ios-e2e-stream', displayName,
@@ -260,8 +276,10 @@ for (const preset of ['classic', 'plum-pocket'] as const) test(`${preset} model 
       supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(reasoningEffort => ({ reasoningEffort, description: '' })),
     }))
   }));
-  const { composer } = await openPlum(page, request, 'dark', false, preset);
-  await composer.getByRole('textbox').focus();
+  const { composer, editor } = await openPlum(page, request, 'dark', false, preset);
+  await expect(page.locator('html')).toHaveAttribute('data-theme-preset', preset);
+  await expect(editor).toBeEditable();
+  await editor.focus();
   await composer.getByTestId('composer-model-label').click();
   const menu = page.locator('.composer-model-menu');
   await expect(menu).toBeVisible();

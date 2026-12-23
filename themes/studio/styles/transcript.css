@@ -1,0 +1,99 @@
+/* Studio: the transcript. The reply is plain text on the sheet; the reader's
+   prompt is a grey block at the right; the work between them is a quiet log. */
+
+/* ── Text ─────────────────────────────────────────────────────────────── */
+
+@media (min-width: 640px) {
+  :theme .thread-ui-shell :is(.thread-graph-message-prose, .thread-graph-markdown, .thread-graph-plain-text) { font-size: 14px; line-height: 1.7; }
+}
+:theme .thread-ui-shell .thread-graph-markdown :is(h1, h2, h3) { letter-spacing: -0.01em; }
+:theme .thread-ui-shell .thread-graph-markdown a { color: var(--theme-accent-strong); text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
+@media (hover: hover) {
+  :theme .thread-ui-shell .thread-graph-markdown a:hover { text-decoration-color: currentColor; }
+}
+:theme .thread-ui-shell .thread-graph-markdown blockquote { border-left-width: 2px; }
+
+/* ── The reader's prompt ──────────────────────────────────────────────── */
+
+/* Prompts written on an agent's behalf (envelope, notice) keep their own frame. */
+:theme .thread-ui-shell .thread-graph-message:not([data-variant='envelope'], [data-variant='notice']) .thread-graph-message-bubble.is-user {
+  --message-surface: var(--studio-bubble);
+  border-radius: 10px;
+  background: var(--studio-bubble);
+  color: var(--theme-fg);
+  padding: 8px 14px;
+}
+:theme .thread-ui-shell .thread-graph-message[data-variant='envelope'] .thread-graph-message-bubble { border-left-width: 2px; border-radius: 8px; }
+
+/* ── Turn head and work log ───────────────────────────────────────────── */
+
+/* Space parts two turns; the head is only its mark, time and cost. */
+:theme .thread-ui-shell .thread-turn-head { margin-top: 14px; }
+:theme .thread-ui-shell .thread-turn-head::before,
+:theme .thread-ui-shell .thread-turn-head::after { background: transparent; }
+
+:theme .thread-ui-shell .thread-graph-worked-summary .thread-graph-worked-rule,
+:theme .thread-ui-shell .tlog-rule { border-top-style: solid; }
+:theme .thread-ui-shell :is(.tlog-run-body, .tlog-run-live, .tlog-files) { border-left-color: var(--theme-border); }
+/* Kinds are told by their glyph; only a failure is coloured. */
+:theme .thread-ui-shell .tlog-row:not([data-status='failed']) .tlog-glyph { color: var(--theme-fg-muted); }
+:theme .thread-ui-shell .tlog-row-line { border-radius: 6px; }
+:theme .thread-ui-shell :is(.tlog-command, .tlog-output, .tlog-diff, .prompt-notice-body) { border-color: var(--theme-border); border-radius: 8px; }
+:theme .thread-ui-shell .tlog-plan { border-radius: 10px; }
+:theme .thread-ui-shell .tlog-plan-head { letter-spacing: 0; text-transform: none; font-size: 12px; }
+
+/* ── Tables ───────────────────────────────────────────────────────────── */
+
+/* One rounded hairline frame, a grey head, rows parted by hairlines and no
+   column lines. The body's first row has rounded shoulders over the head's grey.
+   The frame lies on the scroll box, so a wide table still scrolls inside it. */
+:theme .thread-ui-shell .thread-graph-message[data-role='assistant'] .thread-graph-markdown .thread-table-frame { width: 100%; }
+:theme .thread-ui-shell .thread-graph-message[data-role='assistant'] .thread-graph-markdown .thread-table-frame table { min-width: 100%; }
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-scroll { border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-bg); }
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-frame :is(th, td) {
+  border-width: 0 0 1px;
+  border-color: var(--theme-border);
+  padding: 8px 14px;
+  line-height: 1.55;
+}
+/* On a phone the columns need the width more than the gutters do. */
+@media (max-width: 639px) {
+  :theme .thread-ui-shell .thread-graph-markdown .thread-table-frame :is(th, td) { padding-inline: 10px; }
+}
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-frame th {
+  border-bottom-width: 0;
+  background: var(--studio-table-head);
+  color: var(--theme-fg-soft);
+  font-weight: 500;
+}
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-frame tbody tr:last-child > td { border-bottom-width: 0; }
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-frame thead + tbody > tr:first-child { background: var(--studio-table-head); }
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-frame thead + tbody > tr:first-child > td { background: var(--theme-bg); }
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-frame thead + tbody > tr:first-child > td:first-child { border-top-left-radius: 10px; }
+:theme .thread-ui-shell .thread-graph-markdown .thread-table-frame thead + tbody > tr:first-child > td:last-child { border-top-right-radius: 10px; }
+/* The file preview's own table: the same head and row lines, without a frame. */
+:theme .thread-ui-shell .thread-graph-markdown-preview :is(th, td) { border-width: 0 0 1px; padding: 8px 12px; }
+:theme .thread-ui-shell .thread-graph-markdown-preview th { background: var(--studio-table-head); color: var(--theme-fg-soft); font-weight: 500; }
+
+/* ── Code ─────────────────────────────────────────────────────────────── */
+
+:theme .thread-ui-shell .thread-graph-code-block,
+:theme .thread-ui-shell .matter-workbench .thread-graph-code-block {
+  border-color: var(--theme-border);
+  border-radius: 10px;
+  background: var(--theme-surface);
+  box-shadow: none;
+}
+:theme .thread-ui-shell .thread-graph-code-copy {
+  background: color-mix(in srgb, var(--theme-panel) 88%, transparent);
+  color: var(--theme-fg-soft);
+  box-shadow: 0 0 0 1px var(--theme-border);
+}
+:theme .thread-ui-shell .thread-graph-code-copy:active { background: var(--theme-panel); color: var(--theme-fg); }
+@media (hover: hover) {
+  :theme .thread-ui-shell .thread-graph-code-copy:hover { background: var(--theme-panel); color: var(--theme-fg); }
+}
+:theme .thread-ui-shell .thread-graph-markdown .thread-graph-inline-code { background: var(--theme-surface-strong); color: var(--theme-fg); }
+:theme .thread-ui-shell .thread-graph-message-bubble.is-user .thread-graph-inline-code { background: color-mix(in srgb, var(--theme-fg) 9%, transparent); }
+
+:theme .thread-ui-shell .thread-history-earlier { border-color: var(--theme-border); box-shadow: none; }

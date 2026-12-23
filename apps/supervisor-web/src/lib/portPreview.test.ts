@@ -5,6 +5,12 @@ import { openDevicePortPreview } from './portPreview';
 vi.mock('./api', () => ({ request: vi.fn(), ApiError: class extends Error { constructor(public statusCode: number, _message?: unknown) { super('failed'); } } }));
 vi.mock('./relayTransport', () => ({ getTransportStatus: vi.fn() }));
 beforeEach(() => { vi.resetAllMocks(); });
+it('explains the registration requirement without retrying an unapproved lease', async () => {
+  vi.mocked(getTransportStatus).mockReturnValue({ deviceId: 'device', state: 'encrypted', paired: false });
+  vi.mocked(request).mockRejectedValueOnce(new ApiError(401, { code: 'unauthorized', message: 'Request failed' }));
+  await expect(openDevicePortPreview('device', 'mapping', '/')).rejects.toThrow(/device protection|设备保护/);
+  expect(request).toHaveBeenCalledTimes(1);
+});
 it('obtains a signed device lease before opening a relay preview with query lease', async () => {
   vi.mocked(request).mockResolvedValueOnce({ leaseId: 'lease-id', expiresAt: Date.now() + 10000 }).mockResolvedValueOnce({ url: 'https://preview.invalid/' });
   expect(await openDevicePortPreview('device', 'mapping', '/a?q=1#b')).toEqual({ url: 'https://preview.invalid/' });

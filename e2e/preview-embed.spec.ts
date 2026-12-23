@@ -88,6 +88,41 @@ const refusedToFrame = (page: Page, origin: string) => page.waitForEvent('consol
   // Chromium: "Framing '<url>' violates the following Content Security Policy directive: …".
   predicate: message => message.text().includes(`'${origin}/`) && message.text().includes('frame-ancestors'), timeout: 20_000 });
 
+test('the thread dock opens a mapped site only after selection', async ({ browser }, info) => {
+  const root = await mkdtemp(join(resolve('.scratch'), 'site-dock-'));
+  await mkdir(join(root, 'home'));
+  const fixture = new Fixture(root, browser, info);
+  Object.defineProperty(fixture, 'base', { value: WEB });
+  try {
+    fixture.start('relay', { PORT: String(RELAY_PORT), POCKYMOE_RELAY_DATA_DIR: join(root, 'relay'),
+      POCKYMOE_RELAY_REGISTRATION_ENABLED: 'true', POCKYMOE_PUBLIC_BASE_URL: WEB,
+      POCKYMOE_PORT_PREVIEW_BASE_URL: `http://${SITE}:${RELAY_PORT}`, POCKYMOE_RELAY_WEB_DIST_DIR: resolve('apps/supervisor-web/dist') });
+    await expect.poll(() => fetch(WEB + '/healthz').then(response => response.status).catch(() => 0)).toBe(200);
+    const owner = await fixture.account('studio-owner');
+    const device = await fixture.device(owner, 1, { POCKYMOE_RELAY_SERVER_URL: `http://127.0.0.1:${RELAY_PORT}` });
+    const cli = fixture.cli.bind(fixture);
+    fixture.cli = (args, env) => cli(args.map(arg => arg.split(WEB).join(`http://127.0.0.1:${RELAY_PORT}`)), env);
+    await fixture.bind(owner, device);
+    await previewMapping(fixture, device, EMBED_PORT, ['--embed']);
+    await app(EMBED_PORT);
+    const page = owner.page;
+    await page.goto(device.url);
+    await page.getByRole('button', { name: 'Thread panel', exact: true }).click();
+    const dock = page.getByTestId('workbench-inspector');
+    await dock.locator('[data-dock-view="web"]').click();
+    const site = dock.getByRole('button', { name: new RegExp(`Port ${EMBED_PORT}`) });
+    await expect(site).toBeVisible();
+    await expect(dock.locator('iframe')).toHaveCount(0);
+    await site.click();
+    await expect(dock.frameLocator('iframe').locator('#probe')).toHaveText('probe ok');
+    await dock.locator('[data-dock-view="files"]').click();
+    await expect(page.locator('[data-embedded-preview]')).toHaveCount(0);
+  } finally {
+    for (const server of servers.splice(0)) server.close();
+    await fixture.close();
+  }
+});
+
 test('embeddable previews open in a frame of the Web, and only there', async ({ browser }, info) => {
   test.setTimeout(OVS ? 420_000 : 180_000);
   const root = await mkdtemp(join(resolve('.scratch'), 'preview-embed-e2e-'));

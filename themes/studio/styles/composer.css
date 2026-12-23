@@ -1,0 +1,121 @@
+/* Studio: the composer is one white card with a hairline edge. Open, a dashed
+   hairline parts the text from its tools: a keycap for the toolbox, a bare
+   paperclip, the model as plain words, and the one green key. */
+
+/* ── Card ─────────────────────────────────────────────────────────────── */
+
+:theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-shell {
+  border: 1px solid var(--theme-border-strong);
+  border-radius: 14px;
+  background: var(--theme-panel);
+  box-shadow: 0 1px 3px rgb(27 27 25 / 4%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  padding: 8px 8px 8px 14px;
+}
+:theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-shell:has(:focus-visible, input:focus, textarea:focus, select:focus, [contenteditable="true"]:focus) {
+  border-color: var(--theme-border-contrast);
+  box-shadow: 0 2px 10px rgb(27 27 25 / 6%);
+}
+/* Files over it: the shared dashed outline and accent tint stay in charge. */
+:theme .thread-ui-shell .matter-workbench form[data-drop-target='true'][data-composer-layout] .thread-graph-composer-shell { background: color-mix(in srgb, var(--theme-accent-solid) 8%, var(--theme-panel)); }
+:theme .thread-ui-shell .thread-composer-usage-tag { --composer-seam-surface: var(--theme-panel); }
+:theme .thread-ui-shell [data-composer-layout] :is(.thread-graph-composer-input-group, .thread-graph-composer-input) { color: var(--theme-fg); }
+:theme .thread-ui-shell [data-composer-layout] .thread-graph-composer-input > [role='textbox'] { caret-color: var(--theme-accent-solid); }
+:theme .thread-ui-shell [data-composer-layout] .thread-graph-composer-input > span { color: var(--theme-fg-muted); }
+
+/* Open: the tools' row runs to the card's edges, so its dashed line does too.
+   Its padding puts Send exactly where it is when folded: 8px from both edges. */
+:theme .thread-ui-shell .matter-workbench [data-composer-layout='expanded'] .thread-graph-composer-shell { padding-top: 12px; }
+:theme .thread-ui-shell .matter-workbench [data-composer-layout='expanded'] .thread-graph-composer-toolbar {
+  margin: 8px -8px -8px -14px;
+  padding: 7px 8px 8px;
+  border-top: 1px dashed var(--theme-border);
+}
+@media (min-width: 640px) {
+  :theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-input { font-size: 14px; }
+  :theme .thread-ui-shell [data-composer-layout='expanded'] .thread-graph-composer-input > [role='textbox'] { min-height: 48px !important; }
+  /* The transcript scrolls on behind the card; it fades into the sheet there
+     instead of showing around the card. The scrollbar at the right stays clear. */
+  :theme .thread-ui-shell .matter-workbench .thread-graph-composer-host::before {
+    content: '';
+    position: absolute;
+    inset: max(0px, 100% - 60px) 14px -32px 0;
+    z-index: -1;
+    background: linear-gradient(to bottom, transparent, var(--theme-bg) 28px);
+    pointer-events: none;
+  }
+}
+
+/* ── Keys ─────────────────────────────────────────────────────────────── */
+
+:theme .thread-ui-shell .matter-workbench [data-composer-layout] :is(.thread-graph-composer-icon-button, .thread-graph-composer-send-button, .thread-graph-composer-stop-button) { border-radius: 9px; }
+:theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-icon-button { color: var(--theme-fg-soft) !important; }
+/* The first tool is a keycap. !important answers the shared rule that clears
+   every composer tool with !important. */
+:theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-toolbar .composer-tools > div:first-child > button {
+  border: 1px solid var(--theme-border-strong) !important;
+  background: var(--theme-panel) !important;
+  box-shadow: 0 1px 2px rgb(27 27 25 / 6%) !important;
+  color: var(--theme-fg) !important;
+}
+:theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-toolbar .composer-tools > div:first-child > button:is(:active, [aria-expanded='true']) { background: var(--theme-hover) !important; }
+@media (hover: hover) {
+  :theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-toolbar .composer-tools > div:first-child > button:hover { background: var(--theme-hover) !important; }
+}
+:theme .thread-ui-shell .composer-slash-glyph { font-size: 15px; font-weight: 500; line-height: 1; }
+
+/* ── Model ────────────────────────────────────────────────────────────── */
+
+/* One line: the agent's tile, the model, its effort, a chevron. In a narrow
+   composer (phones, split panes) name and effort stack as they do in Classic. */
+:theme .thread-ui-shell [data-composer-layout] .composer-model-label {
+  flex-direction: row;
+  gap: 6px;
+  padding-inline: 8px;
+  border-radius: 8px;
+  color: var(--theme-fg-soft);
+}
+:theme .thread-ui-shell [data-composer-layout] .composer-model-avatar { width: 14px; height: 14px; }
+:theme .thread-ui-shell [data-composer-layout] .composer-model-name { min-width: 0; font-size: 12px; }
+:theme .thread-ui-shell [data-composer-layout] .composer-model-effort { flex: none; font-size: 11px; font-weight: 500; }
+:theme .thread-ui-shell [data-composer-layout] .composer-model-chevron { flex: none; width: 12px; height: 12px; color: var(--theme-fg-muted); }
+@container (max-width: 480px) {
+  :theme .thread-ui-shell [data-composer-layout] .composer-model-label { flex-direction: column; gap: 0; padding-inline: 6px; }
+  :theme .thread-ui-shell [data-composer-layout] .composer-model-label > :is(.composer-model-avatar, .composer-model-chevron) { display: none; }
+  :theme .thread-ui-shell [data-composer-layout] .composer-model-name { font-size: 11px; }
+}
+
+/* ── Menus ────────────────────────────────────────────────────────────── */
+
+/* Opaque cards; every shared surface rule here is !important, so these are too. */
+:theme .thread-ui-shell [data-composer-menu-surface='true'] {
+  border-color: var(--theme-border) !important;
+  background: var(--theme-panel) !important;
+  color: var(--theme-fg) !important;
+  box-shadow: var(--studio-menu-shadow) !important;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:theme .thread-ui-shell [data-composer-menu-surface='true']:not(.is-sheet) { border-radius: 12px; }
+:theme .thread-ui-shell [data-composer-menu-surface='true'].is-sheet { box-shadow: var(--studio-sheet-shadow) !important; }
+:theme .thread-ui-shell [data-composer-menu-surface='true'] .thread-graph-composer-menu-item:has(> .composer-attach-icon) { display: flex; align-items: center; gap: 10px; border-radius: 8px; }
+:theme .thread-ui-shell .composer-attach-icon { flex: none; width: 16px; height: 16px; color: var(--theme-fg-muted); stroke-width: 1.6; }
+:theme .thread-ui-shell .composer-toolbox-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 20px; height: 20px; color: var(--theme-fg-muted); }
+:theme .thread-ui-shell .composer-toolbox-icon > svg { width: 16px; height: 16px; stroke-width: 1.6; }
+
+/* ── Above the card ───────────────────────────────────────────────────── */
+
+:theme .thread-ui-shell .thread-jump-nav {
+  border-color: var(--theme-border);
+  background: var(--theme-panel);
+  box-shadow: 0 2px 8px rgb(27 27 25 / 7%);
+}
+:theme .thread-ui-shell .thread-composer-pending-queue { border-color: var(--theme-border); background: var(--theme-surface); box-shadow: none; }
+
+/* ── Phone ────────────────────────────────────────────────────────────── */
+
+@media (max-width: 639px) {
+  /* !important answers the shared phone radius, which is !important as well. */
+  :theme .thread-ui-shell .matter-workbench [data-composer-layout] .thread-graph-composer-shell { border-radius: 16px !important; box-shadow: none; }
+}

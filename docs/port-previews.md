@@ -22,6 +22,14 @@ requests without a preview session still receive 401. **Stop** revokes the mappi
 closes its connections; the local service keeps running. Re-enabling a stopped
 port creates a new address. Supervisors predating this feature must be updated.
 
+The owner can also choose **Web preview** in the thread dock and select a
+mapping. The list does not open a site: only choosing one asks for a lease
+and loads the site at `/`. Use **Port mappings** in that view to manage sites
+or open one in a separate tab when [embedding](#framing-and-embedding) is not
+available. Switching threads or leaving the view closes the frame, not the
+service or the mapping. Local-only sessions have file previews, not this Relay
+view. The file canvas does not run scripts from HTML files.
+
 ## Who can open a mapping
 
 The device's account owner can open every mapping. When an agent runs

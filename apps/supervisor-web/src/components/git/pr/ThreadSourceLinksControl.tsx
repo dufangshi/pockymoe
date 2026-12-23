@@ -40,7 +40,7 @@ export function ThreadSourceLinksControl({ threadId, deviceId, refreshKey }: {
     finally { setBusy(false); }
   };
   return <>
-    <button type="button" aria-label={t('linkedItems')} title={t('linkedItems')} onClick={() => { setOpen(true); void refresh(); }}>
+    <button type="button" className="thread-source-links" aria-label={t('linkedItems')} title={t('linkedItems')} onClick={() => { setOpen(true); void refresh(); }}>
       <GitPullRequest size={15} /><span>{t('linkedItems')}{watch.active ? ` · ${t('watching')}` : links.length ? ` · ${links.length}` : ''}</span>
     </button>
     {open && <FormDialog secondary title={t('linkedItems')} onClose={() => setOpen(false)}>

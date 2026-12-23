@@ -1,0 +1,229 @@
+/* Studio: workbench shell. The rail and the sidebar are one warm grey desk with
+   no lines on it; the conversation, its tabs and the dock at its right are one
+   sheet laid on the desk. Selection is a grey fill. Measures, hit areas, menus
+   and status marks stay the shared UI's own. */
+
+/* ── Desk ─────────────────────────────────────────────────────────────── */
+
+:theme .thread-ui-shell .matter-workbench { background: var(--matter-chrome); font-family: var(--studio-font); }
+:theme :is(.matter-rail, .matter-sidebar) {
+  --theme-surface: var(--matter-chrome);
+  --theme-hover: var(--studio-nav-hover);
+}
+:theme .thread-ui-shell .matter-workbench :is(.matter-rail, .matter-sidebar) { border-right: 0; background: var(--matter-chrome); }
+:theme .thread-ui-shell .matter-workbench .matter-rail > button[aria-pressed='true'] {
+  background: var(--studio-nav-current);
+  color: var(--theme-fg);
+}
+:theme .matter-brand span { color: var(--theme-accent-strong); }
+:theme .thread-ui-shell .matter-workbench :is(.matter-sidebar > .matter-nav-strip, .matter-tabs-row > .matter-nav-strip) { border: 0; }
+
+/* ── Sheet ────────────────────────────────────────────────────────────── */
+
+/* The browser's workbench: the outermost main column is the sheet. A hosted
+   workbench inside it adds no second frame. `overflow: clip` rounds the corners
+   without making a scroll container. The Electron window lays the same children
+   on its own grid (`display: contents`); it is handled below. */
+@media (min-width: 640px) {
+  :theme .thread-ui-shell .matter-workbench:not(.is-navigation-hosted) > .matter-main:not([data-desktop-surface] *) {
+    margin: 6px 6px 6px 0;
+    border-radius: 12px;
+    background: var(--theme-bg);
+    box-shadow: 0 0 0 1px var(--theme-border), 0 1px 3px rgb(27 27 25 / 4%);
+    overflow: clip;
+  }
+  :theme .thread-ui-shell .matter-workbench.is-navigation-hosted { background: var(--theme-bg); }
+  /* The sidebar's drag edge lies just inside the clipped sheet. */
+  :theme .thread-ui-shell .matter-workbench .matter-sidebar-resize:not([data-desktop-surface] *) { left: 0; }
+  :theme .thread-ui-shell .matter-workbench .matter-sidebar-resize:not([data-desktop-surface] *)::after { left: 0; width: 2px; }
+  /* The sheet starts 6px lower than the desk: the rail's mark and the sidebar's
+     strip move down with it, so all three stay on one line. */
+  :theme .thread-ui-shell .matter-workbench:not([data-desktop-surface] *) > .matter-rail { padding-top: 7px; }
+  :theme .thread-ui-shell .matter-workbench:not([data-desktop-surface] *) > .matter-sidebar > .matter-nav-strip { height: 46px; margin-bottom: 4px; }
+
+  /* Electron: the tabs row is the title bar, on the desk; the content is the sheet. */
+  :theme [data-desktop-surface] .thread-ui-shell .matter-workbench .matter-tabs-row { background: var(--matter-chrome); }
+  :theme [data-desktop-surface] .thread-ui-shell .matter-workbench .matter-tab-scroll { --theme-surface: var(--matter-chrome); }
+  :theme [data-desktop-surface] .thread-ui-shell .matter-workbench .matter-thread-group { --studio-pill: var(--studio-nav-current); }
+  :theme [data-desktop-surface] .thread-ui-shell .matter-workbench .matter-main > .matter-content {
+    border-radius: 12px 0 0;
+    background: var(--theme-bg);
+    box-shadow: 0 0 0 1px var(--theme-border);
+    overflow: clip;
+  }
+}
+
+/* ── Sidebar ──────────────────────────────────────────────────────────── */
+
+:theme .thread-ui-shell .matter-workbench .matter-sidebar-heading { font-size: 13px; }
+:theme .thread-ui-shell .matter-workbench .matter-sidebar .matter-section-heading {
+  color: var(--theme-fg-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+:theme .thread-ui-shell .matter-workbench .matter-sidebar .matter-section-heading svg { stroke-width: 1.5; }
+:theme .thread-ui-shell .matter-workbench .matter-thread-row {
+  border-color: transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--theme-fg-soft);
+  box-shadow: none;
+}
+:theme .thread-ui-shell .matter-workbench .matter-thread-copy { font-size: 13px; }
+:theme .thread-ui-shell .matter-workbench .matter-thread-row small { color: var(--theme-fg-muted); font-size: 11px; }
+:theme .thread-ui-shell .matter-workbench .matter-thread-row:active { background: var(--studio-nav-hover); }
+@media (hover: hover) {
+  :theme .thread-ui-shell .matter-workbench .matter-thread-row:hover { background: var(--studio-nav-hover); color: var(--theme-fg); }
+}
+:theme .thread-ui-shell .matter-workbench .matter-thread-row[aria-current='page'] {
+  border-color: transparent;
+  background: var(--studio-nav-current);
+  color: var(--theme-fg);
+  box-shadow: none;
+}
+:theme .thread-ui-shell .matter-workbench .matter-thread-row[aria-current='page'] small { color: var(--theme-fg-soft); }
+:theme .thread-ui-shell .matter-workbench .matter-thread-row[data-opening] { background: var(--studio-nav-current); color: var(--theme-fg); }
+@media (min-width: 640px) {
+  :theme .thread-ui-shell .matter-workbench .matter-sidebar .matter-section-heading { height: 30px; }
+  /* A column of the same coloured tile outweighs the names beside it: the rows
+     that are not open wear a quieter one. Only the tile; its status mark, the
+     open row and the phone's list keep their full colour. */
+  :theme .matter-sidebar .matter-thread-row:not([aria-current='page'], [data-opening]) > .matter-thread-avatar { filter: saturate(.5); }
+}
+/* A row's own small controls sit on its fill: pressed, they darken it. */
+:theme .thread-ui-shell .matter-workbench .matter-thread-entry > :is(.matter-agent-toggle, .recent-thread-actions, .matter-thread-close):active,
+:theme .thread-ui-shell .matter-workbench .matter-thread-entry > .recent-thread-actions[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--theme-fg) 10%, transparent);
+}
+@media (hover: hover) {
+  :theme .thread-ui-shell .matter-workbench .matter-thread-entry > :is(.matter-agent-toggle, .recent-thread-actions, .matter-thread-close):hover {
+    background: color-mix(in srgb, var(--theme-fg) 10%, transparent);
+  }
+}
+
+/* Agent threads hang from their conversation on a drawn branch. Each row draws
+   its own piece of the trunk and its elbow, so the trunk ends at the last one. */
+:theme .matter-agent-children { margin-left: 15px; padding-left: 12px; }
+:theme .matter-agent-children::before { content: none; }
+:theme .matter-agent-children > .matter-thread-entry::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  left: -12px;
+  width: 10px;
+  height: calc(50% + 2px);
+  border: 0 solid var(--theme-border-strong);
+  border-width: 0 0 1px 1px;
+  border-radius: 0 0 0 7px;
+  pointer-events: none;
+}
+:theme .matter-agent-children > .matter-thread-entry:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -12px;
+  width: 1px;
+  background: var(--theme-border-strong);
+  pointer-events: none;
+}
+
+:theme .thread-ui-shell .matter-workbench .matter-sidebar-device { border-top-color: transparent; }
+
+/* ── Tabs ─────────────────────────────────────────────────────────────── */
+
+/* Open conversations are names on the sheet; the current one lies on a grey
+   pill. The pill is drawn behind the tab, whose own box (and hit area) still
+   fills the strip. */
+:theme .thread-ui-shell .matter-workbench .matter-tabs-row { border-bottom: 0; background: var(--theme-bg); }
+:theme .thread-ui-shell .matter-workbench .matter-tab-scroll { --theme-surface: var(--theme-bg); }
+:theme .thread-ui-shell .matter-workbench :is(.matter-tabs-search, .matter-tabs-end, .matter-toolbar-toggle, .matter-watches-toggle) { border: 0; }
+:theme .thread-ui-shell .matter-workbench .matter-tab-scroll > .tab-scroll-button { border: 0; }
+:theme .thread-ui-shell .matter-workbench .matter-tab-scroll { box-shadow: none; }
+:theme .thread-ui-shell .matter-workbench .matter-thread-tabs { gap: 2px; padding-inline: 4px; background: transparent; }
+:theme .thread-ui-shell .matter-workbench .matter-thread-group:not([data-dragging]) {
+  isolation: isolate;
+  --tab-bg: var(--theme-surface);
+  border-right: 0;
+  background: transparent;
+}
+:theme .thread-ui-shell .matter-workbench .matter-thread-group:not([data-dragging])::before {
+  content: '';
+  position: absolute;
+  inset: 4px 0;
+  z-index: -1;
+  border-radius: 7px;
+  background: var(--studio-tab-fill, transparent);
+}
+@media (hover: hover) {
+  :theme .thread-ui-shell .matter-workbench .matter-thread-group:not([data-dragging]):hover { --tab-bg: var(--theme-hover); --studio-tab-fill: var(--theme-hover); }
+}
+:theme .thread-ui-shell .matter-workbench .matter-thread-group:not([data-dragging]):has(> .matter-group-tab[aria-current='page']) { --tab-bg: var(--studio-pill); --studio-tab-fill: var(--studio-pill); }
+:theme .thread-ui-shell .matter-workbench :is(.matter-group-tab, .matter-group-toggle, .matter-thread-tabs > a) { border-right: 0; }
+:theme .thread-ui-shell .matter-workbench .matter-group-tab[aria-current='page'] { background: transparent; box-shadow: none; font-weight: 500; }
+:theme .thread-ui-shell .matter-workbench .matter-thread-group[data-avatar] > .matter-group-tab[aria-current='page'] > .matter-thread-avatar + .matter-status-dot:not([data-status='waiting']) { box-shadow: 0 0 0 2px var(--studio-pill); }
+:theme .thread-ui-shell .matter-workbench .matter-thread-tabs > a[aria-current='page'] {
+  border-radius: 7px;
+  background: var(--studio-pill);
+  box-shadow: none;
+  font-weight: 500;
+}
+:theme .thread-ui-shell .matter-workbench .matter-toolbar-toggle { border-radius: 8px; }
+
+/* ── Conversation column ──────────────────────────────────────────────── */
+
+/* A fixed reading measure on wide screens. Split panes, the explorer and the
+   dock set their own widths deeper in the tree and keep them. */
+@media (min-width: 640px) {
+  :theme .thread-ui-shell .matter-workbench .matter-content:not(.has-explorer) .matter-chat { --matter-reading-width: max(840px, 62%); }
+}
+:theme .workbench-pane-heading { border-bottom-color: transparent; }
+:theme .workbench-pane-resize { width: 5px; background: linear-gradient(var(--theme-border), var(--theme-border)) center / 1px 100% no-repeat; }
+:theme .workbench-pane-resize:is(:active, :focus-visible) { background: var(--theme-accent-solid); }
+@media (hover: hover) {
+  :theme .workbench-pane-resize:hover { background: var(--theme-accent-solid); }
+}
+
+/* ── Right dock and bottom panel ──────────────────────────────────────── */
+
+/* Part of the same sheet: one hairline, the view switch as plain words with a
+   grey pill under the open one, the close button always at the end. */
+:theme .thread-ui-shell :is(.workbench-tool-drawer, .matter-explorer) { border-left-color: var(--theme-border); background: var(--theme-bg); }
+:theme .thread-ui-shell .workbench-bottom-panel { border-top-color: var(--theme-border); background: var(--theme-bg); }
+:theme .thread-ui-shell .workbench-tool-drawer > header { border-bottom-color: transparent; }
+:theme .thread-ui-shell .workbench-tool-drawer > header button svg { stroke-width: 1.6; }
+:theme .workbench-tool-drawer > header > .inspector-switch { gap: 2px; padding: 0; border: 0; border-radius: 0; background: none; }
+:theme .workbench-tool-drawer > header .inspector-switch button { border-radius: 7px; }
+:theme .workbench-tool-drawer > header .inspector-switch button[aria-pressed='true'] { background: var(--studio-pill); font-weight: 500; box-shadow: none; }
+:theme .thread-ui-shell .matter-explorer-heading { border-bottom-color: transparent; }
+:theme .workbench-files-restore { border-color: var(--theme-border); box-shadow: none; }
+
+/* ── Menus and floating cards inside the shell ────────────────────────── */
+
+:theme .thread-ui-shell .matter-thread-tools-menu,
+:theme .thread-ui-shell .matter-workbench .matter-notifications:not(.is-sheet),
+:theme .thread-ui-shell .matter-workbench .matter-thread-menu > div,
+:theme .workbench-thread-picker-popover:not(.is-sheet) {
+  border-color: var(--theme-border);
+  border-radius: 12px;
+  box-shadow: var(--studio-menu-shadow);
+}
+:theme .thread-ui-shell .matter-thread-tools-star[aria-pressed='true'] { color: var(--theme-accent-strong); }
+
+/* ── Phone ────────────────────────────────────────────────────────────── */
+
+/* The sheet fills the screen: status bar, conversation and dock share its white;
+   the drawer and nothing else is the grey desk. Sizes stay the shared ones. */
+@media (max-width: 639px) {
+  :theme .thread-ui-shell .matter-workbench { background: var(--theme-bg); --matter-dock-surface: var(--theme-bg); --matter-dock-edge: transparent; }
+  :theme .thread-ui-shell .matter-workbench .matter-topbar { border-bottom-color: transparent; background: var(--theme-bg); }
+  :theme .thread-ui-shell .matter-workbench .matter-sidebar { border-right: 0; }
+  :theme .thread-ui-shell .matter-workbench .matter-drawer-foot { border-top-color: transparent; }
+  :theme .thread-ui-shell .matter-workbench .matter-drawer-foot > :is(a, button) { border-color: transparent; background: var(--studio-nav-hover); }
+  :theme .matter-drawer-brand b { background: var(--studio-nav-current); }
+  :theme .thread-ui-shell .matter-workbench .matter-phone-dock .matter-phone-thread { border-color: transparent; background: var(--theme-surface-strong); font-weight: 500; }
+  :theme .thread-ui-shell .matter-workbench :is(.matter-phone-pins, .matter-phone-panes) { border-color: transparent; background: var(--theme-surface-strong); }
+  :theme .thread-ui-shell .matter-workbench .matter-phone-dock :is(.matter-phone-pin, .matter-phone-panes button)[aria-pressed='true'] { background: var(--theme-panel); }
+  /* In a white sheet the same rows use the canvas greys. */
+  :theme .matter-phone-sheet { --studio-nav-hover: var(--theme-hover); --studio-nav-current: var(--studio-pill); }
+}

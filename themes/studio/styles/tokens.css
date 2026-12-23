@@ -1,0 +1,214 @@
+/* Studio theme pack: warm grey navigation around one white canvas (charcoal in
+   dark mode), hairline edges, neutral selection, and ink green kept for primary
+   actions. The loader rewrites `:theme` to `:root[data-theme-preset="studio"]`
+   (docs/theme-packs.md). No fonts, images or other assets: the system interface
+   font, and the shared UI's own agent tiles. */
+
+/* Main app tokens: dark mode (the root default) … */
+:root:root:theme {
+  --studio-font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, 'Segoe UI', system-ui, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif;
+  /* Neutral selection: the current row, tab or view is grey, never green. */
+  --studio-nav-hover: #1e1e1c;
+  --studio-nav-current: #2b2b28;
+  --studio-pill: #2c2c29;
+  --studio-bubble: #2b2b28;
+  --studio-table-head: #282826;
+  /* A chosen part on a grey track, and the three floating layers (surfaces.css). */
+  --studio-raised: #3b3b37;
+  --studio-menu-shadow: 0 12px 32px rgb(0 0 0 / 42%), 0 2px 6px rgb(0 0 0 / 24%);
+  --studio-window-shadow: 0 24px 64px rgb(0 0 0 / 52%), 0 4px 12px rgb(0 0 0 / 24%);
+  --studio-sheet-shadow: 0 -8px 32px rgb(0 0 0 / 40%);
+  font-family: var(--studio-font);
+  --app-bg: #1c1c1a;
+  --app-fg: #ecebe6;
+  --theme-panel: #222220;
+  --theme-surface: #242422;
+  --theme-surface-strong: #2c2c29;
+  --theme-muted: #292927;
+  --theme-hover: #2c2c2a;
+  --theme-fg-soft: #c6c5bf;
+  --theme-fg-muted: #9f9e97;
+  --theme-border: #31312e;
+  --theme-border-strong: #43433f;
+  --theme-border-contrast: #85847d;
+  --theme-accent-solid: #6aa585;
+  --theme-accent-solid-hover: #7ab394;
+  --theme-accent-solid-fg: #0b1711;
+  --theme-accent-soft: #23332b;
+  --theme-accent-strong: #8fc4a7;
+  --theme-accent-border: #3f6350;
+  --matter-chrome: #121211;
+  --theme-shadow: var(--studio-menu-shadow);
+  /* Focus rings drawn with this token stay at 3:1 on every surface. */
+  --theme-accent-ring: color-mix(in srgb, var(--theme-accent-solid) 85%, transparent);
+  /* Danger stays red; a brick red that sits with the ink green. */
+  --action-danger-bg: #b5453d;
+  --action-danger-bg-hover: #a63c35;
+  --action-danger-fg: #ffffff;
+  --action-success-bg: var(--theme-accent-solid);
+  --action-success-bg-hover: var(--theme-accent-solid-hover);
+  --action-success-fg: var(--theme-accent-solid-fg);
+  --overlay-scrim: rgb(0 0 0 / 58%);
+  --scrollbar-thumb-idle: rgb(236 235 230 / 10%);
+  --scrollbar-thumb: rgb(236 235 230 / 22%);
+  --scrollbar-thumb-hover: rgb(236 235 230 / 36%);
+  --scrollbar-thumb-active: rgb(236 235 230 / 48%);
+  --git-lane-1: #7bb896;
+  --git-lane-2: #7fa9dc;
+  --git-lane-3: #d6a860;
+  --git-lane-4: #b69adb;
+  --git-lane-5: #dc8a80;
+  --git-lane-6: #6fb9c0;
+  --git-lane-fg: #121211;
+  --git-graph-radius: 8px;
+}
+/* … and light mode. */
+:root:root:theme[data-theme-effective='light'] {
+  --studio-nav-hover: #e3e2de;
+  --studio-nav-current: #dddcd8;
+  --studio-pill: #eeedea;
+  --studio-bubble: #eeedeb;
+  --studio-table-head: #f0efec;
+  --studio-raised: #ffffff;
+  --studio-menu-shadow: 0 12px 32px rgb(38 37 32 / 12%), 0 2px 6px rgb(38 37 32 / 6%);
+  --studio-window-shadow: 0 24px 64px rgb(38 37 32 / 18%), 0 4px 12px rgb(38 37 32 / 6%);
+  --studio-sheet-shadow: 0 -8px 32px rgb(38 37 32 / 14%);
+  --app-bg: #ffffff;
+  --app-fg: #1b1b19;
+  --theme-panel: #ffffff;
+  --theme-surface: #f7f6f4;
+  --theme-surface-strong: #eeedea;
+  --theme-muted: #f1f0ed;
+  --theme-hover: #f1f0ee;
+  --theme-fg-soft: #4f4e49;
+  --theme-fg-muted: #66655f;
+  --theme-border: #e7e6e2;
+  --theme-border-strong: #d6d5d0;
+  --theme-border-contrast: #7b7a73;
+  --theme-accent-solid: #3f6b53;
+  --theme-accent-solid-hover: #345a46;
+  --theme-accent-solid-fg: #ffffff;
+  --theme-accent-soft: #e9f0ec;
+  --theme-accent-strong: #2f5a44;
+  --theme-accent-border: #b4cbbe;
+  --matter-chrome: #ebeae7;
+  --action-danger-bg: #b23a35;
+  --action-danger-bg-hover: #9a302c;
+  --overlay-scrim: rgb(27 27 25 / 30%);
+  --scrollbar-thumb-idle: rgb(27 27 25 / 9%);
+  --scrollbar-thumb: rgb(27 27 25 / 20%);
+  --scrollbar-thumb-hover: rgb(27 27 25 / 34%);
+  --scrollbar-thumb-active: rgb(27 27 25 / 46%);
+  --git-lane-1: #3f7a5c;
+  --git-lane-2: #3a6fb5;
+  --git-lane-3: #a86a12;
+  --git-lane-4: #7a55b0;
+  --git-lane-5: #b5483d;
+  --git-lane-6: #26808a;
+  --git-lane-fg: #ffffff;
+  --git-graph-radius: 8px;
+}
+
+/* Shared UI tokens; the workbench and dialogs set their own palette. */
+:theme :is(.thread-ui-shell, .thread-graph-dialog) {
+  font-family: var(--studio-font);
+  --thread-gc-bg: #ffffff;
+  --thread-gc-panel: #ffffff;
+  --thread-gc-workspace: #f7f6f4;
+  --thread-gc-surface: #f7f6f4;
+  --thread-gc-muted: #f1f0ed;
+  --thread-gc-hover: #f1f0ee;
+  --thread-gc-border: #e7e6e2;
+  --thread-gc-border-strong: #d6d5d0;
+  --thread-gc-border-contrast: #7b7a73;
+  --thread-gc-fg: #1b1b19;
+  --thread-gc-fg-soft: #4f4e49;
+  --thread-gc-fg-muted: #66655f;
+  --thread-gc-primary: #3f6b53;
+  --thread-gc-primary-hover: #345a46;
+  --thread-gc-primary-fg: #ffffff;
+  --thread-gc-accent-soft: #e9f0ec;
+  --thread-gc-accent-strong: #2f5a44;
+  --thread-gc-accent-border: #b4cbbe;
+  --thread-gc-shadow: 0 12px 32px rgb(38 37 32 / 12%), 0 2px 6px rgb(38 37 32 / 6%);
+  --matter-chrome: #ebeae7;
+  --matter-composer-shadow: 0 12px 32px rgb(38 37 32 / 12%), 0 2px 6px rgb(38 37 32 / 6%);
+  --matter-glass-highlight: transparent;
+  --tlog-rule: #dddcd8;
+  --git-lane-1: #3f7a5c;
+  --git-lane-2: #3a6fb5;
+  --git-lane-3: #a86a12;
+  --git-lane-4: #7a55b0;
+  --git-lane-5: #b5483d;
+  --git-lane-6: #26808a;
+  --git-lane-fg: #ffffff;
+  --git-graph-radius: 8px;
+}
+:theme :is(.thread-ui-shell, .thread-graph-dialog):is([data-theme-effective='dark'], .thread-ui-theme-dark, .dark),
+:theme[data-theme-effective='dark'] :is(.thread-ui-shell, .thread-graph-dialog):not([data-theme-effective='light']) {
+  --thread-gc-bg: #1c1c1a;
+  --thread-gc-panel: #222220;
+  --thread-gc-workspace: #242422;
+  --thread-gc-surface: #242422;
+  --thread-gc-muted: #292927;
+  --thread-gc-hover: #2c2c2a;
+  --thread-gc-border: #31312e;
+  --thread-gc-border-strong: #43433f;
+  --thread-gc-border-contrast: #85847d;
+  --thread-gc-fg: #ecebe6;
+  --thread-gc-fg-soft: #c6c5bf;
+  --thread-gc-fg-muted: #9f9e97;
+  --thread-gc-primary: #6aa585;
+  --thread-gc-primary-hover: #7ab394;
+  --thread-gc-primary-fg: #0b1711;
+  --thread-gc-accent-soft: #23332b;
+  --thread-gc-accent-strong: #8fc4a7;
+  --thread-gc-accent-border: #3f6350;
+  --thread-gc-shadow: 0 12px 32px rgb(0 0 0 / 42%), 0 2px 6px rgb(0 0 0 / 24%);
+  --matter-chrome: #121211;
+  --matter-composer-shadow: 0 12px 32px rgb(0 0 0 / 42%), 0 2px 6px rgb(0 0 0 / 24%);
+  --tlog-rule: #3a3a36;
+  --git-lane-1: #7bb896;
+  --git-lane-2: #7fa9dc;
+  --git-lane-3: #d6a860;
+  --git-lane-4: #b69adb;
+  --git-lane-5: #dc8a80;
+  --git-lane-6: #6fb9c0;
+  --git-lane-fg: #121211;
+}
+
+/* Terminal (xterm) and editor (Monaco) palettes are painted with JavaScript. */
+:theme .terminal-panel {
+  --terminal-bg: #1c1c1a;
+  --terminal-fg: #ecebe6;
+  --terminal-cursor: #8fc4a7;
+  --terminal-selection: #6aa58547;
+}
+:theme .terminal-panel[data-terminal-theme='light'] {
+  --terminal-bg: #ffffff;
+  --terminal-fg: #1b1b19;
+  --terminal-cursor: #3f6b53;
+  --terminal-selection: #3f6b5333;
+}
+:theme {
+  --editor-bg: #1c1c1a;
+  --editor-fg: #ecebe6;
+  --editor-line-number: #85847d;
+  --editor-line-highlight: #242422;
+  --editor-selection: #33493d;
+  --editor-selection-inactive: #29332d;
+  --editor-cursor: #8fc4a7;
+  --editor-indent: #2c2c29;
+  --editor-indent-active: #55554f;
+}
+:theme[data-theme-effective='light'] {
+  --editor-bg: #ffffff;
+  --editor-fg: #1b1b19;
+  --editor-line-number: #7b7a73;
+  --editor-line-highlight: #f7f6f4;
+  --editor-selection: #cfe0d6;
+  --editor-selection-inactive: #e6eee9;
+  --editor-cursor: #3f6b53;
+  --editor-indent: #eeedea;
+  --editor-indent-active: #c5c4be;
+}

@@ -362,6 +362,7 @@ describe('checkbox, radio and switch contrast across every theme and color mode 
   const matterCss = readFileSync(join(REPO_ROOT, 'apps/supervisor-web/src/matter-theme.css'), 'utf8');
   const plumTokensCss = readFileSync(join(REPO_ROOT, 'themes/plum-pocket/styles/tokens.css'), 'utf8');
   const plumControlsCss = readFileSync(join(REPO_ROOT, 'themes/plum-pocket/styles/controls.css'), 'utf8');
+  const studioCss = readFileSync(join(REPO_ROOT, 'themes/studio/styles/tokens.css'), 'utf8');
   const terminalCss = readFileSync(join(REPO_ROOT, 'themes/terminal/styles/tokens.css'), 'utf8');
 
   const classicDark = readBlockTokens(matterCss, /^:root:root:root$/);
@@ -378,6 +379,8 @@ describe('checkbox, radio and switch contrast across every theme and color mode 
     ...readBlockTokens(plumControlsCss, /^:theme$/),
   };
 
+  const studioDark = readBlockTokens(studioCss, /^:root:root:theme$/);
+  const studioLight = { ...studioDark, ...readBlockTokens(studioCss, /^:root:root:theme\[data-theme-effective='light'\]$/) };
   const terminalDark = readBlockTokens(terminalCss, /^:root:root:theme$/);
   const terminalLight = { ...terminalDark, ...readBlockTokens(terminalCss, /^:root:root:theme\[data-theme-effective='light'\]$/) };
 
@@ -386,6 +389,8 @@ describe('checkbox, radio and switch contrast across every theme and color mode 
     { name: 'Classic dark', tokens: classicDark, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
     { name: 'Plum Pocket light', tokens: plumLight, checkedToken: '--plum-control-checked', fgToken: '--plum-control-checked-fg' },
     { name: 'Plum Pocket dark', tokens: plumDark, checkedToken: '--plum-control-checked', fgToken: '--plum-control-checked-fg' },
+    { name: 'Studio light', tokens: studioLight, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
+    { name: 'Studio dark', tokens: studioDark, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
     { name: 'Terminal light', tokens: terminalLight, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
     { name: 'Terminal dark', tokens: terminalDark, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
   ];

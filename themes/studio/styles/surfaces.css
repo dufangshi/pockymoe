@@ -1,0 +1,82 @@
+/* Studio: everything that floats. Three layers, each with one edge, radius and
+   shadow: menus and small cards (12px), windows (14px), and phone sheets, which
+   rise from the bottom (18px, shadow upwards). Position, size, stacking and
+   closing stay the shared UI's own. */
+
+/* ── Menus and small cards ────────────────────────────────────────────── */
+
+:theme :is(
+  .recent-thread-menu, .managed-menu, .pr-menu, .pm-res-menu, .terminal-menu,
+  .thread-git-popover, .git-graph-popover, .thread-graph-dialog.thread-map-device-menu, .thread-map-legend-popover,
+  .workbench-search-dropdown, .workbench-search-scope-menu, .thread-workspace-link-menu,
+  .thread-message-sender-card, .anchored-popover, .device-connection-popover, .pd-page .pd-custom-window-popover,
+  .thread-plugins-panel.thread-plugins-panel, .desktop-quicklook.thread-ui-shell, .pm-select-menu.pm-select-menu.thread-ui-shell
+) {
+  border-color: var(--theme-border);
+  border-radius: 12px;
+  box-shadow: var(--studio-menu-shadow);
+}
+/* These two are sheets on a phone. */
+:theme :is(.site-inbox-panel, .quick-ask-panel):not(.is-sheet) { border-color: var(--theme-border); box-shadow: var(--studio-menu-shadow); }
+/* Menus drawn with utility classes only: the account menu, a connection's ⋯ and the file tree's ⋯. */
+:theme :is(body > [role='menu'], .settings-panel [role='menu'], .thread-graph-explorer-more > [role='menu']) { border-radius: 12px; box-shadow: var(--studio-menu-shadow); }
+/* !important answers the inline style these two carry. */
+:theme :is(.workspace-node-menu, .matter-agent-threads-menu) { border-radius: 12px !important; background: var(--theme-panel) !important; box-shadow: var(--studio-menu-shadow) !important; }
+/* Explanations are smaller, and so is their corner. */
+:theme :is(.thread-ui-shell.error-mark-bubble, .thread-ui-shell.explorer-name-bubble, .schedule-info-bubble, .pm-open-full-page-hint, .tlog-hint) { border-radius: 8px; box-shadow: var(--studio-menu-shadow); }
+
+/* Rows share one corner, inset in the menu's own. */
+:theme :is(
+  .managed-menu-row > [role^='menuitem'], .workspace-node-menu > button, .terminal-menu-item, .thread-map-device-menu button,
+  .workbench-search-scope-menu > button, .thread-git-branch-option:not(.is-create), .thread-git-compare-option,
+  .pm-select-menu [role='option'], body > [role='menu'] [role^='menuitem']
+) { border-radius: 7px; }
+/* Keyboard focus is a ring in every menu; some marked it by the hover grey alone. */
+:theme :is(.managed-menu-row > [role^='menuitem'], .workspace-node-menu > button, .terminal-menu-item, .pm-res-menu > button, body > [role='menu'] [role^='menuitem']):focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: -2px; }
+:theme .thread-ui-shell .matter-thread-tools-menu :is(.matter-thread-tools-items, .matter-thread-tools-panels) :is(button, a)[aria-label]:not(.error-mark):focus-visible:not(:disabled) { outline: 2px solid var(--theme-accent-solid); outline-offset: -2px; }
+
+/* ── Windows ──────────────────────────────────────────────────────────── */
+
+@media (min-width: 640px) {
+  :theme :is(
+    .host-dialog.host-dialog, .thread-graph-dialog.matter-settings-dialog[data-slot='dialog-content'],
+    .thread-graph-dialog.thread-graph-settings-dialog.device-settings-dialog[data-slot='dialog-content'],
+    .automation-panel, .native-agents-dialog, .dsh-console-sheet, .workspace-properties.workspace-properties, .terminal-details-window,
+    [data-confirm-dialog] > [role='dialog'], form[role='dialog']:not(.host-dialog)
+  ) {
+    border-color: var(--theme-border);
+    border-radius: 14px;
+    box-shadow: var(--studio-window-shadow);
+  }
+}
+/* The shared confirmation and rename windows draw their close button in a box;
+   other windows do not. */
+:theme :is([data-confirm-dialog] > [role='dialog'], form[role='dialog']):not(.host-dialog) > div > button { border-radius: 8px; }
+:theme :is([data-confirm-dialog] > [role='dialog'], form[role='dialog']):not(.host-dialog) > div:first-child > button { border-color: transparent; }
+
+/* One dim behind every window. The Git sheet's was mixed from the text colour,
+   which lit the page up in dark mode. */
+:theme :is(
+  [data-slot='dialog-overlay']:not(.thread-plugins-overlay), .site-inbox-scrim, .quick-ask-scrim,
+  .git-wt-sheet-overlay, .matter-phone-sheet-scrim, .thread-map-phone-menu-backdrop
+) { background: var(--overlay-scrim); }
+
+/* ── Phone sheets ─────────────────────────────────────────────────────── */
+
+@media (max-width: 639px) {
+  :theme :is(
+    .host-secondary-window[data-slot='dialog-content'], .auth-dialog[data-slot='dialog-content'], .device-management-dialog[data-slot='dialog-content'],
+    .thread-graph-dialog.matter-settings-dialog[data-slot='dialog-content'],
+    .thread-graph-dialog.thread-graph-settings-dialog.device-settings-dialog[data-slot='dialog-content'],
+    .native-agents-dialog, .workspace-properties.workspace-properties, .terminal-details-window, .git-wt-sheet, .thread-map-phone-menu,
+    .quick-ask-panel.is-sheet, .site-inbox-panel.is-sheet, .workbench-thread-picker-popover.is-sheet, .thread-ui-shell .thread-context-surface.is-sheet,
+    .thread-ui-shell .matter-workbench .matter-phone-sheet,
+    [data-confirm-dialog] > [role='dialog']:not(.host-dialog), form[role='dialog']:not(.host-dialog)
+  ) {
+    border-color: var(--theme-border);
+    border-radius: 18px 18px 0 0;
+    background: var(--theme-panel);
+    box-shadow: var(--studio-sheet-shadow);
+  }
+  :theme .matter-phone-sheet-grabber { width: 36px; height: 4px; margin-left: -18px; }
+}
