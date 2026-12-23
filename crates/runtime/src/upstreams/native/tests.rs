@@ -115,6 +115,32 @@ fn empty_directories_and_expired_unrefreshable_logins_are_not_available() {
         assert_eq!(inventory_one(&dir, h, &root)["available"], false, "{h}");
     }
 }
+
+#[test]
+fn native_inventory_reports_known_account_identity_without_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("claude");
+    let dir = temp.path().join("store");
+    put(&root, "settings.json", json!({"env":{"UNRELATED":"keep"}}));
+    put(
+        &root,
+        ".credentials.json",
+        json!({"claudeAiOauth":{
+            "accessToken":"secret-access-token",
+            "refreshToken":"secret-refresh-token",
+            "expiresAt":1,
+            "emailAddress":"alice@example.invalid",
+            "accountUuid":"account-123"
+        }}),
+    );
+    let status = inventory_one(&dir, "claude", &root);
+    assert_eq!(status["available"], true);
+    assert_eq!(status["account"]["email"], "alice@example.invalid");
+    assert_eq!(status["account"]["id"], "account-123");
+    assert!(!status.to_string().contains("secret-access-token"));
+    assert!(!status.to_string().contains("secret-refresh-token"));
+}
+
 #[test]
 fn oauth_roundtrips_across_multiple_apis_and_restart_preserve_latest_user_configuration() {
     let temp = tempfile::tempdir().unwrap();

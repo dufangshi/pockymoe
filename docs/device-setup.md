@@ -297,6 +297,22 @@ by directory refresh. Explicit effort changes use ACP `session/set_config_option
 with a string value and verify the returned setting; Auto selects the model's
 advertised default. Original local model settings are retained for restoration.
 
+### Signing in to a harness
+
+Settings shows a **Sign in** action only when the harness catalog provides a
+known login command. The command runs in a device terminal with the same config
+home used by the harness, so Claude Code and Codex write credentials where their
+ACP launch will read them. A terminal that exits unsuccessfully is always shown
+as a failed sign-in, even if an older credential is still present. The Supervisor
+then performs a prompt-free harness check; both the command exit code and that
+check must succeed before the job is marked **Signed in**.
+
+The Harness row also reports whether a native account is currently available and
+shows a non-secret email or account name when the harness exposes one. Tokens,
+API keys and refresh credentials are never returned to the browser. If a harness
+does not expose account identity, Settings shows the login state without inventing
+an account name.
+
 [Shared upstream connections](upstream-connections.md) separate saving a connection
 from applying it to a harness. The same Add connection form serves settings,
 harnesses, and plugins. Sync copies a remote API connection to this device;

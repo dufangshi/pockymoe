@@ -3,7 +3,7 @@ use crate::{acp::builtin_agents, Supervisor};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex, OnceLock},
@@ -459,7 +459,17 @@ fn dto(found: Installation) -> Value {
 }
 
 pub async fn inventory(state: &Supervisor) -> Value {
-    let rows = futures_util::future::join_all(builtin_agents(state.config.acp_command.as_deref()).into_iter().map(|def| async move {
+    let native = crate::upstreams::native::inventory_at(
+        &crate::upstreams::directory(&state.config.database_url),
+        &builtin_agents(state.config.acp_command.as_deref())
+            .iter()
+            .map(|def| (def.id.clone(), state.upstream_home(&def.id)))
+            .collect::<BTreeMap<_, _>>(),
+    )
+    .unwrap_or_default();
+    let rows = futures_util::future::join_all(builtin_agents(state.config.acp_command.as_deref()).into_iter().map(|def| {
+        let native = native.clone();
+        async move {
         let (base, adapter) = tokio::join!(inspect(&def.base_command, &def.id), async {
             if def.transport == "adapter" { Some(adapter_inventory(&def).await) } else { None }
         });
@@ -467,11 +477,18 @@ pub async fn inventory(state: &Supervisor) -> Value {
         let base=base.map(dto).unwrap_or_else(|_|json!({"installed":false,"canInstall":can_install(&def.id),"canUpdate":false,"path":"","resolvedPath":"","manager":"pockymoe","reason":if can_install(&def.id){""}else{no_installer(&def.id)}}));
         let adapter_command = (def.transport == "adapter").then_some(&def.server_command);
         let sign_in_required = state.harness_sign_in_error(&def.id);
-        let mut entry = json!({"id":def.id,"name":def.display_name,"transport":def.transport,"baseCommand":def.base_command,"adapterCommand":adapter_command,"signInCommand":def.sign_in_command,"signInRequired":sign_in_required,"base":base,"adapter":adapter,"job":job});
+        let native_status = native.get(&def.id).cloned().unwrap_or_else(|| json!({"available":false,"active":false,"kind":"config"}));
+        let account_status = match native_status["available"].as_bool() {
+            Some(true) => "signedIn",
+            Some(false) => "notSignedIn",
+            None => "unknown",
+        };
+        let mut entry = json!({"id":def.id,"name":def.display_name,"transport":def.transport,"baseCommand":def.base_command,"adapterCommand":adapter_command,"signInCommand":def.sign_in_command,"signInRequired":sign_in_required,"accountStatus":account_status,"account":native_status["account"],"base":base,"adapter":adapter,"job":job});
         if def.id == "antigravity" {
             entry["fileTokenStorage"] = json!(state.antigravity_file_storage_status().await);
         }
         entry
+        }
     })).await;
     json!(rows)
 }
@@ -613,10 +630,35 @@ pub fn begin_sign_in_check(state: &Supervisor, id: &str) {
         .insert(id.into(), json!({"state":"running","action":"signIn"}));
 }
 
+fn sign_in_result(
+    exit_code: Option<u32>,
+    checked: Result<(), String>,
+    auth_error: Option<String>,
+) -> Value {
+    if exit_code != Some(0) {
+        return json!({
+            "state":"completed",
+            "action":"signIn",
+            "signedIn":false,
+            "exitCode":exit_code,
+            "message": format!("The sign-in command exited unsuccessfully{}.", exit_code.map(|code| format!(" (code {code})")).unwrap_or_default()),
+        });
+    }
+    match (checked, auth_error) {
+        (_, Some(message)) => {
+            json!({"state":"completed","action":"signIn","signedIn":false,"message":message})
+        }
+        (Ok(()), None) => json!({"state":"completed","action":"signIn","signedIn":true}),
+        (Err(error), None) => {
+            json!({"state":"failed","action":"signIn","signedIn":false,"error":error})
+        }
+    }
+}
+
 /// After a sign-in terminal ends: check the harness again the way a new
 /// thread would (a prompt-free ACP session), and record the result as the
 /// harness's `signIn` job, which Settings polls like Install and Update.
-pub async fn check_sign_in(state: &Supervisor, id: &str) {
+pub async fn check_sign_in(state: &Supervisor, id: &str, exit_code: Option<u32>) {
     begin_sign_in_check(state, id);
     if id == "antigravity" {
         state.antigravity_auth.invalidate_cache();
@@ -634,38 +676,60 @@ pub async fn check_sign_in(state: &Supervisor, id: &str) {
             .map(|_| ()),
         Err(error) => Err(error),
     };
-    let value = match (checked, state.harness_sign_in_error(id)) {
-        (_, Some(message)) => {
-            json!({"state":"completed","action":"signIn","signedIn":false,"message":message})
+    let checked = checked.map_err(|error| format!("{error:#}"));
+    let value = match (exit_code, checked, state.harness_sign_in_error(id)) {
+        (Some(code), checked, auth_error) if code != 0 => {
+            sign_in_result(Some(code), checked, auth_error)
         }
-        (Ok(()), None) => {
-            let mut result = json!({"state":"completed","action":"signIn","signedIn":true});
-            if id == "antigravity" && state.antigravity_auth.enabled() {
-                if state.antigravity_auth.token_file_present() {
-                    state
-                        .antigravity_auth
-                        .record_env_var_ignored(Some(&state.db), false);
-                } else if !crate::antigravity_auth::AntigravityAuthState::ambient_non_oauth_auth() {
-                    // `agy` signed in without creating the file even though
-                    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true was set. Surface
-                    // this explicitly instead of failing silently later.
-                    state
-                        .antigravity_auth
-                        .record_env_var_ignored(Some(&state.db), true);
-                    result["fileStorageIgnored"] = json!(true);
+        (_, checked, auth_error) => match sign_in_result(Some(0), checked, auth_error) {
+            value if value["signedIn"] != true => value,
+            _ => {
+                let mut result = json!({"state":"completed","action":"signIn","signedIn":true});
+                if id == "antigravity" && state.antigravity_auth.enabled() {
+                    if state.antigravity_auth.token_file_present() {
+                        state
+                            .antigravity_auth
+                            .record_env_var_ignored(Some(&state.db), false);
+                    } else if !crate::antigravity_auth::AntigravityAuthState::ambient_non_oauth_auth(
+                    ) {
+                        // `agy` signed in without creating the file even though
+                        // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true was set. Surface
+                        // this explicitly instead of failing silently later.
+                        state
+                            .antigravity_auth
+                            .record_env_var_ignored(Some(&state.db), true);
+                        result["fileStorageIgnored"] = json!(true);
+                    }
                 }
+                result
             }
-            result
-        }
-        (Err(error), None) => {
-            json!({"state":"failed","action":"signIn","error":format!("{error:#}")})
-        }
+        },
     };
     state
         .management_jobs
         .lock()
         .unwrap()
         .insert(id.into(), value);
+}
+
+#[cfg(test)]
+mod sign_in_result_tests {
+    use super::sign_in_result;
+
+    #[test]
+    fn failed_login_command_cannot_be_reported_as_signed_in() {
+        let result = sign_in_result(Some(23), Ok(()), None);
+        assert_eq!(result["signedIn"], false);
+        assert_eq!(result["exitCode"], 23);
+        assert_eq!(result["state"], "completed");
+    }
+
+    #[test]
+    fn successful_login_requires_a_successful_harness_check() {
+        let result = sign_in_result(Some(0), Err("Authentication required".into()), None);
+        assert_eq!(result["signedIn"], false);
+        assert_eq!(result["state"], "failed");
+    }
 }
 
 pub async fn update_harness(state: &Supervisor, id: &str, component: &str) -> Result<()> {
@@ -941,7 +1005,7 @@ mod tests {
             .any(|(k, v)| { k == crate::antigravity_auth::FORCE_FILE_STORAGE_ENV && v == "true" }));
 
         // Sign-in check succeeds without creating the token file -> warns with fileStorageIgnored.
-        super::check_sign_in(&state, "antigravity").await;
+        super::check_sign_in(&state, "antigravity", Some(0)).await;
         let job = state.management_jobs.lock().unwrap()["antigravity"].clone();
         assert_eq!(job["state"], "completed", "{job}");
         assert_eq!(job["signedIn"], true, "{job}");
@@ -952,7 +1016,7 @@ mod tests {
         let token = state.antigravity_auth.token_file_path();
         std::fs::create_dir_all(token.parent().unwrap()).unwrap();
         std::fs::write(&token, r#"{"refresh_token":"placeholder"}"#).unwrap();
-        super::check_sign_in(&state, "antigravity").await;
+        super::check_sign_in(&state, "antigravity", Some(0)).await;
         let job2 = state.management_jobs.lock().unwrap()["antigravity"].clone();
         assert_eq!(job2["signedIn"], true, "{job2}");
         assert!(job2.get("fileStorageIgnored").is_none(), "{job2}");

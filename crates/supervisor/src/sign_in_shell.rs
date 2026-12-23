@@ -93,7 +93,7 @@ pub(crate) fn start_vscode_tunnel(
     let command = format!("code {}", args[..5].join(" "));
     let runtime = tokio::runtime::Handle::current();
     let checker = state.clone();
-    let on_exit = Box::new(move || {
+    let on_exit = Box::new(move |_| {
         vscode_tunnel::begin_sign_in_check(&checker);
         runtime.spawn(vscode_tunnel::after_sign_in(checker));
     });
@@ -169,7 +169,7 @@ pub(crate) fn start_github_cli(
     let checker = state.clone();
     let check_tools = tools.clone();
     let profile_user = profile.as_ref().map(|p| p.user_id.clone());
-    let on_exit = Box::new(move || {
+    let on_exit = Box::new(move |_| {
         // A profile deleted or disabled meanwhile is not checked.
         if profile_user
             .as_deref()
@@ -302,7 +302,7 @@ pub(crate) fn start_profile(
     let id = def.id.clone();
     let checked = profile.clone();
     let job = pockymoe_runtime::management::sign_in_job_key(&id, Some(&profile));
-    let on_exit = Box::new(move || {
+    let on_exit = Box::new(move |_| {
         // A profile deleted or disabled meanwhile is not checked.
         if !checker.profile_live(&checked.user_id).unwrap_or(false) {
             return;
@@ -381,12 +381,12 @@ pub(crate) fn start(
     let runtime = tokio::runtime::Handle::current();
     let checker = state.clone();
     let id = def.id.clone();
-    let on_exit = Box::new(move || {
+    let on_exit = Box::new(move |exit_code| {
         // Recorded before the window hears of the exit, so it never reads
         // the result of an earlier check.
         pockymoe_runtime::management::begin_sign_in_check(&checker, &id);
         runtime.spawn(async move {
-            pockymoe_runtime::management::check_sign_in(&checker, &id).await;
+            pockymoe_runtime::management::check_sign_in(&checker, &id, exit_code).await;
         });
     });
     let home = pockymoe_runtime::config::home_dir();

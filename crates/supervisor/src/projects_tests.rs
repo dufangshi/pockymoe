@@ -2813,7 +2813,7 @@ async fn org_device_terminals_reach_thread_shells_only_and_end_with_membership()
             cwd,
             80,
             24,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .unwrap();
     for (shell, allowed) in [(&thread_shell, true), (&sign_in_shell, false)] {

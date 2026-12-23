@@ -337,7 +337,7 @@ impl ShellHub {
         cwd: &str,
         cols: u16,
         rows: u16,
-        on_exit: Box<dyn FnOnce() + Send>,
+        on_exit: Box<dyn FnOnce(Option<u32>) + Send>,
     ) -> Result<(String, Value)> {
         let open = self
             .inner
@@ -367,7 +367,7 @@ impl ShellHub {
         rows: u16,
         label: Option<String>,
         program: Option<ShellProgram>,
-        on_exit: Option<Box<dyn FnOnce() + Send>>,
+        on_exit: Option<Box<dyn FnOnce(Option<u32>) + Send>>,
     ) -> Result<(String, Value)> {
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
@@ -522,6 +522,7 @@ impl ShellHub {
             // The process ended (`exit`, a crash or terminate). Drop the entry so it
             // no longer lists as running, reap it, and tell attached viewers.
             let removed = hub_state.lock().unwrap().remove(&output_id);
+            let mut exit_code = None;
             if let Some(shell) = removed {
                 if let Some(path) = &shell.host_receipt {
                     let _ = pockymoe_runtime::execution::host_process::stop_terminal(path);
@@ -532,11 +533,11 @@ impl ShellHub {
                         let _ = child.kill();
                     }
                 }
-                let _ = child.wait();
+                exit_code = child.wait().ok().map(|status| status.exit_code());
             }
             // Before viewers hear of the exit, so what they read next is current.
             if let Some(on_exit) = on_exit.filter(|_| !skip_exit_check.load(Ordering::SeqCst)) {
-                on_exit();
+                on_exit(exit_code);
             }
             let replay = output_replay.lock().unwrap();
             let seq = replay.seq + 1;
