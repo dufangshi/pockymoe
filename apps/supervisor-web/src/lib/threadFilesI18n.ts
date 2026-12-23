@@ -14,6 +14,7 @@ const chinese = {
   'Mark a point': '标注位置',
   'Click to mark, or use arrow keys and Enter.': '点击标注，也可用方向键移动后按回车。',
   'Add to draft': '加入草稿',
+  'Please adjust {target} near this point (from the visible viewport’s top left): ': '请调整 {target} 附近的内容（相对当前可见区域左上角）：',
   'Cancel': '取消',
   'Change site': '切换网页',
   'Refresh': '刷新',

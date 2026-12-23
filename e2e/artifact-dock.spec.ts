@@ -38,7 +38,7 @@ test('the file dock previews, scales and annotates an isolated document without 
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('Enter');
   await expect(editor).toContainText('Keep my draft');
-  await expect(editor).toContainText('design.html · 390 × 844 · (199, 422)');
+  await expect(editor).toContainText('Please adjust design.html · 390 × 844 · (199, 422) near this point');
   if (page.viewportSize()!.width >= 640) {
     await view('canvas').press('ArrowRight');
     await expect(view('git')).toBeFocused();

@@ -55,7 +55,7 @@ export function ArtifactView({ canvas, path, children, chooseFile, addToDraft }:
   const coordinates = `${Math.round(point.left * width / 100)}, ${Math.round(point.top * height / 100)}`;
   const insert = () => {
     const target = `${path} · ${width} × ${height} · (${coordinates})`;
-    addToDraft?.(locale === 'zh-CN' ? `请调整 ${target} 附近的内容（相对当前可见区域左上角）：` : `Please adjust ${target} near this point (from the visible viewport’s top left): `);
+    addToDraft?.(label('Please adjust {target} near this point (from the visible viewport’s top left): ').replace('{target}', () => target));
     setTool(null);
   };
   const action = (name: string, icon: ReactNode, run: () => void, pressed?: boolean, disabled = false) => (
