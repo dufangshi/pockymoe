@@ -57,6 +57,7 @@ import { TourProvider } from './components/onboarding/TourProvider';
 import { ThreadMapProvider } from './components/ThreadMapHost';
 import { LoginPage } from './pages/LoginPage';
 import { SharePendingPage } from './pages/SharePendingPage';
+import { SiteInboxNotice } from './components/inbox/SiteInboxNotice';
 import { onSharePending, SHARE_PENDING_PATH, sharePendingHref } from './lib/sharePending';
 import { DevicesEntryRoute } from './pages/DevicesEntryRoute';
 import { RelayPortalPage } from './pages/RelayPortalPage';
@@ -776,7 +777,7 @@ function SupervisorRoutes({
   const surface = useHostSurface();
   const { locale: i18nLocale } = useI18n();
   const accountRevision = useSessionRevision();
-  return (
+  return (<>
     <Routes>
       <Route
         element={
@@ -824,7 +825,8 @@ function SupervisorRoutes({
         />
       </Route>
     </Routes>
-  );
+    <SiteInboxNotice key={accountRevision} />
+  </>);
 }
 
 export function App() {
@@ -932,8 +934,8 @@ export function App() {
   );
 }
 
-/** Shared access that waits for the owner's safety-code check refuses every
-    request under it; the first refusal takes the recipient to their code. */
+/** Shared access its recipient has not accepted refuses every request under
+    it; the first refusal takes them to the invitation. */
 function SharePendingRedirect() {
   const navigate = useNavigate();
   const location = useLocation();

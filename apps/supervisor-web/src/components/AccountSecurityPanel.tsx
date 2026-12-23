@@ -5,7 +5,7 @@ import { RelaySecurityPanel, SecurityVerification } from './RelaySecurity';
 import { securityRequest, type SecurityStatus } from '../lib/relaySecurity';
 import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useRef, useState } from 'react';
-import { currentAccount, currentBrowser, safetyCode, type BrowserCertificate } from '../lib/accountVault';
+import { currentAccount, currentBrowser, type BrowserCertificate } from '../lib/accountVault';
 import { accountRequest, accountRevocations, changeAccountPassword, regenerateRecoveryCode, revokeAccountSubject,
   startAccountOver } from '../lib/accountVaultState';
 import { accountSessionState } from '../lib/accountAuth';
@@ -18,7 +18,7 @@ function AccountRow({ title, description, children }: { title: string; descripti
 }
 export function AccountSecurityPanel() {
   useI18n(); const [browsers, setBrowsers] = useState<BrowserRow[]>([]), [thisId, setThisId] = useState<string>();
-  const [code, setCode] = useState(''), [accountId, setAccountId] = useState(''), [error, setError] = useState<string>(), [busy, setBusy] = useState(false);
+  const [accountId, setAccountId] = useState(''), [error, setError] = useState<string>(), [busy, setBusy] = useState(false);
   const [action, setAction] = useState<'password' | 'reset' | 'recovery'>(), [password, setPassword] = useState('');
   const [recovery, setRecovery] = useState<string>(), [message, setMessage] = useState<string>();
   const [recoverySession, setRecoverySession] = useState(false);
@@ -33,7 +33,7 @@ export function AccountSecurityPanel() {
     for (const row of data.browsers) if (!await verifyBrowserCertificate(row.certificate, account)) throw new Error(translate('auth.accountCertificateInvalid'));
     const revocations = await accountRevocations(true);
     setBrowsers(data.browsers.filter(b => !revocations.some(r => r.kind === 'browser' && r.subjectId === b.certificate.browserId)));
-    setThisId((await currentBrowser())?.browserId); setCode(await safetyCode(account.accountKeyId)); setAccountId(account.accountKeyId.slice(0, 12));
+    setThisId((await currentBrowser())?.browserId); setAccountId(account.accountKeyId.slice(0, 12));
   }
   function reload() {
     setError(undefined); setLoadFailed(false);
@@ -64,7 +64,6 @@ export function AccountSecurityPanel() {
       <RelaySecurityPanel embedded />
     </AccountRow>
     <AccountRow title={translate('auth.accountKeys')} description={translate('auth.accountKeysHelp')}>
-      <p className="flex flex-wrap items-center gap-2">{translate('auth.accountSafetyCode')} <code className="font-mono">{code}</code>{code ? <CopyButton value={code} label={translate('sharing.copyCode')} /> : null}</p>
       {/* Same short account ID as pockymoe bind --status. */}
       <p>{translate('auth.accountKeyIdLabel')} <code className="font-mono">{accountId}</code></p>
     </AccountRow>

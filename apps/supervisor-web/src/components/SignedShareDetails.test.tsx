@@ -1,5 +1,3 @@
-import { revokeRelayShare } from '../lib/api';
-vi.mock('../lib/api', () => ({ revokeRelayShare: vi.fn(), revokeRelayGrant: vi.fn() }));
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import vectors from '../lib/fixtures/accountKeyVectors.json';
@@ -10,17 +8,13 @@ import type {
 const state = vi.hoisted(() => ({
   sync: vi.fn(),
   revoke: vi.fn(),
-  confirm: vi.fn(),
-  approve: vi.fn(),
   paired: vi.fn(),
   grants: vi.fn(),
   account: vi.fn(),
-  verified: vi.fn(),
   ownerKey: vi.fn(),
   announce: vi.fn(),
   vaultDevices: vi.fn(async () => ['device']),
   reconciliation: 'missing',
-  requireCode: true,
 }));
 const account = { accountKeyId: vectors.account.accountKeyId, accountPublicKey: vectors.account.accountPublicKey };
 vi.mock('../lib/sharedDeviceTrust', () => ({
@@ -32,17 +26,12 @@ vi.mock('../lib/accountVault', () => ({ currentAccount: state.account }));
 vi.mock('../lib/relayTransportCrypto', () => ({
   clearTransportKeyCache: vi.fn(),
 }));
-vi.mock('../lib/sharingPreferences', () => ({ useRequireSafetyCode: () => state.requireCode }));
 vi.mock('../lib/sharePending', async (actual) => ({
   ...(await actual<typeof import('../lib/sharePending')>()),
   announceSharingChanged: state.announce,
 }));
 vi.mock('../lib/signedSharing', () => ({
   RecipientAccountMissingError: class extends Error {},
-  approveRelayShare: state.approve,
-  confirmRecipient: state.confirm,
-  recipientVerified: state.verified,
-  safetyCode: async () => vectors.safetyCode.display,
   recipientAccount: state.account,
   deviceGrants: state.grants,
   reconcileGrants: (rows: any[]) => [
@@ -54,7 +43,6 @@ vi.mock('../lib/signedSharing', () => ({
 import {
   SignedShareDetails,
   OrphanDeviceGrants,
-  AccountSafetyCode,
 } from './SignedShareDetails';
 const row = {
   id: 'share',
@@ -67,32 +55,24 @@ const row = {
   workspaceAccess: 'none',
   deviceConnected: true,
 } as RelaySessionShareDto;
-const CODE = vectors.safetyCode.display;
 beforeEach(() => {
   for (const mock of [
     state.sync,
     state.revoke,
-    state.confirm,
-    state.approve,
     state.paired,
     state.grants,
     state.account,
-    state.verified,
     state.ownerKey,
     state.announce,
   ])
     mock.mockReset();
   state.paired.mockResolvedValue(true);
   state.account.mockResolvedValue(account);
-  state.verified.mockResolvedValue(false);
   state.grants.mockResolvedValue([]);
   state.sync.mockResolvedValue({});
-  state.confirm.mockResolvedValue(undefined);
-  state.approve.mockResolvedValue({ id: 'share', pending: false, verifiedAt: 'now' });
   state.revoke.mockResolvedValue(undefined);
   state.ownerKey.mockResolvedValue(account.accountKeyId);
   state.reconciliation = 'missing';
-  state.requireCode = true;
   state.vaultDevices.mockReset().mockResolvedValue(['device']);
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
@@ -100,63 +80,27 @@ beforeEach(() => {
   });
 });
 
-function confirmCode() {
-  fireEvent.click(screen.getByRole('button', { name: 'They match, confirm' }));
-}
-
-it('shows waiting-for-recipient-acceptance state before showing safety code confirmation', async () => {
-  render(<SignedShareDetails kind="share" row={{ ...row, acceptanceState: 'pending', pending: true }} />);
+it('waits for the recipient to accept, with nothing for the owner to do', async () => {
+  render(<SignedShareDetails kind="share" row={{ ...row, acceptanceState: 'pending' }} />);
   expect(await screen.findByText('Waiting for Recipient to accept')).toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: 'They match, confirm' })).toBeNull();
+  await screen.findByRole('button', { name: 'Copy invite link' });
+  expect(screen.getAllByRole('button')).toHaveLength(1);
 });
 
-it('shows the candidate code, never verifies a mismatch, and confirms the exact key before signing and approval', async () => {
-  const stop = vi.fn();
-  render(<SignedShareDetails kind="share" row={{ ...row, pending: true }} onStopSharing={stop} />);
-  await screen.findByText(CODE);
-  expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-  expect(screen.getByText('Confirm with Recipient that the safety code they see matches this one.')).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Copy safety code' }));
-  await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith(CODE));
-  fireEvent.click(screen.getByRole('button', { name: 'They do not match' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent(/key may have been replaced/);
-  expect(state.confirm).not.toHaveBeenCalled();
-  expect(state.sync).not.toHaveBeenCalled();
-  expect(state.approve).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Stop sharing' }));
-  expect(stop).toHaveBeenCalledOnce();
-  confirmCode();
-  await waitFor(() => expect(state.approve).toHaveBeenCalledWith('share', 'share', CODE));
-  expect(state.confirm).toHaveBeenCalledWith(account, 'recipient');
-  expect(state.confirm.mock.invocationCallOrder[0]).toBeLessThan(state.sync.mock.invocationCallOrder[0]!);
-  expect(state.sync.mock.invocationCallOrder[0]).toBeLessThan(state.approve.mock.invocationCallOrder[0]!);
-  await waitFor(() => expect(state.announce).toHaveBeenCalled());
-});
 
-it('offers a cancel-focused stop-sharing confirmation after a mismatch outside the shared-access panel', async () => {
-  vi.mocked(revokeRelayShare).mockReset();
-  render(<SignedShareDetails kind="share" row={{ ...row, pending: true }} />);
-  await screen.findByText(CODE);
-  fireEvent.click(screen.getByRole('button', { name: 'They do not match' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Stop sharing' }));
-  const dialog = await screen.findByRole('dialog', { name: 'Stop sharing' });
-  expect(dialog).toHaveTextContent('Recipient');
-  await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus());
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  expect(revokeRelayShare).not.toHaveBeenCalled();
-  expect(state.confirm).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Stop sharing' }));
-  fireEvent.click(within(await screen.findByRole('dialog', { name: 'Stop sharing' })).getByRole('button', { name: 'Stop sharing' }));
-  await waitFor(() => expect(revokeRelayShare).toHaveBeenCalledWith('share'));
-});
 
-it('approves a pending share on an unprotected device at the relay alone', async () => {
+it('says nothing about an accepted share that needs nothing', async () => {
+  state.reconciliation = 'active';
+  const { container, rerender } = render(<SignedShareDetails kind="share" row={row} />);
+  await screen.findByRole('button', { name: 'Copy invite link' });
+  await waitFor(() => expect(state.grants).toHaveBeenCalled());
+  expect(container.querySelector('.signed-share-state')).toBeNull();
+  // An unprotected device holds no grants to compare.
   state.paired.mockResolvedValue(false);
-  render(<SignedShareDetails kind="grant" row={{ ...row, pending: true }} />);
-  await screen.findByText(CODE);
-  confirmCode();
-  await waitFor(() => expect(state.approve).toHaveBeenCalledWith('grant', 'share', CODE));
-  expect(state.sync).not.toHaveBeenCalled();
+  state.grants.mockClear();
+  rerender(<SignedShareDetails kind="share" row={{ ...row, threadAccess: 'read' }} />);
+  await waitFor(() => expect(state.paired).toHaveBeenCalledTimes(2));
+  expect(container.querySelector('.signed-share-state')).toBeNull();
   expect(state.grants).not.toHaveBeenCalled();
 });
 
@@ -164,60 +108,30 @@ it('says once why the recipient cannot open a share the device has not signed, a
   render(<SignedShareDetails kind="share" row={row} />);
   expect(await screen.findByText('Recipient can\'t open this now')).toBeVisible();
   expect(screen.getByText(/Laptop is protected and only accepts shares you signed for it/)).toBeVisible();
-  // Not checked in this browser and the check is on: the code signs it.
-  confirmCode();
-  await waitFor(() => expect(state.sync).toHaveBeenCalledWith('share', row, account));
-  expect(state.approve).toHaveBeenCalledWith('share', 'share', CODE);
+  fireEvent.click(screen.getByRole('button', { name: 'Sign onto device' }));
+  await waitFor(() => expect(state.sync).toHaveBeenCalledWith('share', row));
+  await waitFor(() => expect(state.announce).toHaveBeenCalled());
 });
 
 it.each([
-  ['missing', true, true, 'Sign onto device'],
-  ['missing', false, false, 'Sign onto device'],
-  ['changed', false, false, 'Sign onto device'],
-  ['different', false, true, 'Sign current permissions'],
-])('signs a %s grant with a button when no code is needed', async (reconciliation, verified, requireCode, action) => {
+  ['changed', "Recipient's account key changed", 'Sign onto device'],
+  ['different', 'Laptop still has the old permissions', 'Sign current permissions'],
+])('signs a %s grant with one button', async (reconciliation, title, action) => {
   state.reconciliation = reconciliation;
-  state.verified.mockResolvedValue(verified);
-  state.requireCode = requireCode;
   render(<SignedShareDetails kind="share" row={row} />);
-  const button = await screen.findByRole('button', { name: action });
-  expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-  fireEvent.click(button);
-  await waitFor(() => expect(state.sync).toHaveBeenCalledWith('share', row, account));
-  expect(state.approve).not.toHaveBeenCalled();
+  expect(await screen.findByText(title)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: action }));
+  await waitFor(() => expect(state.sync).toHaveBeenCalledWith('share', row));
 });
 
-it('asks for the new code when the recipient’s key changed', async () => {
-  state.reconciliation = 'changed';
-  state.verified.mockResolvedValue(true);
-  render(<SignedShareDetails kind="share" row={row} />);
-  expect(await screen.findByText('Recipient\'s account key changed')).toBeVisible();
-  expect(await screen.findByText(CODE)).toBeVisible();
-});
 
-it('shows a locally checked share as one quiet line with its code', async () => {
-  state.reconciliation = 'active';
-  state.verified.mockResolvedValue(true);
-  render(<SignedShareDetails kind="share" row={{ ...row, verifiedAt: '2026-10-20T00:00:00Z' }} />);
-  expect(await screen.findByText('Safety code checked')).toBeVisible();
-  expect(screen.getByText(CODE)).toBeVisible();
-});
 
-it('keeps the grant action on an offline protected device, disabled, with the reason behind a mark', async () => {
-  render(
-    <SignedShareDetails
-      kind="share"
-      row={{ ...row, deviceConnected: false, pending: true }}
-    />,
-  );
-  await screen.findByText(CODE);
-  expect(screen.getByRole('button', { name: 'They match, confirm' })).toBeDisabled();
-  fireEvent.click(await screen.findByRole('button', { name: 'Why it is unavailable' }));
-  expect(screen.getByText('Laptop is offline. Signing this share onto it needs it online.')).toBeVisible();
+it('asks an offline protected device nothing and offers no invite link for it', async () => {
+  render(<SignedShareDetails kind="share" row={{ ...row, deviceConnected: false }} />);
+  await waitFor(() => expect(state.account).toHaveBeenCalled());
+  await act(async () => { await new Promise((done) => setTimeout(done, 20)); });
   expect(state.grants).not.toHaveBeenCalled();
-  expect(
-    screen.queryByRole('button', { name: 'Copy invite link' }),
-  ).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Copy invite link' })).not.toBeInTheDocument();
 });
 
 it('does not clear or reload the details when a refresh brings an equal share', async () => {
@@ -229,7 +143,6 @@ it('does not clear or reload the details when a refresh brings an equal share', 
   for (let poll = 0; poll < 3; poll += 1) {
     rendered.rerender(<SignedShareDetails kind="share" row={{ ...row, lastAccessedAt: `2026-10-2${poll}T00:00:00Z` } as RelaySessionShareDto} />);
     expect(screen.getByText('Recipient can\'t open this now')).toBeVisible();
-    expect(screen.getByText(CODE)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Copy invite link' })).toBeVisible();
   }
   await act(async () => { await new Promise((done) => setTimeout(done, 20)); });
@@ -284,14 +197,6 @@ it('shows orphan device authorization and revokes it even when its relay row has
   );
 });
 
-it('refreshes the account safety code when the security panel changes account key', async () => {
-  const rendered = render(<AccountSafetyCode revision={1} />);
-  expect(await screen.findByText(CODE)).toBeVisible();
-  expect(screen.getByRole('button', { name: 'Copy safety code' })).toBeVisible();
-  state.account.mockResolvedValue(null);
-  rendered.rerender(<AccountSafetyCode revision={2} />);
-  expect(await screen.findByText(/Secure your account/)).toBeVisible();
-});
 
 it('hides copy invite when the handshake has no certificate-verified fingerprint', async () => {
   state.ownerKey.mockRejectedValue(new Error('Certificate required'));
@@ -306,28 +211,17 @@ it('refreshes reconciliation and orphan inventory after account browser unlock c
   await screen.findByText('Recipient can\'t open this now');
   const loaded = state.grants.mock.calls.length;
   state.reconciliation = 'active';
-  state.verified.mockResolvedValue(true);
   act(() => window.dispatchEvent(new CustomEvent('remote-codex-owner-unlocked', { detail: { deviceIds: ['device'] } })));
   await waitFor(() => expect(screen.queryByText('Recipient can\'t open this now')).not.toBeInTheDocument());
-  expect(screen.getByText('Safety code checked')).toBeVisible();
   await waitFor(() => expect(state.grants.mock.calls.length).toBeGreaterThanOrEqual(loaded + 2));
 });
 
-it('does not accept a relay verifiedAt timestamp as this client checking the code', async () => {
-  state.reconciliation = 'active';
-  render(<SignedShareDetails kind="share" row={{ ...row, verifiedAt: '2026-10-20T00:00:00Z' }} />);
-  expect(await screen.findByText('Safety code not checked')).toBeVisible();
-  expect(screen.getByRole('button', { name: 'They match, confirm' })).toBeVisible();
-});
-it('shows a changed-key signing failure and never approves the relay row', async () => {
-  state.sync.mockRejectedValue(new Error('Recipient key changed'));
-  render(<SignedShareDetails kind="share" row={{ ...row, pending: true }} />);
-  await screen.findByText(CODE);
-  confirmCode();
-  await waitFor(() => expect(state.sync).toHaveBeenCalledWith('share', expect.objectContaining({ id: 'share' }), account));
-  expect(state.approve).not.toHaveBeenCalled();
+it('shows why signing failed after its button', async () => {
+  state.sync.mockRejectedValue(new Error('Device refused'));
+  render(<SignedShareDetails kind="share" row={row} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign onto device' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Why it failed' }));
-  expect(within(screen.getByRole('dialog', { name: 'Why it failed' })).getByText('Recipient key changed')).toBeVisible();
+  expect(within(screen.getByRole('dialog', { name: 'Why it failed' })).getByText('Device refused')).toBeVisible();
 });
 
 it('reads each device once for shares and grants, skips one the relay shows offline, and says nothing for one that does not answer', async () => {

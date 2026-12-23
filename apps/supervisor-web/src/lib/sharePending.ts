@@ -1,11 +1,13 @@
 import type { RelayPendingShareDto } from '@pockymoe/shared';
+import { threadHref, threadsHref, workspacesHref } from './relayRoutes';
 
-/** Shared access that waits for the owner's safety-code check
-    (docs/account-key-trust.md#safety-code-check). The relay refuses everything
-    under it with `share_pending`; whichever request meets that refusal first
-    reports it, and the app shows the recipient their safety code. */
+/** Shared access its recipient has not accepted yet
+    (docs/account-key-trust.md#invitation-acceptance--site-inbox). The relay
+    refuses everything under it with `share_invitation_pending`; whichever
+    request meets that refusal first reports it, and the app shows the
+    recipient the invitation. */
 export const SHARE_PENDING_EVENT = 'pockymoe-share-pending';
-/** An owner changed a share (approved, signed): pages showing the portal reload it. */
+/** A share changed (accepted, signed): pages showing the portal reload it. */
 export const SHARING_CHANGED_EVENT = 'pockymoe-sharing-changed';
 export const SHARE_PENDING_PATH = '/shared-pending';
 
@@ -36,16 +38,11 @@ export function pendingShare(value: unknown): RelayPendingShareDto | null {
   };
 }
 
-/** Reads a relay error body; reports and returns the pending share it names:
-    one waiting for the owner's safety-code check (`share_pending`) or for the
-    recipient to accept the invitation (`share_invitation_pending`,
-    docs/account-key-trust.md#invitation-acceptance--site-inbox). */
+/** Reads a relay error body; reports and returns the invitation it names. */
 export function reportSharePendingBody(body: unknown) {
   const payload = body && typeof body === 'object' ? body as Record<string, unknown> : null;
-  const invitation = payload?.code === 'share_invitation_pending';
-  if (payload?.code !== 'share_pending' && !invitation) return null;
-  const found = pendingShare(payload.share);
-  const share = found ? { ...found, invitation } : null;
+  if (payload?.code !== 'share_invitation_pending') return null;
+  const share = pendingShare(payload.share);
   // The service worker shares this code and has no window to tell.
   if (share && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent<RelayPendingShareDto>(SHARE_PENDING_EVENT, { detail: share }));
   return share;
@@ -65,5 +62,10 @@ export function announceSharingChanged() {
   window.dispatchEvent(new Event(SHARING_CHANGED_EVENT));
 }
 
-/** What people type: case, spaces and dashes do not matter; O reads as 0 and
-    I/L as 1 (as the relay compares). */
+/** Where accepted shared access opens: its thread, its workspace's threads or
+    the device's workspaces. */
+export function sharedAccessHref(access: { deviceId: string; threadId?: string | null; scope?: string | null; workspaceId?: string | null }) {
+  if (access.threadId) return threadHref(access.threadId, access.deviceId);
+  if (access.scope === 'workspace' && access.workspaceId) return threadsHref(access.workspaceId, access.deviceId);
+  return workspacesHref(access.deviceId);
+}

@@ -49,8 +49,8 @@ People you share with control agents that run as the Supervisor's OS user, so
 they could turn the device's own peer access on; the relay and your other
 devices therefore refuse its requests (`403 peer_source_shared`) whatever that
 switch says. Your other devices can still reach the shared device, subject to
-its peer access and isolation. A share or grant that still waits for the
-[safety-code check](account-key-trust.md#safety-code-check) gives no control
+its peer access and isolation. A share or grant its recipient has not
+[accepted](account-key-trust.md#invitation-acceptance--site-inbox) gives no control
 and does not count. The relay decides whether a device is shared; see the
 [cross-device contract](cross-device-peer.zh.md) §3 and §5.
 

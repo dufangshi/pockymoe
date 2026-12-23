@@ -1,10 +1,9 @@
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { AlertTriangle, ArrowRight, Box, Building2, KeyRound, Lock, LogOut, Shield } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Box, Building2, Lock, LogOut } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { DeviceStateMark } from '../../components/DeviceStateMark';
-import { AccountSafetyCode } from '../../components/SignedShareDetails';
 import { SandboxNotice } from '../../components/sandboxes/parts';
 import { closeOrganization, leaveOrg, updateOrgSettings } from '../../lib/orgActions';
 import { orgErrorText } from '../../lib/orgApi';
@@ -75,8 +74,6 @@ export function SettingsTab({ data, sandboxes }: { data: OrgData; sandboxes: San
   const [nameSaved, setNameSaved] = useState(false);
   const [nameError, setNameError] = useState<string>();
 
-  const [safetyBusy, setSafetyBusy] = useState(false);
-  const [safetyError, setSafetyError] = useState<string>();
 
   const [leaveBusy, setLeaveBusy] = useState(false);
   const [leaveError, setLeaveError] = useState<string>();
@@ -93,13 +90,6 @@ export function SettingsTab({ data, sandboxes }: { data: OrgData; sandboxes: San
       .then(() => setNameSaved(true))
       .catch((e: unknown) => setNameError(orgErrorText(e)))
       .finally(() => setNameBusy(false));
-  };
-
-  const toggleSafetyCode = (checked: boolean) => {
-    setSafetyBusy(true); setSafetyError(undefined);
-    void updateOrgSettings(data.org.id, { requireSafetyCode: checked })
-      .catch((e: unknown) => setSafetyError(orgErrorText(e)))
-      .finally(() => setSafetyBusy(false));
   };
 
   const handleLeave = () => {
@@ -166,38 +156,6 @@ export function SettingsTab({ data, sandboxes }: { data: OrgData; sandboxes: San
             </div>
           </div>
         )}
-      </section>
-
-      <section className="orgs-settings-card" data-testid="org-settings-security">
-        <div className="orgs-settings-card-head">
-          <h3><Shield size={16} aria-hidden />{translate('orgs.settings.securityTitle')}</h3>
-        </div>
-        {admin && writable ? (
-          <label className={`orgs-switch-row${safetyBusy ? ' is-disabled' : ''}`}>
-            <span className="orgs-switch-copy">
-              <span className="orgs-switch-label">{translate('orgs.settings.requireSafetyCode')}</span>
-              <span className="orgs-switch-hint">{translate('orgs.settings.requireSafetyCodeHint')}</span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              disabled={safetyBusy}
-              checked={data.org.requireSafetyCode}
-              onChange={(e) => toggleSafetyCode(e.target.checked)}
-            />
-          </label>
-        ) : (
-          <p className="orgs-text">
-            {translate(data.org.requireSafetyCode ? 'orgs.settings.safetyCodeReadOnlyOn' : 'orgs.settings.safetyCodeReadOnlyOff')}
-          </p>
-        )}
-        {safetyError ? <ErrorMark message={safetyError} /> : null}
-        <details className="orgs-disclosure">
-          <summary><KeyRound size={14} aria-hidden />{translate('orgs.settings.mySafetyCodeTitle')}</summary>
-          <div className="orgs-disclosure-body">
-            <AccountSafetyCode hint={translate('orgs.yourCodeForInvitees')} />
-          </div>
-        </details>
       </section>
 
       {admin ? <ProvisionerSettingsCard data={data} provisioner={sandboxes?.provisioner ?? null} admin={admin && writable} /> : null}

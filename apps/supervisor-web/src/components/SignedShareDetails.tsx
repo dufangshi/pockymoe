@@ -1,8 +1,8 @@
 import { OWNER_UNLOCKED_EVENT } from '../lib/ownerUnlockRecovery';
-import { CopyButton, ErrorMark } from '@pockymoe/thread-ui';
+import { ErrorMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { Hourglass, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Hourglass, ShieldAlert } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RelayPortalSummaryDto } from '@pockymoe/shared';
 import {
   isProtectedSharingDevice,
@@ -14,13 +14,8 @@ import { currentAccount } from '../lib/accountVault';
 import { clearTransportKeyCache } from '../lib/relayTransportCrypto';
 import { sharedInviteUrl } from '../lib/sharedInvite';
 import { announceSharingChanged } from '../lib/sharePending';
-import { useRequireSafetyCode } from '../lib/sharingPreferences';
 import { sharingDeviceName, sharingDeviceText } from '../lib/sharingDeviceI18n';
 import {
-  approveRelayShare,
-  confirmRecipient,
-  recipientVerified,
-  safetyCode,
   recipientAccount,
   RecipientAccountMissingError,
   deviceGrants,
@@ -32,26 +27,21 @@ import {
   type Reconciliation,
   type DeviceGrant,
 } from '../lib/signedSharing';
-import { ConfirmDialog } from './ConfirmDialog';
-import { revokeRelayShare, revokeRelayGrant } from '../lib/api';
 import './signed-share.css';
 
 const button = 'relay-button-secondary min-h-10 px-3 py-2 text-xs';
 
 /** What the owner's browser found out about one share: whether its device is
-    protected, the recipient's account key (null without one), the code to
-    expect, whether this browser checked it, and the device's grant. */
+    protected, whether the recipient has an account key, and the device's grant. */
 interface ShareCheck {
   protectedDevice: boolean;
-  account: PublicAccount | null;
-  code: string;
-  verifiedHere: boolean;
+  hasAccount: boolean;
   entry: Reconciliation | undefined;
 }
 
-/** One state, one sentence and one action (docs/account-key-trust.md#safety-code-check). */
-export type ShareState =
-  | 'waitingAccept' | 'pending' | 'missing' | 'different' | 'changed' | 'noAccount' | 'unverified' | 'verified';
+/** What a share still needs, as one state, one sentence and at most one action
+    (docs/account-key-trust.md#sharing); null when it needs nothing. */
+export type ShareState = 'waitingAccept' | 'missing' | 'different' | 'changed' | 'noAccount';
 
 /** The fields a check depends on. A portal refresh builds new row objects every
     few seconds; equal content must neither clear nor reload the details. */
@@ -61,57 +51,48 @@ export function shareSignature(kind: ShareKind, row: ShareRow) {
     kind, row.id, row.deviceId, row.deviceConnected === false, row.targetUserId, row.threadId ?? null,
     row.workspaceId ?? null, row.threadAccess, row.workspaceAccess, row.expiresAt ?? null,
     grant.scope ?? 'thread', grant.workspaceScope ?? null, grant.workspaceIds ?? null,
-    grant.canCreateThreads ?? false, row.acceptanceState ?? 'accepted', grant.ownProfile === true, row.pending === true, row.verifiedAt ?? null,
+    grant.canCreateThreads ?? false, row.acceptanceState ?? 'accepted', grant.ownProfile === true,
   ]);
 }
 
 async function loadCheck(kind: ShareKind, row: ShareRow): Promise<ShareCheck> {
   const protectedDevice = await isProtectedSharingDevice(row.deviceId);
+  // An unprotected device takes the relay's word: nothing to compare.
+  if (!protectedDevice) return { protectedDevice, hasAccount: true, entry: undefined };
   let account: PublicAccount | null = null;
   try {
     account = await recipientAccount(kind, row.id);
   } catch (error) {
     if (!(error instanceof RecipientAccountMissingError)) throw error;
   }
-  const [code, verifiedHere] = account
-    ? await Promise.all([safetyCode(account.accountKeyId), recipientVerified(account, row.targetUserId)])
-    : ['', false];
-  const entry = protectedDevice && account && row.deviceConnected !== false
+  const entry = account && row.deviceConnected !== false
     ? reconcileGrants([{ kind, row, account }], await deviceGrants(row.deviceId, row.deviceName))[0]
     : undefined;
-  return { protectedDevice, account, code, verifiedHere, entry };
+  return { protectedDevice, hasAccount: account !== null, entry };
 }
 
 export function shareState(row: ShareRow, check: ShareCheck | undefined): ShareState | null {
   if (row.acceptanceState === 'pending') return 'waitingAccept';
-  if (row.pending === true) return 'pending';
-  if (!check) return null;
-  if (check.protectedDevice && !check.account) return 'noAccount';
+  if (!check?.protectedDevice) return null;
+  if (!check.hasAccount) return 'noAccount';
   const state = check.entry?.state;
-  if (state === 'missing' || state === 'different' || state === 'changed') return state;
-  if (!check.account) return null;
-  return check.verifiedHere ? 'verified' : 'unverified';
+  return state === 'missing' || state === 'different' || state === 'changed' ? state : null;
 }
 
-const STATE_ICON = { waitingAccept: Hourglass, pending: Hourglass, missing: ShieldAlert, different: ShieldAlert, changed: ShieldAlert, noAccount: ShieldAlert, unverified: ShieldQuestion, verified: ShieldCheck };
-
-/** The owner's view of one share's trust: a single status with what it means
-    for the recipient and the one action that fixes it. */
+/** The owner's view of what one share still needs: a single status with what it
+    means for the recipient and the one action that fixes it. */
 export function SignedShareDetails({
   kind,
   row,
-  onStopSharing,
   quietWhenLocked = false,
 }: {
   kind: ShareKind;
   row: ShareRow;
-  onStopSharing?: (() => void) | undefined;
   /** The page already says once that this browser has not unlocked the
       account (`SharingAccountNotice`); a check that fails for it adds no mark. */
   quietWhenLocked?: boolean | undefined;
 }) {
   useI18n();
-  const requireCode = useRequireSafetyCode();
   const signature = useMemo(() => shareSignature(kind, row), [kind, row]);
   const rowRef = useRef(row);
   rowRef.current = row;
@@ -122,12 +103,9 @@ export function SignedShareDetails({
   const [actionError, setActionError] = useState<string>();
   const [inviteError, setInviteError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [stopConfirmation, setStopConfirmation] = useState(false);
   const [revision, setRevision] = useState(0);
   const [copied, setCopied] = useState(false);
   const [inviteOwnerKeyId, setInviteOwnerKeyId] = useState<string>();
-  // Approved here; the portal says so on its next refresh.
-  const [approved, setApproved] = useState(false);
   useEffect(() => {
     const refresh = () => setRevision((r) => r + 1);
     window.addEventListener(OWNER_UNLOCKED_EVENT, refresh);
@@ -155,14 +133,12 @@ export function SignedShareDetails({
       active = false;
     };
   }, [kind, signature, revision]);
-  useEffect(() => { if (row.pending !== true) setApproved(false); }, [row.pending]);
 
-  const shown = approved && row.pending === true ? { ...row, pending: false } : row;
-  const state = shareState(shown, check);
+  const state = shareState(row, check);
   const name = row.targetUsername;
   const device = row.deviceName;
   const offline = row.deviceConnected === false;
-  const needsDevice = Boolean(check?.protectedDevice) && (state === 'pending' || state === 'missing' || state === 'different' || state === 'changed');
+  const needsDevice = Boolean(check?.protectedDevice) && (state === 'missing' || state === 'different' || state === 'changed');
   const unavailable = needsDevice && offline ? sharingDeviceText('signNeedsDevice', { device }) : undefined;
 
   function run(action: () => Promise<unknown>) {
@@ -174,49 +150,17 @@ export function SignedShareDetails({
         announceSharingChanged();
         setRevision((r) => r + 1);
       })
-      .catch((error: unknown) => setActionError(error instanceof Error ? error.message : translate('sharing.approveFailed')))
+      .catch((error: unknown) => setActionError(error instanceof Error ? error.message : translate('sharing.signFailed')))
       .finally(() => setBusy(false));
   }
-  /** The owner confirmed the displayed code: remember the recipient's key, sign the device grant when
-      the device needs one, then let the relay start (or record) the share. */
-  function approveWithCode(confirmedCode: string) {
-    const account = check?.account;
-    if (!account) return;
-    const signs = Boolean(check?.protectedDevice) && state !== 'unverified';
-    run(async () => {
-      await confirmRecipient(account, row.targetUserId);
-      if (signs) await syncDeviceGrant(kind, row, account);
-      await approveRelayShare(kind, row.id, confirmedCode);
-      if (row.pending === true) setApproved(true);
-    });
-  }
-  const sign = () => run(() => syncDeviceGrant(kind, row, check?.account ?? undefined));
-  const approveWithoutCode = () => run(async () => {
-    await approveRelayShare(kind, row.id, null);
-    setApproved(true);
-  });
-
-  const stopSharing = () => {
-    if (onStopSharing) { onStopSharing(); return; }
-    setStopConfirmation(true);
-  };
-  // Confirmation stays disabled until the recipient key has loaded.
-  const codeAction = () => check?.account || !check
-    ? <SafetyCodeEntry key={check?.account?.accountKeyId ?? "loading"} onStopSharing={stopSharing} name={name} expected={check?.code ?? ''} busy={busy || !check} unavailable={unavailable} error={actionError} onApprove={approveWithCode} />
-    : null;
-  const buttonAction = (label: string, onClick: () => void) => (
+  const sign = () => run(() => syncDeviceGrant(kind, row));
+  const signAction = (label: string) => (
     <div className="signed-share-actions">
-      <button className={button} disabled={busy || Boolean(unavailable)} onClick={onClick} type="button">{label}</button>
+      <button className={button} disabled={busy || Boolean(unavailable)} onClick={sign} type="button">{label}</button>
       {unavailable ? <ErrorMark kind="unavailable" message={unavailable} /> : actionError ? <ErrorMark message={actionError} /> : null}
     </div>
   );
-  // Without this browser's own check, signing a missing or replaced grant asks
-  // for the code when the owner keeps the check on.
-  const signAction = (label: string) => check?.verifiedHere || !requireCode
-    ? buttonAction(label, sign)
-    : codeAction();
-
-  let body: { title: string; text?: string; action?: React.ReactNode; tone: 'warn' | 'ok' | 'muted' } | null = null;
+  let body: { title: string; text?: string; action?: React.ReactNode; tone: 'warn' | 'muted' } | null = null;
   switch (state) {
     case 'waitingAccept':
       body = {
@@ -225,54 +169,30 @@ export function SignedShareDetails({
         text: translate('sharing.stateWaitingAcceptText', { name }),
       };
       break;
-    case 'pending':
-      body = check?.account || !check
-        ? {
-          tone: 'warn',
-          title: translate('sharing.statePendingTitle', { name }),
-          text: translate('sharing.statePendingText', { name }),
-          action: codeAction(),
-        }
-        : {
-          tone: 'warn',
-          title: translate('sharing.statePendingTitle', { name }),
-          text: translate('sharing.statePendingNoAccount', { name }),
-          action: check.protectedDevice ? null : buttonAction(translate('sharing.approveWithoutCode'), approveWithoutCode),
-        };
-      break;
     case 'missing':
       body = { tone: 'warn', title: translate('sharing.stateMissingTitle', { name }), text: translate('sharing.stateMissingText', { device }), action: signAction(translate('sharing.signOntoDevice')) };
       break;
     case 'changed':
-      body = { tone: 'warn', title: translate('sharing.stateChangedTitle', { name }), text: translate('sharing.stateChangedText', { name, device }), action: requireCode ? codeAction() : buttonAction(translate('sharing.signOntoDevice'), sign) };
+      body = { tone: 'warn', title: translate('sharing.stateChangedTitle', { name }), text: translate('sharing.stateChangedText', { name, device }), action: signAction(translate('sharing.signOntoDevice')) };
       break;
     case 'different':
-      body = { tone: 'warn', title: translate('sharing.stateDifferentTitle', { device }), text: translate('sharing.stateDifferentText', { name }), action: buttonAction(translate('sharing.signCurrentPermissions'), sign) };
+      body = { tone: 'warn', title: translate('sharing.stateDifferentTitle', { device }), text: translate('sharing.stateDifferentText', { name }), action: signAction(translate('sharing.signCurrentPermissions')) };
       break;
     case 'noAccount':
       body = { tone: 'warn', title: translate('sharing.stateMissingTitle', { name }), text: translate('sharing.stateNoAccount', { name }) };
       break;
-    case 'unverified':
-      body = { tone: 'muted', title: translate('sharing.stateUnverifiedTitle'), text: translate('sharing.stateUnverifiedText', { name }), action: codeAction() };
-      break;
-    case 'verified':
-      body = { tone: 'ok', title: translate('sharing.stateVerified') };
-      break;
   }
-  const Icon = state ? STATE_ICON[state] : null;
+  const Icon = state === 'waitingAccept' ? Hourglass : ShieldAlert;
   return (
     <div className="signed-share">
-      <ConfirmDialog open={stopConfirmation} title={translate('sharing.stopSharing')} description={translate('sharing.stopSharingConfirm', { name, device })} confirmLabel={translate('sharing.stopSharing')} busy={busy} error={actionError ?? null} onCancel={() => { if (!busy) setStopConfirmation(false); }} onConfirm={() => run(async () => { if (kind === 'share') await revokeRelayShare(row.id); else await revokeRelayGrant(row.id); setStopConfirmation(false); })} />
-      {body && Icon ? (
+      {body ? (
         <section className="signed-share-state" data-tone={body.tone} data-state={state} aria-label={body.title}>
           <p className="signed-share-title">
             <Icon size={14} aria-hidden="true" />
             <span>{body.title}</span>
-            {state === 'verified' && check?.code ? <code className="signed-share-code">{check.code}</code> : null}
           </p>
           {body.text ? <p className="signed-share-text">{body.text}</p> : null}
           {body.action}
-          {state === 'pending' && requireCode ? <p className="signed-share-hint">{translate('sharing.checkOffHint')}</p> : null}
         </section>
       ) : null}
       {!check && loadError && !(quietWhenLocked && accountLocked) ? (
@@ -308,35 +228,6 @@ export function SignedShareDetails({
       </button>{inviteError ? <ErrorMark message={inviteError} /> : null}</div>}
     </div>
   );
-}
-
-/** The owner compares both displays through a trusted channel and explicitly
-    confirms. No software comparison can establish that human check. */
-export function SafetyCodeEntry({ name, expected, busy, unavailable, error, onApprove, onStopSharing, mismatchText, stopLabel }: {
-  name: string;
-  expected: string;
-  busy: boolean;
-  unavailable?: string | undefined;
-  error?: string | undefined;
-  onApprove: (confirmedCode: string) => void;
-  onStopSharing?: (() => void) | undefined;
-  /** What a mismatch means where the check is used (an invitation rather than a share). */
-  mismatchText?: string | undefined;
-  stopLabel?: string | undefined;
-}) {
-  useI18n();
-  const [mismatch, setMismatch] = useState(false);
-  useEffect(() => setMismatch(false), [expected]);
-  return <div className="signed-share-entry">
-    <div className="signed-share-code-confirmation"><code>{expected}</code>{expected ? <CopyButton value={expected} label={translate('sharing.copyCode')} /> : null}</div>
-    <p className="signed-share-entry-label">{translate('sharing.confirmCodeWith', { name })}</p>
-    <div className="signed-share-actions">
-      <button className="relay-button-primary min-h-10 px-3 py-2 text-xs" type="button" disabled={busy || Boolean(unavailable) || !expected} onClick={() => { setMismatch(false); onApprove(expected); }}>{translate('sharing.codeAgrees')}</button>
-      <button className={button} type="button" disabled={busy || !expected} onClick={() => setMismatch(true)}>{translate('sharing.codeDisagrees')}</button>
-      {unavailable ? <ErrorMark kind="unavailable" message={unavailable} /> : error ? <ErrorMark message={error} /> : null}
-    </div>
-    {mismatch ? <div role="alert" className="signed-share-problem"><p>{mismatchText ?? translate('sharing.codeMismatch', { name })}</p>{onStopSharing ? <button className="signed-share-stop" type="button" disabled={busy} onClick={onStopSharing}>{stopLabel ?? translate('sharing.stopSharing')}</button> : null}</div> : null}
-  </div>;
 }
 
 /** Device grants without a relay row: listed for revocation, shares and grants
@@ -470,53 +361,6 @@ export function OrphanDeviceGrants({
           {translate('devices.unavailable')}
           <ErrorMark message={error} onRetry={() => setRevision((r) => r + 1)} />
         </p>
-      )}
-    </div>
-  );
-}
-
-/** This account's own safety code, the one people who share with it ask for. */
-export function AccountSafetyCode({ revision, hint }: { revision?: unknown; hint?: string }) {
-  useI18n();
-  const [code, setCode] = useState('');
-  const [error, setError] = useState<string>();
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let active = true;
-    void currentAccount()
-      .then(async (account) => {
-        const next = account ? await safetyCode(account.accountKeyId) : '';
-        if (active) {
-          setCode(next);
-          setError(undefined);
-        }
-      })
-      .catch((e: unknown) => {
-        if (active)
-          setError(
-            e instanceof Error ? e.message : translate('sharing.deviceCertificateInvalid'),
-          );
-      });
-    return () => {
-      active = false;
-    };
-  }, [revision, attempt]);
-  return (
-    <div className="space-y-2 text-sm">
-      <h3 className="flex items-center gap-1.5 font-medium">
-        {translate('sharing.pendingYourCode')}
-        {error && <ErrorMark message={error} onRetry={() => setAttempt((value) => value + 1)} />}
-      </h3>
-      {code ? (
-        <>
-          <p className="flex items-center gap-2">
-            <code className="signed-share-own-code">{code}</code>
-            <CopyButton value={code} label={translate('sharing.copyCode')} />
-          </p>
-          <p className="text-xs text-[var(--theme-fg-muted)]">{hint ?? translate('sharing.yourSafetyCodeHint')}</p>
-        </>
-      ) : (
-        !error && <p>{translate('sharing.accountNotConfigured')}</p>
       )}
     </div>
   );

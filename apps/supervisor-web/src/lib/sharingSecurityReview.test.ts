@@ -5,8 +5,7 @@ import type { RelaySessionShareDto } from '@pockymoe/shared';
 const state = vi.hoisted(() => ({ request: vi.fn(), approve: vi.fn(), bound: vi.fn(), revocations: vi.fn(), account: vi.fn(), store: new Map<string, unknown>() }));
 vi.mock('./api', () => ({ request: state.request }));
 vi.mock('./sharingApproval', () => ({ requestGrantReview: state.approve }));
-vi.mock('./accountVault', () => ({ currentAccount: state.account, boundDevices: state.bound, accountRevocations: state.revocations,
-  safetyCode: async () => 'VDNZ DB8Z 3HKC', verifyDeviceCertificate: async () => true }));
+vi.mock('./accountVault', () => ({ currentAccount: state.account, boundDevices: state.bound, accountRevocations: state.revocations, verifyDeviceCertificate: async () => true }));
 vi.mock('./sharingTrustStore', () => ({ sharingTrustStore: async (key: string, ...write: unknown[]) => {
   if (write.length) { if (write[0] === null) state.store.delete(key); else state.store.set(key, structuredClone(write[0])); }
   return state.store.get(key);
@@ -62,24 +61,20 @@ it('never lets an incomplete edit inherit relay-selected scope, target, expiry o
   await expect(sharing.sharingMutation('share', 'edit', row.id, mutate, { threadAccess: 'control' })).rejects.toThrow(/dialog/i);
   expect(mutate).not.toHaveBeenCalled(); expect(state.approve).not.toHaveBeenCalled();
 });
-it('shows the signed old-to-new permission difference for a complete dialog edit', async () => {
+it('signs a complete dialog edit at once, and shows the old-to-new difference when it repairs one', async () => {
   const old = sharing.grantForRow('share', row, account, 'acl');
   const server = state.request.getMockImplementation()!;
   state.request.mockImplementation(async (path, ...args) => path === 'api/transport/grants' ? { grants: [old] } : server(path, ...args));
   await sharing.sharingMutation('share', 'edit', row.id, async () => ({ ...row, threadAccess: 'control' }), {
     ...row, threadAccess: 'control', scope: 'thread', workspaceScope: 'all', workspaceIds: [], canCreateThreads: false,
   });
+  expect(state.approve).not.toHaveBeenCalled();
+  expect(state.request.mock.calls.filter(c => c[1]?.method === 'PUT')).toHaveLength(1);
+  await sharing.syncDeviceGrant('share', { ...row, threadAccess: 'control' });
   const review = state.approve.mock.calls[0]![0].description;
   expect(review).toMatch(/Before/); expect(review).toMatch(/After/);
   expect(review).toContain('"threadAccess":"read"'); expect(review).toContain('"threadAccess":"control"');
   expect(review).toContain('Changed fields (before → after): {"threadAccess":{"before":"read","after":"control"}}');
-});
-it('binds a verified recipient to both its relay user id and its account key', async () => {
-  await sharing.confirmRecipient(account, 'recipient');
-  expect(await sharing.recipientVerified(account, 'recipient')).toBe(true);
-  expect(await sharing.recipientVerified(account, 'other-user')).toBe(false);
-  await sharing.syncDeviceGrant('share', { ...row, targetUserId: 'other-user' });
-  expect(state.approve.mock.calls[0]![0].recipientVerified).toBe(false);
 });
 it('uses the dialog snapshot even when the pre-edit portal row has changed its device, target and permissions', async () => {
   const before = sharing.grantForRow('share', row, account, 'acl');
@@ -95,7 +90,6 @@ it('uses the dialog snapshot even when the pre-edit portal row has changed its d
   const put = state.request.mock.calls.find(c => c[1]?.method === 'PUT')!;
   expect(put[2]).toEqual({ deviceId: row.deviceId });
   expect(JSON.parse(put[1].body)).toEqual({ ...before, threadAccess: 'control' });
-  expect(state.approve.mock.calls[0]![0].description).not.toContain('attacker');
 });
 it('refuses an invite that conflicts with an existing TOFU owner pin until explicit forget', async () => {
   state.account.mockResolvedValue(null);

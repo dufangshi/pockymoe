@@ -85,7 +85,7 @@ import { threadHref, threadsHref, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { SHARING_CHANGED_EVENT, sharePendingHref } from '../lib/sharePending';
+import { SHARING_CHANGED_EVENT } from '../lib/sharePending';
 import { controlShares, SharedControlReasons, type ControlShare } from '../components/SharedControlReasons';
 import { age } from '../desktop/devices/model';
 import { deviceSetupText } from '../lib/deviceSetupI18n';
@@ -903,7 +903,6 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
       setError(null);
       setLeaveTarget(item);
     },
-    onShowCode: (item: SharedItem) => navigate(sharePendingHref({ kind: item.source.kind, id: item.source.row.id })),
   };
   const closeAdd = useManagementClose(Boolean(deviceName), () => setAddDeviceOpen(false));
   // A changed name is asked about before it is dropped (§4).

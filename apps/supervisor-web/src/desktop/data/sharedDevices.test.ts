@@ -6,10 +6,10 @@ import { sharedDevices } from './store';
 // switcher, because the index keeps only owned devices.
 const grant = (deviceId: string, extra: object = {}) => ({ id: `g-${deviceId}`, ownerUserId: 'other', ownerUsername: 'blair', deviceId, deviceName: `Device ${deviceId}`, deviceConnected: true, revokedAt: null, ...extra });
 
-it('lists each device shared with the account once, with who shared it, never an owned or pending one', () => {
+it('lists each device shared with the account once, with who shared it, never an owned or ended one', () => {
   const portal = {
     devices: [{ id: 'mine', ownerUserId: 'me', name: 'Mine', connected: true }],
-    sharedDevicesWithMe: [grant('a'), grant('mine'), grant('waiting', { pending: true }), grant('gone', { revokedAt: '2026-11-01T00:00:00Z' })],
+    sharedDevicesWithMe: [grant('a'), grant('mine'), grant('gone', { revokedAt: '2026-11-01T00:00:00Z' })],
     sharedThreadsWithMe: [grant('a'), grant('b', { deviceConnected: false, ownerUsername: 'casey' })],
     sharedWithMe: [{ ...grant('c'), deviceName: 'Cello' }],
   } as unknown as RelayPortalSummaryDto;

@@ -4,7 +4,7 @@ import { setLocale, translate } from '@pockymoe/thread-ui/i18n';
 import { AccountSecurityPanel } from './AccountSecurityPanel';
 import vectors from '../lib/fixtures/accountKeyVectors.json';
 const state = vi.hoisted(() => ({ request: vi.fn(), revoked: vi.fn(), change: vi.fn(), recovery: vi.fn(), verify: vi.fn(), authStatus: vi.fn(), session: vi.fn(), reset: vi.fn() }));
-vi.mock('../lib/accountVault', () => ({ currentAccount: async () => vectors.account, currentBrowser: async () => ({ browserId: vectors.browserCertificate.certificate.browserId }), safetyCode: async () => vectors.safetyCode.display }));
+vi.mock('../lib/accountVault', () => ({ currentAccount: async () => vectors.account, currentBrowser: async () => ({ browserId: vectors.browserCertificate.certificate.browserId }) }));
 vi.mock('../lib/accountVaultState', () => ({ accountRequest: state.request, accountRevocations: async () => [], revokeAccountSubject: state.revoked,
   changeAccountPassword: state.change, regenerateRecoveryCode: state.recovery, startAccountOver: state.reset }));
 vi.mock('../lib/relaySecurity', () => ({ securityRequest: state.authStatus }));
@@ -31,10 +31,9 @@ it.each(['en', 'zh-CN'] as const)('explains that leaked passwords require Start 
   fireEvent.click(screen.getByRole('button', { name: translate('auth.accountRegenerateRecovery') }));
   expect(screen.getByText(translate('auth.accountSecretRotationWarning'))).toBeVisible();
 });
-it.each(['en', 'zh-CN'] as const)('shows verified named browsers, own badge, times and safety code in %s', async locale => {
+it.each(['en', 'zh-CN'] as const)('shows verified named browsers, own badge and times in %s', async locale => {
   setLocale(locale); render(<AccountSecurityPanel />);
   expect(await screen.findByText('My laptop')).toBeVisible(); expect(screen.getByText(translate('auth.ownerCurrent'))).toBeVisible();
-  expect(screen.getByText(vectors.safetyCode.display)).toBeVisible();
   // The same 12 characters `pockymoe bind --status` prints on a bound device.
   expect(screen.getByText(vectors.account.accountKeyId.slice(0, 12))).toBeVisible();
   expect(state.verify).toHaveBeenCalledWith(vectors.browserCertificate.certificate, vectors.account);

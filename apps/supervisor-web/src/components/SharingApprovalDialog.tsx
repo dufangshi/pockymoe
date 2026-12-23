@@ -1,5 +1,5 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { useState, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import {
   currentGrantReview,
   finishGrantReview,
@@ -47,7 +47,6 @@ const changeText: Record<GrantChange['field'], [Parameters<typeof translate>[0],
 function GrantReviewDialog({ review }: {
   review: NonNullable<ReturnType<typeof currentGrantReview>>;
 }) {
-  const [acknowledged, setAcknowledged] = useState(false);
   const cancel = () => finishGrantReview(review.id, false);
   const grant = review.summary;
   return (
@@ -56,12 +55,7 @@ function GrantReviewDialog({ review }: {
       {grant ? <>
         <p className="grant-review-lead">{translate('sharing.reviewLead', { recipient: grant.recipient.name, device: grant.device.name })}</p>
         <dl className="grant-review-rows">
-          <div><dt>{translate('sharing.reviewRecipient')}</dt><dd>
-            {grant.recipient.name}
-            <span className={`grant-review-badge ${review.recipientVerified ? 'is-verified' : 'is-unverified'}`}>
-              {translate(review.recipientVerified ? 'sharing.reviewVerified' : 'sharing.reviewUnverified')}
-            </span>
-          </dd></div>
+          <div><dt>{translate('sharing.reviewRecipient')}</dt><dd>{grant.recipient.name}</dd></div>
           <div><dt>{translate('sharing.reviewDevice')}</dt><dd>{grant.device.name}</dd></div>
           <div><dt>{translate('sharing.reviewScope')}</dt><dd>{scopeText(grant)}</dd></div>
           <div><dt>{translate('sharing.reviewThreads')}</dt><dd>{threadText(grant)}</dd></div>
@@ -70,10 +64,6 @@ function GrantReviewDialog({ review }: {
           {grant.ownProfile || grant.changes?.some(change => change.field === 'ownProfile')
             ? <div data-testid="grant-review-own-profile"><dt>{translate('profiles.reviewOwnProfile')}</dt><dd>{ownProfileText(grant)}</dd></div> : null}
           <div><dt>{translate('sharing.reviewExpiry')}</dt><dd>{expiryText(grant)}</dd></div>
-          <div><dt>{translate('sharing.reviewSafetyCode')}</dt><dd>
-            <code>{grant.safetyCode}</code>
-            <small>{translate('sharing.reviewSafetyCodeHint')}</small>
-          </dd></div>
         </dl>
         {/* What a setup does and does not protect, said before anything is signed (docs/device-profiles.md). */}
         {grant.ownProfile ? <p className="grant-review-boundary" data-testid="grant-review-boundary">{translate('profiles.securityBoundary')}</p> : null}
@@ -93,16 +83,6 @@ function GrantReviewDialog({ review }: {
           <pre>{review.description}</pre>
         </details>
       </> : <pre className="grant-review-technical-text">{review.description}</pre>}
-      {!review.recipientVerified && (
-        <label className="grant-review-acknowledge">
-          <input
-            type="checkbox"
-            checked={acknowledged}
-            onChange={(event) => setAcknowledged(event.target.checked)}
-          />
-          <span>{translate('sharing.acknowledgeUnverified')}</span>
-        </label>
-      )}
       <p className="grant-review-note">{translate('sharing.signReviewed')}</p>
       <div className="grant-review-actions">
         <button className="relay-button-secondary px-3 py-2" onClick={cancel}>
@@ -110,7 +90,6 @@ function GrantReviewDialog({ review }: {
         </button>
         <button
           className="relay-button-primary px-3 py-2"
-          disabled={!review.recipientVerified && !acknowledged}
           onClick={() => finishGrantReview(review.id, true)}
         >
           {translate('sharing.signAndShare')}

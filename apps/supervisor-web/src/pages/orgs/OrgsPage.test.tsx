@@ -43,7 +43,6 @@ vi.mock('../../lib/api', () => ({
 }));
 vi.mock('../../lib/accountVault', () => ({
   currentAccount: async () => ({ userId: 'me', accountKeyId: 'KEY-ME', accountPublicKey: 'PUB' }),
-  safetyCode: async (key: string) => `CODE ${key.slice(0, 4)} 0000`,
   orgRosterPins: async () => ({}),
 }));
 vi.mock('../../desktop/WorkspacesFrame', () => ({ useDesktopWorkspaceLayout: () => false, WorkspacesFrame: ({ children }: { children: unknown }) => children }));
@@ -78,7 +77,7 @@ vi.mock('../../lib/orgActions', async (original) => {
 
 const org = (extra: Partial<OrgSummary> = {}): OrgSummary => ({
   id: 'org-1', name: 'Acme', role: 'member', state: 'active', awaitingGenesis: false, rosterRevision: 2, rosterHash: 'h',
-  frozenAtRevision: null, closedAt: null, disabledAt: null, requireSafetyCode: true, createdAt: '2026-01-01T00:00:00Z',
+  frozenAtRevision: null, closedAt: null, disabledAt: null, createdAt: '2026-01-01T00:00:00Z',
   memberCount: 2, projectCount: 1, deviceCount: 1, ...extra,
 });
 const trust = (extra: Partial<OrgTrust> = {}): OrgTrust => ({
@@ -183,7 +182,7 @@ it('an admin of the verified head gets all 5 tabs; the relay saying "admin" alon
 it('an admin gets 5 tabs, modal Invite member dialog, member menus, New project, and Settings Danger Zone', async () => {
   h.org = org({ role: 'admin' });
   h.trust = trust({ admin: true, chain: { head: { admins: [{ userId: 'me', accountKeyId: 'KEY-ME' }, { userId: 'boss', accountKeyId: 'KEY-BOSS' }] } } as never });
-  h.invitations = [{ id: 'i1', login: 'carol', role: 'member', projects: [], status: 'sent', createdAt: '', acceptedAt: null, approvedAt: null, verifiedAt: null, inviteeVerifiedAt: null, expiresAt: '', invitedByUsername: 'alice', userId: null, username: null }];
+  h.invitations = [{ id: 'i1', login: 'carol', role: 'member', projects: [], status: 'sent', createdAt: '', acceptedAt: null, approvedAt: null, expiresAt: '', invitedByUsername: 'alice', userId: null, username: null }];
   renderAt('/desktop/orgs/org-1?tab=members');
   await screen.findByRole('heading', { name: 'Acme', level: 1 });
   expect(screen.getAllByRole('tab').map((t) => t.querySelector('span')?.textContent)).toEqual([
@@ -305,20 +304,19 @@ it('admins see revocations of former admins and sign them again', async () => {
   await waitFor(() => expect(h.actions.resignPendingRevocations).toHaveBeenCalledWith('org-1'));
 });
 
-it('lists invitations with the admin code check and the genesis waiting for me on Org Index', async () => {
+it('accepts an invitation in one step and lists the genesis waiting for me on Org Index', async () => {
   h.list = {
     orgs: [org({ id: 'org-2', name: 'Beta', awaitingGenesis: true, namedFirstAdmin: true, role: null, state: 'awaitingGenesis' }), org()],
     invitations: [{
-      id: 'inv', orgId: 'org-3', orgName: 'Gamma', role: 'member', status: 'sent', invitedByUsername: 'zed', expiresAt: '', requireSafetyCode: true,
+      id: 'inv', orgId: 'org-3', orgName: 'Gamma', role: 'member', status: 'sent', invitedByUsername: 'zed', expiresAt: '',
       admins: [{ userId: 'zed', username: 'zed', label: 'zed', accountKeyId: 'ZEDKEY', accountPublicKey: 'P' }], rosterPin: { revision: 1, rosterHash: 'h' },
     }],
   };
   renderAt('/desktop/orgs');
   const invitation = await screen.findByTestId('org-invitation');
   expect(invitation).toHaveTextContent('zed invited you to Gamma');
-  await waitFor(() => expect(within(invitation).getByText('CODE ZEDK 0000')).toBeInTheDocument());
-  fireEvent.click(within(invitation).getByRole('button', { name: 'They match, confirm' }));
-  await waitFor(() => expect(h.actions.acceptInvitation).toHaveBeenCalledWith(expect.objectContaining({ id: 'inv' }), 'ZEDKEY', 'CODE ZEDK 0000'));
+  fireEvent.click(within(invitation).getByRole('button', { name: 'Accept' }));
+  await waitFor(() => expect(h.actions.acceptInvitation).toHaveBeenCalledWith(expect.objectContaining({ id: 'inv' })));
   const genesis = screen.getByTestId('org-genesis');
   expect(genesis).toHaveTextContent('Beta is waiting for its first admin list');
   fireEvent.click(within(genesis).getByRole('button', { name: 'Sign as first admin' }));

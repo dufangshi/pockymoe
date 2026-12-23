@@ -10,9 +10,7 @@ import {
   FileText,
   Folder,
   History,
-  Hourglass,
   Inbox,
-  KeyRound,
   List,
   UserCog,
   LogOut,
@@ -30,7 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
-import { AccountSafetyCode, SignedShareDetails } from '../SignedShareDetails';
+import { SignedShareDetails } from '../SignedShareDetails';
 import { useOpeningThreadKey } from '../../lib/openingThread';
 import { Link } from 'react-router-dom';
 import { mySetupHref } from '../../lib/devicesRoute';
@@ -57,11 +55,9 @@ import './shared-access.css';
 const VIEW_KEY = 'pockymoe.sharedAccess.view';
 const SCOPE_ICON: Record<ShareScope, typeof Monitor> = { device: Monitor, workspace: Folder, thread: MessageSquare };
 const ATTENTION_TEXT: Record<AttentionState, Parameters<typeof translate>[0]> = {
-  pending: 'sharing.attentionPending',
   missing: 'sharing.attentionMissing',
   different: 'sharing.attentionDifferent',
   changed: 'sharing.attentionChanged',
-  unverified: 'sharing.attentionUnverified',
 };
 
 function readView(): SharedView {
@@ -95,9 +91,6 @@ export interface SharedAccessActions {
   onRevoke: (item: SharedItem) => void;
   /** Give up something shared with me (asks first). */
   onLeave: (item: SharedItem) => void;
-  /** Something shared with me that waits for the owner's safety-code check:
-      the page with my code. */
-  onShowCode: (item: SharedItem) => void;
 }
 
 /** Shares and grants in both directions, as one list, by device or by person
@@ -272,8 +265,6 @@ function ShareRow({ item, attention, busyKey, actions, expanded, onToggle, devic
   const detailId = useId();
   const Icon = SCOPE_ICON[item.scope] ?? MessageSquare;
   const flag = attention.get(item.key);
-  // Shared with me, waiting for the owner to confirm my safety code.
-  const waiting = item.direction === 'in' && item.source.row.pending === true;
   const openingKey = useOpeningThreadKey();
   const itemThreadKey =
     item.scope === 'thread' && item.source.row.threadId
@@ -291,16 +282,11 @@ function ShareRow({ item, attention, busyKey, actions, expanded, onToggle, devic
             <span className="shared-row-sub">{subtitle(item, { showDevice, showPerson, showWorkspace })}</span>
           </span>
           <span className="shared-row-access"><AccessPills item={item} /></span>
-          {flag ? <span className="shared-flag" title={translate(ATTENTION_TEXT[flag])}>{flag === 'pending' ? <Hourglass size={13} aria-hidden="true" /> : <ShieldAlert size={13} aria-hidden="true" />}<span>{translate(ATTENTION_TEXT[flag])}</span></span> : null}
-          {waiting ? <span className="shared-flag" title={translate('sharing.incomingPending', { name: item.personName })}><Hourglass size={13} aria-hidden="true" /><span>{translate('sharing.incomingPending', { name: item.personName })}</span></span> : null}
+          {flag ? <span className="shared-flag" title={translate(ATTENTION_TEXT[flag])}><ShieldAlert size={13} aria-hidden="true" /><span>{translate(ATTENTION_TEXT[flag])}</span></span> : null}
           {item.direction === 'out' && showPerson ? <span className="shared-row-person" title={translate('sharing.sharedWithPerson', { name: item.personName })}><Avatar name={item.personName} /><span className="shared-row-person-name">{item.personName}</span></span> : null}
           <ChevronDown className="shared-row-chevron" size={16} aria-hidden="true" />
         </button>
-        {waiting ? (
-          <button type="button" className="shared-open" aria-label={translate('sharing.showMyCode')} title={translate('sharing.showMyCode')} onClick={() => actions.onShowCode(item)}>
-            <KeyRound size={14} aria-hidden="true" /><span>{translate('sharing.showMyCode')}</span>
-          </button>
-        ) : item.direction === 'in' ? (
+        {item.direction === 'in' ? (
           <button type="button" className="shared-open" data-opening={isOpening || undefined} aria-busy={isOpening || undefined} aria-label={translate('sharing.openNamed', { name: item.title })} disabled={item.deviceConnected !== true || isOpening} title={item.deviceConnected === true ? (isOpening ? translate('workbench.openingThread') : translate('sharing.open')) : translate('sharing.supervisorOfflineReconnectTheDeviceToOpen')} onClick={() => { if (!isOpening) actions.onOpen(item); }}>
             <span>{isOpening ? translate('workbench.openingThread') : translate('sharing.open')}</span>{isOpening ? <span className="thread-opening-ring" aria-hidden="true" /> : <ArrowUpRight size={14} aria-hidden="true" />}
           </button>
@@ -328,17 +314,10 @@ function manageBlocks(item: SharedItem, devices: SharingDevices) {
 function ShareDetail({ id, item, busy, actions, devices }: { id: string; item: SharedItem; busy: boolean; actions: SharedAccessActions; devices: SharingDevices }) {
   const [history, setHistory] = useState(false);
   const blocked = item.direction === 'out' ? manageBlocks(item, devices) : { edit: undefined, revoke: undefined };
-  const waiting = item.direction === 'in' && item.source.row.pending === true;
   const events = item.source.row.accessEvents ?? [];
   return (
     <div className="shared-detail" id={id}>
       {/* My shares say what they need in their signed details below, once. */}
-      {waiting ? (
-        <div className="shared-detail-waiting">
-          <p className="shared-detail-flag" role="status"><Hourglass size={14} aria-hidden="true" />{translate('sharing.incomingPendingText', { name: item.personName })}</p>
-          <AccountSafetyCode />
-        </div>
-      ) : null}
       <dl className="shared-detail-grid">
         <div><dt>{translate(item.direction === 'in' ? 'sharing.sharedBy' : 'sharing.sharedWith')}</dt><dd><Avatar name={item.personName} />{item.personName}</dd></div>
         <div><dt>{translate('sharing.permissions')}</dt><dd><AccessPills item={item} /></dd></div>
@@ -350,7 +329,7 @@ function ShareDetail({ id, item, busy, actions, devices }: { id: string; item: S
         <div><dt>{translate('sharing.createdAt')}</dt><dd>{formatDate(item.createdAt)}</dd></div>
         {item.expiresAt ? <div><dt>{translate('sharing.expiresAt')}</dt><dd>{formatDate(item.expiresAt)}</dd></div> : null}
       </dl>
-      {item.direction === 'out' ? <SignedShareDetails kind={item.source.kind} row={item.source.row} onStopSharing={() => actions.onRevoke(item)} quietWhenLocked={devices.locked} /> : null}
+      {item.direction === 'out' ? <SignedShareDetails kind={item.source.kind} row={item.source.row} quietWhenLocked={devices.locked} /> : null}
       {history ? (
         <section className="shared-history" aria-label={translate('sharing.recentAccess')}>
           {events.length ? (
@@ -361,11 +340,9 @@ function ShareDetail({ id, item, busy, actions, devices }: { id: string; item: S
       <div className="shared-detail-actions">
         {item.direction === 'in' ? (
           <>
-            {waiting
-              ? <button type="button" className="shared-action" data-tone="primary" onClick={() => actions.onShowCode(item)}><KeyRound size={15} aria-hidden="true" />{translate('sharing.showMyCode')}</button>
-              : <button type="button" className="shared-action" data-tone="primary" disabled={item.deviceConnected !== true} onClick={() => actions.onOpen(item)}><ArrowUpRight size={15} aria-hidden="true" />{translate('sharing.open')}</button>}
+            <button type="button" className="shared-action" data-tone="primary" disabled={item.deviceConnected !== true} onClick={() => actions.onOpen(item)}><ArrowUpRight size={15} aria-hidden="true" />{translate('sharing.open')}</button>
             {/* Their own sign-ins on the device: the one place to set them up (docs/device-profiles.md). */}
-            {item.ownProfile && !waiting ? <Link className="shared-action" to={mySetupHref(item.deviceId)} data-testid="shared-my-setup"><UserCog size={15} aria-hidden="true" />{translate('profiles.mySetup')}</Link> : null}
+            {item.ownProfile ? <Link className="shared-action" to={mySetupHref(item.deviceId)} data-testid="shared-my-setup"><UserCog size={15} aria-hidden="true" />{translate('profiles.mySetup')}</Link> : null}
             <span className="shared-detail-spacer" />
             <button type="button" className="shared-action" data-tone="danger" disabled={busy} onClick={() => actions.onLeave(item)}><LogOut size={15} aria-hidden="true" />{translate('sharing.leaveAccess')}</button>
           </>

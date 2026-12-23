@@ -55,13 +55,13 @@ export function newThreadDevices(portal: RelayPortalSummaryDto): NewThreadDevice
       ...(device.sandbox ? { sandboxOrg: device.sandbox.orgName } : {}) }, owned ? null : false);
   }
   for (const grant of [...(portal.sharedDevicesWithMe ?? []), ...(portal.sharedThreadsWithMe ?? [])]) {
-    if (grant.revokedAt || grant.pending) continue;
+    if (grant.revokedAt) continue;
     merge({ id: grant.deviceId, name: grant.deviceName || grant.deviceId.slice(0, 8), connected: grant.deviceConnected === true, owned: false,
       via: { kind: 'shared', owner: grant.ownerUsername }, allowed: false, workspaceIds: null }, reach(grant));
   }
   // Single-thread shares never start threads.
   for (const share of portal.sharedWithMe ?? []) {
-    if (share.revokedAt || share.pending) continue;
+    if (share.revokedAt) continue;
     merge({ id: share.deviceId, name: share.deviceName || share.deviceId.slice(0, 8), connected: share.deviceConnected === true, owned: false,
       via: { kind: 'shared', owner: share.ownerUsername }, allowed: false, workspaceIds: null }, false);
   }

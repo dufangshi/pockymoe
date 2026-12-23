@@ -240,6 +240,7 @@ export function RelayUserMenu({
         aria-expanded={open}
         aria-haspopup="menu"
         aria-label={[translate("auth.relayAccountMenuFor", { value1: user.username }), inboxUnread ? translate('inbox.openWithUnread', { count: inboxUnread }) : null, attention.size ? `${translate("sharing.tabSharing")}: ${translate("sharing.toReview", { count: attention.size })}` : null, orgsWaiting ? `${translate('orgs.title')}: ${translate('orgs.waitingCount', { count: orgsWaiting })}` : null].filter(Boolean).join(" · ")}
+        data-account-avatar=""
         data-account-rail={rail || undefined}
         className={`${rail ? "relay-rail-avatar" : ""} relative inline-flex h-11 w-11 items-center justify-center rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-strong)] text-sm font-semibold text-[var(--theme-fg)] transition hover:bg-[var(--theme-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent-ring)]`}
         onClick={() => {

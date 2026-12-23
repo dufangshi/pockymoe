@@ -115,11 +115,6 @@
     "signingInput": "pockymoe-peer-request-v1\ndevice-1\nrcd-http-v1\nkey-1\nrequest-1.1760000000000\nGET\n/api/workspaces\n\ndqPP-mqmbI7yHE7WFplyMC0aat1Qow8vTTNs13d1lzw",
     "signature": "KxIHgAZZj2BF8mNa2-lRJAWYT9WuO-7XYjRv4SHROcIEXw6uVt8lmbZPw6hR0NLlxgyNvbScdECkLFCGinxWRw"
   },
-  "safetyCode": {
-    "accountKeyId": "bbNZDxMlJqPBsWsFLvOi-pnS-vAKzGgs9HevaG1vOgY",
-    "code": "VDNZDB8Z3HKC",
-    "display": "VDNZ DB8Z 3HKC"
-  },
   "negative": {
     "browserCertSignedByOtherAccount": {
       "version": 1,

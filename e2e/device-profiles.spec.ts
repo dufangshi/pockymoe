@@ -1,7 +1,7 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { approveGrant, browserRequest, fixture, ok, shareDialog, unlock, UNLOCK_DIALOG, type Account } from './helpers/account-key-fixture';
+import { browserRequest, finishShare, fixture, ok, shareDialog, unlock, UNLOCK_DIALOG, type Account } from './helpers/account-key-fixture';
 
 // Personal setups on a shared device in the Web (docs/device-profiles.md#web):
 // a real relay and a bound Supervisor (fake runtime). The owner shares the whole
@@ -57,7 +57,6 @@ test('a person\'s own sign-ins: share, My setup, the thread chip and the owner\'
     const owner = await f.account('profile-owner'), bob = await f.account('profile-bob');
     const d1 = await f.device(owner, 1);
     await f.bind(owner, d1);
-    ok(await f.api('/relay/account/preferences', 'PATCH', { requireSafetyCode: false }, owner.cookie), 'Safety-code check off');
     for (const account of [owner, bob]) await account.context.addInitScript(() => localStorage.setItem('remote-codex-theme-mode', 'system'));
 
     // The owner shares the whole device as a Collaborator who can start threads, with their own sign-ins.
@@ -97,7 +96,7 @@ test('a person\'s own sign-ins: share, My setup, the thread chip and the owner\'
     }
     await owner.page.evaluate(() => { localStorage.setItem('pockymoe-theme-preset', 'classic'); dispatchEvent(new StorageEvent('storage', { key: 'pockymoe-theme-preset' })); });
     await owner.page.emulateMedia({ colorScheme: 'light' });
-    await approveGrant(owner.page, owner.password, true);
+    await finishShare(owner.page, owner.password);
     const grant = ok(await browserRequest(owner.page, d1.api + '/transport/grants'), 'Owner grants').grants.find((g: any) => g.grantee.userId === bob.userId);
     expect(grant).toMatchObject({ version: 2, ownProfile: true, scope: 'device', threadAccess: 'control', canCreateThreads: true });
     const row = ok(await f.api('/relay/portal', 'GET', undefined, owner.cookie), 'Owner portal').grantsByMe.find((g: any) => g.targetUserId === bob.userId);

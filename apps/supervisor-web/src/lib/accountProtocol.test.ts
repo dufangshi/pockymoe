@@ -18,7 +18,7 @@ vi.stubGlobal('crypto', webcrypto);
 const a = vectors.account;
 const v = vectors.vault.vault as vault.Vault;
 beforeEach(() => { vault.closeUnlockWindow(); data.clear(); vi.useRealTimers(); });
-it('matches all derivation, recovery and safety code vectors', async () => {
+it('matches all derivation and recovery vectors', async () => {
   const d = vectors.derivation;
   expect(c.encode64(await c.hkdf(c.decode64(d.master), 'pockymoe-relay-auth-v1'))).toBe(d.authKey);
   expect(c.encode64(await c.hkdf(c.decode64(d.master), 'pockymoe-vault-wrap-v1'))).toBe(d.wrapKey);
@@ -26,8 +26,6 @@ it('matches all derivation, recovery and safety code vectors', async () => {
   expect(c.recoveryDisplay(c.parseRecovery(d.recoveryCode))).toBe(d.recoveryCodeDisplay);
   const keys = await c.recoveryKeys(d.recoveryCode);
   expect(c.encode64(keys.recoveryKey)).toBe(d.recoveryKey); expect(keys.recoveryAuthKey).toBe(d.recoveryAuthKey);
-  expect(await vault.safetyCode(vectors.safetyCode.accountKeyId)).toBe(vectors.safetyCode.display);
-  expect(c.base32(await c.hash(c.utf8(`pockymoe-acct-safety-v1\n${a.accountKeyId}`))).slice(0, 12)).toBe(vectors.safetyCode.code);
 });
 it('verifies browser/device certificates and both revocation vectors', async () => {
   const b = vectors.browserCertificate.certificate as BrowserCertificate, d = vectors.deviceCertificate.certificate as DeviceCertificate;

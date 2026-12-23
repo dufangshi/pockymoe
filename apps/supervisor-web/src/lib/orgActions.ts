@@ -1,7 +1,6 @@
 // What an org member's or admin's browser does: verify the relay's org state
 // against the roster pin in the vault, and build, sign and send every org
 // record only from the reader's choices (docs/orgs-and-projects.md#the-web).
-import { confirmRecipient } from './signedSharing';
 import { currentAccount, orgRosterPins, pinOrgRoster, requireUnlock } from './accountVault';
 import { unlockCause } from './unlockCause';
 import {
@@ -146,39 +145,26 @@ export async function declineGenesis(orgId: string) {
 }
 
 /**
- * The invitee accepts an org invitation (confirming an admin's safety code when
- * required). The relay's answer carries the roster chain: it must verify from
- * revision 1, extend any pin I hold, end at the pin I accepted and (when
- * checked) list the admin I checked.
+ * The invitee accepts an org invitation; an invitation to join as a member
+ * makes them one at once. The relay's answer carries the roster chain: it must
+ * verify from revision 1, extend any pin I hold and end at the pin I accepted.
  */
-export async function acceptInvitation(invitation: MyInvitation, adminAccountKeyId?: string | null, code?: string | null) {
-  let verifiedAdminKeyId: string | undefined;
-  if (adminAccountKeyId) {
-    const admin = invitation.admins.find((a) => a.accountKeyId === adminAccountKeyId);
-    if (!admin || await accountKeyIdOf(admin.accountPublicKey) !== admin.accountKeyId) throw fail('key_unverified');
-    verifiedAdminKeyId = admin.accountKeyId;
-  } else if (invitation.requireSafetyCode) {
-    throw fail('safety_code_required');
-  }
+export async function acceptInvitation(invitation: MyInvitation) {
   await requireUnlock('org-join', unlockCause('action', { action: 'org-join' }));
   const held = (await orgRosterPins())[invitation.orgId] ?? null;
-  const answer = await orgApi.accept(invitation.id, {
-    ...(verifiedAdminKeyId ? { adminAccountKeyId: verifiedAdminKeyId } : {}),
-    ...(code ? { safetyCode: code } : {}),
-    rosterPin: invitation.rosterPin,
-  });
+  const answer = await orgApi.accept(invitation.id, { rosterPin: invitation.rosterPin });
   let chain: VerifiedChain;
   try { chain = await VerifiedChain.verify(answer.rosters, held); } catch { throw fail('chain_invalid'); }
   const head = chain.headPin;
-  if (head.revision !== invitation.rosterPin.revision || head.rosterHash !== invitation.rosterPin.rosterHash
-    || (verifiedAdminKeyId && !chain.isAdmin(verifiedAdminKeyId))) throw fail('chain_invalid');
+  if (head.revision !== invitation.rosterPin.revision || head.rosterHash !== invitation.rosterPin.rosterHash) throw fail('chain_invalid');
   await pinOrgRoster(invitation.orgId, head, 'org-join');
   return done(head);
 }
 export const declineInvitation = async (invitation: MyInvitation) => done(await orgApi.decline(invitation.id));
 
 /**
- * An admin confirmed the invitee's code: remember their key here and approve.
+ * An admin finishes an accepted invitation to join as an admin, which needs
+ * their signature (members join by accepting).
  * The invitee accepted an invitation that said "join as admin", which is their
  * consent, so approving it also signs revision n+1 adding them to the admins;
  * the relay commits it in the same step and there is no second invitation
@@ -189,13 +175,11 @@ export async function approveInvitation(
   orgId: string,
   invitationId: string,
   account: { accountKeyId: string; accountPublicKey: string; userId: string; label: string },
-  code: string | null,
   invitedRole: 'admin' | 'member',
 ) {
   if (await accountKeyIdOf(account.accountPublicKey) !== account.accountKeyId) throw fail('key_unverified');
-  if (code) await confirmRecipient({ accountKeyId: account.accountKeyId, accountPublicKey: account.accountPublicKey }, account.userId);
   if (invitedRole !== 'admin') {
-    const approved = await orgApi.approveInvitation(orgId, invitationId, code);
+    const approved = await orgApi.approveInvitation(orgId, invitationId);
     if (approved.accountKeyId !== account.accountKeyId) throw fail('account_key_changed');
     return done(approved);
   }
@@ -206,7 +190,7 @@ export async function approveInvitation(
     const roster = await nextRoster(ctx.chain, ctx.me, [...ctx.chain.head.admins.filter((a) => a.userId !== admin.userId), admin]);
     let approved: Awaited<ReturnType<typeof orgApi.approveInvitation>>;
     try {
-      approved = await orgApi.approveInvitation(orgId, invitationId, code, roster);
+      approved = await orgApi.approveInvitation(orgId, invitationId, roster);
     } catch (e) {
       if (attempt === 0 && errorCode(e) === 'roster_changed') continue;
       throw e;
@@ -471,7 +455,7 @@ export async function revokeAttachment(orgId: string, attachmentId: string) {
   return done(await orgApi.detachAttachment(attachmentId, revocation));
 }
 
-export const confirmMemberKey = async (orgId: string, member: OrgMember, code: string) => done(await orgApi.confirmMember(orgId, member.userId, code));
+export const confirmMemberKey = async (orgId: string, member: OrgMember, accountKeyId: string) => done(await orgApi.confirmMember(orgId, member.userId, accountKeyId));
 
 // ---------------------------------------------------------------------------
 // Channels between projects (docs/orgs-and-projects.md#project-messaging)
@@ -535,7 +519,7 @@ export async function resignChannel(orgId: string, channelId: string) {
 // ---------------------------------------------------------------------------
 // Org settings & closure
 
-export async function updateOrgSettings(orgId: string, body: { name?: string; requireSafetyCode?: boolean }) {
+export async function updateOrgSettings(orgId: string, body: { name?: string }) {
   return done(await orgApi.updateOrg(orgId, body));
 }
 

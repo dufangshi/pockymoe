@@ -32,7 +32,7 @@ async function shots(page: Page, name: string, ready: () => Promise<void>, sizes
   await page.reload();
 }
 
-/** The org as PR 5's pages make it: the operator names the founder, who signs the first admin list and invites the member with safety codes. */
+/** The org as PR 5's pages make it: the operator names the founder, who signs the first admin list and invites the member. */
 async function orgWithMember(f: Fixture, founder: Account, member: Account & { username: string }) {
   const { page: operator } = await f.context();
   await operator.goto(f.base + '/relay-admin?tab=orgs');
@@ -59,14 +59,10 @@ async function orgWithMember(f: Fixture, founder: Account, member: Account & { u
   await form.getByRole('button', { name: 'Invite', exact: true }).click();
   await member.page.goto(f.base + '/desktop/orgs');
   const card = member.page.getByTestId('org-invitation');
-  await expect(card.locator('.signed-share-code-confirmation code')).toHaveText(founder.code);
-  await card.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-  await signed(member.page, member, card.locator('[data-state="accepted"]'));
+  await card.getByRole('button', { name: 'Accept', exact: true }).click();
+  await signed(member.page, member, member.page.getByRole('link', { name: /Acme/ }));
   await founder.page.reload();
-  const row = founder.page.locator(`[data-testid="org-invitation-row"][data-login="${member.username}"]`);
-  await expect(row.locator('.signed-share-code-confirmation code')).toHaveText(member.code);
-  await row.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-  await signed(founder.page, founder, founder.page.locator(`[data-testid="org-member"][data-member="${member.username}"]`));
+  await expect(founder.page.locator(`[data-testid="org-member"][data-member="${member.username}"]`)).toBeVisible();
 
   // A project with the member as a contributor.
   await founder.page.goto(`${f.base}/desktop/orgs/${orgId}`);

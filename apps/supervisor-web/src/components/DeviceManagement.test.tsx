@@ -304,7 +304,7 @@ describe('device shared for control', () => {
   });
   const portal = () => ({
     user: { id: 'test-user' } as never, devices: [{ ...device, sharedControl: true }], sharedWithMe: [],
-    sharedByMe: [share('alice', {}), share('waiting', { pending: true }), share('reader', { threadAccess: 'read' })] as never,
+    sharedByMe: [share('alice', {}), share('waiting', { acceptanceState: 'pending' }), share('reader', { threadAccess: 'read' })] as never,
     grantsByMe: [share('carol', { scope: 'device', threadId: null, threadTitle: null, workspaceId: null, workspaceLabel: null, workspaceScope: 'all', workspaceIds: [], threadAccess: 'read', canCreateThreads: true })] as never,
   });
   it('marks the device page with a small icon that names each share causing it on hover and tap', async () => {
@@ -320,7 +320,7 @@ describe('device shared for control', () => {
     expect(popover).toHaveTextContent('with alice · Collaborator');
     expect(popover).toHaveTextContent('The whole device');
     expect(popover).toHaveTextContent('with carol · View only, New threads');
-    // Waiting for the safety-code check or read-only: not a reason.
+    // Not accepted yet or read-only: not a reason.
     expect(popover).not.toHaveTextContent('waiting');
     expect(popover).not.toHaveTextContent('reader');
     expect(within(popover).getByRole('link', { name: 'Open Sharing' })).toHaveAttribute('href', '/desktop/devices?tab=shared&dir=out');

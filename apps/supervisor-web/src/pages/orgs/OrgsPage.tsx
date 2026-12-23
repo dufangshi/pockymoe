@@ -100,7 +100,7 @@ function OrgDetail({ orgId }: { orgId: string }) {
   const adminCount = data.trust.chain?.head.admins.length ?? data.members.filter((m) => m.role === 'admin').length;
   const openProjects = data.projects.filter((p) => !p.closedAt).length;
   const pendingInvites = (data.invitations ?? []).filter((i) => i.status === 'sent' || i.status === 'accepted').length;
-  // Accepted invitations wait for an admin to compare safety codes with the invitee.
+  // Accepted invitations to join as an admin wait for an admin's signature.
   const invitesWaitingForMe = (data.invitations ?? []).filter((i) => i.status === 'accepted').length;
   const liveChannels = data.channels.filter((c) => c.status === 'live').length;
 

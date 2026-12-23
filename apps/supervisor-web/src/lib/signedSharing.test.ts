@@ -10,13 +10,12 @@ const state = vi.hoisted(() => ({
   paired: vi.fn(),
   certified: vi.fn(),
   approve: vi.fn(),
-  safety: vi.fn(),
   store: new Map<string, unknown>(),
 }));
 vi.mock('./api', () => ({ request: state.request }));
 vi.mock('./sharingApproval', () => ({ requestGrantReview: state.approve }));
 vi.mock('./sharedDeviceTrust', async (original) => ({ ...await original<object>(), isProtectedSharingDevice: state.paired, sharingGrantDevices: state.certified }));
-vi.mock('./accountVault', () => ({ safetyCode: state.safety }));
+vi.mock('./accountVault', () => ({}));
 vi.mock('./sharingTrustStore', () => ({
   sharingTrustStore: async (key: string, ...write: unknown[]) => {
     if (write.length) state.store.set(key, write[0]);
@@ -24,11 +23,7 @@ vi.mock('./sharingTrustStore', () => ({
   },
 }));
 import {
-  safetyCode,
   grantForRow,
-  recipientVerified,
-  recipientAccount,
-  confirmRecipient,
   reconcileGrants,
   sharingMutation,
   syncDeviceGrant,
@@ -54,7 +49,6 @@ beforeEach(() => {
   state.store.clear();
   state.certified.mockReset().mockResolvedValue(['device']);
   state.approve.mockReset().mockReturnValue(true);
-  state.safety.mockReset().mockImplementation(async (id: string) => id === account.accountKeyId ? vectors.safetyCode.display : '0000 1111 2222');
   state.request.mockReset();
   state.paired.mockReset();
   state.paired.mockResolvedValue(true);
@@ -68,21 +62,12 @@ beforeEach(() => {
   });
 });
 describe('signed grant sharing', () => {
-  it('uses the v2 Crockford safety vector from the account vault helper', async () => {
-    expect(await safetyCode(vectors.safetyCode.accountKeyId)).toBe('VDNZ DB8Z 3HKC');
-    expect(state.safety).toHaveBeenCalledWith(vectors.account.accountKeyId);
-  });
-  it('confirms only a validated account key and requires confirmation again when the recipient key changes', async () => {
-    expect(await recipientVerified(account, 'recipient')).toBe(false);
-    await confirmRecipient(account, 'recipient');
-    expect(await recipientVerified({ ...account }, 'recipient')).toBe(true);
-    expect(await recipientVerified(otherAccount, 'recipient')).toBe(false);
-    await expect(recipientVerified({ ...account, accountPublicKey: otherAccount.accountPublicKey }, 'recipient')).rejects.toMatchObject({ code: 'account_mismatch' });
-  });
   it('creates the relay row first, fetches the recipient, then writes the exact device ACL', async () => {
     const mutate = vi.fn(async () => ({ id: row.id }));
     await sharingMutation('share', 'create', undefined, mutate, input);
     expect(mutate).toHaveBeenCalledOnce();
+    // The dialog's own choices are signed at once, with no second window.
+    expect(state.approve).not.toHaveBeenCalled();
     const put = state.request.mock.calls.find((c) => c[1]?.method === 'PUT')!;
     const grant = JSON.parse(put[1].body);
     expect(put[0]).toBe('api/transport/grants/' + grant.grantId);
@@ -367,24 +352,16 @@ it.each([
   await expect(sharingMutation('grant', 'create', undefined, async () => ({ id: row.id }), chosen)).rejects.toThrow(/differ from your choices/);
   expect(state.request.mock.calls.some(c => c[1]?.method === 'PUT')).toBe(false);
 });
-it('requires explicit exact-field and unverified-recipient acknowledgement before reconciliation signing', async () => {
+it('shows the exact fields before a repair signs a relay row', async () => {
   state.approve.mockReturnValue(false);
   await expect(syncDeviceGrant('share', row)).rejects.toThrow(/cancelled/);
   const review = state.approve.mock.calls[0]![0].description;
-  expect(state.approve.mock.calls[0]![0].recipientVerified).toBe(false);
-  for (const value of ['device', 'thread', 'workspace', 'read', 'none', 'No expiry', 'Recipient', 'recipient', await safetyCode(account.accountKeyId)])
+  for (const value of ['device', 'thread', 'workspace', 'read', 'none', 'No expiry', 'Recipient', 'recipient'])
     expect(review).toContain(value);
   expect(state.request.mock.calls.some(c => c[1]?.method === 'PUT')).toBe(false);
   state.approve.mockReturnValue(true);
   await syncDeviceGrant('share', row);
   expect(state.request.mock.calls.some(c => c[1]?.method === 'PUT')).toBe(true);
-  expect(await recipientVerified(account, 'recipient')).toBe(false); // acknowledgement does not claim verification
-});
-it('still requires exact-field review for an already verified account key', async () => {
-  await confirmRecipient(account, 'recipient');
-  await syncDeviceGrant('share', row);
-  expect(state.approve).toHaveBeenCalledOnce();
-  expect(state.approve.mock.calls[0]![0].recipientVerified).toBe(true);
 });
 it('checks every certified device even when the portal hides or reassigns the row', async () => {
   state.certified.mockResolvedValue(['hidden-device', 'other-device']);
@@ -436,36 +413,4 @@ it('refuses a relay edit reply that reassigns the device or recipient', async ()
     await expect(sharingMutation('share', 'edit', row.id, async () => ({ ...row, ...altered, threadAccess: 'control' }), { ...sharingEditInput('share', row), threadAccess: 'control' })).rejects.toThrow(/differ from your choices/);
   }
   expect(state.request.mock.calls.some(c => c[1]?.method === 'PUT')).toBe(false);
-});
-it('rolls back a new row if the owner cancels first-grant acknowledgement', async () => {
-  state.approve.mockReturnValue(false);
-  await expect(sharingMutation('share', 'create', undefined, async () => ({ ...row }), input)).rejects.toThrow(/cancelled/);
-  expect(state.request).toHaveBeenLastCalledWith('relay/shares/row', { method: 'DELETE' });
-  expect(state.request.mock.calls.some(c => c[1]?.method === 'PUT')).toBe(false);
-});
-it('reviews the current account key again instead of reusing a stale verified status', async () => {
-  await confirmRecipient(account, 'recipient');
-  const changed = otherAccount;
-  const server = state.request.getMockImplementation()!;
-  state.request.mockImplementation(async (path, ...args) => path.endsWith('/recipient-account') ? changed : server(path, ...args));
-  state.approve.mockReturnValue(false);
-  await expect(syncDeviceGrant('share', row)).rejects.toThrow(/cancelled/);
-  expect(state.approve.mock.calls[0]![0]).toMatchObject({ recipientVerified: false });
-  expect(state.approve.mock.calls[0]![0].description).toContain(await safetyCode(changed.accountKeyId));
-  expect(state.request.mock.calls.some(c => c[1]?.method === 'PUT')).toBe(false);
-});
-
-it('refuses a recipient key changed by the relay after the displayed key was confirmed', async () => {
-  const displayed = await recipientAccount('share', row.id);
-  await confirmRecipient(displayed, row.targetUserId);
-  const original = state.request.getMockImplementation()!;
-  state.request.mockImplementation((path, ...args) => path.endsWith('/recipient-account') ? Promise.resolve(otherAccount) : original(path, ...args));
-  await expect(syncDeviceGrant('share', row, displayed)).rejects.toThrow(/key/);
-  expect(state.approve).not.toHaveBeenCalled();
-  expect(state.request.mock.calls.some(call => call[1]?.method === 'PUT')).toBe(false);
-  expect(await recipientVerified(otherAccount, row.targetUserId)).toBe(false);
-});
-it('signs the confirmed snapshot when the relay returns the same account key', async () => {
-  const saved = await syncDeviceGrant('share', row, account);
-  expect(saved?.grantee).toMatchObject(account);
 });

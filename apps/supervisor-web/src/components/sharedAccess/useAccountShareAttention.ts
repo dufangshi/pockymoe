@@ -8,7 +8,7 @@ import { useShareAttention } from './useShareAttention';
 
 export const SHARE_ATTENTION_REFRESH_MS = 30_000;
 
-/** Rail and Devices use the same outgoing-share checks, including pending codes.
+/** Rail and Devices use the same outgoing-share checks.
  *  The portal is read every 30 s while the page is visible, and again on return. */
 export function useAccountShareAttention() {
   const [portal, setPortal] = useState<RelayPortalSummaryDto | null>(null);

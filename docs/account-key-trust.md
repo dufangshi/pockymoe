@@ -14,11 +14,11 @@ Devices that are not bound keep trusting the relay; the Web labels them
 
 Code: device `crates/supervisor/src/owner_trust.rs`, `grants.rs`, `tunnel.rs`,
 `auth.rs`, `ports.rs`, `secure_transport/client.rs`; relay
-`crates/relay/src/account.rs`, `share_verification.rs`, `preview.rs`, `oauth.rs`
+`crates/relay/src/account.rs`, `share_invitations.rs`, `preview.rs`, `oauth.rs`
 and `lib.rs` (API-only mode); Web `apps/supervisor-web/src/lib/account*.ts`,
 `deviceEnrollment.ts`, `pendingEnrollmentStore.ts`, `remoteDeviceProtection.ts`,
 `deviceSetupCommands.ts`, `relayTransportCrypto.ts`, `signedSharing.ts`,
-`sharePending.ts`, `sharingPreferences.ts`, `sharedDeviceTrust.ts`,
+`sharePending.ts`, `sharedDeviceTrust.ts`,
 `portPreview.ts`, `staticWeb.ts`, `components/SignedShareDetails.tsx`,
 `pages/SharePendingPage.tsx` and
 `apps/supervisor-web/staticHosting.ts`; Pages build
@@ -99,8 +99,7 @@ Limits:
 - **Projects.** An owner who attaches a device to a project trusts that org's
   admins to choose its members, up to the ceiling the owner signed, including
   admins adding themselves. The roster the owner pins comes from the relay;
-  the attach review shows its admins, and members confirm an admin's safety
-  code. A validly signed fork of the roster freezes the org on the device until
+  the attach review shows its admins. A validly signed fork of the roster freezes the org on the device until
   the owner chooses a branch, and while frozen the device honours only what
   admins of both branches signed. Only current admins add revocations (those of
   subjects the device does not hold are capped, shared per admin); a removed
@@ -114,9 +113,10 @@ Limits:
   ([Port previews](#port-previews)).
 - **Recipients** trust the owner's account key on first use unless they open an
   invite link. A relay that substitutes a recipient's account key gains only the
-  access granted to that recipient. The [safety-code check](#safety-code-check),
-  on by default, stops it before the share starts; with the check off, the owner
-  signs for an unverified key and only a later check of the code reveals it.
+  access granted to that recipient. Nothing compares the key out of band: whoever
+  can sign in to a relay is one of the people its operator let in, and an owner
+  shares with an account by its name. A key that changes later is never followed
+  silently ([reconciliation](#sharing)).
 - **Control access.** A recipient with control access to a thread can make its
   agent run commands on the device, including `pockymoe bind --reset`, which
   returns the device to relay trust, and `pockymoe preview create`, which creates
@@ -638,7 +638,7 @@ only encrypted tunnel requests.
 | `already_bound` | 409 | Bind request to a bound device |
 | `invalid_bind` | 400 | Bind request with an invalid key, secret, Web origin or body, or to a device that has not connected to the relay yet |
 | `grant_denied` | 403 | Recipient request outside its grants |
-| `share_pending` | 403 | Relay: the only share or grant that would allow the request waits for the owner's [safety-code check](#safety-code-check); carries `share` |
+| `share_invitation_pending` | 403 | Relay: the recipient has not accepted the only share or grant that would allow the request ([invitations](#invitation-acceptance--site-inbox)); carries `share` |
 | `invalid_grant` | 400 | Malformed grant ([sharing](#sharing)) |
 | `grantee_is_owner` | 400 | The recipient key is the device's own account key |
 | `grant_limit` | 409 | The device already has 256 grants |
@@ -732,7 +732,7 @@ after which their certificates no longer verify.
 | Admin reset | Sign in with the temporary password on the regular sign-in page or under **Forgot password?** → **Admin password** (one use across both paths; the configured second factor is asked even on trusted browsers). For an account with a vault, **Set a new password** then asks for the recovery code and a new password; **I don't have my recovery code** leads to **Start over**. For an account without a vault (including OAuth-only accounts), the sign-in opens a setup session that leads to **Secure your account** (or **Create a password**); this works in every Web build. |
 | Change password | Account settings, unlock window. Proves the current `authKey`, or the recovery code when the window was opened with it. New random salt. Signs out other sessions and forgets trusted browsers; browser keys and device registrations stay valid. |
 | Regenerate recovery code | Shows a new code once; the old one stops working. Signs out other sessions and forgets trusted browsers. |
-| Start over | In Account settings; outside a recovery or reset session it first asks for the current password ("Confirm your current password to start over."). Deletes the vault, the account's browser certificates and the relay copies of its device certificates, and signs out other sessions. The session becomes a setup session, and the browser asks for a new password and shows a new recovery code to create a new account key. Until the new vault exists, the old recovery code still signs in (into a setup session); the password does not work in the Web, because the relay then answers fake KDF parameters. Every bound device refuses the new key until `pockymoe bind --reset` on that device, which then shows **Protect this device**. The account's safety code changes, and a recipient browser that pinned the old owner key blocks the owner's devices until it uses **Forget pinned owner account**. |
+| Start over | In Account settings; outside a recovery or reset session it first asks for the current password ("Confirm your current password to start over."). Deletes the vault, the account's browser certificates and the relay copies of its device certificates, and signs out other sessions. The session becomes a setup session, and the browser asks for a new password and shows a new recovery code to create a new account key. Until the new vault exists, the old recovery code still signs in (into a setup session); the password does not work in the Web, because the relay then answers fake KDF parameters. Every bound device refuses the new key until `pockymoe bind --reset` on that device, which then shows **Protect this device**. A recipient browser that pinned the old owner key blocks the owner's devices until it uses **Forget pinned owner account**. |
 | Sign out | Offered on every account screen after sign-in (setup, unlock, reset) and in the unlock dialog. Deletes this browser's key. Its certificate stays listed until removed; the cached account key ID and vault revision stay to detect substitution at the next sign-in. |
 
 The relay administrator signs in at `/relay-admin` with the configured password,
@@ -790,9 +790,8 @@ working as **Not protected**.
 2. Keep the browser open, or come back to it within 7 days, until the device
    shows **Protected**.
 3. Afterwards the device honors only signed grants: each share made before
-   shows **{recipient} can't open this now** in its details, fixed by typing the
-   recipient's safety code (or **Sign onto device**,
-   [existing shares](#safety-code-check)). Port mappings created
+   shows **{recipient} can't open this now** in its details, fixed by **Sign onto
+   device** ([reconciliation](#sharing)). Port mappings created
    through the relay before binding must be enabled again, and the device deletes
    live public links created before link encryption (the relay keeps their last
    snapshot, marked stale).
@@ -942,17 +941,14 @@ history, revoke). The list can be viewed as a filtered list (all, devices,
 workspaces, threads, to review, with search), grouped by device (whole device,
 then each workspace with the threads shared in it), or by person; the browser
 remembers the view. With nothing shared in a direction, the tab shows only the
-direction switch and the reason, without view, search or filters. My shares are checked like the row's signed details: one
-waiting for the recipient's safety code (**Waiting for safety code**), and, on
+direction switch and the reason, without view, search or filters. My shares are checked like the row's signed details: on
 online protected devices, a grant the device does not hold (**Can't open: not
 signed on device**) or holds with other permissions (**Old permissions on
-device**), a changed recipient key, or (while the check is on) a code nobody
-checked (**Safety code not checked**) mark the row and count as **to review** on
+device**), or a changed recipient key marks the row and counts as **to review** on
 the tab. The details say the state once, in one sentence about what it means for
-the recipient, with the one action that fixes it
-([safety-code check](#safety-code-check)). Something shared with me that waits
-for its owner shows **Waiting for {owner} to confirm** and **Show my code**
-instead of **Open**.
+the recipient, with the one action that fixes it; a share that needs nothing
+says nothing. A share its recipient has not answered says **Waiting for {name} to
+accept**, which is not the owner's to review.
 
 Viewing my shares needs no device and raises no error. Only the managing actions
 need one, and a share's details say which one when it can't: **Edit
@@ -1003,10 +999,9 @@ resolves `..` and symbolic links inside the workspace root; prompt attachments a
 written inside it even when `.temp` links elsewhere. The Web's file tree for them
 starts at the workspace root and has no way above it.
 
-Creating or editing shared access for a protected device (with the
-[safety-code check](#safety-code-check) on, a new row waits and steps 3 to 5 run
-when the owner approves it with the recipient's code; editing a waiting row
-signs nothing):
+Creating or editing shared access for a protected device signs its grant in the
+same step, so that the recipient can use it as soon as they accept; the owner is
+asked only for their password, when the account key is locked:
 
 1. The relay row is created or updated.
 2. The browser builds the grant only from the choices in the dialog, accepting
@@ -1017,18 +1012,36 @@ signs nothing):
    (`GET /relay/{shares|grants}/{id}/recipient-account`); without a vault this
    fails with "The recipient must secure their account before a protected device
    can honor this share."
-4. **Review device grant** describes the grant that will be signed in words:
-   recipient (verified or not), device, scope, conversation and file access, new
-   conversations, their own sign-ins (with the
-   [not-a-security-boundary](device-profiles.md#not-a-security-boundary)
-   paragraph when given), expiry and safety code, and for an edit each changed field as
-   before → after. The exact signed content, with the current device grant next to
-   the new one, is folded under technical details. Every value wraps; the dialog
-   never scrolls sideways. An unverified recipient needs an explicit
-   acknowledgement, and **Sign and share** is the only button that signs.
-5. The grant is sent in a signed `PUT /api/transport/grants/{grantId}`.
+4. The grant is sent in a signed `PUT /api/transport/grants/{grantId}`.
 
 If any step after the first fails, the relay change is rolled back.
+
+There is no second window: the permissions signed are the ones just chosen in the
+dialog. Only a repair (**Sign onto device**, **Sign current permissions** in a
+share's details), whose permissions come from the relay's row, first shows
+**Review device grant**: recipient, device, scope, conversation and file access,
+new conversations, their own sign-ins (with the
+[not-a-security-boundary](device-profiles.md#not-a-security-boundary) paragraph
+when given), expiry, and each changed field as before → after. The exact content,
+with the current device grant next to the new one, is folded under technical
+details, and **Sign and share** is the only button that signs.
+
+**Reconciliation.** Share details compare relay rows with device grants and show
+one state with one button: a relay row the device holds no grant for, for example
+one made before the device was protected (**{recipient} can't open this now**,
+**Sign onto device**); a grant with other permissions (**{device} still has the
+old permissions**: the recipient gets the signed ones until **Sign current
+permissions**); a grant for another recipient key (**{recipient}'s account key
+changed**, because they started their account over: the device refuses them until
+the owner signs the share for the new key). A grant without a relay row (the
+share was revoked or left at the relay while the device was unreachable) is
+listed above my shares: "The share with {recipient} has ended, but {device}
+still holds their signed grant.", with **Revoke**. This check reads every device
+in the vault's bound list or certified here, not the relay's device list, so the
+relay cannot hide one (a device it does not list is named "unlisted device
+{id}"). It is a background check, for shares and grants in one pass: a device
+the relay shows offline is not asked, and a device that does not answer keeps
+its last result without a mark.
 
 Files a conversation links to outside its workspace open as read-only previews
 through `/api/threads/{id}/linked-files/{stat|preview|raw}`. Besides the owner,
@@ -1093,31 +1106,32 @@ into that form; a stored value it cannot read as a time becomes
 `1970-01-01T00:00:00.000Z`, so that row counts as expired instead of staying
 active, and the relay logs a warning naming the row.
 
-A create reads the owner's [safety-code](#safety-code-check) preference and writes
-the row with its final `pending` value in one transaction; a preference it cannot
-read counts as on. A failed write answers 409 `conflict` or 500 `internal` and
-leaves no row. An edit is a single update of every named field: `{id, ok: true}`
-only after the row changed, 404 `not_found` when no live row of the owner has the
-ID, and 500 `internal`, with nothing changed, when the write fails.
+A create writes the row waiting for its recipient's answer, never active before
+it. A failed write answers 409 `conflict` or 500 `internal` and leaves no row. An
+edit is a single update of every named field: `{id, ok: true}` only after the row
+changed, 404 `not_found` when no live row of the owner has the ID, and 500
+`internal`, with nothing changed, when the write fails.
 
 ### Invitation acceptance & Site Inbox
 
-Newly created shares and access grants never activate silently for the recipient:
+A new share or grant is an invitation. The recipient accepts it, and from then on
+it works: the owner has no step after sharing.
 
 1. **Pending recipient acceptance.** `relay_shares` and `relay_access_grants`
-   carry `acceptance_state` (`'accepted'` default for existing legacy rows,
-   `'pending'` for every newly created share or grant), `accepted_at`, and
-   `declined_at`. While `acceptance_state != 'accepted'`, the row grants no
-   access in `effective_access`, device API forwarding, registration, peer
-   access, or portal incoming lists (`sharedWithMe`, `sharedDevicesWithMe`,
-   `sharedThreadsWithMe`). The owner cannot confirm a safety code before the
-   recipient accepts (`409 share_not_accepted`). A request that only such a
-   row would allow (`/relay/access`, `/relay/devices/{id}/api/*`) is refused
-   with 403 `share_invitation_pending` and the same `share` summary as
-   `share_pending` (a row waiting for the safety-code check is named first).
-   The Web then opens the waiting page (`/shared-pending?kind=&id=`), which for
-   an unanswered invitation shows who shared what with **Accept** and
-   **Decline**, and continues with the safety-code wait after accepting.
+   carry `acceptance_state` (`'accepted'` for rows from before invitations,
+   `'pending'` for every new share or grant), `accepted_at`, and `declined_at`.
+   While `acceptance_state != 'accepted'`, the row grants no access in
+   `effective_access`, device API forwarding, registration, peer access, or
+   portal incoming lists (`sharedWithMe`, `sharedDevicesWithMe`,
+   `sharedThreadsWithMe`). A request that only such a row would allow
+   (`/relay/access`, `/relay/devices/{id}/api/*`) is refused with 403
+   `share_invitation_pending` and `share: {kind, id, scope, ownerUsername,
+   deviceId, deviceName, threadId, threadTitle, workspaceId, workspaceLabel,
+   label, threadAccess, workspaceAccess}`; one that names no thread or workspace
+   points at the newest invitation on that device when the user has nothing live
+   there. The first such refusal takes the Web to the invitation's page
+   (`/shared-pending?kind=&id=`): who shared what, with **Accept** and
+   **Decline**; once accepted, there or anywhere else, it opens the share.
 2. **Unified Site Inbox.** `GET /relay/inbox` returns `{unreadCount,
    actionableCount, items}` sorted newest-first across all account-scoped
    invitations and approvals (`share_invite`, `grant_invite`, `share_confirm`,
@@ -1125,13 +1139,18 @@ Newly created shares and access grants never activate silently for the recipient
    `sandbox_invite`, `sandbox_offer`, `project_approval`). Every `actionable: true` item stays
    counted in `unreadCount` until explicitly accepted, declined, or resolved;
    `POST /relay/inbox/read` clears only non-actionable informational items:
-   the owner's view of a recipient accepting or declining, the
-   recipient's view of the owner finishing the safety-code check, and a
-   project member's view of the device owner declining their approval
+   the owner's view of a recipient accepting or declining (`share_confirm`), the
+   admins' view of a member who joined by accepting (`org_invite_approve` with
+   `status: "joined"`), a project member's view of the device owner declining their approval
    (`project_approval` with `payload.direction: "incoming"`), and the
    sandbox owner's view of a friend accepting or declining a standalone
    sandbox (`sandbox_offer` with `payload.direction: "outgoing"`,
    [environments](environments.md#offering-a-sandbox-to-a-friend)).
+   What waits is not left to be found in the inbox: when the app opens, and when
+   something arrives while it is open, a card beside the account avatar shows
+   the invitation with the same answers (`SiteInboxNotice.tsx`,
+   [UI principles](ui-principles.md)). An accepted share offers **Open** there.
+   × puts it off until the app is opened again; the item stays in the inbox.
    An `org_invite` carries the invited role; an invitation to join as admin
    says so on the card before the invitee accepts, because accepting it is
    their consent to become an admin: the approving admin commits the roster
@@ -1139,146 +1158,22 @@ Newly created shares and access grants never activate silently for the recipient
    ([orgs](orgs-and-projects.md#members-and-invitations)).
 3. **Accept or decline.** The recipient answers via
    `POST /relay/{shares|grants}/{id}/accept` or `/decline`:
-   - Accepting with the owner's `requireSafetyCode` disabled marks
-     `acceptance_state = 'accepted'` and activates access immediately. On a
-     protected device the owner's browser signed the device grant when it
-     created the row, as before; acceptance changes only whether the relay
-     forwards, never what the device verifies, so a bound device still
-     requires that signed grant.
-   - Accepting with `requireSafetyCode` enabled marks
-     `acceptance_state = 'accepted'` while keeping `pending = 1`, surfacing an
-     actionable `share_confirm` item in the owner's Site Inbox until the owner
-     confirms the recipient's safety code and signs/installs any bound device
-     grant.
+   - Accepting marks `acceptance_state = 'accepted'` and starts the access at
+     once. A protected device already holds the grant the owner's browser signed
+     when it created the row; acceptance changes only whether the relay
+     forwards, never what the device verifies.
    - Declining sets `acceptance_state = 'declined'`, `declined_at`, and
      `revoked_at` so the row never grants access while remaining visible in
      inbox history. As with leaving a share, a protected device keeps a grant
      the owner already signed until the owner removes it; the relay no longer
      forwards for it.
 
-### Safety-code check
-
-**Safety code.** The first 12 characters of the Crockford base32 encoding of
-`SHA256("pockymoe-acct-safety-v1\n" + accountKeyId)`, in groups of four. Each user
-sees their own in **Account settings** (with a copy button) and on the waiting
-page below; the browser computes it from its own cached account key, never from a
-relay answer. Typed codes are compared without case, spaces or dashes, with `O`
-read as `0` and `I`/`L` as `1`.
-
-**The setting.** **Account settings → Sharing → Require safety code check for
-people I share with** (`requireSafetyCode` in `GET`/`PATCH
-/relay/account/preferences`, saved to the account like the message shortcuts;
-on by default, also for accounts that never changed it). It makes sure the
-account belongs to the person the owner meant and that the relay did not
-substitute the recipient's key.
-
-**With the check on:**
-
-1. The owner shares a thread, a workspace or the device. The relay reads the
-   owner's preference and creates the row with `pending: true` (also in the
-   create answer and the portal rows). The owner's browser signs no device grant.
-2. The recipient opens it: **Show my code** on the Sharing tab, an invite link,
-   or any link into the thread, workspace or device. The relay refuses every
-   request that only the waiting row would allow (`/relay/devices/{id}/api/*`,
-   including the transport key handshake, and `/relay/access`) with 403
-   `share_pending` and `share: {kind, id, scope, ownerUsername, deviceId,
-   deviceName, threadId, threadTitle, workspaceId, workspaceLabel, label,
-   threadAccess, workspaceAccess}`. A request that names no thread or workspace
-   points at the newest waiting row on that device when the user has no live
-   access there. The first such refusal takes the Web to **Waiting for {owner}
-   to confirm** (`/shared-pending?kind=&id=`): who shared what on which device,
-   the recipient's safety code with a copy button (and a send button where the
-   browser can share text), and that the share opens by itself once the owner
-   confirms. The page reads the portal every 4 seconds and then opens it. The
-   recipient's other access is unaffected, and presence still answers for the
-   waiting row.
-3. The owner sees the row flagged **Waiting for safety code**. Its details show
-   the recipient's code as Pockymoe holds it, large and monospaced in groups of
-   four, with a copy button and **Confirm with {name} that the safety code they
-   see matches this one.** (**请和 {name} 确认，对方看到的安全码与这里一致**).
-   **They match, confirm** (**一致，确认**) records the same browser-local
-   verified recipient key as before, signs and sends the protected device grant
-   after the existing review/unlock, and posts the displayed code to
-   `POST /relay/{shares|grants}/{id}/approve {safetyCode}`. The relay still compares
-   it with the recipient account key, clears `pending` and stores `verifiedAt`.
-   **They do not match** (**不一致**) records no verification, signature or
-   approval; it warns that the recipient key may have been replaced and offers
-   **Stop sharing** (**停止共享**) through the existing cancel-focused danger confirmation, including inside
-   a share dialog, and revocation path. There is no input field or local typed-code comparison.
-4. A recipient who has not secured their account has no account key and no
-   code. Their waiting page sends them to Account settings; the owner's details
-   say the same. On an unprotected device the owner can **Approve without a
-   code** (`approve` without `safetyCode`, which the relay accepts only for a
-   recipient without a vault and which records no `verifiedAt`); a protected
-   device cannot honor such a share at all.
-
-**With the check off,** new rows start with `pending: false` and a protected
-device's grant is signed at creation, as before: the review shows the recipient
-as not verified and needs an explicit acknowledgement. Rows created while the
-check was on keep waiting until approved.
-
-**What is enforced where.**
-
-| | Relay | Protected device |
-| --- | --- | --- |
-| Waiting row | Refuses with `share_pending`; the row gives no access, no browser registration, no preview and does not count as shared for control ([peers](#peers)) | Holds no grant for it: the owner's browser signs only at approval, so the device refuses (`grant_denied`) even a request the relay forwards |
-| The code | Compares it with the recipient's account key at `approve` | Trusts the grant the owner signed after the owner confirmed the codes match |
-
-An unprotected device relies on the relay for both. A compromised relay can mark
-a row active without the code, report the setting as off or return another
-recipient key: a protected device still has no signed grant for an unapproved
-row. With the check on, an owner who compares the displayed code against the
-recipient's independent display can detect a substituted key. With the
-setting reported off the browser signs only with the explicit unverified
-acknowledgement. The verification that signing relies on is this browser's own
-record; the relay's `verifiedAt` is informational only and never marks a check made
-by this browser or client. Status and reminders use only the local record.
-
-The confirmed recipient account is snapshotted and passed to grant signing. A
-fresh relay recipient response must match both its key ID and public key; any
-mismatch aborts before review/signing/device PUT and is shown as an error. The
-device grant always contains the confirmed snapshot, never a replacement key.
-
-**Security property changed.** Previously, the browser required knowledge of a
-code supplied independently by the recipient and checked the typed value. Now it
-shows its candidate code and trusts the owner's explicit assertion of an
-out-of-band comparison. A user can confirm without learning any independent
-code; relay code equality alone no longer demonstrates that comparison. Key
-substitution is still detectable if the owner actually compares both displays
-through a trusted channel. A blind confirmation can pin and authorize a
-substituted key. Pending-access enforcement, key-change reconciliation,
-cryptographic signatures, pinning and device/relay enforcement are unchanged.
-
-**安全属性变化。** 过去必须输入从对方独立取得的代码并由软件比较；现在显示候选代码，
-信任主人明确确认已通过可信渠道核对双方屏幕。直接点击不再证明掌握了独立代码，盲目确认
-可能 pin 并授权被替换的密钥。实际核对仍能发现替换；等待确认、密钥变化重新核对、签名、
-pinning、设备与 Relay 的强制检查保持不变。
-
-**Existing shares.** Rows from before the check have `pending = 0` and stay
-active whatever the setting. On protected devices, those whose code nobody
-checked show **Safety code not checked** while the check is on: the recipient
-finds the code in Account settings, and the owner confirms that it matches
-the code displayed in the details (`approve` on an active row only records `verifiedAt`). A share that a
-protected device does not hold, for example one made before the device was
-protected, shows **{recipient} can't open this now** with one action: confirm
-the displayed recipient code, or **Sign onto device** when this browser checked the code
-before or the check is off.
-
-**Reconciliation.** Share details compare relay rows with device grants and show
-one state: a relay row without a grant (**{recipient} can't open this now**,
-above); a grant with other permissions (**{device} still has the old
-permissions**: the recipient gets the signed ones until **Sign current
-permissions**); a grant for another recipient key (**{recipient}'s account key
-changed**: the device refuses them until the owner compares and confirms the new code and signs,
-or with the check off signs after the review). A grant without a relay row (the
-share was revoked or left at the relay while the device was unreachable) is
-listed above my shares: "The share with {recipient} has ended, but {device}
-still holds their signed grant.", with **Revoke**. This check reads every device
-in the vault's bound list or certified here, not the relay's device list, so the
-relay cannot hide one (a device it does not list is named "unlisted device
-{id}"). It is a background check, for shares and grants in one pass: a device
-the relay shows offline is not asked, and a device that does not answer keeps
-its last result without a mark. Every signing action shows the review first.
+**Relays up to 0.14.49** held an accepted share back until its owner had compared
+a code with the recipient. The first start of a newer relay ends that: what still
+waited for the owner is live, and the columns behind it are dropped
+(`share_invitations::drop_owner_check`). A protected device holds no grant for
+such a share, because the owner's browser would have signed it only at that
+step: its details offer **Sign onto device**.
 
 **Revoking** deletes the grant on every device in the vault's bound list and every
 device whose certificate this browser has verified, except devices removed from
@@ -1666,10 +1561,9 @@ senders).
 | `PUT /relay/devices/{id}/certificate` | Owner | Device certificate (at most 16 KiB, matching `deviceId`), stored unverified |
 | `GET /relay/devices/{id}/owner-account` | Owner or recipient | → `{accountKeyId, accountPublicKey}`; 404 |
 | `GET /relay/shares/{id}/recipient-account`, `GET /relay/grants/{id}/recipient-account` | Owner of the live row | → `{accountKeyId, accountPublicKey}`; 404 `recipient_account_missing` (recipient without a vault) or `not_found` |
-| `POST /relay/shares`, `POST /relay/grants` | Owner of the device | The row's target, permissions and `expiresAt` → the row with `pending`; 400 `bad_request` ([grant values](#grant-values)), 404 `not_found`, 409 `conflict`, 500 `internal` |
+| `POST /relay/shares`, `POST /relay/grants` | Owner of the device | The row's target, permissions and `expiresAt` → the row, waiting for its recipient (`acceptanceState: "pending"`); 400 `bad_request` ([grant values](#grant-values)), 404 `not_found`, 409 `conflict`, 500 `internal` |
 | `PATCH /relay/shares/{id}`, `PATCH /relay/grants/{id}` | Owner of the live row | Only the fields it changes; `null` clears a nullable one → `{id, ok: true}` once every field changed; 400 `bad_request`, 404 `not_found`, 500 `internal` |
-| `POST /relay/shares/{id}/approve`, `POST /relay/grants/{id}/approve` | Owner of the live row | `{safetyCode?}` → `{id, pending: false, verifiedAt}`; 400 `safety_code_required`, 409 `safety_code_mismatch` or `recipient_account_missing` (a code for a recipient without a vault), 404 `not_found` |
-| `GET`/`PATCH /relay/account/preferences` | Signed in | `{sendShortcut, requireSafetyCode, showReasoningSummaries, pinnedSchedules}`; a `PATCH` names only what it changes; `pinnedSchedules` (`[{deviceId, automationId}]`, at most 200) replaces the whole list |
+| `GET`/`PATCH /relay/account/preferences` | Signed in | `{sendShortcut, showReasoningSummaries, pinnedSchedules}`; a `PATCH` names only what it changes; `pinnedSchedules` (`[{deviceId, automationId}]`, at most 200) replaces the whole list |
 | `POST /relay/devices/{id}/port-mappings/{mappingId}/open?lease=` | Owner, or a recipient of the thread that created the mapping | `{path}` → `{url}`; 403 `preview_lease_required`; 400 `invalid_lease` (not 43 characters of `[A-Za-z0-9_-]`) |
 | `POST /relay/admin/users/{id}/reset-password` | Relay admin | `{password}` (at least 12 characters, not for admin accounts) → one-time temporary password |
 

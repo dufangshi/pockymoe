@@ -165,6 +165,28 @@ export function useSiteInbox(enabled = true) {
   };
 }
 
+// Open inbox panels: the notice beside the avatar steps aside for them.
+let panelsOpen = 0;
+const panelListeners = new Set<() => void>();
+export function trackInboxPanel() {
+  panelsOpen += 1;
+  for (const listener of panelListeners) listener();
+  return () => {
+    panelsOpen -= 1;
+    for (const listener of panelListeners) listener();
+  };
+}
+export function useInboxPanelOpen() {
+  return useSyncExternalStore(
+    (listener) => {
+      panelListeners.add(listener);
+      return () => panelListeners.delete(listener);
+    },
+    () => panelsOpen > 0,
+    () => false,
+  );
+}
+
 /** For unit tests. */
 export function resetSiteInboxStore() {
   snapshot = { data: null, loading: false, error: null };

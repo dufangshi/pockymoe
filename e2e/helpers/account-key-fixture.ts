@@ -10,7 +10,7 @@ process.env.PLAYWRIGHT_NO_COPY_PROMPT = '1';
 
 export type Result = { status: number; data: any; encrypted?: boolean };
 export type Device = { id: string; db: string; cli: string; api: string; thread: string; url: string };
-export type Account = { page: Page; context: BrowserContext; cookie: string; cookies: Awaited<ReturnType<BrowserContext['cookies']>>; code: string; userId: string; recovery: string; accountKeyId: string; publicKey: string; password: string; browserId: string; username?: string };
+export type Account = { page: Page; context: BrowserContext; cookie: string; cookies: Awaited<ReturnType<BrowserContext['cookies']>>; userId: string; recovery: string; accountKeyId: string; publicKey: string; password: string; browserId: string; username?: string };
 
 export async function retainBrowserRequest(f: Fixture, account: Account) {
   // This same-origin page runs no product JS. Retain the non-extractable key in
@@ -140,13 +140,28 @@ export async function unlock(page: Page, password: string) {
   await button.click();
   await expect(dialog).toHaveCount(0);
 }
-export async function approveGrant(page: Page, password: string, unverified = false) {
+/** Repairing a share shows the exact grant before signing it. */
+export async function approveGrant(page: Page, password: string) {
   const review = page.getByRole('dialog', { name: 'Review device grant', exact: true });
   await expect(review).toBeVisible();
-  if (unverified) await review.getByRole('checkbox').check();
   await review.getByRole('button', { name: 'Sign and share', exact: true }).click();
   if (await page.getByRole('dialog', { name: UNLOCK_DIALOG }).isVisible()) await unlock(page, password);
   await expect(review).toHaveCount(0);
+}
+
+/** After Share (or Save): a protected device's grant is signed in the same step,
+    asking only for the password when the account key is locked. */
+export async function finishShare(page: Page, password: string) {
+  const prompt = page.getByRole('dialog', { name: UNLOCK_DIALOG });
+  await prompt.waitFor({ state: 'visible', timeout: 4_000 }).then(() => unlock(page, password), () => {});
+  await expect(page.getByRole('dialog', { name: 'Review device grant', exact: true })).toHaveCount(0);
+}
+/** The recipient answers the invitation in the notice beside their avatar. */
+export async function acceptInvitation(page: Page) {
+  const notice = page.getByTestId('site-inbox-notice');
+  await notice.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(notice.getByRole('link', { name: 'Open', exact: true })).toBeVisible();
+  return notice;
 }
 
 export async function shareDialog(page: Page, url: string) {
@@ -253,14 +268,9 @@ export class Fixture {
     const value = ok(await this.api('/relay/account/vault', 'GET', undefined, cookie), 'Encrypted vault');
     const vault = value.vault ?? value;
     const accountKeyId = vault.accountKeyId, publicKey = vault.accountPublicKey;
-    const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-    const hash = createHash('sha256').update('pockymoe-acct-safety-v1\n' + accountKeyId).digest();
-    let bits = 0, acc = 0, encoded = '';
-    for (const byte of hash) { acc = (acc << 8) | byte; bits += 8; while (bits >= 5) { bits -= 5; encoded += alphabet[(acc >>> bits) & 31]; } }
-    const code = encoded.slice(0, 12).match(/.{4}/g)!.join(' ');
     await account.context.addInitScript(id => localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, `relay:${id}`])}`,
       JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} })), userId);
-    await expect(account.page.locator('code').filter({ hasText: code })).toHaveText(code);
+    await expect(account.page.locator('code').filter({ hasText: accountKeyId.slice(0, 12) })).toBeVisible();
     const browserId = await account.page.locator('.owner-trust-row').filter({ hasText: 'This browser' }).locator('[title]').getAttribute('title');
     expect(!!browserId, 'Current browser certificate is listed').toBe(true);
     const records = ok(await this.api('/relay/account/browsers', 'GET', undefined, cookie), 'Public browser certificates').browsers;
@@ -268,7 +278,7 @@ export class Fixture {
     expect(!!certificate && certificate.expiresAt === undefined, 'Browser certificate has no expiry').toBe(true);
     const input = `pockymoe-acct-browser-v1\n${certificate.accountKeyId}\n${certificate.browserId}\n${certificate.publicKey}\n${certificate.createdAt}`;
     expect(verify('sha256', Buffer.from(input), { key: createPublicKey({ key: Buffer.from(publicKey, 'base64url'), format: 'der', type: 'spki' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(certificate.signature, 'base64url')), 'Independent browser certificate signature verification').toBe(true);
-    return Object.assign(account, { cookies, cookie, userId, code, accountKeyId, publicKey, browserId: browserId! });
+    return Object.assign(account, { cookies, cookie, userId, accountKeyId, publicKey, browserId: browserId! });
   }
   async device(owner: Account, count: number, extra: Record<string, string> = {}): Promise<Device> {
     const created = ok(await this.api('/relay/devices', 'POST', { name: `Signed device ${count}` }, owner.cookie), 'Create test device');

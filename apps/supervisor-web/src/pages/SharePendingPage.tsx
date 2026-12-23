@@ -1,16 +1,14 @@
 import { devicesHref } from '../lib/devicesRoute';
-import { CopyButton, ErrorMark } from '@pockymoe/thread-ui';
+import { ErrorMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { RelayAccessGrantDto, RelayPortalSummaryDto, RelaySessionShareDto, SiteInboxItemDto } from '@pockymoe/shared';
-import { Folder, Hourglass, Mail, MessageSquare, Monitor, Send, ShieldCheck } from 'lucide-react';
+import { CircleCheck, Folder, Mail, MessageSquare, Monitor } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ProductHeader } from '../components/ProductHeader';
-import { currentAccount, safetyCode } from '../lib/accountVault';
 import { acceptRelayGrant, acceptRelayShare, declineRelayGrant, declineRelayShare, enableRelayMode, fetchRelayPortal, fetchSiteInbox, setSelectedRelayDeviceId, setSelectedRelayThreadId } from '../lib/api';
-import { announceSharingChanged } from '../lib/sharePending';
+import { announceSharingChanged, sharedAccessHref } from '../lib/sharePending';
 import { announceSiteInboxChanged } from '../components/inbox/useSiteInbox';
-import { threadHref, threadsHref, workspacesHref } from '../lib/relayRoutes';
 import './share-pending.css';
 
 const POLL_MS = 4000;
@@ -40,16 +38,9 @@ async function findInvitation(kind: string, id: string) {
 
 const text = (value: unknown) => typeof value === 'string' && value ? value : null;
 
-function targetHref({ kind, row }: Received) {
-  if (row.threadId) return threadHref(row.threadId, row.deviceId);
-  if (kind === 'grant' && row.scope === 'workspace' && row.workspaceId) return threadsHref(row.workspaceId, row.deviceId);
-  return workspacesHref(row.deviceId);
-}
-
 /** The recipient's side of a share that has not started: an invitation they
-    accept or decline here (docs/account-key-trust.md#invitation-acceptance--site-inbox),
-    then the safety-code check (#safety-code-check): who shared what, their own
-    safety code to send, and the share opens by itself once the owner confirms. */
+    accept or decline here (docs/account-key-trust.md#invitation-acceptance--site-inbox).
+    Once accepted, here or anywhere else, the share opens by itself. */
 export function SharePendingPage() {
   useI18n();
   const navigate = useNavigate();
@@ -63,16 +54,6 @@ export function SharePendingPage() {
   const [gone, setGone] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
-  const [code, setCode] = useState<string | null>();
-  const confirmed = Boolean(received) && received?.row.pending !== true;
-
-  useEffect(() => {
-    let active = true;
-    void currentAccount()
-      .then(async account => { const next = account ? await safetyCode(account.accountKeyId) : null; if (active) setCode(next); })
-      .catch(() => { if (active) setCode(null); });
-    return () => { active = false; };
-  }, []);
 
   useEffect(() => {
     let active = true;
@@ -90,7 +71,7 @@ export function SharePendingPage() {
         setInvitation(invited);
         setGone(!found && !invited);
         setLoadError(undefined);
-        if (found && found.row.pending !== true) return;
+        if (found) return;
       } catch (error) {
         // A failed refresh keeps what is shown; only a first load says why.
         if (active) setLoadError(error instanceof Error ? error.message : translate('devices.unableToLoadDevices'));
@@ -110,15 +91,15 @@ export function SharePendingPage() {
   }, [kind, id, attempt]);
 
   useEffect(() => {
-    if (!received || !confirmed) return;
-    // A moment to read "Confirmed" before the share opens.
+    if (!received) return;
+    // A moment to read "Accepted" before the share opens.
     const timer = window.setTimeout(() => {
       setSelectedRelayDeviceId(received.row.deviceId);
       setSelectedRelayThreadId(received.row.threadId ?? null);
-      navigate(targetHref(received), { replace: true });
+      navigate(sharedAccessHref({ ...received.row, scope: received.kind === 'grant' ? received.row.scope : 'thread' }), { replace: true });
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [received, confirmed, navigate]);
+  }, [received, navigate]);
 
   const invited = invitation?.payload;
   const row = received?.row ?? (invited ? {
@@ -154,8 +135,6 @@ export function SharePendingPage() {
     }
   };
   const Icon = scope === 'device' ? Monitor : scope === 'workspace' ? Folder : MessageSquare;
-  const shareText = code ? translate('sharing.pendingShareText', { code }) : '';
-  const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   return (
     <div className="product-page !max-w-2xl" data-page="share-pending">
@@ -199,10 +178,8 @@ export function SharePendingPage() {
         ) : (
           <section className="share-pending-card" aria-labelledby="share-pending-title">
             <div className="share-pending-head">
-              <span className="share-pending-mark" data-confirmed={confirmed || undefined}>
-                {confirmed ? <ShieldCheck size={20} aria-hidden="true" /> : <Hourglass size={20} aria-hidden="true" />}
-              </span>
-              <h1 id="share-pending-title">{confirmed ? translate('sharing.pendingConfirmed') : translate('sharing.pendingPageTitle', { name: owner })}</h1>
+              <span className="share-pending-mark" data-confirmed="true"><CircleCheck size={20} aria-hidden="true" /></span>
+              <h1 id="share-pending-title" aria-live="polite">{translate('sharing.acceptedOpening')}</h1>
             </div>
             <p className="share-pending-what">
               <Icon size={15} aria-hidden="true" />
@@ -210,34 +187,6 @@ export function SharePendingPage() {
                 ? translate('sharing.pendingWhatDevice', { owner, device })
                 : translate(scope === 'workspace' ? 'sharing.pendingWhatWorkspace' : 'sharing.pendingWhatThread', { owner, title, device })}</span>
             </p>
-            {code ? (
-              <div className="share-pending-code-box">
-                <p className="share-pending-code-label">{translate('sharing.pendingYourCode')}</p>
-                <div className="share-pending-code-line">
-                  <code className="share-pending-code">{code}</code>
-                  <CopyButton value={code} label={translate('sharing.copyCode')} className="share-pending-copy" />
-                </div>
-                {canShare ? (
-                  <button type="button" className="relay-button-secondary share-pending-send" onClick={() => void navigator.share({ text: shareText }).catch(() => {})}>
-                    <Send size={15} aria-hidden="true" />{translate('sharing.pendingShareCode')}
-                  </button>
-                ) : null}
-              </div>
-            ) : code === null ? (
-              <p className="share-pending-note">
-                {translate('sharing.pendingNoAccount')}{' '}
-                <Link className="share-pending-link" to="/relay-account">{translate('auth.accountSettings')}</Link>
-              </p>
-            ) : null}
-            {!confirmed ? (
-              <>
-                <p className="share-pending-explain">{translate('sharing.pendingExplain', { owner })}</p>
-                <p className="share-pending-status" role="status">
-                  <span className="share-pending-pulse" aria-hidden="true" />
-                  {translate('sharing.pendingWaiting', { owner })}
-                </p>
-              </>
-            ) : null}
           </section>
         )}
       </main>

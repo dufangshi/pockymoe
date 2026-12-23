@@ -50,8 +50,8 @@ export function sharedDevices(portal: RelayPortalSummaryDto, accountId: string, 
     rows.set(id, { id, name: name || id.slice(0, 8), connected: connected === true, ownerName: ownerName ?? '' });
   };
   for (const device of portal.devices) if (device.ownerUserId !== accountId) add(device.id, device.name, device.connected, '');
-  for (const grant of [...(portal.sharedDevicesWithMe ?? []), ...(portal.sharedThreadsWithMe ?? [])]) if (!grant.revokedAt && !grant.pending) add(grant.deviceId, grant.deviceName, grant.deviceConnected, grant.ownerUsername);
-  for (const share of portal.sharedWithMe ?? []) if (!share.revokedAt && !share.pending) add(share.deviceId, share.deviceName, share.deviceConnected, share.ownerUsername);
+  for (const grant of [...(portal.sharedDevicesWithMe ?? []), ...(portal.sharedThreadsWithMe ?? [])]) if (!grant.revokedAt) add(grant.deviceId, grant.deviceName, grant.deviceConnected, grant.ownerUsername);
+  for (const share of portal.sharedWithMe ?? []) if (!share.revokedAt) add(share.deviceId, share.deviceName, share.deviceConnected, share.ownerUsername);
   return [...rows.values()].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name));
 }
 

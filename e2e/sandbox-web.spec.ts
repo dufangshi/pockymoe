@@ -42,7 +42,7 @@ function watchTokens(account: Account, leaks: string[]) {
   });
 }
 
-/** Acme: the founder as admin, the others as members (safety codes on both sides), and project Web. */
+/** Acme: the founder as admin, the others as members, and project Web. */
 async function org(f: Fixture, founder: Member, members: Member[]) {
   const { page: operator } = await f.context();
   await operator.goto(f.base + '/relay-admin?tab=orgs');
@@ -70,14 +70,10 @@ async function org(f: Fixture, founder: Member, members: Member[]) {
     await form.getByRole('button', { name: 'Invite', exact: true }).click();
     await member.page.goto(f.base + '/desktop/orgs');
     const card = member.page.getByTestId('org-invitation');
-    await expect(card.locator('.signed-share-code-confirmation code')).toHaveText(founder.code);
-    await card.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-    await signed(member.page, member, card.locator('[data-state="accepted"]'));
+    await card.getByRole('button', { name: 'Accept', exact: true }).click();
+    await signed(member.page, member, member.page.getByRole('link', { name: /Acme/ }));
     await founder.page.reload();
-    const row = founder.page.locator(`[data-testid="org-invitation-row"][data-login="${member.username}"]`);
-    await expect(row.locator('.signed-share-code-confirmation code')).toHaveText(member.code);
-    await row.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-    await signed(founder.page, founder, founder.page.locator(`[data-testid="org-member"][data-member="${member.username}"]`));
+    await expect(founder.page.locator(`[data-testid="org-member"][data-member="${member.username}"]`)).toBeVisible();
   }
 
   await founder.page.goto(`${f.base}/desktop/orgs/${orgId}`);

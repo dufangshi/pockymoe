@@ -25,20 +25,10 @@ import {
   declineRelayShare,
   fetchRelaySession,
   markSiteInboxRead,
-  revokeRelayGrant,
-  revokeRelayShare,
+  setSelectedRelayDeviceId,
+  setSelectedRelayThreadId,
 } from '../../lib/api';
-import { announceSharingChanged } from '../../lib/sharePending';
-import {
-  approveRelayShare,
-  confirmRecipient,
-  recipientAccount,
-  safetyCode,
-  syncDeviceGrant,
-  type ShareKind,
-  type ShareRow,
-} from '../../lib/signedSharing';
-import { isProtectedSharingDevice, type PublicAccount } from '../../lib/sharedDeviceTrust';
+import { announceSharingChanged, sharedAccessHref } from '../../lib/sharePending';
 import {
   acceptAdminInvitation,
   acceptInvitation,
@@ -52,7 +42,6 @@ import {
   announceOrgsChanged,
   orgApi,
   orgErrorText,
-  type InvitationAdmin,
   type MyInvitation,
   type OrgSummary,
 } from '../../lib/orgApi';
@@ -63,8 +52,7 @@ import { sandboxApi } from '../../lib/sandboxApi';
 import { acceptOffer, offerApi, sandboxFriendErrorText } from '../../lib/sandboxFriend';
 import { useReverification } from '../sandboxes/parts';
 import { popoverPosition } from '../../lib/popoverPosition';
-import { AccountSafetyCode, SafetyCodeEntry } from '../SignedShareDetails';
-import { announceSiteInboxChanged, useSiteInbox } from './useSiteInbox';
+import { announceSiteInboxChanged, trackInboxPanel, useSiteInbox } from './useSiteInbox';
 import './site-inbox.css';
 
 type InboxTab = 'actionable' | 'history';
@@ -72,7 +60,7 @@ type InboxTab = 'actionable' | 'history';
 const KIND_ICON: Record<SiteInboxItemKind, typeof Mail> = {
   share_invite: Share2,
   grant_invite: Share2,
-  share_confirm: ShieldCheck,
+  share_confirm: Share2,
   org_invite: Building2,
   org_invite_approve: UserCheck,
   org_genesis: Building2,
@@ -93,8 +81,8 @@ function actionError(caught: unknown): string {
 }
 
 function statusTone(status: string): 'ok' | 'warn' | 'muted' {
-  if (status === 'approved' || status === 'accepted' || status === 'enrolled') return 'ok';
-  if (status === 'pending' || status === 'accepted_waiting_confirm' || status === 'accepted_waiting_approval') return 'warn';
+  if (status === 'approved' || status === 'accepted' || status === 'joined' || status === 'enrolled') return 'ok';
+  if (status === 'pending' || status === 'accepted_waiting_approval') return 'warn';
   return 'muted';
 }
 
@@ -142,10 +130,7 @@ function itemTitle(item: SiteInboxItemDto): string {
     case 'grant_invite':
       return translate(item.status === 'accepted' ? 'inbox.shareStartedTitle' : 'inbox.shareInviteFrom', { actor, resource });
     case 'share_confirm':
-      if (item.status === 'declined') return translate('inbox.shareDeclinedBy', { actor, resource });
-      if (item.status === 'accepted') return translate('inbox.shareAcceptedBy', { actor, resource });
-      if (item.status === 'approved') return translate('inbox.shareConfirmedFor', { actor });
-      return translate('inbox.shareConfirmFor', { actor });
+      return translate(item.status === 'declined' ? 'inbox.shareDeclinedBy' : 'inbox.shareAcceptedBy', { actor, resource });
     case 'org_invite':
       if (item.payload.role === 'admin') {
         return item.actorUsername
@@ -156,6 +141,7 @@ function itemTitle(item: SiteInboxItemDto): string {
         ? translate('inbox.orgInviteFrom', { actor, org })
         : translate('inbox.orgInviteNoActor', { org });
     case 'org_invite_approve':
+      if (item.status === 'joined') return translate('inbox.orgJoined', { actor, org });
       return translate(item.payload.role === 'admin' ? 'inbox.orgInviteApproveAdminFor' : 'inbox.orgInviteApproveFor', { actor, org });
     case 'org_genesis':
       return translate('inbox.orgGenesisTitle', { org });
@@ -220,7 +206,6 @@ export function SiteInboxPanel({
     typeof window !== 'undefined' && window.matchMedia('(max-width: 639px)').matches,
   );
   const [position, setPosition] = useState({ left: 12, top: 48, maxWidth: 420, maxHeight: 620 });
-  const [postAcceptHint, setPostAcceptHint] = useState<Record<string, { owner: string }>>({});
   const markedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -273,6 +258,7 @@ export function SiteInboxPanel({
   }, [open, tab, data]);
 
   useModalFocus(panelRef, open, () => onClose(true));
+  useEffect(() => open ? trackInboxPanel() : undefined, [open]);
 
   useLayoutEffect(() => {
     if (!open || phone) return;
@@ -475,12 +461,6 @@ export function SiteInboxPanel({
           aria-labelledby={`${titleId}-tab-${tab}`}
           className="site-inbox-body"
         >
-          {Object.entries(postAcceptHint).map(([id, hint]) => (
-            <div key={id} className="site-inbox-banner" role="status">
-              <span>{translate('inbox.shareAcceptedWaitOwner', { owner: hint.owner })}</span>
-              <AccountSafetyCode />
-            </div>
-          ))}
           {visibleItems.length === 0 ? (
             <div className="site-inbox-empty" data-testid="site-inbox-empty">
               <CheckCircle2 size={24} aria-hidden="true" />
@@ -497,9 +477,6 @@ export function SiteInboxPanel({
                 key={item.id}
                 item={item}
                 onClosePanel={() => onClose(false)}
-                onShareAcceptedPending={(owner) =>
-                  setPostAcceptHint((prev) => ({ ...prev, [item.id]: { owner } }))
-                }
               />
             ))
           )}
@@ -510,14 +487,12 @@ export function SiteInboxPanel({
   );
 }
 
-function SiteInboxCard({
+export function SiteInboxCard({
   item,
   onClosePanel,
-  onShareAcceptedPending,
 }: {
   item: SiteInboxItemDto;
   onClosePanel: () => void;
-  onShareAcceptedPending: (owner: string) => void;
 }) {
   const Icon = KIND_ICON[item.kind] ?? Mail;
   const access = accessText(item);
@@ -572,10 +547,7 @@ function SiteInboxCard({
       </div>
 
       {item.actionable ? (
-        <ActionableControls
-          item={item}
-          onShareAcceptedPending={onShareAcceptedPending}
-        />
+        <ActionableControls item={item} />
       ) : (
         <HistoryFooter item={item} onClosePanel={onClosePanel} />
       )}
@@ -583,19 +555,14 @@ function SiteInboxCard({
   );
 }
 
-function ActionableControls({
-  item,
-  onShareAcceptedPending,
-}: {
-  item: SiteInboxItemDto;
-  onShareAcceptedPending: (owner: string) => void;
-}) {
+function ActionableControls({ item }: { item: SiteInboxItemDto }) {
   switch (item.kind) {
     case 'share_invite':
     case 'grant_invite':
-      return <ShareInviteControls item={item} onShareAcceptedPending={onShareAcceptedPending} />;
+      return <ShareInviteControls item={item} />;
+    // An answer to something I shared: only to read.
     case 'share_confirm':
-      return <ShareConfirmControls item={item} />;
+      return null;
     case 'org_invite':
       return <OrgInviteControls item={item} />;
     case 'org_invite_approve':
@@ -613,28 +580,19 @@ function ActionableControls({
   }
 }
 
-function ShareInviteControls({
-  item,
-  onShareAcceptedPending,
-}: {
-  item: SiteInboxItemDto;
-  onShareAcceptedPending: (owner: string) => void;
-}) {
+function ShareInviteControls({ item }: { item: SiteInboxItemDto }) {
   const [busy, setBusy] = useState<'accept' | 'decline' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const isGrant = item.kind === 'grant_invite';
   const targetId = isGrant ? asString(item.payload.grantId) : asString(item.payload.shareId);
-  const owner = item.actorUsername ?? asString(item.payload.ownerUsername) ?? translate('sharing.pendingSomeone');
 
   async function accept() {
     if (!targetId) return;
     setBusy('accept');
     setError(null);
     try {
-      const result = isGrant ? await acceptRelayGrant(targetId) : await acceptRelayShare(targetId);
-      if (result.pending) {
-        onShareAcceptedPending(owner);
-      }
+      if (isGrant) await acceptRelayGrant(targetId);
+      else await acceptRelayShare(targetId);
       announceSharingChanged();
       announceSiteInboxChanged();
     } catch (caught) {
@@ -683,141 +641,6 @@ function ShareInviteControls({
   );
 }
 
-function ShareConfirmControls({ item }: { item: SiteInboxItemDto }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [expectedCode, setExpectedCode] = useState('');
-  const [account, setAccount] = useState<PublicAccount | null>(null);
-  const [protectedDevice, setProtectedDevice] = useState(false);
-  const [ready, setReady] = useState(false);
-
-  const shareKind: ShareKind = item.payload.shareKind === 'grant' ? 'grant' : 'share';
-  const shareId = asString(item.payload.shareId) ?? '';
-  const row = item.payload.row as ShareRow | undefined;
-  const recipientUserId = asString(item.payload.recipientUserId) ?? row?.targetUserId ?? '';
-  const recipientUsername = asString(item.payload.recipientUsername) ?? item.actorUsername ?? '';
-  const payloadKeyId = asString(item.payload.recipientAccountKeyId);
-  const payloadPublicKey = asString(item.payload.recipientAccountPublicKey);
-  const deviceId = item.deviceId ?? row?.deviceId ?? '';
-  const deviceName = item.deviceName ?? row?.deviceName ?? deviceId;
-  const offline = row?.deviceConnected === false;
-
-  useEffect(() => {
-    let active = true;
-    setReady(false);
-    void (async () => {
-      const prot = deviceId ? await isProtectedSharingDevice(deviceId).catch(() => false) : false;
-      let acc: PublicAccount | null =
-        payloadKeyId && payloadPublicKey
-          ? { accountKeyId: payloadKeyId, accountPublicKey: payloadPublicKey }
-          : null;
-      if (!acc && shareId) {
-        acc = await recipientAccount(shareKind, shareId).catch(() => null);
-      }
-      const code = acc ? await safetyCode(acc.accountKeyId).catch(() => '') : '';
-      if (!active) return;
-      setProtectedDevice(prot);
-      setAccount(acc);
-      setExpectedCode(code);
-      setReady(true);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [deviceId, payloadKeyId, payloadPublicKey, shareId, shareKind]);
-
-  const unavailable = protectedDevice && offline
-    ? translate('inbox.shareConfirmOffline', { device: deviceName })
-    : undefined;
-
-  async function approve(confirmedCode: string) {
-    if (!shareId || !row) return;
-    setBusy(true);
-    setError(null);
-    try {
-      if (account) {
-        await confirmRecipient(account, recipientUserId);
-        if (protectedDevice) {
-          await syncDeviceGrant(shareKind, row, account);
-        }
-        await approveRelayShare(shareKind, shareId, confirmedCode);
-      } else {
-        await approveRelayShare(shareKind, shareId, null);
-      }
-      announceSharingChanged();
-      announceSiteInboxChanged();
-    } catch (caught) {
-      setError(actionError(caught));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function stopSharing() {
-    if (!shareId) return;
-    const confirmed = await confirmAsync({
-      title: translate('sharing.stopSharing'),
-      description: translate('sharing.stopSharingConfirm', { name: recipientUsername, device: deviceName }),
-      confirmLabel: translate('sharing.stopSharing'),
-      tone: 'danger',
-    });
-    if (!confirmed) return;
-    setBusy(true);
-    setError(null);
-    try {
-      if (shareKind === 'grant') await revokeRelayGrant(shareId);
-      else await revokeRelayShare(shareId);
-      announceSharingChanged();
-      announceSiteInboxChanged();
-    } catch (caught) {
-      setError(actionError(caught));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (ready && !account) {
-    return (
-      <div className="site-inbox-actions">
-        <p className="site-inbox-card-summary">
-          {translate('sharing.statePendingNoAccount', { name: recipientUsername })}
-        </p>
-        {!protectedDevice ? (
-          <button
-            type="button"
-            className="relay-button-primary min-h-9 px-3 py-1.5 text-xs"
-            disabled={busy}
-            onClick={() => void approve('')}
-          >
-            {translate('sharing.approveWithoutCode')}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className="relay-button-secondary min-h-9 px-3 py-1.5 text-xs"
-          disabled={busy}
-          onClick={() => void stopSharing()}
-        >
-          {translate('sharing.stopSharing')}
-        </button>
-        {error ? <ErrorMark message={error} /> : null}
-      </div>
-    );
-  }
-
-  return (
-    <SafetyCodeEntry
-      name={recipientUsername}
-      expected={expectedCode}
-      busy={busy || !ready}
-      unavailable={unavailable}
-      error={error ?? undefined}
-      onApprove={(code) => void approve(code)}
-      onStopSharing={() => void stopSharing()}
-    />
-  );
-}
-
 function OrgInviteControls({ item }: { item: SiteInboxItemDto }) {
   const [busy, setBusy] = useState<'accept' | 'decline' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -836,65 +659,19 @@ function OrgInviteControls({ item }: { item: SiteInboxItemDto }) {
       status: p.status === 'accepted' ? 'accepted' : 'sent',
       invitedByUsername: asString(p.invitedByUsername) ?? item.actorUsername,
       expiresAt: asString(p.expiresAt) ?? '',
-      requireSafetyCode: asBool(p.requireSafetyCode),
-      admins: Array.isArray(p.admins) ? (p.admins as InvitationAdmin[]) : [],
+      admins: Array.isArray(p.admins) ? (p.admins as MyInvitation['admins']) : [],
       rosterPin,
     };
   }, [item]);
 
-  const initialAdmin = useMemo(() => {
-    if (!invitation?.admins.length) return null;
-    return (
-      invitation.admins.find((a) => a.username && a.username === invitation.invitedByUsername) ??
-      invitation.admins[0]!
-    );
-  }, [invitation]);
-
-  const [selectedAdminKey, setSelectedAdminKey] = useState<string>(initialAdmin?.accountKeyId ?? '');
-  const [expectedCode, setExpectedCode] = useState('');
-
-  useEffect(() => {
-    if (initialAdmin?.accountKeyId && !selectedAdminKey) {
-      setSelectedAdminKey(initialAdmin.accountKeyId);
-    }
-  }, [initialAdmin, selectedAdminKey]);
-
-  const selectedAdmin = useMemo(
-    () => invitation?.admins.find((a) => a.accountKeyId === selectedAdminKey) ?? initialAdmin,
-    [invitation, selectedAdminKey, initialAdmin],
-  );
-
-  useEffect(() => {
-    let active = true;
-    if (!selectedAdmin) {
-      setExpectedCode('');
-      return;
-    }
-    void safetyCode(selectedAdmin.accountKeyId)
-      .then((code) => {
-        if (active) setExpectedCode(code);
-      })
-      .catch(() => {
-        if (active) setExpectedCode('');
-      });
-    return () => {
-      active = false;
-    };
-  }, [selectedAdmin]);
-
   if (!invitation) return null;
 
-  async function accept(confirmedCode?: string) {
+  async function accept() {
     if (!invitation) return;
     setBusy('accept');
     setError(null);
     try {
-      if (invitation.requireSafetyCode) {
-        if (!selectedAdmin || !confirmedCode) return;
-        await acceptInvitation(invitation, selectedAdmin.accountKeyId, confirmedCode);
-      } else {
-        await acceptInvitation(invitation);
-      }
+      await acceptInvitation(invitation);
       announceSiteInboxChanged();
     } catch (caught) {
       setError(actionError(caught));
@@ -915,49 +692,6 @@ function OrgInviteControls({ item }: { item: SiteInboxItemDto }) {
     } finally {
       setBusy(null);
     }
-  }
-
-  if (invitation.requireSafetyCode && selectedAdmin) {
-    const adminName = selectedAdmin.username ?? selectedAdmin.label;
-    return (
-      <>
-        {invitation.admins.length > 1 ? (
-          <div className="site-inbox-admin-picks" role="group" aria-label={translate('orgs.checkWhichAdmin')}>
-            {invitation.admins.map((admin) => (
-              <button
-                key={admin.accountKeyId}
-                type="button"
-                className="site-inbox-admin-pick"
-                aria-pressed={admin.accountKeyId === selectedAdmin.accountKeyId}
-                onClick={() => setSelectedAdminKey(admin.accountKeyId)}
-              >
-                {admin.username ?? admin.label}
-              </button>
-            ))}
-          </div>
-        ) : null}
-        <SafetyCodeEntry
-          name={adminName}
-          expected={expectedCode}
-          busy={busy !== null}
-          error={error ?? undefined}
-          mismatchText={translate('orgs.adminCodeMismatch', { name: adminName })}
-          onApprove={(code) => void accept(code)}
-          onStopSharing={() => void decline()}
-          stopLabel={translate('inbox.decline')}
-        />
-        <div className="site-inbox-actions">
-          <button
-            type="button"
-            className="relay-button-secondary min-h-9 px-3 py-1.5 text-xs"
-            disabled={busy !== null}
-            onClick={() => void decline()}
-          >
-            {busy === 'decline' ? translate('inbox.declining') : translate('inbox.decline')}
-          </button>
-        </div>
-      </>
-    );
   }
 
   return (
@@ -986,36 +720,16 @@ function OrgInviteControls({ item }: { item: SiteInboxItemDto }) {
 function OrgInviteApproveControls({ item }: { item: SiteInboxItemDto }) {
   const [busy, setBusy] = useState<'approve' | 'decline' | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [expectedCode, setExpectedCode] = useState('');
 
   const orgId = asString(item.payload.orgId) ?? item.orgId ?? '';
   const invitationId = asString(item.payload.invitationId) ?? '';
   const invitedUserId = asString(item.payload.invitedUserId) ?? '';
   const invitedUsername = asString(item.payload.invitedUsername) ?? item.actorUsername ?? '';
   const role = item.payload.role === 'admin' ? 'admin' : 'member';
-  const requireSafetyCode = asBool(item.payload.requireSafetyCode);
   const accountKeyId = asString(item.payload.accountKeyId);
   const accountPublicKey = asString(item.payload.accountPublicKey);
 
-  useEffect(() => {
-    let active = true;
-    if (!accountKeyId) {
-      setExpectedCode('');
-      return;
-    }
-    void safetyCode(accountKeyId)
-      .then((code) => {
-        if (active) setExpectedCode(code);
-      })
-      .catch(() => {
-        if (active) setExpectedCode('');
-      });
-    return () => {
-      active = false;
-    };
-  }, [accountKeyId]);
-
-  async function approve(code: string | null) {
+  async function approve() {
     if (!orgId || !invitationId || !invitedUserId || !accountKeyId || !accountPublicKey) return;
     setBusy('approve');
     setError(null);
@@ -1024,7 +738,6 @@ function OrgInviteApproveControls({ item }: { item: SiteInboxItemDto }) {
         orgId,
         invitationId,
         { userId: invitedUserId, accountKeyId, accountPublicKey, label: invitedUsername || invitedUserId },
-        code,
         role,
       );
       announceSiteInboxChanged();
@@ -1050,39 +763,13 @@ function OrgInviteApproveControls({ item }: { item: SiteInboxItemDto }) {
     }
   }
 
-  if (requireSafetyCode && accountKeyId && accountPublicKey) {
-    return (
-      <>
-        <SafetyCodeEntry
-          name={invitedUsername}
-          expected={expectedCode}
-          busy={busy !== null}
-          error={error ?? undefined}
-          onApprove={(code) => void approve(code)}
-          onStopSharing={() => void cancel()}
-          stopLabel={translate('inbox.decline')}
-        />
-        <div className="site-inbox-actions">
-          <button
-            type="button"
-            className="relay-button-secondary min-h-9 px-3 py-1.5 text-xs"
-            disabled={busy !== null}
-            onClick={() => void cancel()}
-          >
-            {busy === 'decline' ? translate('inbox.declining') : translate('inbox.decline')}
-          </button>
-        </div>
-      </>
-    );
-  }
-
   return (
     <div className="site-inbox-actions">
       <button
         type="button"
         className="relay-button-primary min-h-9 px-3 py-1.5 text-xs"
         disabled={busy !== null || !accountKeyId || !accountPublicKey}
-        onClick={() => void approve(null)}
+        onClick={() => void approve()}
       >
         {busy === 'approve' ? translate('inbox.approving') : translate('inbox.approve')}
       </button>
@@ -1493,19 +1180,10 @@ function HistoryFooter({
   item: SiteInboxItemDto;
   onClosePanel: () => void;
 }) {
-  if (item.status === 'accepted_waiting_confirm') {
-    return (
-      <div className="site-inbox-banner">
-        <span>{translate('inbox.waitingOwnerCheck')}</span>
-        <AccountSafetyCode />
-      </div>
-    );
-  }
   if (item.status === 'accepted_waiting_approval') {
     return (
       <div className="site-inbox-banner">
         <span>{translate('inbox.waitingAdminApproval')}</span>
-        <AccountSafetyCode hint={translate('orgs.yourCodeForAdmins')} />
       </div>
     );
   }
@@ -1549,14 +1227,23 @@ function HistoryFooter({
       </div>
     );
   }
-  if ((item.kind === 'share_invite' || item.kind === 'grant_invite') && item.status === 'accepted') {
+  if ((item.kind === 'share_invite' || item.kind === 'grant_invite') && item.status === 'accepted' && item.deviceId) {
+    const deviceId = item.deviceId;
+    const threadId = asString(item.payload.threadId);
     return (
       <div className="site-inbox-actions">
         <Link
-          className="site-inbox-link"
-          to="/desktop/devices?tab=shared"
-          onClick={onClosePanel}
+          className="relay-button-primary min-h-9 px-3 py-1.5 text-xs"
+          to={sharedAccessHref({ deviceId, threadId, scope: item.scope ?? null, workspaceId: asString(item.payload.workspaceId) })}
+          onClick={() => {
+            setSelectedRelayDeviceId(deviceId);
+            setSelectedRelayThreadId(threadId);
+            onClosePanel();
+          }}
         >
+          {translate('sharing.open')}
+        </Link>
+        <Link className="site-inbox-link" to="/desktop/devices?tab=shared" onClick={onClosePanel}>
           {translate('inbox.openDevices')}
         </Link>
       </div>
