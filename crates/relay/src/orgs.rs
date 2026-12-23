@@ -47,8 +47,7 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
           disabled_at TEXT,
           closed_at TEXT,
           roster_revision INTEGER NOT NULL DEFAULT 0,
-          forked_at_revision INTEGER,
-          require_safety_code INTEGER NOT NULL DEFAULT 1
+          forked_at_revision INTEGER
         );
         CREATE TABLE IF NOT EXISTS relay_org_rosters (
           org_id TEXT NOT NULL REFERENCES relay_orgs(id) ON DELETE CASCADE,
@@ -87,8 +86,8 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
           project_ids TEXT NOT NULL DEFAULT '[]',
           status TEXT NOT NULL CHECK (status IN ('sent','accepted','approved','declined','cancelled','expired')),
           created_at TEXT NOT NULL,
-          accepted_at TEXT, accepted_account_key_id TEXT, invitee_verified_at TEXT,
-          approved_at TEXT, verified_at TEXT,
+          accepted_at TEXT, accepted_account_key_id TEXT,
+          approved_at TEXT,
           expires_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS relay_org_invitations_user_idx ON relay_org_invitations(invited_user_id,status);
@@ -436,13 +435,12 @@ pub(crate) struct Org {
     pub(crate) closed_at: Option<String>,
     pub(crate) revision: i64,
     pub(crate) forked_at: Option<i64>,
-    pub(crate) require_code: bool,
 }
 
 pub(crate) fn load_org(conn: &Connection, id: &str) -> Option<Org> {
     conn.query_row(
         "SELECT id,name,first_admin_user_id,first_admin_declined_at,created_at,disabled_at,closed_at,
-                roster_revision,forked_at_revision,require_safety_code
+                roster_revision,forked_at_revision
          FROM relay_orgs WHERE id=?1",
         [id],
         |row| {
@@ -456,7 +454,6 @@ pub(crate) fn load_org(conn: &Connection, id: &str) -> Option<Org> {
                 closed_at: row.get(6)?,
                 revision: row.get(7)?,
                 forked_at: row.get(8)?,
-                require_code: row.get::<_, i64>(9)? == 1,
             })
         },
     )
@@ -610,7 +607,7 @@ fn stored_revocations(
 
 /// One entry of the org's own audit (admins read it), mirrored as an ID-only
 /// relay security event for the operator. `detail` holds IDs, roles, revisions
-/// and booleans only: never safety codes, signatures, keys or emails.
+/// and booleans only: never signatures, keys or emails.
 pub(crate) fn audit(
     conn: &Connection,
     org: &str,
@@ -945,7 +942,6 @@ pub(crate) fn org_json(conn: &Connection, org: &Org, role: Option<&str>) -> Valu
         "frozenAtRevision": org.forked_at,
         "closedAt": org.closed_at,
         "disabledAt": org.disabled_at,
-        "requireSafetyCode": org.require_code,
         "createdAt": org.created_at,
     })
 }
@@ -1040,7 +1036,6 @@ async fn read_org(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateOrgInput {
     name: Option<String>,
-    require_safety_code: Option<bool>,
 }
 
 async fn update_org(
@@ -1069,14 +1064,6 @@ async fn update_org(
         )
         .map_err(sql)?;
         changes.insert("renamed".into(), json!(true));
-    }
-    if let Some(require) = input.require_safety_code {
-        tx.execute(
-            "UPDATE relay_orgs SET require_safety_code=?2 WHERE id=?1",
-            params![org.id, require],
-        )
-        .map_err(sql)?;
-        changes.insert("requireSafetyCode".into(), json!(require));
     }
     if !changes.is_empty() {
         audit(
@@ -1660,51 +1647,21 @@ async fn leave_org(
     ok(json!({"ok": true}))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CodeInput {
-    safety_code: Option<String>,
+struct ConfirmMemberInput {
+    account_key_id: String,
 }
 
-/// Check a typed safety code against an account key. `required` follows the
-/// org's `requireSafetyCode`; a code that is given is always checked.
-fn check_code(
-    key: &str,
-    code: Option<&str>,
-    required: bool,
-    whose: &str,
-) -> std::result::Result<bool, Fail> {
-    match code {
-        Some(code) => {
-            if share_verification::normalize_code(code)
-                != share_verification::normalize_code(&share_verification::safety_code(key))
-            {
-                return Err(fail(
-                    StatusCode::CONFLICT,
-                    "safety_code_mismatch",
-                    &format!("This code does not match {whose} account key."),
-                ));
-            }
-            Ok(true)
-        }
-        None if required => Err(fail(
-            StatusCode::BAD_REQUEST,
-            "safety_code_required",
-            &format!("Enter the safety code of {whose} account key."),
-        )),
-        None => Ok(false),
-    }
-}
-
-/// An admin confirms a member's current account key by its safety code, for
-/// example after the member started their account over.
+/// An admin accepts a member's current account key, for example after the member
+/// started their account over. The admin names the key they were shown.
 async fn confirm_member(
     Path((org_id, user_id)): Path<(String, String)>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     bytes: Bytes,
 ) -> Api {
-    let input: CodeInput = body(&bytes)?;
+    let input: ConfirmMemberInput = body(&bytes)?;
     let conn = state.store.conn.lock().await;
     let caller = caller(&conn, &state, &headers)?;
     let org = admin_org(&conn, &caller, &org_id)?;
@@ -1720,7 +1677,13 @@ async fn confirm_member(
             "This member has no account key.",
         )
     })?;
-    let verified = check_code(&key, input.safety_code.as_deref(), true, "the member's")?;
+    if input.account_key_id != key {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "account_key_changed",
+            "This member's account key changed again; reload and confirm the current one.",
+        ));
+    }
     conn.execute(
         "UPDATE relay_org_members SET account_key_id=?3 WHERE org_id=?1 AND user_id=?2",
         params![org.id, user_id, key],
@@ -1732,7 +1695,7 @@ async fn confirm_member(
         Some(&caller.user.id),
         "member.key_confirmed",
         Some(&user_id),
-        json!({"verified": verified}),
+        Value::Null,
     );
     // A provisioner's owner confirmed under another key no longer holds the
     // delegation's key: the push retires it (`sandboxes::retire_stale`).
@@ -1900,7 +1863,7 @@ async fn list_org_invitations(
     let items: Vec<Value> = conn
         .prepare(
             "SELECT i.id,i.invited_login,i.role,i.project_ids,i.status,i.created_at,i.accepted_at,i.approved_at,
-                    i.verified_at,i.invitee_verified_at,i.expires_at,inv.username,
+                    i.expires_at,inv.username,
                     CASE WHEN i.status IN ('accepted','approved') THEN i.invited_user_id END,
                     CASE WHEN i.status IN ('accepted','approved') THEN u.username END
              FROM relay_org_invitations i
@@ -1911,7 +1874,7 @@ async fn list_org_invitations(
         .and_then(|mut stmt| {
             stmt.query_map([&org.id], |row| {
                 let status: String = row.get(4)?;
-                let expires: String = row.get(10)?;
+                let expires: String = row.get(8)?;
                 Ok(json!({
                     "id": row.get::<_, String>(0)?,
                     "login": row.get::<_, String>(1)?,
@@ -1921,12 +1884,10 @@ async fn list_org_invitations(
                     "createdAt": row.get::<_, String>(5)?,
                     "acceptedAt": row.get::<_, Option<String>>(6)?,
                     "approvedAt": row.get::<_, Option<String>>(7)?,
-                    "verifiedAt": row.get::<_, Option<String>>(8)?,
-                    "inviteeVerifiedAt": row.get::<_, Option<String>>(9)?,
                     "expiresAt": expires,
-                    "invitedByUsername": row.get::<_, Option<String>>(11)?,
-                    "userId": row.get::<_, Option<String>>(12)?,
-                    "username": row.get::<_, Option<String>>(13)?,
+                    "invitedByUsername": row.get::<_, Option<String>>(9)?,
+                    "userId": row.get::<_, Option<String>>(10)?,
+                    "username": row.get::<_, Option<String>>(11)?,
                 }))
             })?
             .collect()
@@ -1963,8 +1924,8 @@ async fn cancel_invitation(
     ok(json!({"ok": true}))
 }
 
-/// The org's current admins as an invitee checks them: who they are and the
-/// keys whose safety codes they compare.
+/// The org's current admins as an invitee sees them, and the roster head the
+/// invitee's browser pins.
 pub(crate) fn roster_admins(
     conn: &Connection,
     org: &Org,
@@ -2029,7 +1990,6 @@ fn invitations_for(conn: &Connection, caller: &Caller) -> std::result::Result<Ve
             "status": status,
             "invitedByUsername": by,
             "expiresAt": expires,
-            "requireSafetyCode": org.require_code,
             "admins": admins,
             "rosterPin": pin,
         }));
@@ -2067,14 +2027,13 @@ fn my_invitation(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AcceptInput {
-    admin_account_key_id: Option<String>,
-    safety_code: Option<String>,
     roster_pin: Option<records::RosterPin>,
 }
 
-/// The invitee accepts, confirming one admin's safety code (the mutual half of
-/// the check). The answer carries the roster chain for the invitee's browser
-/// to verify and pin.
+/// The invitee accepts. An invitation to join as a member makes them one at
+/// once; one to join as an admin waits for an admin to sign the roster revision
+/// that adds them (`approve_invitation`), which the relay cannot do. The answer
+/// carries the roster chain for the invitee's browser to verify and pin.
 async fn accept_invitation(
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -2084,52 +2043,46 @@ async fn accept_invitation(
     let input: AcceptInput = body(&bytes)?;
     let conn = state.store.conn.lock().await;
     let caller = caller(&conn, &state, &headers)?;
-    let (org, _) = my_invitation(&conn, &caller, &id, "sent")?;
+    let (org, role) = my_invitation(&conn, &caller, &id, "sent")?;
     let chain = chain(&conn, &org)?;
     if let Some(pin) = &input.roster_pin {
         if chain.check_pin(pin).is_err() || pin.revision != chain.head().revision {
             return Err(fail(
                 StatusCode::CONFLICT,
                 "roster_changed",
-                "The organization's admins changed; check their safety codes again",
+                "The organization's admins changed; reload the invitation",
             ));
         }
     }
-    let verified = match input.admin_account_key_id.as_deref() {
-        Some(key) => {
-            if !chain.is_admin(key) {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "not_an_admin",
-                    "That key is not one of the organization's admins",
-                ));
-            }
-            check_code(key, input.safety_code.as_deref(), true, "the admin's")?
-        }
-        None if org.require_code => {
-            return Err(fail(
-                StatusCode::BAD_REQUEST,
-                "safety_code_required",
-                "Enter the safety code of one of the organization's admins.",
-            ))
-        }
-        None => false,
-    };
+    if membership(&conn, &org.id, &caller.user.id).is_some_and(|m| !m.removed) {
+        return Err(already_member());
+    }
+    let joins = role == "member";
+    let status = if joins { "approved" } else { "accepted" };
     let now = now_rfc3339();
-    conn.execute(
-        "UPDATE relay_org_invitations SET status='accepted',accepted_at=?2,accepted_account_key_id=?3,
-           invitee_verified_at=CASE WHEN ?4 THEN ?2 END WHERE id=?1",
-        params![id, now, caller.key_id, verified],
+    let tx = conn.unchecked_transaction().map_err(sql)?;
+    tx.execute(
+        "UPDATE relay_org_invitations SET status=?2,accepted_at=?3,accepted_account_key_id=?4,
+           approved_at=CASE WHEN ?5 THEN ?3 END WHERE id=?1",
+        params![id, status, now, caller.key_id, joins],
     )
     .map_err(sql)?;
-    audit(
-        &conn,
-        &org.id,
-        Some(&caller.user.id),
-        "invitation.accepted",
-        Some(&id),
-        json!({"verified": verified}),
-    );
+    let record = |action: &str, subject: &str, details: Value| {
+        audit(
+            &tx,
+            &org.id,
+            Some(&caller.user.id),
+            action,
+            Some(subject),
+            details,
+        );
+    };
+    record("invitation.accepted", &id, Value::Null);
+    if joins {
+        add_member(&tx, &org.id, &caller.user.id, &caller.key_id, &now)?;
+        record("member.added", &caller.user.id, json!({"role": "member"}));
+    }
+    tx.commit().map_err(sql)?;
     let rosters: Vec<Value> = chain
         .revisions()
         .iter()
@@ -2137,11 +2090,37 @@ async fn accept_invitation(
         .collect();
     ok(json!({
         "id": id,
-        "status": "accepted",
+        "status": status,
         "orgId": org.id,
         "rosters": rosters,
         "rosterPin": chain.head_pin(),
     }))
+}
+
+fn already_member() -> Fail {
+    fail(
+        StatusCode::CONFLICT,
+        "already_member",
+        "This person is already a member",
+    )
+}
+
+/// Makes `user` a member with the account key they accepted with.
+fn add_member(
+    conn: &Connection,
+    org: &str,
+    user: &str,
+    key: &str,
+    now: &str,
+) -> std::result::Result<(), Fail> {
+    conn.execute(
+        "INSERT INTO relay_org_members(org_id,user_id,role,account_key_id,joined_at) VALUES (?1,?2,'member',?3,?4)
+         ON CONFLICT(org_id,user_id) DO UPDATE SET role='member',account_key_id=excluded.account_key_id,
+           joined_at=excluded.joined_at,removed_at=NULL",
+        params![org, user, key, now],
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 
 async fn decline_invitation(
@@ -2222,14 +2201,14 @@ async fn invitation_account(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApproveInput {
-    safety_code: Option<String>,
     /// Roster revision n+1 adding the invitee as an admin, signed by the
     /// approving admin. Only for an invitation whose role is `admin`.
     roster: Option<Value>,
 }
 
-/// The admin confirms the invitee's safety code; the invitee becomes a member
-/// whose account key is the one confirmed.
+/// An admin finishes an accepted invitation that needs their signature: one to
+/// join as an admin. (Members join by accepting; an invitation to join as a
+/// member that an older relay left accepted is finished here too.)
 ///
 /// An invitation with role `admin` said "join as admin", so the invitee's
 /// acceptance is their consent: the approving admin may send `roster`, the
@@ -2251,11 +2230,7 @@ async fn approve_invitation(
     org.writable()?;
     let (user, accepted_key, role, projects) = accepted_invitation(&conn, &org, &id)?;
     if membership(&conn, &org.id, &user).is_some_and(|m| !m.removed) {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "already_member",
-            "This person is already a member",
-        ));
+        return Err(already_member());
     }
     let current = account_key(&conn, &user).map(|(key, _)| key);
     let key =
@@ -2281,28 +2256,16 @@ async fn approve_invitation(
             "This invitation asks them to join as a member; invite them to become an admin after they join",
         ));
     }
-    let verified = check_code(
-        &key,
-        input.safety_code.as_deref(),
-        org.require_code,
-        "the invitee's",
-    )?;
     let now = now_rfc3339();
     let tx = conn.unchecked_transaction().map_err(sql)?;
-    tx.execute(
-        "INSERT INTO relay_org_members(org_id,user_id,role,account_key_id,joined_at) VALUES (?1,?2,'member',?3,?4)
-         ON CONFLICT(org_id,user_id) DO UPDATE SET role='member',account_key_id=excluded.account_key_id,
-           joined_at=excluded.joined_at,removed_at=NULL",
-        params![org.id, user, key, now],
-    )
-    .map_err(sql)?;
+    add_member(&tx, &org.id, &user, &key, &now)?;
     let promoted = match &input.roster {
         Some(value) => Some(approve_as_admin(&tx, &org, &caller, value, &user, &key)?),
         None => None,
     };
     tx.execute(
-        "UPDATE relay_org_invitations SET status='approved',approved_at=?2,verified_at=CASE WHEN ?3 THEN ?2 END WHERE id=?1",
-        params![id, now, verified],
+        "UPDATE relay_org_invitations SET status='approved',approved_at=?2 WHERE id=?1",
+        params![id, now],
     )
     .map_err(sql)?;
     audit(
@@ -2311,7 +2274,7 @@ async fn approve_invitation(
         Some(&caller.user.id),
         "invitation.approved",
         Some(&id),
-        json!({"verified": verified}),
+        Value::Null,
     );
     let joined_as = if promoted.is_some() {
         "admin"
@@ -2333,20 +2296,12 @@ async fn approve_invitation(
     if promoted.is_some() {
         crate::org_access::schedule_org_push(&state, &org.id);
     }
-    let verified_at: Option<String> = conn
-        .query_row(
-            "SELECT verified_at FROM relay_org_invitations WHERE id=?1",
-            [&id],
-            |row| row.get(0),
-        )
-        .map_err(sql)?;
     let mut answer = json!({
         "id": id,
         "status": "approved",
         "userId": user,
         "role": joined_as,
         "accountKeyId": key,
-        "verifiedAt": verified_at,
         "invitedRole": role,
         "projects": projects,
     });
@@ -3249,7 +3204,7 @@ async fn put_project_member(
         fail(
             StatusCode::CONFLICT,
             "member_unconfirmed",
-            "Confirm this member's safety code first",
+            "Confirm this member's account key first",
         )
     })?;
     if account_key(&conn, &user_id)
@@ -3260,7 +3215,7 @@ async fn put_project_member(
         return Err(fail(
             StatusCode::CONFLICT,
             "account_key_changed",
-            "This member's account key changed; confirm their new safety code first",
+            "This member's account key changed; confirm their new key first",
         ));
     }
     let chain = chain(&conn, org)?;

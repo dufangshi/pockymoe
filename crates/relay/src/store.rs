@@ -760,7 +760,7 @@ impl RelayStore {
         device_tokens::migrate(&conn, &session_secret)?;
         auth_factors::ensure_schema(&conn)?;
         share_activity::ensure_schema(&conn)?;
-        share_verification::ensure_schema(&conn)?;
+        share_invitations::ensure_schema(&conn)?;
         crate::orgs::ensure_schema(&conn)?;
         crate::org_access::ensure_schema(&conn)?;
         crate::org_devices::ensure_schema(&conn)?;
@@ -774,6 +774,7 @@ impl RelayStore {
         notification_scope::ensure_schema(&conn)?;
         workbench::ensure_schema(&conn)?;
         preferences::ensure_schema(&conn)?;
+        share_invitations::drop_owner_check(&conn)?;
         crate::model_pricing::ensure_schema(&conn)?;
         thread_groups::ensure_schema(&conn)?;
         upstream_catalog::ensure_schema(&conn)?;

@@ -35,8 +35,8 @@ mod security;
 mod session_renewal;
 mod share_activity;
 mod share_input;
+mod share_invitations;
 mod share_presence;
-mod share_verification;
 mod site_inbox;
 mod socket_queue;
 mod store;
@@ -322,7 +322,7 @@ pub async fn serve() -> Result<()> {
             patch(update_grant).delete(revoke_grant),
         )
         .route("/relay/grants/{grant_id}/leave", post(leave_grant))
-        .merge(share_verification::routes())
+        .merge(share_invitations::routes())
         .merge(site_inbox::routes())
         .merge(orgs::routes())
         .merge(org_access::routes())
@@ -2437,33 +2437,19 @@ fn effective_access(
 /// access; the others only explain a refusal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowState {
-    /// Accepted by the recipient and past the safety-code check.
-    Live = 0,
-    /// Accepted by the recipient, waiting for the owner's safety-code check.
-    Check = 1,
-    /// Not accepted (or declined) by the recipient yet.
-    Invitation = 2,
+    /// Accepted by the recipient.
+    Live,
+    /// Not accepted by the recipient yet.
+    Invitation,
 }
 
-/// The same rules over shares and grants that wait for the owner's safety-code
-/// check; they give no access, only the reason for a refusal.
-fn pending_access(
-    conn: &Connection,
-    lineage: &thread_groups::Lineage,
-    user_id: &str,
-    device_id: &str,
-    thread_id: Option<&str>,
-    workspace_id: Option<&str>,
-) -> Option<EffectiveAccess> {
-    access_rows(
-        conn,
-        lineage,
-        user_id,
-        device_id,
-        thread_id,
-        workspace_id,
-        RowState::Check,
-    )
+impl RowState {
+    const fn acceptance(self) -> &'static str {
+        match self {
+            Self::Live => "accepted",
+            Self::Invitation => "pending",
+        }
+    }
 }
 
 /// The same rules over shares and grants the recipient has not accepted yet
@@ -2533,8 +2519,8 @@ impl AccessVia {
 /// merged by highest scope and access (`merge_access`): access from shares,
 /// grants, projects and org devices is a union, and neither narrows another.
 /// Project rows are the member's role clamped to each live attachment's ceiling
-/// (`org_access::project_rows`); project and org-device rows never wait for a
-/// safety code or an acceptance, so only `Live` lookups read them. The second
+/// (`org_access::project_rows`); project and org-device rows never wait for an
+/// acceptance, so only `Live` lookups read them. The second
 /// value is the project or org-device row the answer's representative came
 /// from, if any, else the first such row that matched. Thread ancestry and
 /// workspaces come from the in-memory `lineage`; each live row's expiry is
@@ -2571,8 +2557,7 @@ fn access_detail(
              FROM relay_shares
              WHERE target_user_id=?1 AND device_id=?2 AND thread_id IN (?3,?6,?7,?8)
                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?4)
-               AND (CASE WHEN ?5=2 THEN acceptance_state='pending'
-                         ELSE pending=?5 AND acceptance_state='accepted' END)
+               AND acceptance_state=?5
              ORDER BY created_at DESC LIMIT 1",
         )
         .and_then(|mut stmt| {
@@ -2582,7 +2567,7 @@ fn access_detail(
                     device_id,
                     thread_id,
                     now,
-                    state as i64,
+                    state.acceptance(),
                     first,
                     second,
                     third
@@ -2620,10 +2605,9 @@ fn access_detail(
              WHERE target_user_id=?1 AND device_id=?2 AND workspace_id=?3
                AND workspace_access<>'none' AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at>?4)
-               AND (CASE WHEN ?5=2 THEN acceptance_state='pending'
-                         ELSE pending=?5 AND acceptance_state='accepted' END)
+               AND acceptance_state=?5
              ORDER BY created_at DESC LIMIT 1",
-            params![user_id, device_id, workspace_id, now, state as i64],
+            params![user_id, device_id, workspace_id, now, state.acceptance()],
             |row| {
                 if let Some(expires) = row.get::<_, Option<String>>(5)? {
                     authz::note_expiry_text(&expires);
@@ -2659,30 +2643,32 @@ fn access_detail(
              FROM relay_access_grants
              WHERE target_user_id=?1 AND device_id=?2 AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at>?3)
-               AND (CASE WHEN ?4=2 THEN acceptance_state='pending'
-                         ELSE pending=?4 AND acceptance_state='accepted' END)
+               AND acceptance_state=?4
              ORDER BY CASE scope WHEN 'device' THEN 3 WHEN 'workspace' THEN 2 ELSE 1 END DESC,
                       created_at DESC",
         )
         .ok()?;
     let rows = stmt
-        .query_map(params![user_id, device_id, now, state as i64], |row| {
-            if let Some(expires) = row.get::<_, Option<String>>(10)? {
-                authz::note_expiry_text(&expires);
-            }
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, i64>(9)?,
-            ))
-        })
+        .query_map(
+            params![user_id, device_id, now, state.acceptance()],
+            |row| {
+                if let Some(expires) = row.get::<_, Option<String>>(10)? {
+                    authz::note_expiry_text(&expires);
+                }
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                ))
+            },
+        )
         .ok()?;
     // The device reports which workspace each thread is in; a workspace grant
     // reaches a thread only through that report.
@@ -2887,12 +2873,12 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
             "SELECT id,'share', 'thread',thread_id,workspace_id,thread_access,workspace_access
          FROM relay_shares WHERE target_user_id=?1 AND device_id=?2
            AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
-           AND pending=0 AND acceptance_state='accepted'
+           AND acceptance_state='accepted'
          UNION ALL
          SELECT id,'grant',scope,thread_id,workspace_id,thread_access,workspace_access
          FROM relay_access_grants WHERE target_user_id=?1 AND device_id=?2
            AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
-           AND pending=0 AND acceptance_state='accepted'
+           AND acceptance_state='accepted'
            -- access::supported_grant_shape: a device grant covers all workspaces.
            AND (scope<>'device' OR workspace_scope='all')
          LIMIT 1",
@@ -3045,7 +3031,7 @@ fn profile_access(conn: &Connection, user: &str, device: &str) -> Option<Effecti
             "SELECT id,scope,workspace_id,workspace_scope,thread_access,workspace_access
              FROM relay_access_grants
              WHERE target_user_id=?1 AND device_id=?2 AND own_profile=1 AND can_create_threads=1
-               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3) AND pending=0
+               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
                AND acceptance_state='accepted'
              ORDER BY CASE scope WHEN 'device' THEN 2 ELSE 1 END DESC, created_at DESC",
         )
@@ -3127,7 +3113,7 @@ async fn relay_access(
         }))
         .into_response();
     }
-    if let Some(refusal) = share_verification::refusal(
+    if let Some(refusal) = share_invitations::refusal(
         &conn,
         &state.store.lineage,
         &user.id,
@@ -3158,8 +3144,7 @@ async fn relay_access(
 }
 
 // Portal rows come from one query each: the device's current name (the share's
-// snapshot once the device is gone) and the safety-code state are joined in,
-// never looked up row by row.
+// snapshot once the device is gone) is joined in, never looked up row by row.
 fn relay_shares_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value> {
     let acceptance_filter = if column == "target_user_id" {
         " AND s.acceptance_state='accepted'"
@@ -3170,7 +3155,7 @@ fn relay_shares_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
         "SELECT s.id,s.owner_user_id,s.owner_username,s.target_user_id,s.target_username,s.device_id,
                 COALESCE(d.name,s.device_name),
                 s.thread_id,s.thread_title,s.workspace_id,s.workspace_label,s.label,s.thread_access,
-                s.workspace_access,s.created_at,s.revoked_at,s.expires_at,s.pending,s.verified_at,
+                s.workspace_access,s.created_at,s.revoked_at,s.expires_at,
                 s.acceptance_state,s.accepted_at,s.declined_at
          FROM relay_shares s LEFT JOIN relay_devices d ON d.id=s.device_id
          WHERE s.{column}=?1 AND s.revoked_at IS NULL{acceptance_filter}
@@ -3198,11 +3183,9 @@ fn relay_shares_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
             "createdAt": row.get::<_, String>(14)?,
             "revokedAt": row.get::<_, Option<String>>(15)?,
             "expiresAt": row.get::<_, Option<String>>(16)?,
-            "pending": row.get::<_, i64>(17)? != 0,
-            "verifiedAt": row.get::<_, Option<String>>(18)?,
-            "acceptanceState": row.get::<_, String>(19)?,
-            "acceptedAt": row.get::<_, Option<String>>(20)?,
-            "declinedAt": row.get::<_, Option<String>>(21)?
+            "acceptanceState": row.get::<_, String>(17)?,
+            "acceptedAt": row.get::<_, Option<String>>(18)?,
+            "declinedAt": row.get::<_, Option<String>>(19)?
         }))
     })
     .ok()
@@ -3223,7 +3206,7 @@ fn relay_grants_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
                 COALESCE(d.name,g.device_name),
                 g.scope,g.thread_id,g.thread_title,g.workspace_id,g.workspace_label,g.workspace_scope,
                 g.workspace_ids,g.label,g.thread_access,g.workspace_access,g.can_create_threads,
-                g.created_at,g.revoked_at,g.expires_at,g.pending,g.verified_at,
+                g.created_at,g.revoked_at,g.expires_at,
                 g.acceptance_state,g.accepted_at,g.declined_at,g.own_profile
          FROM relay_access_grants g LEFT JOIN relay_devices d ON d.id=g.device_id
          WHERE g.{column}=?1 AND g.revoked_at IS NULL{acceptance_filter}
@@ -3256,12 +3239,10 @@ fn relay_grants_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
             "createdAt": row.get::<_, String>(18)?,
             "revokedAt": row.get::<_, Option<String>>(19)?,
             "expiresAt": row.get::<_, Option<String>>(20)?,
-            "pending": row.get::<_, i64>(21)? != 0,
-            "verifiedAt": row.get::<_, Option<String>>(22)?,
-            "acceptanceState": row.get::<_, String>(23)?,
-            "acceptedAt": row.get::<_, Option<String>>(24)?,
-            "declinedAt": row.get::<_, Option<String>>(25)?,
-            "ownProfile": row.get::<_, i64>(26)? == 1
+            "acceptanceState": row.get::<_, String>(21)?,
+            "acceptedAt": row.get::<_, Option<String>>(22)?,
+            "declinedAt": row.get::<_, Option<String>>(23)?,
+            "ownProfile": row.get::<_, i64>(24)? == 1
         }))
     })
     .ok()
@@ -3716,43 +3697,37 @@ async fn create_share(
     };
     let id = Uuid::new_v4().to_string();
     let created_at = now_rfc3339();
-    // The row is written in its final state: a share that waits for the
-    // safety-code check never exists, even briefly, as an active one.
-    let created = share_verification::insert_new(&conn, false, &owner.id, |tx, pending| {
-        tx.execute(
-            "INSERT INTO relay_shares
+    // Written waiting for the recipient's answer: it is never active before that.
+    let created = conn.execute(
+        "INSERT INTO relay_shares
          (id,owner_user_id,owner_username,target_user_id,target_username,device_id,device_name,
           thread_id,thread_title,workspace_id,workspace_label,label,thread_access,workspace_access,
-          created_at,revoked_at,expires_at,pending,acceptance_state)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,?16,?17,'pending')",
-            params![
-                id,
-                owner.id,
-                owner.username,
-                target_id,
-                target_username,
-                device_id,
-                device_name,
-                thread_id,
-                body.thread_title,
-                body.workspace_id,
-                body.workspace_label,
-                body.label,
-                thread_access,
-                workspace_access,
-                created_at,
-                expires_at,
-                pending,
-            ],
-        )
-    });
-    let pending = match created {
-        Ok(pending) => pending,
-        Err(response) => return *response,
-    };
+          created_at,revoked_at,expires_at,acceptance_state)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,?16,'pending')",
+        params![
+            id,
+            owner.id,
+            owner.username,
+            target_id,
+            target_username,
+            device_id,
+            device_name,
+            thread_id,
+            body.thread_title,
+            body.workspace_id,
+            body.workspace_label,
+            body.label,
+            thread_access,
+            workspace_access,
+            created_at,
+            expires_at,
+        ],
+    );
+    if let Err(error) = created {
+        return share_invitations::creation_failure(false, &error);
+    }
     security::audit(&conn, Some(&owner.id), "share.created", Some(&id));
     Json(json!({
-        "pending": pending,
         "acceptanceState": "pending",
         "acceptedAt": Value::Null,
         "declinedAt": Value::Null,
@@ -4099,14 +4074,13 @@ async fn create_grant(
     let created_at = now_rfc3339();
     let workspace_ids = serde_json::to_string(&body.workspace_ids.clone().unwrap_or_default())
         .unwrap_or_else(|_| "[]".to_string());
-    let created = share_verification::insert_new(&conn, true, &owner.id, |tx, pending| {
-        tx.execute(
+    let created = conn.execute(
         "INSERT INTO relay_access_grants
          (id,owner_user_id,owner_username,target_user_id,target_username,device_id,device_name,
           scope,thread_id,thread_title,workspace_id,workspace_label,workspace_scope,workspace_ids,label,
-          thread_access,workspace_access,can_create_threads,created_at,revoked_at,expires_at,pending,acceptance_state,
+          thread_access,workspace_access,can_create_threads,created_at,revoked_at,expires_at,acceptance_state,
           own_profile)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?19,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?20,'pending',?21)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?19,?11,?12,?13,?14,?15,?16,?17,NULL,?18,'pending',?20)",
         params![
             id,
             owner.id,
@@ -4127,17 +4101,14 @@ async fn create_grant(
             created_at,
             expires_at,
             body.workspace_label,
-            pending,
             own_profile as i64,
         ],
-    )
-    });
-    let pending = match created {
-        Ok(pending) => pending,
-        Err(response) => return *response,
-    };
+    );
+    if let Err(error) = created {
+        return share_invitations::creation_failure(true, &error);
+    }
     security::audit(&conn, Some(&owner.id), "grant.created", Some(&id));
-    Json(json!({ "id": id, "pending": pending, "acceptanceState": "pending", "acceptedAt": Value::Null, "declinedAt": Value::Null })).into_response()
+    Json(json!({ "id": id, "acceptanceState": "pending", "acceptedAt": Value::Null, "declinedAt": Value::Null })).into_response()
 }
 
 async fn list_grants(
@@ -4357,17 +4328,6 @@ async fn device_presence(
                 .access(&user.id, &device_id, thread, workspace)
                 .await
                 .is_some()
-                // A share that waits for the safety-code check still shows
-                // whether its device is online.
-                || pending_access(
-                    &*state.store.read().await,
-                    &state.store.lineage,
-                    &user.id,
-                    &device_id,
-                    thread,
-                    workspace,
-                )
-                .is_some()
         }
     };
     if !allowed {
@@ -4458,9 +4418,9 @@ async fn device_api(
             .await
         {
             Some(access) => (user.id, user.username, access),
-            // Shared access that waits for the owner's safety-code check says so.
+            // Shared access the recipient has not accepted yet says so.
             None => {
-                return share_verification::path_refusal(
+                return share_invitations::path_refusal(
                     &*state.store.read().await,
                     &state.store.lineage,
                     &user.id,

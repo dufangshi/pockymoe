@@ -1635,7 +1635,7 @@ async fn rotated_admin_member_and_owner_keys_end_what_the_old_keys_signed() {
         Method::POST,
         &format!("/relay/orgs/{}/members/{}/confirm", w.org, uid("admin2")),
         "founder",
-        Some(json!({"safetyCode": share_verification::safety_code(&admin2.account_key_id)})),
+        Some(json!({"accountKeyId": admin2.account_key_id})),
     )
     .await;
     let r3 = roster_of(

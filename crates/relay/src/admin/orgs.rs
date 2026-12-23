@@ -17,7 +17,6 @@ fn org_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         closed_at: row.get(6)?,
         revision: row.get(7)?,
         forked_at: row.get(8)?,
-        require_code: true,
     };
     Ok(json!({
         "id": org.id,
