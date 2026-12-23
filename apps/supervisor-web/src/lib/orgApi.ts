@@ -9,14 +9,14 @@ export type OrgStateName = 'awaitingGenesis' | 'active' | 'frozen' | 'closed' | 
 export interface OrgSummary {
   id: string; name: string; role: 'admin' | 'member' | null; state: OrgStateName; awaitingGenesis: boolean;
   rosterRevision: number; rosterHash: string | null; frozenAtRevision: number | null; closedAt: string | null;
-  disabledAt: string | null; requireSafetyCode: boolean; createdAt: string;
+  disabledAt: string | null; createdAt: string;
   /** Before the genesis: the relay operator named me its first admin. */
   namedFirstAdmin?: boolean; memberCount?: number; projectCount?: number; deviceCount?: number;
 }
 export interface InvitationAdmin { userId: string; username: string | null; label: string; accountKeyId: string; accountPublicKey: string }
 export interface MyInvitation {
   id: string; orgId: string; orgName: string; role: 'admin' | 'member'; status: 'sent' | 'accepted';
-  invitedByUsername: string | null; expiresAt: string; requireSafetyCode: boolean; admins: InvitationAdmin[]; rosterPin: RosterPin;
+  invitedByUsername: string | null; expiresAt: string; admins: InvitationAdmin[]; rosterPin: RosterPin;
 }
 export interface OrgMember {
   userId: string; username: string; role: 'admin' | 'member';
@@ -26,7 +26,7 @@ export interface OrgMember {
 export interface OrgInvitation {
   id: string; login: string; role: 'admin' | 'member'; projects: { projectId: string; role: string }[];
   status: 'sent' | 'accepted' | 'approved' | 'declined' | 'cancelled' | 'expired';
-  createdAt: string; acceptedAt: string | null; approvedAt: string | null; verifiedAt: string | null; inviteeVerifiedAt: string | null;
+  createdAt: string; acceptedAt: string | null; approvedAt: string | null;
   expiresAt: string; invitedByUsername: string | null; userId: string | null; username: string | null;
 }
 export interface OrgAdminInvitation {
@@ -122,7 +122,7 @@ const deviceTransport = <T>(deviceId: string, path: string, init?: RequestInit) 
 export const orgApi = {
   list: () => relay<{ orgs: OrgSummary[]; invitations: MyInvitation[] }>('orgs'),
   org: (orgId: string) => relay<OrgSummary>(`orgs/${id(orgId)}`),
-  updateOrg: (orgId: string, body: { name?: string; requireSafetyCode?: boolean }) => relay<OrgSummary>(`orgs/${id(orgId)}`, json('PATCH', body)),
+  updateOrg: (orgId: string, body: { name?: string }) => relay<OrgSummary>(`orgs/${id(orgId)}`, json('PATCH', body)),
   state: (orgId: string) => relay<OrgStateRecord>(`orgs/${id(orgId)}/state`),
   submitRoster: (orgId: string, roster: Roster) => relay<{ org: OrgSummary; unchanged: boolean; rosterPin: RosterPin }>(`orgs/${id(orgId)}/rosters`, json('POST', { roster })),
   declineGenesis: (orgId: string) => relay<{ ok: true; status: 'declined' }>(`orgs/${id(orgId)}/genesis/decline`, json('POST')),
@@ -133,16 +133,16 @@ export const orgApi = {
   cancelAdminInvitation: (orgId: string, invitationId: string) => relay<{ ok: true }>(`orgs/${id(orgId)}/admin-invitations/${id(invitationId)}`, json('DELETE')),
   members: (orgId: string) => relay<{ members: OrgMember[] }>(`orgs/${id(orgId)}/members`),
   removeMember: (orgId: string, userId: string, body: { roster?: Roster; revocations: OrgRevocation[] }) => relay<{ ok: true }>(`orgs/${id(orgId)}/members/${id(userId)}`, json('DELETE', body)),
-  confirmMember: (orgId: string, userId: string, safetyCode: string) => relay<{ userId: string; accountKeyId: string }>(`orgs/${id(orgId)}/members/${id(userId)}/confirm`, json('POST', { safetyCode })),
+  confirmMember: (orgId: string, userId: string, accountKeyId: string) => relay<{ userId: string; accountKeyId: string }>(`orgs/${id(orgId)}/members/${id(userId)}/confirm`, json('POST', { accountKeyId })),
   leave: (orgId: string, roster?: Roster) => relay<{ ok: true }>(`orgs/${id(orgId)}/leave`, json('POST', roster ? { roster } : {})),
   invitations: (orgId: string) => relay<{ invitations: OrgInvitation[] }>(`orgs/${id(orgId)}/invitations`),
   invite: (orgId: string, login: string, role: 'admin' | 'member') => relay<{ ok: true }>(`orgs/${id(orgId)}/invitations`, json('POST', { login, role, projects: [] })),
   cancelInvitation: (orgId: string, invitationId: string) => relay<{ ok: true }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}`, json('DELETE')),
   invitationAccount: (orgId: string, invitationId: string) => relay<{ accountKeyId: string; accountPublicKey: string }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}/recipient-account`),
   /** `roster` (revision n+1 adding the invitee) only for an invitation whose role is admin; the relay commits it with the approval. */
-  approveInvitation: (orgId: string, invitationId: string, safetyCode: string | null, roster?: Roster) => relay<{ userId: string; role: 'admin' | 'member'; invitedRole: 'admin' | 'member'; accountKeyId: string; rosterPin?: RosterPin }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}/approve`, json('POST', { ...(safetyCode ? { safetyCode } : {}), ...(roster ? { roster } : {}) })),
+  approveInvitation: (orgId: string, invitationId: string, roster?: Roster) => relay<{ userId: string; role: 'admin' | 'member'; invitedRole: 'admin' | 'member'; accountKeyId: string; rosterPin?: RosterPin }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}/approve`, json('POST', roster ? { roster } : {})),
   myInvitations: () => relay<{ invitations: MyInvitation[] }>('invitations'),
-  accept: (invitationId: string, body: { adminAccountKeyId?: string; safetyCode?: string; rosterPin: RosterPin }) => relay<{ orgId: string; rosters: Roster[]; rosterPin: RosterPin }>(`invitations/${id(invitationId)}/accept`, json('POST', body)),
+  accept: (invitationId: string, body: { rosterPin: RosterPin }) => relay<{ orgId: string; rosters: Roster[]; rosterPin: RosterPin }>(`invitations/${id(invitationId)}/accept`, json('POST', body)),
   decline: (invitationId: string) => relay<{ status: 'declined' }>(`invitations/${id(invitationId)}/decline`, json('POST')),
   projects: (orgId: string) => relay<{ projects: OrgProject[] }>(`orgs/${id(orgId)}/projects`),
   createProject: (orgId: string, name: string) => relay<OrgProject>(`orgs/${id(orgId)}/projects`, json('POST', { name })),
@@ -173,7 +173,7 @@ export const announceOrgsChanged = () => window.dispatchEvent(new Event(ORGS_CHA
 const KNOWN = new Set(['account_key_changed', 'admin_invitation_required', 'admin_not_member', 'already_admin', 'already_member', 'genesis_declined', 'genesis_signer_mismatch', 'invitation_limit',
   'last_admin', 'member_unconfirmed', 'not_an_admin', 'org_admin_required', 'org_awaiting_genesis', 'org_closed', 'org_disabled',
   'org_fork', 'org_frozen', 'project_closed', 'project_limit', 'project_name_taken', 'recipient_account_missing', 'revocation_limit',
-  'roster_changed', 'roster_pin_mismatch', 'roster_below_pin', 'safety_code_mismatch', 'safety_code_required', 'stale_certificate',
+  'roster_changed', 'roster_pin_mismatch', 'roster_below_pin', 'stale_certificate',
   'org_signer_not_admin', 'org_bad_signature', 'key_unverified', 'chain_invalid', 'not_admin_here', 'channel_exists', 'channel_limit',
   'channel_same_project', 'device_in_other_org', 'already_attached', 'sandbox_device', 'stale_policy']);
 

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { fixture, browserRequest, ok, sendPrompt, sockets, screenshot, shareDialog, approveGrant, unlock, type Device } from './helpers/account-key-fixture';
+import { fixture, browserRequest, ok, sendPrompt, sockets, screenshot, shareDialog, finishShare, acceptInvitation, unlock, type Device } from './helpers/account-key-fixture';
 
 // No auth material enters traces, videos or automatic failure screenshots.
 test.use({ trace: 'off', video: 'off', screenshot: 'off', actionTimeout: 15_000 });
@@ -13,16 +13,13 @@ test('signed sharing, invite pins, revocation and account-certified peers', asyn
     expect(recipient.accountKeyId).not.toBe(owner.accountKeyId);
     const d1 = await f.device(owner, 1);
     await f.bind(owner, d1);
-    // The safety-code check off: the grant is signed when the share is created
-    // (workspace-sharing.spec.ts covers the check itself).
-    ok(await f.api('/relay/account/preferences', 'PATCH', { requireSafetyCode: false }, owner.cookie), 'Safety-code check off');
     await owner.page.goto(d1.url);
     await sendPrompt(owner.page, 'SIGNED_HISTORY');
     const dialog = await shareDialog(owner.page, d1.url);
     await dialog.getByPlaceholder('username or email').fill('signed-recipient');
     await expect(dialog.getByRole('radio', { name: 'View only', exact: true })).toBeChecked();
     await dialog.getByRole('button', { name: 'Share this thread', exact: true }).click();
-    await approveGrant(owner.page, owner.password, true);
+    await finishShare(owner.page, owner.password);
     await expect(dialog.getByText('signed-recipient', { exact: true })).toBeVisible();
     const portal = ok(await f.api('/relay/portal', 'GET', undefined, owner.cookie), 'Owner shares');
     const share = portal.sharedByMe.find((row: any) => row.threadId === d1.thread && row.targetUserId === recipient.userId);
@@ -34,12 +31,8 @@ test('signed sharing, invite pins, revocation and account-certified peers', asyn
     if (!grant) throw new Error('SIGNED_SHARE_GRANT blocks recipient and revocation scenarios; no API-created grant substitutes for the real dialog');
     expect(grant).toMatchObject({ version: 1, scope: 'thread', threadId: d1.thread, threadAccess: 'read', grantee: { userId: recipient.userId } });
     expect(grant.grantee).toMatchObject({ accountKeyId: recipient.accountKeyId, accountPublicKey: recipient.publicKey });
-    // Active at once; the code can still be checked, by comparing with the recipient’s independent display.
-    await expect(dialog.getByText('Safety code not checked', { exact: true })).toBeVisible();
-    await expect(dialog.locator('.signed-share-code-confirmation code')).toHaveText(recipient.code);
-    await dialog.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-    await expect(dialog.getByText('Safety code checked', { exact: true })).toBeVisible();
-    await expect(dialog.locator('code').filter({ hasText: recipient.code })).toHaveText(recipient.code);
+    // Signed already; it starts when the recipient accepts, with nothing left for the owner.
+    await expect(dialog.getByText('Waiting for signed-recipient to accept', { exact: true })).toBeVisible();
     if (mobile) await screenshot(owner.page, info, 'v2-signed-share-dialog');
     await owner.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: f.base });
     await dialog.getByRole('button', { name: 'Copy invite link', exact: true }).click();
@@ -53,6 +46,8 @@ test('signed sharing, invite pins, revocation and account-certified peers', asyn
 
     // Recipient has a separate account key and browser certificate.
     const recipientChannels = sockets(recipient.page);
+    await recipient.page.goto(f.base + '/desktop/devices');
+    await acceptInvitation(recipient.page);
     await recipient.page.goto(d1.url);
     await expect.soft(recipient.page.getByText('SIGNED_HISTORY', { exact: true }), 'RECIPIENT_READ: signed read grant must resume history after recipient unlock').toBeVisible({ timeout: 5_000 });
     // Keep diagnosis visible, then permit the remaining independent checks.
@@ -122,7 +117,10 @@ test('signed sharing, invite pins, revocation and account-certified peers', asyn
     // Compromise only the relay row. A newly accepted relay write still must be
     // refused by the unchanged read grant on the bound device.
     await f.relayRow(share.id, 'control');
-    const deviceDenied = await browserRequest(recipient.page, d1.api + `/threads/${d1.thread}/prompt`, 'POST', { prompt: 'RELAY_WIDENED_REFUSAL' });
+    const widened = () => browserRequest(recipient.page, d1.api + `/threads/${d1.thread}/prompt`, 'POST', { prompt: 'RELAY_WIDENED_REFUSAL' });
+    // The row was changed behind the relay's back, so its cached decision has to age out first (authz::MAX_AGE_MS).
+    await expect.poll(async () => (await widened()).data.code, { timeout: 75_000, intervals: [2_000] }).not.toBe('forbidden');
+    const deviceDenied = await widened();
     expect.soft(deviceDenied.status, 'RELAY_WIDENING: bound device must refuse relay-only control').toBe(403);
     expect.soft(deviceDenied.data.code, 'RELAY_WIDENING: refusal must originate from the device grant ACL').toBe('grant_denied');
     await owner.page.goto(f.base + '/relay-devices?tab=shared&dir=out');
@@ -133,7 +131,7 @@ test('signed sharing, invite pins, revocation and account-certified peers', asyn
     await editing.getByRole('button', { name: 'Edit permissions for signed-recipient', exact: true }).click();
     await editing.getByRole('radio', { name: 'Collaborator', exact: true }).check();
     await editing.getByRole('button', { name: 'Save permissions', exact: true }).click();
-    await approveGrant(owner.page, owner.password);
+    await finishShare(owner.page, owner.password);
     await expect.poll(async () => ok(await browserRequest(owner.page, d1.api + '/transport/grants'), 'Updated grants').grants.find((g: any) => g.grantId === grant.grantId)?.threadAccess).toBe('control');
     await editing.getByRole('button', { name: 'Close dialog', exact: true }).click();
     await recipient.page.reload();

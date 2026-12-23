@@ -4,13 +4,13 @@
 
 Your password unlocks your account key in the browser. The relay keeps only an encrypted copy; it never sees your password and cannot unlock it for you. A browser you signed in to receives a long-lived certificate, so you do not need to enter the password every time you open it.
 
-The Account page shows your **safety code** and **account ID** for comparing with devices or people you share with.
+The Account page shows your **account ID**, the same one a device bound to your account prints.
 
-## Safety code check {#safety-code}
+## Accept something shared with you {#invitations}
 
-When someone shares with you, the share may wait until they confirm your safety code. Opening it then shows **Waiting for … to confirm** with your code: send it to them another way (a chat, an email or in person). Compare it with the code they see in the share details over a trusted channel. The share opens by itself once they choose **They match, confirm**. Your other shares keep working meanwhile.
+When someone shares a conversation, a workspace or a device with you, or invites you to an organization, a card appears beside your avatar the next time you open Pockymoe (at once if it is open). Choose **Accept** and it works right away; **Open** on the card takes you there. **Decline** tells the other person. The × puts it off: it stays in your **Inbox**, in the avatar menu, and the card comes back when you open Pockymoe again.
 
-When you share, the recipient's code is displayed in the share's details on **Devices → Sharing**, with a copy button. Compare it with the code the recipient sees over a trusted channel, then choose **They match, confirm**. If they differ, choose **They do not match**: their account key may have been replaced. Do not confirm; you can stop sharing. You can turn this check off under **Account settings → Sharing**.
+When you share, you are done once you choose **Share**. The share's details on **Devices → Sharing** say whether the other person has accepted.
 
 ## Unlock this browser {#unlock}
 

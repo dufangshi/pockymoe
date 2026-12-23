@@ -210,10 +210,6 @@ test('embeds the native DSH console over Relay, enforces owner-only access, and 
         ),
       ownerUserId,
     );
-    expect(
-      (await api('/relay/account/preferences', 'PATCH', { requireSafetyCode: false }, ownerCookie))
-        .status,
-    ).toBe(200);
 
     const created = await api('/relay/devices', 'POST', { name: 'DSH device' }, ownerCookie);
     expect(created.status).toBe(200);

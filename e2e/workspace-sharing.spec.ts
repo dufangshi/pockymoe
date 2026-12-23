@@ -2,12 +2,14 @@ import { test, expect, type Browser, type TestInfo } from '@playwright/test';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
-import { Fixture, approveGrant, browserRequest, ok, screenshot, shareDialog } from './helpers/account-key-fixture';
+import { Fixture, acceptInvitation, approveGrant, browserRequest, finishShare, ok, screenshot, shareDialog } from './helpers/account-key-fixture';
 
 const THEMES = ['classic', 'plum-pocket', 'terminal'] as const;
 /** Every theme, light and dark, at a desktop and a phone width: `prepare` brings
-    the page back to the state to capture after each reload. */
+    the page back to the state to capture after each reload. Only when
+    screenshots are wanted (E2E_SHOT_DIR); a normal run checks the state once. */
 async function inEveryTheme(page: import('@playwright/test').Page, info: TestInfo, name: string, prepare: () => Promise<void>) {
+  if (!process.env.E2E_SHOT_DIR) { await prepare(); await page.reload(); return; }
   for (const width of [1280, 390]) for (const theme of THEMES) for (const mode of ['light', 'dark']) {
     await page.setViewportSize({ width, height: width > 600 ? 900 : 844 });
     await page.evaluate(([t, m]) => { localStorage.setItem('pockymoe-theme-preset', t!); localStorage.setItem('remote-codex-theme-mode', m!); }, [theme, mode]);
@@ -52,13 +54,12 @@ async function isolatedFixture(browser: Browser, info: TestInfo) {
 }
 
 // The owner shares one workspace of a protected device from a thread's dialog.
-// With the safety-code check on (the default), the share waits: the recipient
-// sees their code instead of the workspace, the owner compares and confirms it to approve and
-// sign the grant, and the recipient's page opens the workspace. The recipient
-// then reaches that workspace's threads and files, starts a thread there, and
-// never another workspace or a terminal. With the check off, a share starts at
-// once.
-test('a signed workspace share waits for the safety code, then reaches its threads and files but never a terminal', async ({ browser }, info) => {
+// The device's grant is signed in the same step. The recipient finds the
+// invitation beside their avatar, accepts it there and opens the workspace at
+// once; the owner has nothing more to do. They then reach that workspace's
+// threads and files, start a thread there, and never another workspace or a
+// terminal.
+test('a signed workspace share starts when its recipient accepts, reaching its threads and files but never a terminal', async ({ browser }, info) => {
   test.setTimeout(300_000);
   const f = await isolatedFixture(browser, info);
   try {
@@ -92,41 +93,27 @@ test('a signed workspace share waits for the safety code, then reaches its threa
       scope: 'workspace', workspaceId: sharedWs.id, workspaceLabel: sharedWs.label, targetIdentifier: 'ws-recipient',
       threadAccess: 'control', workspaceAccess: 'read', canCreateThreads: true,
     });
-    // Nothing is signed yet: the share waits for the recipient's safety code.
+    // Signed at once, with no second window; only the recipient's answer is open.
+    await finishShare(owner.page, owner.password);
     await expect(dialog.getByText(`Workspace ${sharedWs.label} ·`, { exact: false })).toBeVisible();
-    await expect(dialog.getByText("Waiting for ws-recipient's safety code", { exact: true })).toBeVisible();
-    await expect(owner.page.getByRole('dialog', { name: 'Review device grant', exact: true })).toHaveCount(0);
-    await screenshot(owner.page, info, `workspace-share-waiting-dialog-${info.project.name}`);
-    const waitingGrants = ok(await browserRequest(owner.page, d1.api + '/transport/grants'), 'Device grants').grants;
-    expect(waitingGrants.some((grant: { relayRef: { kind: string } }) => grant.relayRef.kind === 'grant')).toBe(false);
+    await expect(dialog.getByText('Waiting for ws-recipient to accept', { exact: true })).toBeVisible();
+    await shot(owner.page, info, 'shared-dialog');
+    const grants = ok(await browserRequest(owner.page, d1.api + '/transport/grants'), 'Device grants').grants;
+    expect(grants.find((grant: { relayRef: { kind: string } }) => grant.relayRef.kind === 'grant')).toMatchObject({
+      scope: 'workspace', workspaceId: sharedWs.id, threadId: null, threadAccess: 'control', workspaceAccess: 'read',
+      canCreateThreads: true, grantee: { userId: recipient.userId, accountKeyId: recipient.accountKeyId },
+    });
     await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
 
-    // The recipient's Sharing tab says it waits, with their code instead of Open.
-    await recipient.page.goto(f.base + '/relay-devices?tab=shared');
-    const waitingRow = recipient.page.locator('.shared-row').filter({ hasText: sharedWs.label });
-    await expect(waitingRow).toContainText('Waiting for ws-owner to confirm');
-    await expect(waitingRow.getByRole('button', { name: `Open ${sharedWs.label}`, exact: true })).toHaveCount(0);
-    await inEveryTheme(recipient.page, info, 'incoming-waiting', async () => {
-      await waitingRow.getByRole('button', { name: new RegExp(`^Workspace ${sharedWs.label}`) }).click();
-      await expect(waitingRow.locator('.signed-share-own-code')).toHaveText(recipient.code);
-    });
-    await waitingRow.getByRole('button', { name: 'Show my code', exact: true }).click();
-    await expect(recipient.page).toHaveURL(/\/shared-pending\?kind=grant&id=/);
-
-    // A link into the workspace also leads to the code.
+    // Before the answer the relay refuses everything under it, and says why; a
+    // link into the workspace leads to the invitation.
+    const refused = await f.api(d1.api + `/workspaces/${sharedWs.id}/threads`, 'GET', undefined, recipient.cookie);
+    expect([refused.status, refused.data.code]).toEqual([403, 'share_invitation_pending']);
     await recipient.page.goto(`${f.base}/devices/${d1.id}/threads?workspaceId=${sharedWs.id}`);
     await expect(recipient.page).toHaveURL(/\/shared-pending\?kind=grant&id=/);
-    await expect(recipient.page.getByRole('heading', { name: 'Waiting for ws-owner to confirm', exact: true })).toBeVisible();
-    await expect(recipient.page.getByText(`ws-owner shared the workspace “${sharedWs.label}”`, { exact: false })).toBeVisible();
-    await expect(recipient.page.locator('.share-pending-code')).toHaveText(recipient.code);
-    await expect(recipient.page.getByRole('button', { name: 'Copy safety code', exact: true })).toBeVisible();
-    // The relay refuses everything under the waiting share, and says why.
-    const refused = await f.api(d1.api + `/workspaces/${sharedWs.id}/threads`, 'GET', undefined, recipient.cookie);
-    expect(refused.status).toBe(403);
-    expect(refused.data.code).toBe('share_pending');
-    await inEveryTheme(recipient.page, info, 'pending-recipient', async () => {
-      await expect(recipient.page.locator('.share-pending-code')).toHaveText(recipient.code);
-    });
+    await expect(recipient.page.getByRole('heading', { name: 'ws-owner invited you', exact: true })).toBeVisible();
+    await expect(recipient.page.getByTestId('site-inbox-notice')).toHaveCount(0);
+    await inEveryTheme(recipient.page, info, 'invitation-page', () => expect(recipient.page.getByRole('heading', { name: 'ws-owner invited you', exact: true })).toBeVisible());
 
     // The same share, from the workspace's menu on the device's Workspaces page,
     // which names the device: in the header on a phone, in the sidebar's device
@@ -141,7 +128,7 @@ test('a signed workspace share waits for the safety code, then reaches its threa
     await expect(menuDialog.getByRole('radio', { name: /^This workspace/ })).toBeChecked();
     await expect(menuDialog.getByRole('radio', { name: /^This thread|^Whole device/ })).toHaveCount(0);
     await expect(menuDialog.getByText('ws-recipient', { exact: true })).toBeVisible();
-    for (const width of [1280, 390]) for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+    if (process.env.E2E_SHOT_DIR) for (const width of [1280, 390]) for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
       await owner.page.setViewportSize({ width, height: width > 600 ? 720 : 844 });
       await owner.page.evaluate(([t, m]) => {
         localStorage.setItem('pockymoe-theme-preset', t);
@@ -160,45 +147,35 @@ test('a signed workspace share waits for the safety code, then reaches its threa
     await owner.page.setViewportSize({ width: 1280, height: 720 });
     await owner.page.evaluate(() => { localStorage.removeItem('pockymoe-theme-preset'); localStorage.removeItem('remote-codex-theme-mode'); });
 
-    // The owner's Sharing tab lists the grant as one row waiting for the code.
+    // The owner's Sharing tab lists the grant, with nothing to review.
     await owner.page.goto(f.base + '/relay-devices?tab=shared&dir=out');
     const ownerRow = owner.page.locator('.shared-row').filter({ hasText: sharedWs.label });
     await expect(ownerRow).toBeVisible();
-    await expect(ownerRow.getByText('Waiting for safety code')).toBeVisible();
-    await expect(owner.page.getByRole('tab', { name: /Sharing/ })).toContainText('1 to review');
+    await expect(owner.page.getByRole('tab', { name: /Sharing/ })).not.toContainText('to review');
     await ownerRow.getByRole('button', { name: new RegExp(sharedWs.label) }).click();
     await expect(ownerRow.getByRole('button', { name: 'Revoke', exact: true })).toBeVisible();
-    // The state is said once, with the one action that ends it.
-    await expect(ownerRow.getByText("Waiting for ws-recipient's safety code", { exact: true })).toHaveCount(1);
-    const codeDisplay = ownerRow.locator('.signed-share-code-confirmation code');
-    await inEveryTheme(owner.page, info, 'pending-owner', async () => {
-      await ownerRow.getByRole('button', { name: new RegExp(sharedWs.label) }).click();
-      await expect(codeDisplay).toHaveText(recipient.code);
-      await ownerRow.locator('.signed-share-entry').scrollIntoViewIfNeeded();
+    await expect(ownerRow.getByText('Waiting for ws-recipient to accept', { exact: true })).toHaveCount(1);
+
+    // The recipient opens the app: the invitation is beside their avatar.
+    await recipient.page.goto(f.base + '/desktop/devices');
+    const notice = recipient.page.getByTestId('site-inbox-notice');
+    await inEveryTheme(recipient.page, info, 'notice', async () => {
+      await expect(notice).toBeVisible();
+      await expect(notice).toContainText(`ws-owner wants to share “${sharedWs.label}” with you`);
+      await expect(recipient.page.getByText('No devices yet')).toBeVisible();
+      await notice.evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
     });
-    await ownerRow.getByRole('button', { name: new RegExp(sharedWs.label) }).click();
-    await expect(codeDisplay).toHaveText(recipient.code);
-    await expect(ownerRow.getByRole('textbox')).toHaveCount(0);
-    // Explicit mismatch leaves the relay row pending and signs no grant.
-    await ownerRow.getByRole('button', { name: 'They do not match', exact: true }).click();
-    await expect(ownerRow.getByRole('alert')).toContainText('key may have been replaced');
-    expect(ok(await f.api('/relay/portal', 'GET', undefined, owner.cookie), 'Still pending').grantsByMe.find((grant: any) => grant.workspaceId === sharedWs.id)?.pending).toBe(true);
-    await shot(owner.page, info, 'pending-owner-mismatch');
-    // The recipient's independent display matches: review, sign and start access.
-    await ownerRow.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-    await approveGrant(owner.page, owner.password);
-    await expect(ownerRow.getByText('Safety code checked', { exact: true })).toBeVisible();
-    await expect(owner.page.getByRole('tab', { name: /Sharing/ })).not.toContainText('to review');
-    await shot(owner.page, info, 'approved-owner');
-    // The protected device holds a signed grant for exactly that workspace.
-    const grants = ok(await browserRequest(owner.page, d1.api + '/transport/grants'), 'Device grants').grants;
-    expect(grants.find((grant: { relayRef: { kind: string } }) => grant.relayRef.kind === 'grant')).toMatchObject({
-      scope: 'workspace', workspaceId: sharedWs.id, threadId: null, threadAccess: 'control', workspaceAccess: 'read',
-      canCreateThreads: true, grantee: { userId: recipient.userId, accountKeyId: recipient.accountKeyId },
-    });
-    // The recipient's waiting page opens the workspace by itself.
-    await expect(recipient.page).toHaveURL(new RegExp(`/devices/${d1.id}/threads\\?workspaceId=${sharedWs.id}$`), { timeout: 20_000 });
+    await expect(notice).toContainText('Control · Read files · New threads');
+    await acceptInvitation(recipient.page);
+    await shot(recipient.page, info, 'notice-accepted');
+    await notice.getByRole('link', { name: 'Open', exact: true }).click();
+    await expect(recipient.page).toHaveURL(new RegExp(`/devices/${d1.id}/threads\\?workspaceId=${sharedWs.id}$`));
     await expect(recipient.page.getByText('Signed thread 1').first()).toBeVisible();
+    await expect(notice).toHaveCount(0);
+    // The owner reads that it was accepted; nothing asks them for anything.
+    const answers = ok(await f.api('/relay/inbox', 'GET', undefined, owner.cookie), 'Owner inbox');
+    expect(answers.actionableCount).toBe(0);
+    expect(answers.items[0]).toMatchObject({ kind: 'share_confirm', status: 'accepted', actorUsername: 'ws-recipient' });
 
     // Controlled by someone else now, the device names that share as why its
     // agents cannot reach the owner's other devices: on its own page (issue #115).
@@ -251,13 +228,14 @@ test('a signed workspace share waits for the safety code, then reaches its threa
     // A conversation in the shared workspace has no terminal anywhere.
     await recipient.page.goto(d1.url);
     await expect(recipient.page.getByRole('textbox', { name: 'Prompt', exact: true })).toBeVisible();
-    await expect(recipient.page.getByRole('button', { name: /^Terminal/ })).toHaveCount(0);
+    // The rail keeps its place for one, disabled.
+    await expect(recipient.page.getByRole('button', { name: /^Terminal/, disabled: false })).toHaveCount(0);
     await expect(recipient.page.getByRole('button', { name: 'Switch to shell', exact: true })).toHaveCount(0);
     await screenshot(recipient.page, info, `workspace-share-recipient-thread-${info.project.name}`);
 
     // New threads start only in the shared workspace, through its own route.
     await recipient.page.goto(`${f.base}/devices/${d1.id}/threads/new?workspaceId=${sharedWs.id}`);
-    const create = recipient.page.getByRole('button', { name: /^Create thread/i });
+    const create = recipient.page.getByRole('dialog', { name: 'New Thread', exact: true }).getByRole('button', { name: 'New thread', exact: true });
     await expect(create).toBeEnabled({ timeout: 30_000 });
     await screenshot(recipient.page, info, `workspace-share-new-thread-${info.project.name}`);
     const start = recipient.page.waitForResponse(response => response.url().includes(`/api/workspaces/${sharedWs.id}/threads`) && response.request().method() === 'POST');
@@ -280,23 +258,15 @@ test('a signed workspace share waits for the safety code, then reaches its threa
     await expect(recipient.page.locator('.shared-row').filter({ hasText: sharedWs.label })).toHaveCount(0);
     expect((await call(`/workspaces/${sharedWs.id}/threads`)).status).toBeGreaterThanOrEqual(401);
 
-    // With the check off, a new share starts at once: the owner signs while
-    // sharing, and the recipient opens it without a code.
-    await owner.page.goto(f.base + '/relay-account');
-    const check = owner.page.getByRole('checkbox', { name: 'Require safety code check for people I share with', exact: true });
-    await expect(check).toBeChecked();
-    await inEveryTheme(owner.page, info, 'settings-sharing', async () => {
-      await owner.page.locator('#sharing-settings-heading').scrollIntoViewIfNeeded();
-    });
-    await check.uncheck();
-    await expect(owner.page.getByText('Saved', { exact: true })).toBeVisible();
-    await expect(owner.page.getByText(/Off: new shares start at once/)).toBeVisible();
-    await shot(owner.page, info, 'settings-sharing-off');
+    // A second share, of one thread; this time the recipient is in the app.
+    await recipient.page.goto(f.base + '/desktop/devices');
     const privateDialog = await shareDialog(owner.page, `${f.base}/devices/${d1.id}/threads/${privateId}`);
     await privateDialog.getByPlaceholder('username or email').fill('ws-recipient');
     await privateDialog.getByRole('button', { name: 'Share this thread', exact: true }).click();
-    await approveGrant(owner.page, owner.password);
-    await expect(privateDialog.getByText('Safety code checked', { exact: true })).toBeVisible();
+    await finishShare(owner.page, owner.password);
+    await expect(privateDialog.getByText('Waiting for ws-recipient to accept', { exact: true })).toBeVisible();
+    await expect(notice).toContainText('Private notes', { timeout: 40_000 });
+    await acceptInvitation(recipient.page);
     expect((await call(`/threads/${privateId}`)).status).toBe(200);
 
     // A share the protected device does not hold (as one made before the device
@@ -316,7 +286,7 @@ test('a signed workspace share waits for the safety code, then reaches its threa
     await missingRow.getByRole('button', { name: /Private notes/ }).click();
     await missingRow.getByRole('button', { name: 'Sign onto device', exact: true }).click();
     await approveGrant(owner.page, owner.password);
-    await expect(missingRow.getByText('Safety code checked', { exact: true })).toBeVisible();
+    await expect(missingRow.getByText("ws-recipient can't open this now", { exact: true })).toHaveCount(0);
     await expect.poll(async () => (await call(`/threads/${privateId}`)).status).toBe(200);
   } finally {
     await f.close();

@@ -37,7 +37,6 @@ export type ApiErrorCode =
   | 'invalid_registration_link'
   | 'registration_link_not_stored'
   | 'service_unavailable'
-  | 'share_pending'
   | 'share_invitation_pending';
 
 export interface ApiErrorShape {
@@ -271,10 +270,6 @@ export interface RelaySessionShareDto {
   lastAccessedAt: string | null;
   lastAccessedByUsername: string | null;
   accessEvents: RelaySessionShareAccessDto[];
-  /** Waits for the owner to confirm the recipient's safety code; gives no access yet. */
-  pending?: boolean;
-  /** When the owner confirmed the recipient's safety code at the relay. */
-  verifiedAt?: string | null;
   /** Recipient invitation acceptance state: pending until recipient explicitly accepts. */
   acceptanceState?: 'pending' | 'accepted' | 'declined';
   acceptedAt?: string | null;
@@ -367,10 +362,6 @@ export interface RelayAccessGrantDto {
   lastAccessedAt: string | null;
   lastAccessedByUsername: string | null;
   accessEvents: RelayAccessGrantEventDto[];
-  /** Waits for the owner to confirm the recipient's safety code; gives no access yet. */
-  pending?: boolean;
-  /** When the owner confirmed the recipient's safety code at the relay. */
-  verifiedAt?: string | null;
   /** Recipient invitation acceptance state: pending until recipient explicitly accepts. */
   acceptanceState?: 'pending' | 'accepted' | 'declined';
   acceptedAt?: string | null;
@@ -2592,8 +2583,9 @@ export type {
 
 export type { AutomationTrigger, AutomationCondition, AutomationCommandSpec, AutomationAction, AutomationDefinition, AutomationDto, AutomationRunDto, DeviceAutomationDto, DeviceAutomationListDto, AutomationBatchItemStatus, AutomationBatchItemResultDto, AutomationBatchResultDto, AutomationRunNowDto, AutomationPreviewDto } from "./automation";
 
-/** The relay's `share_pending` refusal: shared access that waits for the
-    owner's safety-code check (docs/account-key-trust.md#safety-code-check). */
+/** The relay's `share_invitation_pending` refusal: shared access its recipient
+    has not accepted yet
+    (docs/account-key-trust.md#invitation-acceptance--site-inbox). */
 export interface RelayPendingShareDto {
   kind: 'share' | 'grant';
   id: string;
@@ -2608,8 +2600,4 @@ export interface RelayPendingShareDto {
   label: string | null;
   threadAccess: RelayThreadAccessDto;
   workspaceAccess: RelayWorkspaceAccessDto;
-  /** True when the recipient has not accepted the invitation yet
-      (`share_invitation_pending`); false while it waits for the owner's
-      safety-code check (`share_pending`). */
-  invitation?: boolean;
 }

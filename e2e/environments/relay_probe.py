@@ -91,7 +91,6 @@ class Relay:
             _, logged_in = self.api("/relay/auth/login", {"username": role, "authKey": auth_key})
             self.tokens[role] = logged_in["token"]
             self.evidence.secrets.append(logged_in["token"])
-        self.api("/relay/account/preferences", {"requireSafetyCode": False}, "PATCH", "owner")
         _, device = self.api("/relay/devices", {"name": self.root.name}, role="owner")
         self.device_id = device["device"]["id"]
         self.evidence.secrets.append(device["token"])

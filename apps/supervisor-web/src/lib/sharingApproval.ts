@@ -2,7 +2,6 @@
 export interface GrantSummary {
   device: { name: string; id: string };
   recipient: { name: string; userId: string };
-  safetyCode: string;
   scope: 'thread' | 'workspace' | 'device';
   workspaceScope: 'all' | 'selected';
   workspaceCount: number;
@@ -23,7 +22,6 @@ export interface GrantChange {
 export interface GrantReview {
   /** The complete signed content, shown under technical details. */
   description: string;
-  recipientVerified: boolean;
   summary?: GrantSummary;
 }
 interface PendingReview extends GrantReview {

@@ -1,21 +1,20 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import type { SiteInboxItemDto, SiteInboxResponseDto } from '@pockymoe/shared';
 import { SiteInboxTrigger } from './SiteInboxTrigger';
-import { resetSiteInboxStore } from './useSiteInbox';
+import { resetInboxNotice, SiteInboxNotice } from './SiteInboxNotice';
+import { announceSiteInboxChanged, resetSiteInboxStore } from './useSiteInbox';
 
 const mocks = vi.hoisted(() => ({
   inbox: { unreadCount: 0, actionableCount: 0, items: [] as SiteInboxItemDto[] } as SiteInboxResponseDto,
   fetchSiteInbox: vi.fn<() => Promise<SiteInboxResponseDto>>(),
   markSiteInboxRead: vi.fn<(ids?: string[]) => Promise<{ ok: true; marked: number }>>(async () => ({ ok: true as const, marked: 1 })),
-  acceptRelayShare: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 's1', acceptanceState: 'accepted' as const, pending: false, live: true })),
+  acceptRelayShare: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 's1', acceptanceState: 'accepted' as const })),
   declineRelayShare: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 's1', acceptanceState: 'declined' as const })),
-  acceptRelayGrant: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 'g1', acceptanceState: 'accepted' as const, pending: true, live: false })),
+  acceptRelayGrant: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 'g1', acceptanceState: 'accepted' as const })),
   declineRelayGrant: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 'g1', acceptanceState: 'declined' as const })),
   declineProjectApproval: vi.fn<(a: string, h: string) => Promise<unknown>>(async () => ({ ok: true as const, status: 'declined' as const })),
-  revokeRelayShare: vi.fn<(id: string) => Promise<unknown>>(async () => ({})),
-  revokeRelayGrant: vi.fn<(id: string) => Promise<unknown>>(async () => ({})),
   fetchRelaySession: vi.fn<() => Promise<unknown>>(async () => ({ authenticated: true, user: { id: 'u1', username: 'alice' } })),
   confirmAsync: vi.fn<(opts: unknown) => Promise<boolean>>(async () => true),
   acceptAdminInvitation: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ id: 'ai1', status: 'accepted' })),
@@ -42,11 +41,6 @@ const mocks = vi.hoisted(() => ({
     }],
   })),
   approveMembers: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => []),
-  confirmRecipient: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => undefined),
-  syncDeviceGrant: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => undefined),
-  approveRelayShare: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ id: 's2', pending: false })),
-  safetyCode: vi.fn<(...args: unknown[]) => Promise<string>>(async () => 'VDNZ DB8Z 3HKC'),
-  isProtectedSharingDevice: vi.fn<(...args: unknown[]) => Promise<boolean>>(async () => false),
   acceptOffer: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => 'dev-new'),
   declineOffer: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ offer: { status: 'declined' } })),
 }));
@@ -75,8 +69,8 @@ vi.mock('../../lib/api', () => ({
   acceptRelayGrant: (id: string) => mocks.acceptRelayGrant(id),
   declineRelayGrant: (id: string) => mocks.declineRelayGrant(id),
   declineProjectApproval: (a: string, h: string) => mocks.declineProjectApproval(a, h),
-  revokeRelayShare: (id: string) => mocks.revokeRelayShare(id),
-  revokeRelayGrant: (id: string) => mocks.revokeRelayGrant(id),
+  setSelectedRelayDeviceId: vi.fn(),
+  setSelectedRelayThreadId: vi.fn(),
   fetchRelaySession: () => mocks.fetchRelaySession(),
 }));
 
@@ -87,18 +81,6 @@ vi.mock('@pockymoe/thread-ui', async (importOriginal) => {
     confirmAsync: (opts: unknown) => mocks.confirmAsync(opts),
   };
 });
-
-vi.mock('../../lib/signedSharing', () => ({
-  approveRelayShare: (...args: unknown[]) => mocks.approveRelayShare(...args),
-  confirmRecipient: (...args: unknown[]) => mocks.confirmRecipient(...args),
-  recipientAccount: vi.fn(async () => ({ accountKeyId: 'k2', accountPublicKey: 'pk2' })),
-  safetyCode: (...args: unknown[]) => mocks.safetyCode(...args),
-  syncDeviceGrant: (...args: unknown[]) => mocks.syncDeviceGrant(...args),
-}));
-
-vi.mock('../../lib/sharedDeviceTrust', () => ({
-  isProtectedSharingDevice: (...args: unknown[]) => mocks.isProtectedSharingDevice(...args),
-}));
 
 vi.mock('../../lib/orgActions', () => ({
   acceptAdminInvitation: (...args: unknown[]) => mocks.acceptAdminInvitation(...args),
@@ -142,14 +124,6 @@ vi.mock('../../lib/sandboxApi', () => ({
   },
 }));
 
-vi.mock('../SignedShareDetails', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../SignedShareDetails')>();
-  return {
-    ...actual,
-    AccountSafetyCode: () => <div data-testid="account-safety-code">MY-CODE</div>,
-  };
-});
-
 function item(partial: Partial<SiteInboxItemDto> & Pick<SiteInboxItemDto, 'id' | 'kind' | 'title'>): SiteInboxItemDto {
   return {
     status: 'pending',
@@ -167,6 +141,7 @@ function item(partial: Partial<SiteInboxItemDto> & Pick<SiteInboxItemDto, 'id' |
 beforeEach(() => {
   vi.clearAllMocks();
   resetSiteInboxStore();
+  resetInboxNotice();
   mocks.inbox = { unreadCount: 0, actionableCount: 0, items: [] };
   mocks.fetchSiteInbox.mockImplementation(async () => mocks.inbox);
   vi.stubGlobal('matchMedia', () => ({
@@ -273,11 +248,10 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
     fireEvent.click(shareCard.querySelector('button.relay-button-primary')!);
     await waitFor(() => expect(mocks.acceptRelayShare).toHaveBeenCalledWith('s1'));
 
-    // Accept grant_invite (pending safety code -> shows AccountSafetyCode banner)
+    // Accept grant_invite
     const grantCard = screen.getByTestId('inbox-item-grant:g1');
     fireEvent.click(grantCard.querySelector('button.relay-button-primary')!);
     await waitFor(() => expect(mocks.acceptRelayGrant).toHaveBeenCalledWith('g1'));
-    expect(await screen.findByTestId('account-safety-code')).toBeInTheDocument();
 
     // Accept org_admin_invite
     const adminCard = screen.getByTestId('inbox-item-org_admin:ai1');
@@ -300,44 +274,33 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
     await waitFor(() => expect(mocks.declineProjectApproval).toHaveBeenCalledWith('att-1', 'ch-1'));
   });
 
-  it('shows inline SafetyCodeEntry for share_confirm and approves with safety code', async () => {
+  it('opens an accepted share from its history card', async () => {
     mocks.inbox = {
-      unreadCount: 1,
-      actionableCount: 1,
+      unreadCount: 0,
+      actionableCount: 0,
       items: [
-        item({
-          id: 'share_confirm:share:s2',
-          kind: 'share_confirm',
-          title: 'Confirm safety code for bob',
-          deviceId: 'dev-1',
-          deviceName: 'Mac',
-          payload: {
-            shareKind: 'share',
-            shareId: 's2',
-            recipientUserId: 'u2',
-            recipientUsername: 'bob',
-            recipientAccountKeyId: 'k2',
-            recipientAccountPublicKey: 'pk2',
-            row: { id: 's2', deviceId: 'dev-1', targetUserId: 'u2', deviceConnected: true },
-          },
-        }),
+        item({ id: 'share_invite:s1', kind: 'share_invite', title: '', status: 'accepted', actionable: false, unread: false, resourceLabel: 'Debug API', deviceId: 'dev-1',
+          scope: 'thread', payload: { shareId: 's1', threadId: 't1' } }),
+        item({ id: 'grant_invite:g1', kind: 'grant_invite', title: '', status: 'accepted', actionable: false, unread: false, resourceLabel: 'Web app', deviceId: 'dev-1',
+          scope: 'workspace', payload: { grantId: 'g1', workspaceId: 'web' } }),
+        item({ id: 'org_invite_approve:i1', kind: 'org_invite_approve', title: '', status: 'joined', actionable: false, unread: true, orgName: 'Acme', actorUsername: 'dave',
+          payload: { role: 'member' } }),
       ],
     };
-
     render(
       <MemoryRouter>
         <SiteInboxTrigger mode="permanent" />
       </MemoryRouter>,
     );
     fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
-
-    expect(await screen.findByText('VDNZ DB8Z 3HKC')).toBeInTheDocument();
-    const agreeButton = await screen.findByRole('button', { name: 'They match, confirm' });
-    await act(async () => {
-      fireEvent.click(agreeButton);
-    });
-    await waitFor(() => expect(mocks.confirmRecipient).toHaveBeenCalled());
-    await waitFor(() => expect(mocks.approveRelayShare).toHaveBeenCalledWith('share', 's2', 'VDNZ DB8Z 3HKC'));
+    fireEvent.click(screen.getByRole('tab', { name: /History/ }));
+    const thread = await screen.findByTestId('inbox-item-share_invite:s1');
+    expect(within(thread).getByRole('link', { name: 'Open' })).toHaveAttribute('href', '/devices/dev-1/threads/t1');
+    expect(within(screen.getByTestId('inbox-item-grant_invite:g1')).getByRole('link', { name: 'Open' })).toHaveAttribute('href', '/devices/dev-1/threads?workspaceId=web');
+    // A member who joined by accepting is news for the admins, with nothing to approve.
+    const joined = screen.getByTestId('inbox-item-org_invite_approve:i1');
+    expect(joined).toHaveTextContent('dave joined “Acme”');
+    expect(within(joined).queryByRole('button')).toBeNull();
   });
 
   it('titles cards from the item kind and fields, not the relay English title', async () => {
@@ -370,9 +333,9 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
       actionableCount: 2,
       items: [
         item({ id: 'org_invite:i1', kind: 'org_invite', title: 'RELAY TEXT', orgName: 'Acme', actorUsername: 'carol',
-          payload: { id: 'i1', orgId: 'org1', orgName: 'Acme', role: 'admin', status: 'sent', requireSafetyCode: false, admins: [], rosterPin: { revision: 1, rosterHash: 'h' } } }),
+          payload: { id: 'i1', orgId: 'org1', orgName: 'Acme', role: 'admin', status: 'sent', admins: [], rosterPin: { revision: 1, rosterHash: 'h' } } }),
         item({ id: 'org_invite_approve:i2', kind: 'org_invite_approve', title: 'RELAY TEXT', orgName: 'Acme', actorUsername: 'dave',
-          payload: { invitationId: 'i2', orgId: 'org1', invitedUserId: 'u4', invitedUsername: 'dave', role: 'admin', requireSafetyCode: false, accountKeyId: 'k4', accountPublicKey: 'pk4' } }),
+          payload: { invitationId: 'i2', orgId: 'org1', invitedUserId: 'u4', invitedUsername: 'dave', role: 'admin', accountKeyId: 'k4', accountPublicKey: 'pk4' } }),
         item({ id: 'project_approval_declined:att-1:ch-1', kind: 'project_approval', title: 'RELAY TEXT', status: 'declined', actionable: false,
           actorUsername: 'alice', deviceName: 'laptop', orgName: 'Acme',
           payload: { direction: 'incoming', projectName: 'Web', deviceName: 'laptop', role: 'viewer' } }),
@@ -391,7 +354,7 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
     const approveCard = screen.getByTestId('inbox-item-org_invite_approve:i2');
     fireEvent.click(within(approveCard).getByRole('button', { name: 'Approve' }));
     await waitFor(() => expect(mocks.approveInvitation).toHaveBeenCalledWith(
-      'org1', 'i2', { userId: 'u4', accountKeyId: 'k4', accountPublicKey: 'pk4', label: 'dave' }, null, 'admin'));
+      'org1', 'i2', { userId: 'u4', accountKeyId: 'k4', accountPublicKey: 'pk4', label: 'dave' }, 'admin'));
 
     fireEvent.click(screen.getByRole('tab', { name: /History/ }));
     const declined = await screen.findByTestId('inbox-item-project_approval_declined:att-1:ch-1');
@@ -465,5 +428,94 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
     // The owner's notice of an answer.
     fireEvent.click(screen.getByRole('tab', { name: /History/ }));
     expect(await screen.findByText('carol declined sandbox ci-box')).toBeInTheDocument();
+  });
+});
+
+describe('SiteInboxNotice', () => {
+  const share = (id: string, extra: Partial<SiteInboxItemDto> = {}) => item({
+    id: `share_invite:${id}`, kind: 'share_invite', title: '', resourceLabel: `Thread ${id}`, deviceId: 'dev-1', scope: 'thread',
+    payload: { shareId: id, threadId: `t-${id}`, threadAccess: 'control', workspaceAccess: 'none' }, ...extra,
+  });
+  const inbox = (...items: SiteInboxItemDto[]) => {
+    const waiting = items.filter((entry) => entry.actionable).length;
+    return { unreadCount: waiting, actionableCount: waiting, items };
+  };
+  // The page's avatar, at the foot of the desktop rail.
+  const placeAvatar = (avatar: HTMLElement | null) => {
+    if (avatar) avatar.getBoundingClientRect = () => ({ left: 4, right: 44, top: 716, bottom: 756, width: 40, height: 40 }) as DOMRect;
+  };
+  const show = (path = '/desktop/devices') => render(
+    <MemoryRouter initialEntries={[path]}><button ref={placeAvatar} data-account-avatar="" data-account-rail="true" /><SiteInboxNotice /></MemoryRouter>,
+  );
+
+  it('shows a waiting invitation at once, accepts it in place and then offers to open it', async () => {
+    mocks.inbox = inbox(share('s1'));
+    mocks.acceptRelayShare.mockImplementation(async () => {
+      mocks.inbox = inbox(share('s1', { status: 'accepted', actionable: false, unread: false }));
+      return { id: 's1', acceptanceState: 'accepted' };
+    });
+    show();
+    const notice = await screen.findByTestId('site-inbox-notice');
+    expect(notice).toHaveTextContent('bob wants to share “Thread s1” with you');
+    // Beside the avatar, never over it, and without taking the focus from the page.
+    expect(notice).toHaveStyle({ left: '54px', bottom: '12px' });
+    expect(notice).not.toContainElement(document.activeElement as HTMLElement);
+    fireEvent.click(within(notice).getByRole('button', { name: 'Accept' }));
+    const open = await within(notice).findByRole('link', { name: 'Open' });
+    expect(mocks.acceptRelayShare).toHaveBeenCalledWith('s1');
+    expect(open).toHaveAttribute('href', '/devices/dev-1/threads/t-s1');
+    fireEvent.click(open);
+    await waitFor(() => expect(screen.queryByTestId('site-inbox-notice')).toBeNull());
+  });
+
+  it('goes on to the next invitation after a declined one', async () => {
+    mocks.inbox = inbox(share('s1'), share('s2'));
+    mocks.declineRelayShare.mockImplementation(async () => {
+      mocks.inbox = inbox(share('s2'), share('s1', { status: 'declined', actionable: false, unread: false }));
+      return { id: 's1', acceptanceState: 'declined' };
+    });
+    show();
+    const notice = await screen.findByTestId('site-inbox-notice');
+    expect(notice).toHaveTextContent('1 more is waiting');
+    fireEvent.click(within(notice).getByRole('button', { name: 'Decline' }));
+    await waitFor(() => expect(screen.getByTestId('site-inbox-notice')).toHaveTextContent('Thread s2'));
+    expect(screen.getByTestId('site-inbox-notice')).not.toHaveTextContent('waiting');
+  });
+
+  it('stays away once put off, until something new arrives', async () => {
+    mocks.inbox = inbox(share('s1'), share('s2'));
+    const view = show();
+    fireEvent.click(within(await screen.findByTestId('site-inbox-notice')).getByRole('button', { name: 'Later' }));
+    expect(screen.queryByTestId('site-inbox-notice')).toBeNull();
+    // Another page of the same visit does not ask again.
+    view.unmount();
+    show('/workspaces');
+    await waitFor(() => expect(mocks.fetchSiteInbox).toHaveBeenCalled());
+    expect(screen.queryByTestId('site-inbox-notice')).toBeNull();
+    mocks.inbox = inbox(share('s3'), share('s1'), share('s2'));
+    announceSiteInboxChanged();
+    expect(await screen.findByTestId('site-inbox-notice')).toHaveTextContent('Thread s3');
+  });
+
+  it('says nothing about history, and leaves the invitation page to ask by itself', async () => {
+    mocks.inbox = inbox(share('s1', { status: 'accepted', actionable: false }));
+    const view = show();
+    await waitFor(() => expect(mocks.fetchSiteInbox).toHaveBeenCalled());
+    expect(screen.queryByTestId('site-inbox-notice')).toBeNull();
+    view.unmount();
+    resetSiteInboxStore();
+    mocks.inbox = inbox(share('s1'));
+    show('/shared-pending?kind=share&id=s1');
+    await waitFor(() => expect(mocks.fetchSiteInbox).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('site-inbox-notice')).toBeNull();
+  });
+
+  it('opens the whole inbox and steps aside for it', async () => {
+    mocks.inbox = inbox(share('s1'), share('s2'));
+    show();
+    fireEvent.click(within(await screen.findByTestId('site-inbox-notice')).getByRole('button', { name: '1 more is waiting' }));
+    const panel = await screen.findByTestId('site-inbox-panel');
+    expect(within(panel).getAllByRole('button', { name: 'Accept' })).toHaveLength(2);
+    expect(screen.queryByTestId('site-inbox-notice')).toBeNull();
   });
 });

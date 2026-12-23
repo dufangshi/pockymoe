@@ -188,7 +188,17 @@ export function scopeFromPage(url: string, targetDeviceId?: string) {
   const match = appPathname(new URL(url).pathname).match(/^\/devices\/([^/]+)\/threads\/([^/]+)/);
   // A page's primary thread grants no scope on a different device.
   if (targetDeviceId && match && decodeURIComponent(match[1]!) !== targetDeviceId) return undefined;
-  return match?.[2];
+  // Pages, not threads (as in the paths `keyFor` reads).
+  return match && ['new', 'import'].includes(match[2]!) ? undefined : match?.[2];
+}
+/** The workspace a device's conversation page (`/devices/{id}/threads?workspaceId=`)
+    is about. A recipient of only that workspace may ask for the device key only
+    under it, so requests that name no resource (plugins, runtime settings) must
+    ask there too: they often come first, and every later request shares the answer. */
+export function workspaceFromPage(href: string, deviceId: string) {
+  const url = new URL(href);
+  const match = appPathname(url.pathname).match(/^\/devices\/([^/]+)\/threads(?:\/new)?\/?$/);
+  return match && decodeURIComponent(match[1]!) === deviceId ? url.searchParams.get('workspaceId') : null;
 }
 async function keyFor(
   deviceId: string,
@@ -215,12 +225,15 @@ async function keyFor(
     const resource = path
       .split('?')[0]!
       .match(/^\/api\/(threads|workspaces)\/([^/]+)/);
+    const pageWorkspace = typeof window === 'undefined' ? null : workspaceFromPage(window.location.href, deviceId);
     const prefix =
       resource && !['start', 'import', 'recent'].includes(resource[2]!)
         ? supervisorPath(`api/${resource[1]}/${resource[2]}`)
         : scope
           ? supervisorPath(`api/threads/${scope}`)
-          : supervisorPath('api');
+          : pageWorkspace
+            ? supervisorPath(`api/workspaces/${encodeURIComponent(pageWorkspace)}`)
+            : supervisorPath('api');
     const challenge = crypto.randomUUID();
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
@@ -251,9 +264,8 @@ async function keyFor(
         code?: string;
         message?: string;
       } | null;
-      const waiting = reportSharePendingBody(failure);
-      if (waiting)
-        throw new TransportError(waiting.invitation ? 'share_invitation_pending' : 'share_pending', failure?.message ?? translate("workbench.deviceAccessLost"), response.status);
+      if (reportSharePendingBody(failure))
+        throw new TransportError('share_invitation_pending', failure?.message ?? translate("workbench.deviceAccessLost"), response.status);
       if (
         response.status === 503 &&
         failure?.code === 'service_unavailable' &&

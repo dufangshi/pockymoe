@@ -16,10 +16,7 @@ import {
   encode64,
   type PublicAccount,
 } from './sharedDeviceTrust';
-import { safetyCode } from './accountVault';
-import { sharingTrustStore } from './sharingTrustStore';
 import { sharingDeviceName, sharingDeviceText } from './sharingDeviceI18n';
-export { safetyCode } from './accountVault';
 
 export type ShareKind = 'share' | 'grant';
 export type ShareRow = RelaySessionShareDto | RelayAccessGrantDto;
@@ -44,7 +41,7 @@ export interface DeviceGrant {
 }
 const collection = (kind: ShareKind) =>
   kind === 'share' ? 'shares' : 'grants';
-/** The recipient has not secured their account: no account key, no safety code. */
+/** The recipient has not secured their account: no account key yet. */
 export class RecipientAccountMissingError extends Error {
   constructor() { super(translate('sharing.recipientNeedsAccount')); }
 }
@@ -106,15 +103,6 @@ async function deviceRequest<T>(
       );
     throw error;
   }
-}
-export async function recipientVerified(account: PublicAccount, userId: string) {
-  const checked = await validatePublicAccount(account);
-  return !!(await sharingTrustStore<boolean>('recipient-confirmed:' + JSON.stringify([userId, checked.accountKeyId])));
-}
-export async function confirmRecipient(account: PublicAccount, userId: string) {
-  const checked = await validatePublicAccount(account);
-  if (!userId) throw new Error(translate('sharing.rowAltered'));
-  await sharingTrustStore('recipient-confirmed:' + JSON.stringify([userId, checked.accountKeyId]), true);
 }
 export async function findRelayRow(kind: ShareKind, id: string) {
   const portal = await request<RelayPortalSummaryDto>('relay/portal');
@@ -188,16 +176,14 @@ export function sharingEditInput(kind: ShareKind, row: ShareRow): SharingInput {
     threadAccess: row.threadAccess, workspaceAccess: row.workspaceAccess, expiresAt: row.expiresAt ?? null,
   };
 }
-async function approveDeviceGrant(
+/** Shows the exact grant a repair would sign: its permissions come from the
+    relay's row, not from a dialog the owner just filled in. */
+async function reviewDeviceGrant(
   deviceId: string,
   deviceName: string,
   grant: DeviceGrant,
   previous?: DeviceGrant,
 ) {
-  const verified = await recipientVerified(grant.grantee, grant.grantee.userId);
-  const code = await safetyCode(grant.grantee.accountKeyId);
-  // An unlocked session and the reconciliation button never authorize a PUT.
-  // Wait for explicit review of this exact snapshot and recipient account key.
   const fields = translate('sharing.reviewGrant', {
     value1: JSON.stringify({ name: deviceName, id: deviceId }),
     value2: JSON.stringify({
@@ -217,7 +203,6 @@ async function approveDeviceGrant(
       ? translate('sharing.noExpiry')
       : new Date(grant.expiresAt).toISOString(),
     value5: JSON.stringify({ name: grant.grantee.label, userId: grant.grantee.userId }),
-    value6: code,
   });
   const difference = translate('sharing.reviewDifference', {
     value1: previous ? JSON.stringify(previous) : translate('sharing.notActive'),
@@ -233,7 +218,6 @@ async function approveDeviceGrant(
   const summarize = (value: DeviceGrant): GrantSummary => ({
     device: { name: deviceName, id: deviceId },
     recipient: { name: value.grantee.label, userId: value.grantee.userId },
-    safetyCode: code,
     scope: value.scope,
     workspaceScope: value.workspaceScope,
     workspaceCount: value.workspaceIds.length,
@@ -259,20 +243,17 @@ async function approveDeviceGrant(
   }
   if (!(await requestGrantReview({
     description: fields + '\n\n' + difference + (changes ? '\n' + changes : ''),
-    recipientVerified: verified,
     summary: after,
   })))
     throw new Error(translate('sharing.signCancelled'));
 }
-export async function syncDeviceGrant(kind: ShareKind, source: ShareRow, confirmedAccount?: PublicAccount) {
+/** Signs the row's grant onto its protected device. `reviewed`: the permissions
+    are the ones the owner just chose in the share dialog; anything else is
+    shown for review first. */
+export async function syncDeviceGrant(kind: ShareKind, source: ShareRow, { reviewed = false } = {}) {
   const row = structuredClone(source);
-  // Capture the exact key whose safety code the owner saw before awaiting relay IO.
-  const expected = confirmedAccount ? await validatePublicAccount(structuredClone(confirmedAccount)) : undefined;
   if (!(await protectedForSharing(row))) return;
-  const returned = await recipientAccount(kind, row.id);
-  if (expected && (returned.accountKeyId !== expected.accountKeyId || returned.accountPublicKey !== expected.accountPublicKey))
-    throw new Error(translate('sharing.stateChangedText', { name: row.targetUsername, device: row.deviceName }));
-  const account = expected ?? returned;
+  const account = await recipientAccount(kind, row.id);
   const grants = await deviceGrants(row.deviceId, row.deviceName);
   const existing = grants.find(
     (g) => g.relayRef.kind === kind && g.relayRef.id === row.id,
@@ -280,7 +261,7 @@ export async function syncDeviceGrant(kind: ShareKind, source: ShareRow, confirm
   const grant = grantForRow(kind, row, account, existing?.grantId);
   if (grant.expiresAt !== null && !Number.isFinite(grant.expiresAt))
     throw new Error(translate('sharing.rowAltered'));
-  await approveDeviceGrant(row.deviceId, row.deviceName, grant, existing);
+  if (!reviewed) await reviewDeviceGrant(row.deviceId, row.deviceName, grant, existing);
   await deviceRequest(
     row.deviceId,
     'api/transport/grants/' + encodeURIComponent(grant.grantId),
@@ -379,10 +360,8 @@ export async function sharingMutation<T>(
         (input[key] ?? null) !== (returned[key] ?? null));
     if (!sameIntent(kind, expected, returned) || metadataChanged)
       throw new Error(translate('sharing.rowAltered'));
-    // A share that waits for the safety-code check is signed onto the device
-    // only when the owner approves it with the recipient's code.
-    if (response.pending !== true && returned.pending !== true && previous?.pending !== true)
-      await syncDeviceGrant(kind, expected);
+    // Signed now, so that the recipient can use it as soon as they accept.
+    await syncDeviceGrant(kind, expected, { reviewed: true });
   } catch (error) {
     try {
       await request(
@@ -399,15 +378,6 @@ export async function sharingMutation<T>(
     }));
   }
   return result;
-}
-/** The owner approves a share that waits for the safety-code check (or records
-    a later check of an active one). The relay compares the code with the
-    recipient's account key; `null` only for a recipient without one. */
-export function approveRelayShare(kind: ShareKind, id: string, safetyCode: string | null) {
-  return request<{ id: string; pending: false; verifiedAt: string | null }>(
-    `relay/${collection(kind)}/${encodeURIComponent(id)}/approve`,
-    { method: 'POST', body: JSON.stringify(safetyCode === null ? {} : { safetyCode }) },
-  );
 }
 export interface Reconciliation {
   row?: ShareRow;

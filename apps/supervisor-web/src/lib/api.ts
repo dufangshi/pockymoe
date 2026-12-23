@@ -410,14 +410,11 @@ function normalizedApiErrorPayload(
   payload: Partial<ApiErrorShape> | null | undefined,
   fallbackMessage: string,
 ): ApiErrorShape {
-  // Shared access that waits for the owner's safety-code check: the app shows
-  // the recipient their code (lib/sharePending.ts).
+  // Shared access I have not accepted yet: the app shows the invitation (lib/sharePending.ts).
   const pending = reportSharePendingBody(payload);
   if (pending) {
     const name = pending.ownerUsername ?? translate('sharing.pendingSomeone');
-    return pending.invitation
-      ? { code: 'share_invitation_pending', message: translate('sharing.invitationPendingText', { name }), details: { share: pending } }
-      : { code: 'share_pending', message: translate('sharing.incomingPendingText', { name }), details: { share: pending } };
+    return { code: 'share_invitation_pending', message: translate('sharing.invitationPendingText', { name }), details: { share: pending } };
   }
   const profileText = profileErrorText(payload?.code);
   const message =
@@ -934,8 +931,6 @@ export interface ShareAcceptanceResponse {
   acceptanceState: 'accepted' | 'declined';
   acceptedAt?: string;
   declinedAt?: string;
-  pending?: boolean;
-  live?: boolean;
 }
 
 export function acceptRelayShare(shareId: string) {

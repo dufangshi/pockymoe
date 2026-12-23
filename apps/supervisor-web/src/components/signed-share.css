@@ -2,23 +2,14 @@
 .signed-share { display: grid; gap: 10px; min-width: 0; font-size: 12.5px; }
 .signed-share-state { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; font-size: 12.5px; border-radius: 8px; border: 1px solid var(--theme-border); background: var(--theme-surface); }
 .signed-share-state[data-tone='warn'] { border-color: var(--status-warning-border, var(--theme-border)); background: var(--status-warning-bg); }
-.signed-share-state[data-tone='ok'] { padding-block: 6px; }
 .signed-share-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-weight: 600; color: var(--theme-fg); overflow-wrap: anywhere; }
 .signed-share-title > svg { flex: none; }
 .signed-share-title > span { flex: 0 1 auto; min-width: 0; }
 .signed-share-state[data-tone='warn'] .signed-share-title { flex-wrap: nowrap; align-items: flex-start; }
 .signed-share-state[data-tone='warn'] .signed-share-title > svg { margin-top: 2px; }
 .signed-share-state[data-tone='warn'] .signed-share-title > svg { color: var(--status-warning-fg); }
-.signed-share-state[data-tone='ok'] .signed-share-title { font-weight: 500; color: var(--theme-fg-soft, var(--theme-fg-muted)); }
-.signed-share-state[data-tone='ok'] .signed-share-title > svg { color: var(--status-success-fg); }
-.signed-share-text, .signed-share-hint { margin: 0; color: var(--theme-fg-soft, var(--theme-fg-muted)); line-height: 1.5; overflow-wrap: anywhere; }
-.signed-share-hint { font-size: 11.5px; color: var(--theme-fg-muted); }
-.signed-share-code { font-family: var(--font-mono, ui-monospace, monospace); font-weight: 500; letter-spacing: .04em; }
+.signed-share-text { margin: 0; color: var(--theme-fg-soft, var(--theme-fg-muted)); line-height: 1.5; overflow-wrap: anywhere; }
 .signed-share-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.signed-share-entry { display: grid; gap: 6px; margin-top: 2px; min-width: 0; }
-.signed-share-entry-label { font-size: 11.5px; font-weight: 600; color: var(--theme-fg-soft, var(--theme-fg-muted)); }
-.signed-share-problem { margin: 0; color: var(--status-danger-fg); line-height: 1.5; overflow-wrap: anywhere; }
-.signed-share-own-code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 16px; font-weight: 600; letter-spacing: .08em; }
 
 /* Why a device shared for control cannot reach the owner's other devices (SharedControlReasons). */
 .shared-control-reasons { display: grid; gap: 6px; font-size: 12.5px; line-height: 1.5; color: var(--theme-fg-soft, var(--theme-fg-muted)); overflow-wrap: anywhere; }
@@ -29,7 +20,3 @@
 .shared-control-what { font-weight: 600; color: var(--theme-fg); }
 .shared-control-who { font-size: 12px; }
 .shared-control-link { justify-self: start; min-height: 32px; display: inline-flex; align-items: center; font-weight: 600; color: var(--theme-accent-strong, var(--theme-accent)); text-decoration: underline; text-underline-offset: 2px; }
-
-.signed-share-code-confirmation { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-.signed-share-code-confirmation code { font-family: var(--font-mono, monospace); font-size: 24px; line-height: 1.5; letter-spacing: .06em; white-space: pre-wrap; overflow-wrap: anywhere; }
-.signed-share-stop { color: var(--status-danger-fg); background: transparent; border: 0; min-height: 40px; padding: 8px 0; text-decoration: underline; }

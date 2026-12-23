@@ -23,7 +23,7 @@ async function shots(page: Page, info: { outputPath: (name: string) => string },
       await page.evaluate(({ pack, mode }) => { localStorage.setItem('pockymoe-theme-preset', pack); localStorage.setItem('remote-codex-theme-mode', mode); }, { pack, mode });
       await page.reload();
       await ready();
-      await page.screenshot({ path: `${dir}/${name}-${size}-${pack}-${mode}.png`, fullPage: true, mask: [page.locator('.signed-share-own-code')] });
+      await page.screenshot({ path: `${dir}/${name}-${size}-${pack}-${mode}.png`, fullPage: true });
     }
   }
   await page.setViewportSize({ width: 1280, height: 860 });
@@ -31,7 +31,7 @@ async function shots(page: Page, info: { outputPath: (name: string) => string },
   void info;
 }
 
-test('orgs: operator creates, first admin signs, invitations with safety codes, project membership, and removing an admin keeps what they added', async ({ browser }, info) => {
+test('orgs: operator creates, first admin signs, invitations, project membership, and removing an admin keeps what they added', async ({ browser }, info) => {
   test.skip(info.project.name !== 'desktop-chromium', 'One browser project (focused E2E)');
   test.setTimeout(420_000);
   const f = await fixture(browser, info);
@@ -69,7 +69,7 @@ test('orgs: operator creates, first admin signs, invitations with safety codes, 
     const outsider = ok(await f.api('/relay/orgs', 'GET', undefined, member.cookie), 'Member orgs before the invitation');
     expect(outsider.orgs).toEqual([]);
 
-    // The founder invites the member; both sides compare safety codes.
+    // The founder invites people: a member joins by accepting, an admin once the founder signs them on.
     const invite = async (account: Account, role: 'Member' | 'Admin') => {
       await founder.page.goto(`${f.base}/desktop/orgs/${orgId}?tab=members`);
       const form = founder.page.getByTestId('org-invite-form');
@@ -80,19 +80,22 @@ test('orgs: operator creates, first admin signs, invitations with safety codes, 
       await account.page.goto(f.base + '/desktop/orgs');
       const card = account.page.getByTestId('org-invitation');
       await expect(card).toContainText('org-founder invited you to Acme');
-      // The code shown is the founder's, computed in the invitee's browser from the key the relay sent.
-      await expect(card.locator('.signed-share-code-confirmation code')).toHaveText(founder.code);
       if (role === 'Member') await shots(account.page, info, 'invitation', () => expect(account.page.getByTestId('org-invitation')).toBeVisible());
-      await card.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-      // Accepted and pinned; the invitee joins once an admin has checked their code.
-      await signed(account.page, account, card.locator('[data-state="accepted"]'));
-      await founder.page.reload();
-      const row = founder.page.locator(`[data-testid="org-invitation-row"][data-login="${account.username}"]`);
-      await expect(row).toContainText('Accepted, waiting for you');
-      await expect(row.locator('.signed-share-code-confirmation code')).toHaveText(account.code);
-      if (role === 'Member') await shots(founder.page, info, 'approve-invitation', () => expect(founder.page.locator('[data-testid="org-invitation-row"]').first()).toBeVisible());
-      await row.getByRole('button', { name: 'They match, confirm', exact: true }).click();
-      await signed(founder.page, founder, founder.page.locator(`[data-testid="org-member"][data-member="${account.username}"]`));
+      await card.getByRole('button', { name: 'Accept', exact: true }).click();
+      const joined = founder.page.locator(`[data-testid="org-member"][data-member="${account.username}"]`);
+      if (role === 'Member') {
+        await signed(account.page, account, account.page.getByRole('link', { name: /Acme/ }));
+        await founder.page.reload();
+        await expect(joined).toBeVisible();
+      } else {
+        await signed(account.page, account, card.locator('[data-state="accepted"]'));
+        await founder.page.reload();
+        const row = founder.page.locator(`[data-testid="org-invitation-row"][data-login="${account.username}"]`);
+        await expect(row).toContainText('Accepted, waiting for you');
+        await shots(founder.page, info, 'approve-invitation', () => expect(founder.page.locator('[data-testid="org-invitation-row"]').first()).toBeVisible());
+        await row.getByRole('button', { name: 'Approve', exact: true }).click();
+        await signed(founder.page, founder, joined);
+      }
       await account.page.reload();
       await expect(account.page.getByRole('link', { name: /Acme/ })).toBeVisible();
       await expect(account.page.getByTestId('org-invitation')).toHaveCount(0);

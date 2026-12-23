@@ -488,7 +488,7 @@ function relayRoutes(parts: string[], init: RequestInit, method: string) {
       const row = {
         ...input, id: uid(), ownerUserId: SAMPLE_USER.id, ownerUsername: SAMPLE_USER.username, targetUserId: `tour-${String(input.targetIdentifier)}`,
         targetUsername: String(input.targetIdentifier ?? ''), deviceName: DEVICE_NAME(), createdAt: at, revokedAt: null, expiresAt: null,
-        lastAccessedAt: null, lastAccessedByUsername: null, accessEvents: [], deviceConnected: true, verifiedAt: at,
+        lastAccessedAt: null, lastAccessedByUsername: null, accessEvents: [], deviceConnected: true,
         ...(kind === 'grants' ? { threadId: null, threadTitle: null } : {}),
       };
       (list as unknown[]).push(row);

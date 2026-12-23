@@ -117,9 +117,9 @@ async function deviceDescriptor(deviceId: string, threadId?: string, workspaceId
   if (response.status === 404) return null;
   if (response.status === 503 || response.status === 504) throw new Error(translate('sharing.protectedOnline'));
   if (response.status === 403) {
-    // Waiting for the owner's safety-code check: the app shows the recipient's code.
+    // Not accepted yet: the app shows the invitation.
     const pending = reportSharePendingBody(await response.clone().json().catch(() => null));
-    if (pending) throw new Error(translate('sharing.incomingPendingText', { name: pending.ownerUsername ?? translate('sharing.pendingSomeone') }));
+    if (pending) throw new Error(translate('sharing.invitationPendingText', { name: pending.ownerUsername ?? translate('sharing.pendingSomeone') }));
   }
   if (!response.ok) throw new SharingTrustError('invalid_certificate');
   const descriptor = await response.json() as { challenge: string; identityKey: string; certificate: DeviceCertificate | null; trust?: { bound?: boolean; capabilities?: unknown } };

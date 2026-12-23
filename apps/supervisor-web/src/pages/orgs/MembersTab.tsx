@@ -1,28 +1,15 @@
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { CheckCircle2, KeyRound, MailOpen, Search, ShieldMinus, ShieldPlus, UserMinus, Users, X } from 'lucide-react';
+import { CheckCircle2, MailOpen, Search, ShieldMinus, ShieldPlus, UserMinus, Users, X } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { FormDialog } from '../../components/FormDialog';
 import { ManagedObjectMenu, type ManagedAction } from '../../components/managed/ManagedObjectMenu';
-import { AccountSafetyCode, SafetyCodeEntry } from '../../components/SignedShareDetails';
-import { safetyCode } from '../../lib/accountVault';
 import { approveInvitation, confirmMemberKey, promote, removeAdmin, removeMember } from '../../lib/orgActions';
 import { orgApi, orgErrorText, type OrgInvitation, type OrgMember } from '../../lib/orgApi';
 import { OrgRoleChip, UserAvatar } from './parts';
 import type { OrgData } from './useOrgs';
 
 type MemberFilter = 'all' | 'admins' | 'members' | 'pending';
-
-function useCode(accountKeyId: string | null | undefined) {
-  const [code, setCode] = useState('');
-  useEffect(() => {
-    let active = true;
-    setCode('');
-    if (accountKeyId) void safetyCode(accountKeyId).then((value) => { if (active) setCode(value); });
-    return () => { active = false; };
-  }, [accountKeyId]);
-  return code;
-}
 
 /**
  * Removing an admin: keep the memberships they certified (this browser signs
@@ -59,7 +46,7 @@ function RemoveAdminDialog({ data, member, leaveOrg, onClose }: { data: OrgData;
   </FormDialog>;
 }
 
-/** Clean modal dialog for inviting a member (replaces inline form & bottom safety code dump). */
+/** Clean modal dialog for inviting a member. */
 export function InviteMemberDialog({ data, onClose }: { data: OrgData; onClose: () => void }) {
   useI18n();
   const [login, setLogin] = useState('');
@@ -109,12 +96,6 @@ export function InviteMemberDialog({ data, onClose }: { data: OrgData; onClose: 
           </span>
         </div>
         {sent ? <p className="orgs-saved" role="status">{translate('orgs.inviteSent', { login: sent })}</p> : null}
-        <details className="orgs-disclosure">
-          <summary><KeyRound size={14} aria-hidden />{translate('orgs.members.showMyCode')}</summary>
-          <div className="orgs-disclosure-body">
-            <AccountSafetyCode hint={translate('orgs.yourCodeForInvitees')} />
-          </div>
-        </details>
         <div className="form-dialog-actions">
           <button type="button" className="relay-button-secondary min-h-10 px-4 text-sm" data-dialog-cancel disabled={busy} onClick={onClose}>
             {translate('orgs.cancel')}
@@ -139,7 +120,6 @@ function MemberRow({ data, member, admin, frozen, onRemoveAdmin }: { data: OrgDa
   const me = member.userId === data.me.userId;
   const lastAdmin = isAdmin && (data.trust.chain?.head.admins.length ?? 0) <= 1;
   const keyChanged = admin && Boolean(member.accountKeyId && member.currentAccountKeyId && member.accountKeyId !== member.currentAccountKeyId);
-  const code = useCode(keyChanged ? member.currentAccountKeyId : null);
   const run = (work: () => Promise<unknown>) => { setBusy(true); setError(undefined); void work().catch((e: unknown) => setError(orgErrorText(e))).finally(() => setBusy(false)); };
   const items: ManagedAction[] = [];
   if (admin && !me) {
@@ -188,12 +168,12 @@ function MemberRow({ data, member, admin, frozen, onRemoveAdmin }: { data: OrgDa
     {adminInviteSent && !isAdmin ? <p className="orgs-member-note" role="status" data-state="adminInviteSent">{translate('orgs.adminInviteSent', { name: member.username })}</p> : null}
     {keyChanged ? <div className="orgs-member-note" data-tone="warn" data-state="keyChanged">
       <p>{translate('orgs.memberKeyChanged', { name: member.username })}</p>
-      <SafetyCodeEntry name={member.username} expected={code} busy={busy} mismatchText={translate('orgs.memberCodeMismatch', { name: member.username })} onApprove={(confirmed) => run(() => confirmMemberKey(data.org.id, member, confirmed))} />
+      <div className="orgs-actions"><button type="button" className="relay-button-secondary min-h-10 px-3 text-sm" disabled={busy} onClick={() => run(() => confirmMemberKey(data.org.id, member, member.currentAccountKeyId!))}>{translate('orgs.useNewKey')}</button></div>
     </div> : null}
   </li>;
 }
 
-/** An accepted invitation waits for an admin to check the invitee's code. */
+/** An accepted invitation to join as an admin waits for an admin's signature. */
 function InvitationRow({ data, invitation }: { data: OrgData; invitation: OrgInvitation }) {
   useI18n();
   const [account, setAccount] = useState<{ accountKeyId: string; accountPublicKey: string } | null>(null);
@@ -206,7 +186,6 @@ function InvitationRow({ data, invitation }: { data: OrgData; invitation: OrgInv
     orgApi.invitationAccount(data.org.id, invitation.id).then((next) => { if (active) setAccount(next); }).catch((e: unknown) => { if (active) setError(orgErrorText(e)); });
     return () => { active = false; };
   }, [accepted, data.org.id, invitation.id]);
-  const code = useCode(account?.accountKeyId);
   const name = invitation.username ?? invitation.login;
   const cancel = () => {
     setBusy(true); setError(undefined);
@@ -233,15 +212,16 @@ function InvitationRow({ data, invitation }: { data: OrgData; invitation: OrgInv
       </div>
     </div>
     {accepted ? <div className="orgs-member-note">
-      <p>{translate(invitation.role === 'admin' ? 'orgs.approveLeadAdmin' : 'orgs.approveLead', { name })}</p>
-      <SafetyCodeEntry key={account?.accountKeyId ?? 'loading'} name={name} expected={code} busy={busy || !account} error={error}
-        mismatchText={translate('orgs.inviteeCodeMismatch', { name })} onStopSharing={cancel} stopLabel={translate('orgs.cancelInvitation')}
-        onApprove={(confirmed) => {
+      {invitation.role === 'admin' ? <p>{translate('orgs.approveLeadAdmin', { name })}</p> : null}
+      <div className="orgs-actions">
+        <button type="button" className="relay-button-primary min-h-10 px-3 text-sm" disabled={busy || !account || !invitation.userId} onClick={() => {
           if (!account || !invitation.userId) return;
           setBusy(true); setError(undefined);
-          void approveInvitation(data.org.id, invitation.id, { ...account, userId: invitation.userId, label: name }, confirmed, invitation.role)
+          void approveInvitation(data.org.id, invitation.id, { ...account, userId: invitation.userId, label: name }, invitation.role)
             .catch((e: unknown) => setError(orgErrorText(e))).finally(() => setBusy(false));
-        }} />
+        }}>{translate(busy ? 'inbox.approving' : 'inbox.approve')}</button>
+        {error ? <ErrorMark message={error} /> : null}
+      </div>
     </div> : null}
   </li>;
 }

@@ -393,8 +393,7 @@ Tunnel liveness and queues:
   A timeout or a dropped connection marks that connection offline in the view
   for 60 seconds, until a later check succeeds, or until the device reconnects.
   The route keeps its authorization: the owner and anyone with access to the
-  device, a workspace or a thread on it (also while a share waits for its safety
-  code).
+  device, a workspace or a thread on it.
 - the supervisor writes queued frames in batches with one flush.
 - each socket queue (supervisor outbound, relay per device, relay per browser
   client) holds up to 8192 messages. The supervisor's outbound relay tunnel

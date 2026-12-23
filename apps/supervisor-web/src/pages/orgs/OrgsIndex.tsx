@@ -1,31 +1,19 @@
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Building2, ChevronRight, FolderKanban, MailOpen, Monitor, PenLine, Users } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AccountSafetyCode, SafetyCodeEntry } from '../../components/SignedShareDetails';
-import { safetyCode } from '../../lib/accountVault';
 import { fetchRelaySession } from '../../lib/api';
 import { acceptInvitation, declineInvitation, signGenesis } from '../../lib/orgActions';
 import { orgErrorText, type MyInvitation, type OrgSummary } from '../../lib/orgApi';
 import { OrgMonogram, OrgRoleChip, OrgStateBadge } from './parts';
 import type { OrgList } from './useOrgs';
 
-/** One invitation: pick an admin, compare their safety code with them, then accept (or decline). */
+/** One invitation to accept or decline. */
 export function InvitationCard({ invitation }: { invitation: MyInvitation }) {
   useI18n();
-  const [adminKey, setAdminKey] = useState(invitation.admins[0]?.accountKeyId ?? '');
-  const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const admin = invitation.admins.find((a) => a.accountKeyId === adminKey);
-  const adminName = admin?.username ?? admin?.label ?? '';
-  useEffect(() => {
-    let active = true;
-    setCode('');
-    if (adminKey) void safetyCode(adminKey).then((value) => { if (active) setCode(value); });
-    return () => { active = false; };
-  }, [adminKey]);
   const run = (work: () => Promise<unknown>) => {
     setBusy(true); setError(undefined);
     void work().catch((e: unknown) => setError(orgErrorText(e))).finally(() => setBusy(false));
@@ -43,19 +31,13 @@ export function InvitationCard({ invitation }: { invitation: MyInvitation }) {
     {asAdmin && invitation.status !== 'accepted' ? <p className="orgs-text" data-state="adminConsent">{translate('orgs.adminInviteConsent')}</p> : null}
     {invitation.status === 'accepted' ? <>
       <p className="orgs-text" data-state="accepted">{translate('orgs.acceptedWaiting')}</p>
-      <AccountSafetyCode hint={translate('orgs.yourCodeForAdmins')} />
       <div className="orgs-actions"><button type="button" className="relay-button-secondary min-h-10 px-3 text-sm" disabled={busy} onClick={decline}>{translate('orgs.decline')}</button>{error ? <ErrorMark message={error} /> : null}</div>
     </> : <>
-      <p className="orgs-text">{translate('orgs.acceptLead')}</p>
-      {invitation.admins.length > 1 ? <fieldset className="orgs-admin-choice">
-        <legend>{translate('orgs.checkWhichAdmin')}</legend>
-        {invitation.admins.map((a) => <label key={a.accountKeyId}><input type="radio" name={`admin-${invitation.id}`} checked={a.accountKeyId === adminKey} onChange={() => setAdminKey(a.accountKeyId)} />{a.username ?? a.label}</label>)}
-      </fieldset> : null}
-      <SafetyCodeEntry key={adminKey} name={adminName} expected={code} busy={busy} error={error}
-        mismatchText={translate('orgs.adminCodeMismatch', { name: adminName })} onStopSharing={decline} stopLabel={translate('orgs.decline')}
-        onApprove={(confirmed) => run(() => acceptInvitation(invitation, adminKey, confirmed))} />
-      <AccountSafetyCode hint={translate('orgs.yourCodeForAdmins')} />
-      <div className="orgs-actions"><button type="button" className="relay-button-secondary min-h-10 px-3 text-sm" disabled={busy} onClick={decline}>{translate('orgs.decline')}</button></div>
+      <div className="orgs-actions">
+        <button type="button" className="relay-button-primary min-h-10 px-3 text-sm" disabled={busy} onClick={() => run(() => acceptInvitation(invitation))}>{translate('inbox.accept')}</button>
+        <button type="button" className="relay-button-secondary min-h-10 px-3 text-sm" disabled={busy} onClick={decline}>{translate('orgs.decline')}</button>
+        {error ? <ErrorMark message={error} /> : null}
+      </div>
     </>}
   </section>;
 }

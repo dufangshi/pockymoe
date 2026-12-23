@@ -67,4 +67,4 @@ export interface UnlockedAccount extends AccountKeyInfo {
 
 export { inputs as signingInput } from './accountCrypto';
 export { currentAccount, currentBrowser, boundDevices, boundDeviceIdentities, confirmBoundDeviceIdentity, accountRevocations, requireUnlock,
-  verifyDeviceCertificate, safetyCode, orgRosterPins, pinOrgRoster } from './accountVaultState';
+  verifyDeviceCertificate, orgRosterPins, pinOrgRoster } from './accountVaultState';

@@ -18,12 +18,12 @@ export interface ControlShare {
 const clean = (value: string | null | undefined) => value?.trim() || null;
 
 /** The shares that make the relay refuse a device as a peer source, by the
-    relay's rule (`peer::device_shared_for_control`): active (not waiting for
-    the safety-code check), with control or permission to start threads. */
+    relay's rule (`peer::device_shared_for_control`): accepted by the
+    recipient, with control or permission to start threads. */
 export function controlShares(portal: RelayPortalSummaryDto | null, deviceId: string): ControlShare[] {
   if (!portal) return [];
   const live = (row: RelaySessionShareDto | RelayAccessGrantDto) =>
-    row.deviceId === deviceId && row.pending !== true && row.ownerUserId !== row.targetUserId;
+    row.deviceId === deviceId && (row.acceptanceState ?? 'accepted') === 'accepted' && row.ownerUserId !== row.targetUserId;
   return [
     ...portal.sharedByMe.filter(row => live(row) && row.threadAccess === 'control').map(row => ({
       key: `share:${row.id}`,

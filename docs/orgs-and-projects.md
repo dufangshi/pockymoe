@@ -93,8 +93,7 @@ An org's admins on a device are its signed roster chain, not a relay list.
   by the first admin's own account key, lists that admin (and may list others),
   and has `prevHash: null` and `closed: false`. Verifiers check only that
   revision 1 is signed by a key it lists, so the relay cannot choose an org's
-  admins on a bound device; members confirm an admin's safety code before they
-  pin the roster.
+  admins on a bound device; members pin the roster they accepted under.
 - **Revisions.** Revision n+1 has `prevHash = rosterHash(n)` and a `createdAt`
   no earlier than revision n's, and is signed by an admin of revision n. Admins
   are listed in `accountKeyId` order, with no repeated key or user. A revision
@@ -312,26 +311,24 @@ member, unless the invitation's role is `admin` and the approving admin commits
 the revision that adds them (step 3); project memberships are certificates
 admins sign afterwards.
 
-Both sides check a safety code (the same code as for shares,
-[account key trust](account-key-trust.md#safety-code-check)):
-
 1. `GET /relay/invitations` lists the caller's waiting invitations with the
    org's current admins (`userId`, `username`, `label`, `accountKeyId`,
    `accountPublicKey`) and the head's `rosterPin`.
-2. The invitee accepts with `POST /relay/invitations/{id}/accept`
-   `{adminAccountKeyId, safetyCode, rosterPin}`: the code of one admin, which
-   that admin told them. It is required while the org's `requireSafetyCode` is
-   on (the default) and checked whenever it is given; a `rosterPin` that is no
-   longer the head is refused (`roster_changed`). The answer carries the whole
-   roster chain, for the invitee's browser to verify and pin. The relay records
-   the invitee's account key at that moment.
-3. An admin reads the invitee's key with
-   `GET /relay/orgs/{orgId}/invitations/{id}/recipient-account` and approves
-   with `POST …/approve {safetyCode, roster?}`, the invitee's code, required in
-   the same way. A key that changed since acceptance is refused
+2. The invitee accepts with `POST /relay/invitations/{id}/accept` `{rosterPin}`;
+   a `rosterPin` that is no longer the head is refused (`roster_changed`). The
+   answer carries the whole roster chain, for the invitee's browser to verify and
+   pin. An invitation with role `member` makes them a member at once, with the
+   account key they accepted with (`status: "approved"` in the answer); no admin
+   approves it. The admins read in their inbox that they joined.
+3. An invitation with role `admin` needs an admin's signature, which the relay
+   cannot make, so it stays `accepted` until an admin approves it: the admin
+   reads the invitee's key with
+   `GET /relay/orgs/{orgId}/invitations/{id}/recipient-account` and sends
+   `POST …/approve {roster?}`. A key that changed since acceptance is refused
    (`account_key_changed`). The invitee becomes a member whose confirmed
    account key is that key; the answer has `role` (what they joined as) and
-   `invitedRole`.
+   `invitedRole`. A `member` invitation an older relay left `accepted` is
+   finished the same way, without `roster`.
 
    An invitation with role `admin` said "join as admin", so the invitee's
    acceptance is their consent to become one. The approving admin's browser
@@ -349,10 +346,11 @@ Both sides check a safety code (the same code as for shares,
 
 `POST …/decline` (invitee) and `DELETE /relay/orgs/{orgId}/invitations/{id}`
 (admin) end an invitation. `POST /relay/orgs/{orgId}/members/{userId}/confirm
-{safetyCode}` lets an admin confirm a member's current key again, for example
-after the member started their account over. Waiting invitations appear in the
+{accountKeyId}` lets an admin accept a member's current key, for example
+after the member started their account over; it names the key the admin was
+shown, and another one is refused (`account_key_changed`). Waiting invitations appear in the
 invitee's Site Inbox (`kind: "org_invite"`, with `payload.role`), and accepted
-invitations waiting for approval appear in org admins' Site Inbox
+admin invitations waiting for a signature appear in org admins' Site Inbox
 (`kind: "org_invite_approve"`).
 
 Promoting an existing member to admin uses an explicit admin invitation instead
@@ -655,15 +653,15 @@ and confirmed; projects created, renamed and closed; project members added,
 changed and removed (and whether an admin added themselves); revocations
 stored; attachments created, changed, detached (and whether by an admin),
 approvals stored and channels opened; and the sandbox and provisioner events
-of [sandboxes](sandboxes.md#audit-and-tables). Entries hold IDs, roles, revisions and booleans only, never safety
-codes, signatures, keys or email addresses. Each also goes to the relay's
+of [sandboxes](sandboxes.md#audit-and-tables). Entries hold IDs, roles, revisions and booleans only, never
+signatures, keys or email addresses. Each also goes to the relay's
 security audit as an `org.*` event that names only the org's ID.
 
 ### Tables
 
 | Table | Holds |
 | --- | --- |
-| `relay_orgs` | Name, the named first admin, the operator who created it, the head revision (0 before the genesis), the fork revision, `require_safety_code`, `disabled_at`, `closed_at` |
+| `relay_orgs` | Name, the named first admin, the operator who created it, the head revision (0 before the genesis), the fork revision, `disabled_at`, `closed_at` |
 | `relay_org_rosters` | Every accepted roster revision, verbatim, with its hash |
 | `relay_org_roster_forks` | Validly signed alternative revisions that froze the org |
 | `relay_org_members` | Members, their role (following the roster head) and confirmed account key; removed members keep a row with `removed_at` |
@@ -1022,7 +1020,7 @@ tabs **Devices & Sandboxes** (default, unifying org-level devices and org
 sandboxes with visibility/permission dialogs), **Members** (with search/filter
 and a modal invite dialog), **Projects** (card grid + cross-project channels),
 **Activity** (admins only, filterable timeline), and **Settings** (profile,
-safety-code policy, Dokploy provisioner, and Danger Zone for leaving or closing
+Dokploy provisioner, and Danger Zone for leaving or closing
 the organization), in the URL as `?tab=`. Admin controls appear only when the
 reader's account key is an admin of the roster head the browser verified, not
 because the relay says so.
@@ -1047,14 +1045,10 @@ them with their account key, checks that the relay's answer names that
 revision, and pins it.
 
 An admin invites by username or email and a role (Member or Admin). The invitee
-sees the invitation with one admin's safety code (a choice when there are
-several), computed in their browser from the key the relay sent, and compares
-it with that admin through a channel they trust (the sharing check, with the
-same "They match, confirm" and "They do not match" choices). Confirming accepts
-with that admin's key, the code and the roster pin shown; the browser verifies
-the chain the answer carries, checks that it ends at that pin and lists that
-admin, and pins it. The invitee then shows their own code. The admin sees the
-accepted invitation with the invitee's code, compares it, and approves.
+sees it beside their avatar when they open Pockymoe, in the inbox and on the
+organizations page, and accepts or declines. Accepting verifies the chain the
+answer carries, checks that it ends at the roster pin shown, and pins it; a
+member has then joined, with nothing left for the admin.
 
 An invitation as Admin says so wherever the invitee sees it ("carol invited
 you to join Acme as an admin", in the inbox card and on the organizations
@@ -1080,8 +1074,8 @@ an organization".
   revocation). The member's public key comes from the admin's member list and is
   used only if it hashes to the confirmed key.
 - Admins: **Make admin** signs the next revision with the member added.
-- Members whose account key changed are marked, with their new safety code to
-  compare before they can be added to projects.
+- Members whose account key changed are marked, with **Accept new key** before
+  they can be added to projects.
 - A member who left the org keeps a certificate devices still count
   (`revocationPending`): the row says so and offers **Revoke**. A certificate
   whose signer no longer counts (`signerCurrent: false`, for example signed by

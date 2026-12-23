@@ -232,9 +232,6 @@ export async function pinOrgRoster(orgId: string, pin: RosterPin, reason: Unlock
     await saveWindow(w, { ...w.body, orgPins: pins, updatedAt: Date.now() });
   }); serial = task.catch(() => {}); await task;
 }
-export async function safetyCode(accountKeyId: string) {
-  return c.base32(await c.hash(c.utf8(`pockymoe-acct-safety-v1\n${accountKeyId}`))).slice(0, 12).match(/.{4}/g)!.join(' ');
-}
 export async function createVault(userId: string, password: string) {
   if ([...password.normalize('NFC')].length < 12) throw new AccountTrustError('accountPasswordShort');
   const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);

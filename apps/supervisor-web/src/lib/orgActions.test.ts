@@ -267,19 +267,19 @@ describe('admin promotion invitations and genesis decline', () => {
     h.signer = await signerOf('founder');
     const { pinOrgRoster } = await import('./accountVault');
     vi.mocked(pinOrgRoster).mockClear();
-    const sent: { code: string | null; roster?: org.Roster | undefined }[] = [];
+    const sent: { roster?: org.Roster | undefined }[] = [];
     const createAdminInvitation = vi.fn();
     Object.assign(h.api, {
       state: async () => state([r1]),
       createAdminInvitation,
-      approveInvitation: async (_org: string, _id: string, code: string | null, roster?: org.Roster) => {
-        sent.push({ code, roster });
+      approveInvitation: async (_org: string, _id: string, roster?: org.Roster) => {
+        sent.push({ roster });
         return { userId: o.keys.admin2.userId, role: roster ? 'admin' : 'member', invitedRole: 'admin', accountKeyId: o.keys.admin2.accountKeyId,
           ...(roster ? { rosterPin: { revision: roster.revision, rosterHash: await org.rosterHash(roster) } } : {}) };
       },
     });
     const invitee = { userId: o.keys.admin2.userId, accountKeyId: o.keys.admin2.accountKeyId, accountPublicKey: o.keys.admin2.accountPublicKey, label: 'admin2' };
-    const approved = await approveInvitation(r1.orgId, 'inv-1', invitee, 'CODE', 'admin');
+    const approved = await approveInvitation(r1.orgId, 'inv-1', invitee, 'admin');
     expect(approved.role).toBe('admin');
     expect(createAdminInvitation).not.toHaveBeenCalled();
     expect(sent).toHaveLength(1);
@@ -292,8 +292,8 @@ describe('admin promotion invitations and genesis decline', () => {
 
     // A member-role invitation sends no roster.
     sent.length = 0;
-    await approveInvitation(r1.orgId, 'inv-2', invitee, null, 'member');
-    expect(sent).toEqual([{ code: null, roster: undefined }]);
+    await approveInvitation(r1.orgId, 'inv-2', invitee, 'member');
+    expect(sent).toEqual([{ roster: undefined }]);
   });
 
   it('signs again on the new head once when the roster moved meanwhile', async () => {
@@ -303,7 +303,7 @@ describe('admin promotion invitations and genesis decline', () => {
     const rosters: org.Roster[] = [];
     Object.assign(h.api, {
       state: async () => heads.shift() ?? state([r1, r2, r3]),
-      approveInvitation: async (_org: string, _id: string, _code: string | null, roster: org.Roster) => {
+      approveInvitation: async (_org: string, _id: string, roster: org.Roster) => {
         rosters.push(roster);
         if (rosters.length === 1) throw moved();
         return { userId: o.keys.member.userId, role: 'admin', invitedRole: 'admin', accountKeyId: o.keys.member.accountKeyId,
@@ -311,7 +311,7 @@ describe('admin promotion invitations and genesis decline', () => {
       },
     });
     const invitee = { userId: o.keys.member.userId, accountKeyId: o.keys.member.accountKeyId, accountPublicKey: o.keys.member.accountPublicKey, label: 'member' };
-    await approveInvitation(r1.orgId, 'inv-3', invitee, null, 'admin');
+    await approveInvitation(r1.orgId, 'inv-3', invitee, 'admin');
     expect(rosters.map((r) => r.revision)).toEqual([3, 4]);
     // A second move is the caller's to see.
     heads = [state([r1, r2, r3])];
@@ -319,7 +319,7 @@ describe('admin promotion invitations and genesis decline', () => {
     Object.assign(h.api, {
       approveInvitation: async () => { throw moved(); },
     });
-    await expect(approveInvitation(r1.orgId, 'inv-3', invitee, null, 'admin')).rejects.toMatchObject({ payload: { code: 'roster_changed' } });
+    await expect(approveInvitation(r1.orgId, 'inv-3', invitee, 'admin')).rejects.toMatchObject({ payload: { code: 'roster_changed' } });
   });
 
   it('acceptAdminInvitation verifies the returned roster chain and pins the new head', async () => {
