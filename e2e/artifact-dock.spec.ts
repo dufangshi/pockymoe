@@ -5,7 +5,7 @@ import path from 'node:path';
 
 test('the file dock previews, scales and annotates an isolated document without sending the draft', async ({ page, request }) => {
   const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}/api`;
-  const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, randomUUID());
+  const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT ?? '.local/e2e-playwright', randomUUID());
   await mkdir(absPath, { recursive: true });
   await writeFile(path.join(absPath, 'design.html'), '<h1>Design</h1><script>document.title="unsafe"</script>');
   const workspace = await (await request.post(`${base}/workspaces`, { data: { absPath, label: 'Design' } })).json();

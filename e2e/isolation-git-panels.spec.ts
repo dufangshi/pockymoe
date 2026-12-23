@@ -92,9 +92,10 @@ test('Git docks beside a usable conversation and follows the open thread', async
   // The row carries the add/del tint; the code cell inside it is transparent.
   expect(await added.evaluate(node => getComputedStyle(node.closest('.thread-git-row') ?? node).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
   if (phone(page)) {
-    // Touch targets (UI §10): the 3-way dock header switch buttons are at least 40px tall.
-    for (const view of ['git', 'isolation', 'schedules']) {
-      expect((await dock.locator(`[data-dock-view="${view}"]`).boundingBox())!.height).toBeGreaterThanOrEqual(40);
+    for (const view of ['files', 'preview', 'canvas', 'git', 'schedules']) {
+      const button = dock.locator(`[data-dock-view="${view}"]`);
+      await expect(button).toBeInViewport({ ratio: 1 });
+      expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(40);
     }
     // A phone has no room for both: the dock is a full view and Back closes it.
     await insideViewport(page, '[data-testid="workbench-inspector"]');
