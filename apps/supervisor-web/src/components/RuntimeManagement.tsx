@@ -67,6 +67,9 @@ type Harness = {
   signInCommand?: string | null;
   /** "Sign-in required: …" when the harness's last ACP check answered auth_required. */
   signInRequired?: string | null;
+  /** Native credential status and the safe account identity, when available. */
+  accountStatus?: 'signedIn' | 'notSignedIn' | 'unknown';
+  account?: { name?: string; email?: string } | null;
   /** Antigravity-only: file-backed OAuth token storage toggle & probe state. */
   fileTokenStorage?: AntigravityFileTokenStorage;
   base: Installation | null;
@@ -645,8 +648,10 @@ function DeviceRuntimeManagement({
     const status = harnessStatus(h);
     const signInNeeded =
       status !== 'missing' &&
-      (Boolean(h.signInRequired) ||
+      (Boolean(h.signInRequired) || h.accountStatus === 'notSignedIn' ||
+        (job?.action === 'signIn' && job.signedIn === false) ||
         Boolean(h.fileTokenStorage?.enabled && h.fileTokenStorage.signInRequiredForFileMode));
+    const accountLabel = h.account?.email || h.account?.name;
     return (
       <div
         key={h.id}
@@ -665,6 +670,13 @@ function DeviceRuntimeManagement({
               <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${signInNeeded ? statusDot.adapter : statusDot[status]}`} />
               {signInNeeded ? translate('devices.signInNeeded') : statusText(status)}
             </p>
+            {status !== 'missing' && h.accountStatus && h.accountStatus !== 'unknown' && (
+              <p className="mt-0.5 truncate text-[11px] leading-4 text-[var(--theme-fg-muted)]" data-testid="harness-account-status">
+                {h.accountStatus === 'signedIn'
+                  ? `${translate('devices.signedIn')}${accountLabel ? ` · ${accountLabel}` : ''}`
+                  : translate('devices.notSignedInYet')}
+              </p>
+            )}
           </div>
           <span className="flex flex-wrap items-center gap-2">
           {/* Only harnesses whose catalog names a checked sign-in command. */}
