@@ -1,9 +1,19 @@
-import { translate } from '@pockymoe/thread-ui/i18n';
+import { getLocale, translate } from '@pockymoe/thread-ui/i18n';
+import { threadFileLabel } from './threadFilesI18n';
 import { request, ApiError } from './api';
 import { getTransportStatus } from './relayTransport';
 
 import { reusablePreviewLease, type PreviewLease } from './previewLease';
 export type { PreviewLease } from './previewLease';
+
+export interface PortMapping { id: string; port: number; label: string; createdAt: string }
+
+export function loadPortMappings(deviceId: string, signal: AbortSignal) {
+  return Promise.all([
+    request<{ mappings: PortMapping[] }>(`relay/devices/${encodeURIComponent(deviceId)}/api/port-mappings`, { signal }),
+    request<{ available: boolean }>('relay/port-mappings/config', { signal }),
+  ]);
+}
 
 /** Device authorization precedes the relay's preview-host login handoff. */
 export async function openDevicePortPreview(deviceId: string, mappingId: string, path: string, signal?: AbortSignal, providedLease?: PreviewLease) {
@@ -17,6 +27,9 @@ export async function openDevicePortPreview(deviceId: string, mappingId: string,
       leaseId = lease.leaseId;
     } catch (error) {
       const status = getTransportStatus(deviceId);
+      if (error instanceof ApiError && error.statusCode === 401 && status?.paired === false) {
+        throw new Error(threadFileLabel(getLocale())('Enable device protection and register this browser before opening a preview.'));
+      }
       // Old unpaired Supervisors have no lease route. A protected device must
       // never fall back on a relay-generated 404 or other lease failure.
       if (!(error instanceof ApiError && error.statusCode === 404 && status?.paired === false && ['legacy', 'encrypted'].includes(status.state))) throw error;

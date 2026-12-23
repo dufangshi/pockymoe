@@ -19,25 +19,25 @@
   border: 1px solid var(--theme-border); border-radius: 8px;
   background: var(--theme-surface);
 }
-.workbench-inspector > header > .inspector-switch { flex: 1 1 auto; min-width: 0; max-width: 100%; }
-.workbench-inspector > header .inspector-switch button {
+.workbench-tool-drawer > header > .inspector-switch { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+.workbench-tool-drawer > header .inspector-switch button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   flex: 1 1 0; width: auto; height: 26px; min-width: 0; padding: 0 8px;
   border-radius: 6px; font-size: 12px; font-weight: 500; line-height: 1;
   color: var(--theme-fg-muted); white-space: nowrap;
 }
 @media (hover: hover) {
-  .workbench-inspector > header .inspector-switch button:hover:not([aria-pressed='true']) {
+  .workbench-tool-drawer > header .inspector-switch button:hover:not([aria-pressed='true']) {
     color: var(--theme-fg);
     background: var(--theme-hover);
   }
 }
-.workbench-inspector > header .inspector-switch button:active { background: var(--theme-hover); }
-.workbench-inspector > header .inspector-switch button[aria-pressed='true'] {
+.workbench-tool-drawer > header .inspector-switch button:active { background: var(--theme-hover); }
+.workbench-tool-drawer > header .inspector-switch button[aria-pressed='true'] {
   background: var(--theme-panel); color: var(--theme-fg); font-weight: 600;
   box-shadow: 0 0 0 1px var(--theme-border);
 }
-.workbench-inspector > header .inspector-switch button:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 1px; }
+.workbench-tool-drawer > header .inspector-switch button:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 1px; }
 
 .inspector-switch-icon { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; }
 .inspector-switch-icon > svg { width: 14px; height: 14px; }
@@ -51,19 +51,19 @@
    row in DOM order (switch -> Close, no CSS order jumps). Phone buttons stay
    40px tall for touch targets (docs/ui-principles.md §10). */
 @container inspector-header (max-width: 420px) {
-  .workbench-inspector > header .inspector-switch button {
+  .workbench-tool-drawer > header .inspector-switch button {
     gap: 4px; padding: 0 6px;
   }
 }
 
 @media (max-width: 639px) {
-  .workbench-inspector > header .inspector-switch button {
+  .workbench-tool-drawer > header .inspector-switch button {
     flex: 1 1 auto; width: auto; height: 40px; min-height: 40px; gap: 4px; padding: 0 6px; font-size: 12px;
   }
 }
 
 :root[data-theme-preset='terminal'] .inspector-switch,
-:root[data-theme-preset='terminal'] .workbench-inspector > header .inspector-switch button {
+:root[data-theme-preset='terminal'] .workbench-tool-drawer > header .inspector-switch button {
   border-radius: 0;
 }
 
@@ -71,3 +71,63 @@
 .workbench-inspector-body > .web-panel-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .workbench-inspector-body > .web-panel-view > iframe { flex: 1; min-height: 0; background: var(--theme-panel); }
 .web-panel-message { padding: 16px; font-size: 13px; color: var(--theme-fg-muted); }
+.thread-ui-shell .matter-thread-tools-menu .matter-thread-tools-panels button.thread-source-links[aria-label]::after { content: none; }
+.thread-ui-shell .matter-thread-tools-panels button.thread-source-links > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.workbench-tool-drawer > header:has(.inspector-switch) {
+  container: inspector-header / inline-size;
+  gap: 4px; padding-inline: 6px;
+}
+.workbench-tool-drawer > header .inspector-switch:has([data-dock-view='files']) button { flex: 1 1 auto; padding: 0 5px; }
+@container inspector-header (max-width: 535px) {
+  .inspector-switch:has([data-dock-view='files']) button:not([aria-pressed='true']) .inspector-switch-label { display: none; }
+}
+@container inspector-header (max-width: 340px) {
+  .inspector-switch:has([data-dock-view='files']) .inspector-switch-label { display: none; }
+  .workbench-tool-drawer > header .inspector-switch:has([data-dock-view='files']) button { padding: 0; gap: 0; }
+}
+
+.artifact-view, .site-preview, .artifact-document, .artifact-empty {
+  display: flex; flex-direction: column; min-height: 0; height: 100%; color: var(--theme-fg);
+}
+.artifact-view, .site-preview { container-type: inline-size; }
+.artifact-document, .site-frame { flex: 1; min-height: 0; overflow: hidden; background: var(--theme-panel); }
+.artifact-bar, .artifact-bar button, .site-choices button {
+  display: flex; align-items: center; gap: 6px; min-width: 0; line-height: 1.3; font-size: 12px;
+}
+.artifact-bar { flex: none; padding: 5px 8px; color: var(--theme-fg-muted); border-bottom: 1px solid var(--theme-border); }
+.artifact-bar strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--theme-fg); font-weight: 500; }
+.artifact-bar button, .site-choices button { justify-content: center; min-width: 30px; min-height: 30px; padding: 0 6px; border-radius: 6px; }
+.artifact-bar svg, .site-choices svg { width: 16px; height: 16px; flex: none; }
+.artifact-bar span { font-variant-numeric: tabular-nums; }
+.artifact-bar button:active, .artifact-bar button[aria-pressed='true'], .site-choices button:active { color: var(--theme-fg); background: var(--theme-surface-strong); }
+@media (hover: hover) {
+  .artifact-bar button:not(:disabled):hover, .site-choices button:hover { background: var(--theme-hover); color: var(--theme-fg); }
+}
+.artifact-bar button.artifact-insert { color: var(--theme-accent-solid); font-weight: 600; }
+.site-choices, .artifact-empty { padding: 24px; font-size: 13px; color: var(--theme-fg-muted); overflow: auto; }
+.site-choices button { justify-content: flex-start; color: var(--theme-fg); width: 100%; min-height: 40px; overflow-wrap: anywhere; }
+.site-choices p { margin-top: 12px; }
+.artifact-empty { align-items: center; justify-content: center; gap: 14px; text-align: center; }
+.artifact-empty button { min-height: 40px; padding: 0 14px; border: 1px solid var(--theme-border); border-radius: 8px; }
+.artifact-space, .artifact-foot {
+  background-color: var(--theme-surface);
+  background-image: radial-gradient(var(--theme-border-strong) .8px, transparent .9px);
+  background-size: 14px 14px;
+}
+.artifact-space { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.artifact-world { position: relative; display: grid; place-items: center; width: max-content; min-width: 100%; min-height: 100%; padding: 20px; }
+.artifact-board { position: relative; box-shadow: 0 0 0 1px var(--theme-border), 0 6px 22px #14171312; }
+.artifact-board .artifact-document { position: absolute; inset: 0 auto auto 0; transform-origin: top left; }
+.artifact-pan, .artifact-mark { position: absolute; inset: 0; width: 100%; height: 100%; }
+.artifact-pan { cursor: grab; touch-action: none; }
+.artifact-pan:active { cursor: grabbing; }
+.artifact-mark { cursor: crosshair; }
+.artifact-mark svg { position: absolute; transform: translate(-50%, -100%); fill: var(--theme-accent-solid); color: white; filter: drop-shadow(0 2px 3px #0006); }
+.artifact-foot { flex: none; display: flex; justify-content: center; padding: 8px 4px 14px; }
+.artifact-foot .artifact-bar { flex: 0 1 auto; border: 1px solid var(--theme-border); border-radius: 12px; background: var(--theme-panel); box-shadow: 0 2px 8px #1417130f; }
+:root[data-theme-preset='terminal'] :is(.artifact-bar, .artifact-bar button, .artifact-empty button, .site-choices button) { border-radius: 0; }
+@media (max-width: 639px) {
+  .artifact-bar button { min-height: 40px; min-width: 40px; }
+  .artifact-bar { gap: 2px; }
+}

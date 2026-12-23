@@ -15,7 +15,7 @@ import { SupervisorHeartbeat, SUPERVISOR_HEARTBEAT_TIMEOUT_MS } from '../lib/sup
 import { appUrl } from '../lib/webBase';
 import { devicesHref } from '../lib/devicesRoute';
 import { workbenchUrls } from '../lib/workbenchUrls';
-import { HostFeatureGate, useHostScope, UnscopedOnly } from '../lib/hostCapabilities';
+import { HostFeatureGate, useHostCapabilities, useHostScope, UnscopedOnly } from '../lib/hostCapabilities';
 import { takeThreadAutoSend, useThreadDrafts, useThreadDraftTitle } from './useThreadDrafts';
 import { useWorkbenchReference } from './useWorkbenchReference';
 import { WorkbenchThreadPicker } from '../components/WorkbenchThreadPicker';
@@ -57,7 +57,8 @@ import { useThreadShares, type ThreadShareTarget } from '../components/ThreadSha
 import { ThreadWatchesControl } from '../components/ThreadWatchesControl';
 import { ThreadSourceLinksControl } from '../components/git/pr/ThreadSourceLinksControl';
 import { visibleWebPanels } from '../components/webPanels';
-import { useThreadInspector } from '../components/ThreadInspector';
+import { useThreadInspector, type FileView } from '../components/ThreadInspector';
+import { ArtifactView } from '../components/ArtifactView';
 import { requestThreadPageCatalog, seedRoutePageContext } from './threadPageCatalog';
 import { useModelPickerSource } from './useModelPickerSource';
 import { composerAgentLabel } from './threadAgentLabel';
@@ -121,7 +122,7 @@ import {
   threadThemeAgentKey,
   type ThreadOpeningMeta,
 } from '@pockymoe/thread-ui';
-import { closeFilesPatch, usePlugins } from '@pockymoe/thread-ui';
+import { closeFilesPatch, openFilesPatch, usePlugins } from '@pockymoe/thread-ui';
 import {
   isInvisibleThreadError,
   ApiError,
@@ -1103,6 +1104,8 @@ export function ThreadDetailPage() {
     : toolsAccess?.kind === 'shared' && ((toolsAccess.scope === 'device' && toolsAccess.workspaceScope !== 'selected') || toolsAccess.workspaceId === toolsDetail?.workspace.id)
       ? toolsAccess.workspaceAccess : 'none';
   const toolsCanControl = toolsUseReference ? referenceController.canControl : relayThreadCanControl;
+  const [fileView, setFileView] = useScopedState<FileView>(JSON.stringify([toolsDevice, toolsDetail?.thread.id, workspaceFocusPathRequest?.requestId]), 'files');
+  const { previews } = useHostCapabilities();
   const indexStore = useContext(DesktopStoreContext);
   const indexSnapshot = indexStore?.getSnapshot() ?? null;
   const indexedDevice = relayRouteDeviceId
@@ -1244,6 +1247,15 @@ export function ThreadDetailPage() {
     dshConsoleExternalUrl: primaryDshConsoleExternalUrl,
     webPanels: visibleWebPanels({ panels: plugins.getWebPanels?.() ?? [], phone: phoneWidth, owner: relayThreadIsOwner, relayDevice: !hostScope && relayDeviceRouteActive }),
     filesOpen: workbenchPresentation.value.mode === 'files',
+    fileDock: !hostScope && toolsWorkspaceAccess !== 'none' && toolsDetail ? {
+      view: fileView,
+      open: next => {
+        if (sideChat.opening) return;
+        if (workbenchPresentation.value.mode !== 'files') changePresentation(openFilesPatch(workbenchPresentation.value));
+        setFileView(next);
+      },
+    } : undefined,
+    webPreview: previews && !hostScope && relayDeviceRouteActive ? { managerOpen: portsOpen, manage: () => setPortsOpen(true) } : undefined,
     closeFiles: () => changePresentation(closeFilesPatch(workbenchPresentation.value)),
   });
   const openDshConsoleRef = useRef(threadInspector.openDshConsole);
@@ -4773,6 +4785,7 @@ export function ThreadDetailPage() {
         toolsOpen: toolsTerminalOpen || dshPanelOpen,
         toolsTargetLabel,
         inlineFilesHeader: true,
+        filesHeaderActions: threadInspector.filesHeaderActions,
         toolTitle: `${translate(dshPanelOpen ? 'workbench.deepseekHarness' : 'workbench.terminal')} · ${toolsDetail?.workspace.label ?? ''} · ${toolsDetail?.thread.title ?? ''}`,
         toolContent: controls => <>
           <div className={toolsTerminalOpen ? 'contents' : 'hidden'}>
@@ -4819,7 +4832,14 @@ export function ThreadDetailPage() {
       threadActionsButton={threadActionsButton}
       surfaceActions={surfaceActions}
       workspaceFeatures={SUPERVISOR_WORKSPACE_FEATURES}
-      workspaceContent={<div className="workbench-tool-target flex min-h-0 flex-1 flex-col" data-testid="workbench-tool-target" data-device={toolsDevice} data-workspace={toolsDetail?.workspace.id ?? ''} data-thread={toolsDetail?.thread.id ?? ''}>{toolsDetail ? <ThreadFiles key={JSON.stringify([toolsDevice,toolsDetail.thread.id,workspaceAdapter?.resourceScopeKey])} device={toolsDevice} owner={!hostScope && (!toolsRelay || toolsAccess?.kind === 'owner')} detail={toolsDetail} status={toolsUseReference ? null : status} plugins={plugins} workspaceAdapter={workspaceAdapter} activeView="chat" features={SUPERVISOR_WORKSPACE_FEATURES} focusPathRequest={workspaceFocusPathRequest} onActiveFileChange={setToolsFile} /> : <p className="workbench-reference-status">{translate('workbench.loadingThreadDetail')}</p>}
+      workspaceContent={<div className="workbench-tool-target flex min-h-0 flex-1 flex-col" data-testid="workbench-tool-target" data-device={toolsDevice} data-workspace={toolsDetail?.workspace.id ?? ''} data-thread={toolsDetail?.thread.id ?? ''}>{toolsDetail ? <ThreadFiles key={JSON.stringify([toolsDevice,toolsDetail.thread.id,workspaceAdapter?.resourceScopeKey])} device={toolsDevice} owner={!hostScope && (!toolsRelay || toolsAccess?.kind === 'owner')} detail={toolsDetail} status={toolsUseReference ? null : status} plugins={plugins} workspaceAdapter={workspaceAdapter} activeView="chat" features={SUPERVISOR_WORKSPACE_FEATURES} focusPathRequest={workspaceFocusPathRequest} onActiveFileChange={setToolsFile}
+        renderPreview={fileView === 'files' || hostScope || !workspaceAdapter ? undefined : (content, path) => (
+          <ArtifactView key={`${fileView}:${path}`} canvas={fileView === 'canvas'} path={path} chooseFile={() => setFileView('files')}
+            addToDraft={toolsCanControl ? text => {
+              setToolsDraft(draft => ({ ...draft, prompt: draft.prompt ? `${draft.prompt}\n\n${text}` : text }));
+              if (phoneWidth) changePresentation(closeFilesPatch(workbenchPresentation.value));
+            } : undefined}>{content}</ArtifactView>
+        )} /> : <p className="workbench-reference-status">{translate('workbench.loadingThreadDetail')}</p>}
         {toolsDetail && toolsCanControl ? <FileAskBar
           disabledReason={toolsUseReference ? null : promptDisabledReason}
           value={toolsDraft.prompt} attachmentCount={toolsDraft.attachments.length}

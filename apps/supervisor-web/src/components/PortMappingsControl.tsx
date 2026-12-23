@@ -1,4 +1,4 @@
-import { openDevicePortPreview } from '../lib/portPreview';
+import { loadPortMappings, openDevicePortPreview, type PortMapping as Mapping } from '../lib/portPreview';
 import { getLocale } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -7,7 +7,6 @@ import { Network } from 'lucide-react';
 import { ApiError, request } from '../lib/api';
 import { FormDialog } from './FormDialog';
 
-interface Mapping { id: string; port: number; label: string; createdAt: string }
 interface LocalLink { port: number; path: string }
 
 export function parseLocalPreviewLink(href: string): LocalLink | null {
@@ -68,10 +67,7 @@ export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChan
     const controller = new AbortController();
     setAvailable(null);
     setError(null);
-    void Promise.all([
-      request<{ mappings: Mapping[] }>(api, { signal: controller.signal }),
-      request<{ available: boolean }>('relay/port-mappings/config', { signal: controller.signal }),
-    ]).then(([list, config]) => {
+    void loadPortMappings(deviceId, controller.signal).then(([list, config]) => {
       if (!controller.signal.aborted) { setMappings(list.mappings); setAvailable(config.available); }
     }).catch(cause => {
       if (!controller.signal.aborted) setError(cause instanceof ApiError && cause.statusCode === 404
@@ -79,7 +75,7 @@ export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChan
         : { at: 'load', kind: 'error', message: cause instanceof Error ? cause.message : translate("devices.couldNotLoadPortMappings") });
     });
     return () => controller.abort();
-  }, [api, manager, link, attempt]);
+  }, [deviceId, manager, link, attempt]);
 
   async function action(at: string, run: (signal: AbortSignal) => Promise<void>) {
     const signal = lifetime.current!.signal;
