@@ -176,6 +176,121 @@ fn grok_auth(value: &Value) -> Option<&'static str> {
         oauth(&v["key"], refresh, &json!(expires)).then_some("oauth")
     })
 }
+
+fn jwt_claims(token: &Value) -> Option<Value> {
+    let payload = token.as_str()?.split('.').nth(1)?;
+    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
+fn add_account_text(account: &mut serde_json::Map<String, Value>, key: &str, value: &Value) {
+    if let Some(value) = value
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        account.insert(key.into(), Value::String(value.into()));
+    }
+}
+
+fn account_identity(harness: &str, root: &Path) -> Result<Value> {
+    let mut account = serde_json::Map::new();
+    match harness {
+        "claude" => {
+            let c = claude_credentials(root)?;
+            let oauth = &c["claudeAiOauth"];
+            add_account_text(
+                &mut account,
+                "email",
+                oauth.get("emailAddress").unwrap_or(&Value::Null),
+            );
+            add_account_text(
+                &mut account,
+                "email",
+                oauth.get("email").unwrap_or(&Value::Null),
+            );
+            add_account_text(
+                &mut account,
+                "name",
+                oauth.get("name").unwrap_or(&Value::Null),
+            );
+            add_account_text(
+                &mut account,
+                "id",
+                oauth.get("accountUuid").unwrap_or(&Value::Null),
+            );
+            add_account_text(
+                &mut account,
+                "id",
+                oauth.get("accountId").unwrap_or(&Value::Null),
+            );
+        }
+        "codex" => {
+            let c = credentials(&root.join("auth.json"))?;
+            let claims = jwt_claims(&c["tokens"]["id_token"])
+                .or_else(|| jwt_claims(&c["tokens"]["access_token"]))
+                .unwrap_or(Value::Null);
+            add_account_text(
+                &mut account,
+                "email",
+                claims.get("email").unwrap_or(&Value::Null),
+            );
+            add_account_text(
+                &mut account,
+                "name",
+                claims.get("name").unwrap_or(&Value::Null),
+            );
+            add_account_text(
+                &mut account,
+                "name",
+                claims.get("preferred_username").unwrap_or(&Value::Null),
+            );
+        }
+        "grok" => {
+            let c = credentials(&root.join("auth.json"))?;
+            if let Some(values) = c.as_object() {
+                for value in values.values() {
+                    add_account_text(
+                        &mut account,
+                        "email",
+                        value.get("email").unwrap_or(&Value::Null),
+                    );
+                    add_account_text(
+                        &mut account,
+                        "name",
+                        value.get("username").unwrap_or(&Value::Null),
+                    );
+                    add_account_text(
+                        &mut account,
+                        "name",
+                        value.get("name").unwrap_or(&Value::Null),
+                    );
+                }
+            }
+        }
+        "deepseek" => {
+            let c: Value =
+                serde_yaml::from_str(&read(&root.join(".credentials.yaml"))?.unwrap_or_default())
+                    .unwrap_or(Value::Null);
+            if let Some(values) = c["refs"].as_object() {
+                for value in values.values() {
+                    add_account_text(
+                        &mut account,
+                        "email",
+                        value.get("email").unwrap_or(&Value::Null),
+                    );
+                    add_account_text(
+                        &mut account,
+                        "name",
+                        value.get("username").unwrap_or(&Value::Null),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(Value::Object(account))
+}
 fn gemini_adc(root: &Path) -> Result<bool> {
     // This path is user-owned/global within Gemini and is not projected by API
     // switches. Check the live reference rather than persisting a stale path.
@@ -512,9 +627,14 @@ fn status(s: &Store, harness: &str, root: &Path) -> Result<Value> {
     if harness == "codex" {
         hash.update(serde_json::to_vec(&codex_auth(root, n)?)?);
     }
-    Ok(
-        json!({"available":available,"active":available && !s.active.contains_key(harness),"kind":n.kind,"revision":hex::encode(hash.finalize())}),
-    )
+    let account = account_identity(harness, root).unwrap_or(Value::Null);
+    Ok(json!({
+        "available": available,
+        "active": available && !s.active.contains_key(harness),
+        "kind": n.kind,
+        "account": account,
+        "revision": hex::encode(hash.finalize())
+    }))
 }
 
 /// Only this inventory is exposed to the local owner. Connection catalogs and
