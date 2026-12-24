@@ -548,6 +548,22 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 45,
+        name: "thread_deliveries",
+        apply: |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS thread_deliveries (
+                  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                  turn_id TEXT REFERENCES thread_turns(id) ON DELETE CASCADE,
+                  metadata TEXT NOT NULL, snapshot TEXT);
+                 CREATE INDEX IF NOT EXISTS thread_deliveries_recent ON thread_deliveries(thread_id,seq);
+                 CREATE INDEX IF NOT EXISTS thread_deliveries_turn ON thread_deliveries(turn_id);",
+            )?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

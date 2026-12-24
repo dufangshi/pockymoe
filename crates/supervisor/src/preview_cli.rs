@@ -25,7 +25,8 @@ fn path(value: Option<&str>) -> Result<&str> {
     let value = value.unwrap_or("/");
     if !value.starts_with('/')
         || value.starts_with("//")
-        || value.contains(['\\', '\r', '\n'])
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
         || value.len() > 8192
     {
         bail!("Preview path must be a local absolute path, for example /app?tab=1");
@@ -193,6 +194,16 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 return Ok(json!({"id":mapping.id,"port":mapping.port,"stopped":true}));
             }
             let mut result = describe(state, &mapping, requested_path)?;
+            if operation == "previewShow" {
+                anyhow::ensure!(
+                    caller.is_some() && mapping.embed,
+                    "Use this thread's preview create --embed mapping"
+                );
+                anyhow::ensure!(
+                    !requested_path.contains(['?', '#']),
+                    "Use a path without query or fragment for shared history"
+                );
+            }
             let ws_path = input["websocketPath"]
                 .as_str()
                 .map(|p| path(Some(p)))
@@ -204,6 +215,27 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 ws_path,
             )
             .await?;
+            if operation == "previewShow" {
+                let thread = caller.context("Thread required")?;
+                anyhow::ensure!(
+                    result["check"]["status"] == "httpReady"
+                        && result["check"]["httpStatus"]
+                            .as_u64()
+                            .is_some_and(|code| (200..300).contains(&code)),
+                    "Preview is not ready; run preview check first"
+                );
+                anyhow::ensure!(
+                    crate::ports::snapshot(state)
+                        .iter()
+                        .any(|current| current.id == mapping.id
+                            && current.port == mapping.port
+                            && current.embed
+                            && current.thread_id.as_deref() == Some(thread)),
+                    "Mapping changed during check"
+                );
+                result["delivery"] =
+                    state.deliver_site(thread, &mapping.id, requested_path, mapping.port)?;
+            }
             Ok(result)
         }
     }
@@ -491,7 +523,7 @@ mod tests {
         state.relay_connected.store(true, Ordering::SeqCst);
         let create = json!({"operation":"previewCreate","port":4020});
         run(&state, &create, Some("thread-a")).await.unwrap();
-        for operation in ["previewCheck", "previewStop"] {
+        for operation in ["previewCheck", "previewShow", "previewStop"] {
             let error = run(
                 &state,
                 &json!({"operation":operation,"target":"4020"}),
@@ -633,6 +665,94 @@ mod tests {
             (json!(true), json!("preserve"))
         );
     }
+    #[tokio::test]
+    async fn showing_requires_a_ready_embeddable_mapping_and_only_persists_its_local_target() {
+        let (_dir, state) =
+            crate::tunnel::tests::state_with_relay_url("https://remote.example.test");
+        let (connection, _outbound) = crate::peer_link::tests::connected(&state, "device");
+        connection.connected(Some(crate::peer_link::RelayIdentity {
+            device_id: "device".into(),
+            device_name: "Device".into(),
+            port_preview_base_url: Some("https://example.test".into()),
+            public_base_url: Some("https://remote.example.test".into()),
+            owner_name: None,
+        }));
+        state.relay_connected.store(true, Ordering::SeqCst);
+        let workspace = state
+            .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
+                abs_path: Some(state.config.workspace_root.to_string_lossy().into()),
+                git_url: None,
+                label: Some("Delivery".into()),
+            })
+            .unwrap();
+        state.db.with(|conn| {
+            conn.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES('demo',?1,'codex','Test','web','running','now','now')",[&workspace.id])?;
+            conn.execute("INSERT INTO thread_turns(id,thread_id,status,ordinal) VALUES('turn','demo','inProgress',1)",[])?;
+            Ok(())
+        }).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route("/dashboard", axum::routing::get(|| async { "ready" })),
+            )
+            .await
+            .unwrap();
+        });
+        let create = |embed| json!({"operation":"previewCreate","port":port,"embed":embed});
+        let show =
+            |path: &str| json!({"operation":"previewShow","target":port.to_string(),"path":path});
+        run(&state, &create(false), Some("demo")).await.unwrap();
+        assert!(run(&state, &show("/dashboard"), Some("demo"))
+            .await
+            .is_err());
+        let mapping = run(&state, &create(true), Some("demo")).await.unwrap();
+        for path in [
+            "/missing",
+            "//other",
+            "/dashboard?q=private",
+            "/dashboard#private",
+        ] {
+            assert!(run(&state, &show(path), Some("demo")).await.is_err());
+        }
+        assert_eq!(
+            state.thread_deliveries("demo").unwrap()["deliveries"],
+            json!([])
+        );
+        run(&state, &show("/dashboard"), Some("demo"))
+            .await
+            .unwrap();
+        server.abort();
+        let index = state.thread_deliveries("demo").unwrap();
+        let item = &index["deliveries"][0];
+        assert_eq!(item["turnId"], "turn");
+        assert_eq!(item["mappingId"], mapping["id"]);
+        assert_eq!(item["path"], "/dashboard");
+        assert!(item.get("openUrl").is_none() && item.get("leaseId").is_none());
+        assert!(state.dock_link("demo", "schedules", "missing").is_err());
+        assert!(state.dock_link("demo", "git", "../secret").is_err());
+        for index in 0..34 {
+            state
+                .dock_link("demo", "git", &format!("src/{index}.rs"))
+                .unwrap();
+        }
+        let history = state.thread_deliveries("demo").unwrap();
+        assert_eq!(history["deliveries"].as_array().unwrap().len(), 32);
+        assert_eq!(history["deliveries"][0]["path"], "src/33.rs");
+        state
+            .db
+            .with(|conn| {
+                conn.execute("DELETE FROM thread_turns WHERE id='turn'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            state.thread_deliveries("demo").unwrap()["deliveries"],
+            json!([])
+        );
+    }
+
     #[tokio::test]
     async fn reserves_stable_address_before_starting_service_without_account_secrets() {
         let (_dir, state) =

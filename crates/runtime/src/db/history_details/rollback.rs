@@ -73,9 +73,15 @@ impl Database {
                 [],
                 |r| r.get(0),
             )?;
-            ensure!(version == 44, "history rollback requires schema 44");
+            ensure!(
+                matches!(version, 44 | 45),
+                "history rollback requires schema 44 or 45"
+            );
             copy.execute_batch("PRAGMA journal_mode=DELETE;")?;
             let tx = copy.transaction()?;
+            if version == 45 {
+                tx.execute_batch("DROP TABLE thread_deliveries; DELETE FROM __remote_codex_runtime_migrations WHERE version=45;")?;
+            }
             let mut last = None;
             loop {
                 let next = tx

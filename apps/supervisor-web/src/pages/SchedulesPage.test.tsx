@@ -544,8 +544,9 @@ it('scopes to the current thread by default in dock mode, toggles to all devices
     return baseImpl(device, input, init);
   });
 
-  render(<MemoryRouter><SchedulesContent dock contextDeviceId="mac" contextThreadId="t-cur" /></MemoryRouter>);
+  render(<MemoryRouter><SchedulesContent dock contextDeviceId="mac" contextThreadId="t-cur" deliveryTarget={{path:'mine'}} /></MemoryRouter>);
   await screen.findByText('Current thread check');
+  await waitFor(() => expect(document.querySelector('[data-schedule-id="mine"]')).toHaveAttribute('data-expanded','true'));
 
   // Scoped to "This thread" by default: hides other threads' schedules and omits redundant thread link.
   const scope = screen.getByTestId('schedules-scope');

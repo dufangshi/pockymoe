@@ -88,6 +88,9 @@ import {
 import { appSettingsSections, useAppSettingsChrome } from '../components/AppShellSettingsDialog';
 import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
 import { ThreadFiles } from '../components/ThreadFiles';
+import { DeliveryCards } from '../components/DeliveryCards';
+import { shouldPresent, useDeliveries, visualFile, type Delivery } from '../lib/deliveries';
+import { buildComposerAttachmentDrafts, getDirtyWorkspaceDocumentCount, relativeWorkspacePath, resolveModelSupportsImages } from '@pockymoe/thread-ui';
 import { ThreadProjectBadge } from '../components/projects/ThreadProjectBadge';
 import { ThreadProfileChip, threadProfileComposer, useThreadProfile } from '../components/deviceSetup/ThreadProfile';
 import { ThreadProjectMail } from '../components/projects/ThreadProjectMail';
@@ -467,6 +470,9 @@ function steerAcknowledged(steer: OptimisticSteerState, rows: ThreadDetailDto['p
 
 interface WorkspaceFocusPathRequest {
   path: string;
+  view?: FileView;
+  refresh?: boolean;
+  source?: boolean;
   line?: number;
   requestId: number;
 }
@@ -756,7 +762,8 @@ export function ThreadDetailPage() {
   }, [id, detail?.thread.id, location.search]);
   const [actionMode, setActionMode] = useState<'share' | 'link' | 'html'>('share');
   const [workspaceFocusPathRequest, setWorkspaceFocusPathRequest] =
-    useState<WorkspaceFocusPathRequest | null>(null);
+    useScopedState<WorkspaceFocusPathRequest | null>(routeKey, null);
+  const [siteRequest, setSiteRequest] = useScopedState<Extract<Delivery, {kind:'site'}> | null>(routeKey, null);
   const terminalPluginEnabled = !hostScope && plugins.getThreadPanels().some(
     (panel) => panel.kind === 'terminal',
   );
@@ -1104,7 +1111,7 @@ export function ThreadDetailPage() {
     : toolsAccess?.kind === 'shared' && ((toolsAccess.scope === 'device' && toolsAccess.workspaceScope !== 'selected') || toolsAccess.workspaceId === toolsDetail?.workspace.id)
       ? toolsAccess.workspaceAccess : 'none';
   const toolsCanControl = toolsUseReference ? referenceController.canControl : relayThreadCanControl;
-  const [fileView, setFileView] = useScopedState<FileView>(JSON.stringify([toolsDevice, toolsDetail?.thread.id, workspaceFocusPathRequest?.requestId]), 'files');
+  const [fileView, setFileView] = useScopedState<FileView>(JSON.stringify([toolsDevice, toolsDetail?.thread.id, workspaceFocusPathRequest?.requestId]), workspaceFocusPathRequest?.view ?? 'files');
   const { previews } = useHostCapabilities();
   const indexStore = useContext(DesktopStoreContext);
   const indexSnapshot = indexStore?.getSnapshot() ?? null;
@@ -1179,7 +1186,7 @@ export function ThreadDetailPage() {
     setFocusedPane(pane);
     setWorkspaceFocusPathRequest(null);
     return true;
-  }, [focusedPane, referenceId, referenceController.detail, detail, referenceDevice, relayRouteDeviceId, toolsDevice, toolsDetail?.workspace.id, setFocusedPane]);
+  }, [focusedPane, referenceId, referenceController.detail, detail, referenceDevice, relayRouteDeviceId, toolsDevice, toolsDetail?.workspace.id, setFocusedPane, setWorkspaceFocusPathRequest]);
   const changePresentation = useCallback((patch: Partial<typeof workbenchPresentation.value>) => {
     if (patch.mode === 'focus' || patch.mode === 'collaboration') {
       if (toolsUseReference && (toolsDevice !== (relayRouteDeviceId ?? 'local') || toolsDetail?.workspace.id !== detail?.workspace.id) && !confirmWorkspaceDocumentLeave()) return false;
@@ -1255,7 +1262,7 @@ export function ThreadDetailPage() {
         setFileView(next);
       },
     } : undefined,
-    webPreview: previews && !hostScope && relayDeviceRouteActive ? { managerOpen: portsOpen, manage: () => setPortsOpen(true) } : undefined,
+    webPreview: previews && !hostScope && relayDeviceRouteActive ? { managerOpen: portsOpen, manage: () => setPortsOpen(true), delivery: siteRequest, threadId: id ?? '', clearDelivery: () => setSiteRequest(null) } : undefined,
     closeFiles: () => changePresentation(closeFilesPatch(workbenchPresentation.value)),
   });
   const openDshConsoleRef = useRef(threadInspector.openDshConsole);
@@ -1291,6 +1298,62 @@ export function ThreadDetailPage() {
   // The tools drawer's terminal follows the focused pane's owner, like its harness panel.
   const toolsTerminalAvailable = terminalPluginEnabled && toolsHarnessOwner;
   const toolsTerminalOpen = terminalOpen && toolsTerminalAvailable;
+  const deliveryThread = routeActive && relayThreadIsOwner && id && detail?.thread.id === id ? id : null;
+  const deliveryDevice = relayRouteDeviceId ?? 'local';
+  const webDelivery = Boolean(previews && relayDeviceRouteActive && relayThreadIsOwner);
+  const primaryWorkspaceAdapter = useThreadWorkspaceAdapter({ setError, threadId: detail?.thread.id, workspaceId: detail?.workspace.id ?? null, deviceId: relayRouteDeviceId ?? 'local', access: effectiveWorkspaceAccess, allowLinkedFiles: relayThreadReadsLinkedFiles, confined: filesConfinedToWorkspace(relayAccess, relayDeviceRouteActive) });
+  const openDelivery = (item: Delivery, target?: FileView) => {
+    if (!detail || !deliveryThread || sideChat.opening || !focusPane('primary')) return;
+    if (item.kind === 'dock') {
+      threadInspector.openDock(item.presentation, item.path);
+      return;
+    }
+    if (item.kind === 'site') {
+      if (webDelivery) { setSiteRequest(item); threadInspector.openDock('web'); }
+      return;
+    }
+    const view = target ?? (item.presentation === 'source' || !visualFile(item.path) ? 'files' : item.presentation === 'canvas' ? 'canvas' : 'preview');
+    setActiveView('chat');
+    setWorkspaceFocusPathRequest(current => ({path: relativeWorkspacePath(item.path, detail.workspace.absPath) ?? item.path,
+      requestId: (current?.requestId ?? 0) + 1, view, refresh: true, source: view === 'files'}));
+    changePresentation(openFilesPatch(workbenchPresentation.value));
+  };
+  const filesShown = workbenchPresentation.value.mode === 'files';
+  const webShown = threadInspector.inspector?.id === 'web';
+  const lastPanel = useRef({ routeKey, open: false, dismissed: false });
+  useEffect(() => {
+    const open = filesShown || webShown;
+    const previous = lastPanel.current;
+    lastPanel.current = {routeKey, open, dismissed: previous.routeKey === routeKey && !open && (previous.open || previous.dismissed)};
+    if (!webShown && siteRequest) setSiteRequest(null);
+  }, [routeKey, filesShown, webShown, siteRequest, setSiteRequest]);
+  const deliveries = useDeliveries(deliveryDevice, deliveryThread, detail?.thread.status, (item, mode) => {
+    if (!deliveryThread || !detail || document.hidden || toolsUseReference || referenceShown || toolsTerminalOpen || sideChat.opening ||
+      workbenchPresentation.value.mode === 'collaboration' || getDirtyWorkspaceDocumentCount() || document.querySelector('[aria-modal="true"]')) return;
+    if (filesShown && !document.querySelector('.workbench-tool-target :is(.artifact-mark,.element-tools,.artifact-pan)')) {
+      const path = relativeWorkspacePath(item.path, detail.workspace.absPath) ?? item.path;
+      if (item.kind === 'file' && toolsFile === path && fileView !== 'files') openDelivery(item, fileView);
+      return;
+    }
+    if (webShown && item.kind === 'site' && siteRequest?.mappingId === item.mappingId && item.path === siteRequest.path) {
+      setSiteRequest(item);
+      return;
+    }
+    if (filesShown || phoneWidth || threadInspector.inspector || lastPanel.current.dismissed || detail.thread.parentThreadId ||
+      (item.kind === 'file' && !relativeWorkspacePath(item.path, detail.workspace.absPath)) || !shouldPresent(item, mode)) return;
+    openDelivery(item);
+  });
+  const deliveryActions = useRef({openDelivery, changeMode: deliveries.changeMode});
+  deliveryActions.current = {openDelivery, changeMode: deliveries.changeMode};
+  const renderDeliveries = useCallback((turn: string | null) => {
+    if (!deliveryThread || !detail?.workspace.absPath) return null;
+    const items = deliveries.items.filter(item => item.turnId === turn);
+    if (!items.length) return null;
+    return <DeliveryCards key={`${routeKey}:${turn}`} items={items} device={deliveryDevice} threadId={deliveryThread} root={detail.workspace.absPath}
+      adapter={primaryWorkspaceAdapter} mode={deliveries.mode} latest={deliveries.items[0]?.turnId === turn} web={webDelivery}
+      open={(item, view) => deliveryActions.current.openDelivery(item, view)} changeMode={next => deliveryActions.current.changeMode(next)}
+      add={path => setChatDraft(draft => ({ ...draft, prompt: [draft.prompt, path].filter(Boolean).join('\n\n') }))} />;
+  }, [deliveryThread, detail?.workspace.absPath, deliveries.items, deliveries.mode, routeKey, deliveryDevice, primaryWorkspaceAdapter, webDelivery, setChatDraft]);
   const openDockedDshConsole = useCallback(() => {
     setDshOpen(false);
     openDshConsoleRef.current();
@@ -2414,6 +2477,10 @@ export function ThreadDetailPage() {
         }
         return;
       }
+      if (event.type === 'thread.updated' && event.payload.reason === 'artifact_published') {
+        deliveries.refresh.current(event.payload.deliveryId);
+        return;
+      }
       // The owner's asides beside the thread (docs/quick-ask.md), not the thread's own.
       if (event.type === 'thread.quickAsk.updated' || event.type === 'thread.quickAsk.delta') {
         quickAskRef.current.onEvent(event);
@@ -3046,6 +3113,7 @@ export function ThreadDetailPage() {
   }, [
     appendLiveAgentDelta,
     clearBufferedLiveOutput,
+    deliveries.refresh,
     id,
     routeActive,
     relayRouteDeviceId,
@@ -4306,6 +4374,7 @@ export function ThreadDetailPage() {
       liveItems,
       detailRefreshing,
       renderTurnNotification,
+      renderDeliveries,
       describeHandoffModel,
       backendProgress: backendProgress?.threadId === id ? backendProgress : null,
       backgroundAgentCount: detail?.activeSubagents?.filter((agent) => agent.isBackground && agent.status === 'running').length ?? 0,
@@ -4332,6 +4401,7 @@ export function ThreadDetailPage() {
     [
       describeHandoffModel,
       detail?.answeredRequestNotes,
+      renderDeliveries,
       detail?.activityNotes,
       detail?.pendingSteers,
       detail?.activeSubagents,
@@ -4507,7 +4577,6 @@ export function ThreadDetailPage() {
         : '',
     [detail?.thread.id, getThreadImageAssetUrl],
   );
-  const primaryWorkspaceAdapter = useThreadWorkspaceAdapter({ setError, threadId: detail?.thread.id, workspaceId: detail?.workspace.id ?? null, deviceId: relayRouteDeviceId ?? 'local', access: effectiveWorkspaceAccess, allowLinkedFiles: relayThreadReadsLinkedFiles, confined: filesConfinedToWorkspace(relayAccess, relayDeviceRouteActive) });
   const workspaceAdapter = useThreadWorkspaceAdapter({
     setError,
     threadId: toolsDetail?.thread.id,
@@ -4535,7 +4604,7 @@ export function ThreadDetailPage() {
         requestId: (current?.requestId ?? 0) + 1,
       }));
     },
-    [toolsUseReference, setFocusedPane],
+    [toolsUseReference, setFocusedPane, setWorkspaceFocusPathRequest],
   );
   gitOpenFileRef.current = (path: string) => handleOpenWorkspaceFile({ path });
   const openReferenceFile = useCallback((input: {path: string; line?: number}) => {
@@ -4544,7 +4613,7 @@ export function ThreadDetailPage() {
     setFocusedPane('reference');
     const path = relativeWorkspaceLinkPath(input.path, referenceController.detail.workspace.absPath) ?? input.path;
     setWorkspaceFocusPathRequest(current => ({ path, ...(input.line !== undefined ? {line:input.line} : {}), requestId: (current?.requestId ?? 0)+1 }));
-  }, [referenceController.detail, toolsUseReference, setFocusedPane]);
+  }, [referenceController.detail, toolsUseReference, setFocusedPane, setWorkspaceFocusPathRequest]);
   // A quote from older history: its turn is loaded into the conversation, as a
   // search hit's is, so the quote can be shown where it was.
   const revealQuoteTurn = useCallback(async (turnId: string) => {
@@ -4833,10 +4902,21 @@ export function ThreadDetailPage() {
       surfaceActions={surfaceActions}
       workspaceFeatures={SUPERVISOR_WORKSPACE_FEATURES}
       workspaceContent={<div className="workbench-tool-target flex min-h-0 flex-1 flex-col" data-testid="workbench-tool-target" data-device={toolsDevice} data-workspace={toolsDetail?.workspace.id ?? ''} data-thread={toolsDetail?.thread.id ?? ''}>{toolsDetail ? <ThreadFiles key={JSON.stringify([toolsDevice,toolsDetail.thread.id,workspaceAdapter?.resourceScopeKey])} device={toolsDevice} owner={!hostScope && (!toolsRelay || toolsAccess?.kind === 'owner')} detail={toolsDetail} status={toolsUseReference ? null : status} plugins={plugins} workspaceAdapter={workspaceAdapter} activeView="chat" features={SUPERVISOR_WORKSPACE_FEATURES} focusPathRequest={workspaceFocusPathRequest} onActiveFileChange={setToolsFile}
-        renderPreview={fileView === 'files' || hostScope || !workspaceAdapter ? undefined : (content, path) => (
-          <ArtifactView key={`${fileView}:${path}`} canvas={fileView === 'canvas'} path={path} chooseFile={() => setFileView('files')}
-            addToDraft={toolsCanControl ? text => {
-              setToolsDraft(draft => ({ ...draft, prompt: draft.prompt ? `${draft.prompt}\n\n${text}` : text }));
+        file={toolsFile} publication={toolsUseReference ? undefined : deliveries.items[0]?.revision}
+        quote={toolsCanControl ? text => {
+          setToolsDraft(draft => ({...draft,prompt:[draft.prompt,text].filter(Boolean).join('\n\n')}));
+          if (phoneWidth) changePresentation(closeFilesPatch(workbenchPresentation.value));
+        } : undefined}
+        renderPreview={fileView === 'files' || hostScope || !workspaceAdapter ? undefined : (content, path, html) => (
+          <ArtifactView key={`${fileView}:${path}`} canvas={fileView === 'canvas'} path={path} html={html} chooseFile={() => setFileView('files')}
+            canAttach={!toolsUseReference && toolsDraft.attachments.length < 10 && resolveModelSupportsImages(modelOptions.find(option => option.model === detail?.thread.model), negotiatedImageCapable)}
+            addToDraft={toolsCanControl ? (text, image) => {
+              const attachmentId = image ? crypto.randomUUID() : '';
+              setToolsDraft(draft => {
+                const added = image && draft.attachments.length < 10 ? buildComposerAttachmentDrafts({files:[image], kindForFile:() => 'photo',
+                  usedPlaceholders:new Set(draft.attachments.map(attachment => attachment.placeholder)), buildClientId:() => attachmentId}) : [];
+                return {...draft, prompt:[draft.prompt,text,added[0]?.placeholder].filter(Boolean).join('\n\n'),attachments:[...draft.attachments,...added]};
+              });
               if (phoneWidth) changePresentation(closeFilesPatch(workbenchPresentation.value));
             } : undefined}>{content}</ArtifactView>
         )} /> : <p className="workbench-reference-status">{translate('workbench.loadingThreadDetail')}</p>}

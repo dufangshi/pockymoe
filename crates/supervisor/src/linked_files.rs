@@ -58,7 +58,11 @@ pub(crate) async fn locations(
         return crate::http::workspace_download_response(download);
     }
     let result = spawn_blocking(move || {
-        if action == "index" {
+        if action == "deliveries" {
+            state.thread_deliveries(&thread)
+        } else if action == "snapshot" {
+            state.delivery_snapshot(&thread, &query.path)
+        } else if action == "index" {
             state.thread_files(&thread)
         } else {
             state.thread_file_read(
@@ -95,7 +99,9 @@ pub(crate) async fn update_location(
         ));
     }
     let result = spawn_blocking(move || {
-        if action == "save" {
+        if action == "publish" {
+            state.publish_file(&thread, &body)
+        } else if action == "save" {
             state.thread_file_save(
                 &thread,
                 &query.root,

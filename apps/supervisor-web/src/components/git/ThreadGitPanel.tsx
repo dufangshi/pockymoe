@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FileDiff,
   GitCompareArrows,
+  MessageSquarePlus,
   History,
   Info,
   MapPin,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import { CopyButton, ErrorMark, MiddleName, PathChip, confirmAsync, formatShortTimestamp, matchesModKey, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { threadFileLabel } from '../../lib/threadFilesI18n';
 import { ApiError, request } from '../../lib/api';
 import { useDeviceResource } from '../../lib/useDeviceResource';
 import { sourceRoot, type ResolvedGenerationSource, type SourceSettings } from './pr/api';
@@ -107,6 +109,7 @@ export interface ThreadGitPanelProps {
   }) => ReactNode) | undefined;
   /** Open the PR view on this pull request (a thread link with `?pr=`). */
   initialPullRequest?: string | undefined;
+  deliveryTarget?: {path:string} | null;
   deviceId?: string | null | undefined;
   /** True when Relay reports this device offline or realtime connection is down. */
   deviceOffline?: boolean | undefined;
@@ -257,9 +260,10 @@ export function ThreadGitPanel({
   onOpenThread,
   onAskAgent,
   initialPullRequest,
+  deliveryTarget,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 }: ThreadGitPanelProps) {
-  useI18n();
+  const fileLabel = threadFileLabel(useI18n().locale);
   const shellNav = useAppShellNav();
   const detailsId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -1143,6 +1147,20 @@ export function ThreadGitPanel({
     ? flatNavigationList.findIndex(item => item.path === selectedFile.path && item.area === selectedFile.area)
     : -1;
   const activeFileEntry = currentIdx >= 0 ? flatNavigationList[currentIdx] : null;
+  const revealed = useRef<typeof deliveryTarget>(null);
+  useEffect(() => {
+    if (!deliveryTarget) return;
+    revealed.current = null;
+    setTopView('changes'); setScope({kind:'uncommitted'}); setCommit(null);
+    setSelectedFile(null); setOpened(false);
+  }, [deliveryTarget]);
+  useEffect(() => {
+    if (!deliveryTarget || revealed.current === deliveryTarget || !isUncommitted || topView !== 'changes') return;
+    const entry = flatNavigationList.find(file => file.path === deliveryTarget.path);
+    if (!entry) return;
+    revealed.current = deliveryTarget;
+    setSelectedFile({area:entry.area, path:entry.path}); setOpened(true);
+  }, [flatNavigationList, isUncommitted, topView, deliveryTarget]);
   const activeFileStat = activeFileEntry?.stat
     ?? (selectedFile && parsed?.files.length === 1 ? parsed.files[0] : undefined);
   const activeOldPath = activeFileEntry?.originalPath
@@ -1759,6 +1777,7 @@ export function ThreadGitPanel({
   const combinedCopyPatch = isUncommitted && !selectedFile
     ? [activeStagedDiff?.patch, activeUnstagedDiff?.patch].filter(Boolean).join('\n')
     : (activeDiff?.patch ?? '');
+  const addPatch = () => onAskAgent?.(`Git diff${selectedFile ? ` · ${selectedFile.path}` : ''}\n\n${combinedCopyPatch.slice(0, 12000)}${combinedCopyPatch.length > 12000 ? '\n…' : ''}`);
 
   const showAllChangesSections = isUncommitted && !selectedFile;
   const hasStagedSection = Boolean(
@@ -2516,6 +2535,7 @@ export function ThreadGitPanel({
                       </>
                     )}
 
+                    {onAskAgent && combinedCopyPatch && <button type="button" className="thread-git-icon thread-git-diff-desktop-tool" title={fileLabel('Add diff to draft')} aria-label={fileLabel('Add diff to draft')} onClick={addPatch}><MessageSquarePlus /></button>}
                     {selectedFile && onOpenFile && activeFileEntry?.change !== 'deleted' && (
                       <button
                         type="button"
@@ -2623,6 +2643,12 @@ export function ThreadGitPanel({
                         <span className="managed-menu-label">{translate('workbench.gitCopyPatch')}</span>
                       </button>
                     </div>
+                    {onAskAgent && combinedCopyPatch && <div className="managed-menu-row" role="none">
+                      <button type="button" role="menuitem" onClick={() => { addPatch(); closeDiffMenu(true); }}>
+                        <span className="managed-menu-icon" aria-hidden="true"><MessageSquarePlus size={14} /></span>
+                        <span className="managed-menu-label">{fileLabel('Add diff to draft')}</span>
+                      </button>
+                    </div>}
                     {selectedFile && onOpenFile && activeFileEntry?.change !== 'deleted' ? (
                       <div className="managed-menu-row" role="none">
                         <button

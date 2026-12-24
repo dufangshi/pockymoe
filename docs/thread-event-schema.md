@@ -14,7 +14,7 @@ partial updates: clients should merge them or refresh the relevant HTTP state.
 
 | Type | Payload / meaning |
 | --- | --- |
-| `thread.updated` | Partial thread fields, pending steers or a reason to refresh |
+| `thread.updated` | Partial thread fields, pending steers or a reason to refresh. `reason: artifact_published` carries only an opaque `deliveryId`; owners refresh `GET /api/threads/{id}/file-locations/deliveries`. Only a matching new live notification requests display, not reading history. |
 | `thread.context.updated` | `contextUsage` |
 | `thread.subagents.updated` | `turnId`, `activeSubagents` |
 | `thread.goal.updated` | `goal`, `goalHistory`, optional `turnId` |

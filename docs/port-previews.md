@@ -2,6 +2,14 @@
 
 ## Usage
 
+For an app intended for the dock, the thread can reserve a mapping with
+`pockymoe preview create --port 4013 --embed`, start the app on loopback, then
+run `pockymoe preview show 4013 --path /dashboard`. This checks local HTTP 2xx
+and mapping ownership. Only the mapping ID, port and local path (no query or
+fragment) identify the app in the owner’s delivery history, never a launch URL or
+lease. The browser checks the current mapping and obtains its own launch. An
+ordinary mapping, a check and a list operation never request automatic display.
+
 The thread toolbar’s **Port mappings** button is next to sharing. Enter an HTTP
 port and optional label, then enable and open it in a new tab. Clicking a chat
 link to `http://localhost:4013/...` or `http://127.0.0.1:4013/...` offers a

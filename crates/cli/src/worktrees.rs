@@ -89,20 +89,42 @@ impl WorktreeCommand {
 
 #[derive(Subcommand)]
 pub enum FilesCommand {
+    /// Link to a current repository-relative file in the thread's Git changes.
+    Changes { path: String },
+    /// Link to a schedule belonging to this thread.
+    Schedule { id: String },
     /// Suggest an existing folder without changing the working directory.
     AddRoot { path: PathBuf },
     /// Highlight a finished local file, not individual intermediate frames.
-    Publish { path: PathBuf },
+    Publish {
+        path: PathBuf,
+        /// Request a view in the thread dock. Plain publish leaves the choice to the reader.
+        #[arg(long, value_parser = ["preview", "canvas", "source", "card"])]
+        show: Option<String>,
+        /// Keep a version of a small UTF-8 workspace document for comparison and restore.
+        #[arg(long)]
+        snapshot: bool,
+    },
 }
 
 impl crate::threads::Client {
     pub async fn files(&self, command: FilesCommand) -> Result<Value> {
-        let (operation, path) = match command {
-            FilesCommand::AddRoot { path } => ("fileSuggest", path),
-            FilesCommand::Publish { path } => ("filePublish", path),
+        let (operation, path, show, snapshot) = match command {
+            FilesCommand::Changes { path } => return self.dock_link("git", path).await,
+            FilesCommand::Schedule { id } => return self.dock_link("schedules", id).await,
+            FilesCommand::AddRoot { path } => ("fileSuggest", path, None, false),
+            FilesCommand::Publish {
+                path,
+                show,
+                snapshot,
+            } => ("filePublish", path, show, snapshot),
         };
         let path = path.canonicalize()?;
-        self.request(json!({"operation":operation,"threadId":self.id("self").await?,"fromThreadId":self.from,"path":path})).await
+        self.request(json!({"operation":operation,"threadId":self.id("self").await?,"fromThreadId":self.from,"path":path,"show":show,"snapshot":snapshot})).await
+    }
+
+    async fn dock_link(&self, panel: &str, target: String) -> Result<Value> {
+        self.request(json!({"operation":"dockLink","threadId":self.id("self").await?,"fromThreadId":self.from,"panel":panel,"target":target})).await
     }
 
     pub async fn worktree(&self, args: WorktreeArgs) -> Result<Value> {

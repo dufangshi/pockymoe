@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Download, EyeOff, FileClock, FileText, FolderOpen, FolderPlus, Lock, Pencil, Pin, PinOff, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, Download, EyeOff, FileClock, FileText, FolderOpen, FolderPlus, Lock, MessageSquarePlus, Pencil, Pin, PinOff, RefreshCw } from 'lucide-react';
 import { confirmAsync, confirmWorkspaceDocumentLeave, ErrorMark, MiddleName, PathChip, relativeWorkspacePath, ThreadGraphWorkspacePanel, type ThreadGraphWorkspacePanelProps, type ThreadWorkspaceAdapter } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { ApiError, deviceRequest } from '../lib/api';
@@ -8,7 +8,7 @@ import './thread-files.css';
 
 type Root = { path: string; source: 'workspace' | 'pin' | 'worktree' | 'observed' | 'candidate'; editable?: boolean };
 type Index = { roots: Root[]; artifacts: string[] };
-type Props = ThreadGraphWorkspacePanelProps & { device: string; owner: boolean };
+type Props = ThreadGraphWorkspacePanelProps & { device: string; owner: boolean; quote?: ((text:string) => void) | undefined; file?: string | null; publication?: number | undefined };
 const nameOf = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 const absolute = (path: string) => /^(?:\/|[a-z]:[\\/])/i.test(path);
 
@@ -38,7 +38,7 @@ function folderAdapter(base: ThreadWorkspaceAdapter, device: string, thread: str
   };
 }
 
-export function ThreadFiles({ device, owner, ...props }: Props) {
+export function ThreadFiles({ device, owner, quote, file, publication, ...props }: Props) {
   const { locale } = useI18n();
   const label = threadFileLabel(locale);
   const { detail, workspaceAdapter: base, focusPathRequest } = props;
@@ -51,6 +51,21 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [focus, setFocus] = useState(focusPathRequest);
+  const header = useRef<HTMLDivElement>(null);
+  const [selection,setSelection] = useState('');
+  const canQuoteSelection = Boolean(quote && file && !props.renderPreview);
+  useEffect(() => {
+    setSelection('');
+    if (!canQuoteSelection) return;
+    const update = () => {
+      const range = window.getSelection();
+      const surface = header.current?.closest('.workbench-tool-target');
+      const preview = range?.anchorNode?.parentElement?.closest('.thread-graph-code-preview,.thread-graph-markdown-preview');
+      setSelection(preview && surface?.contains(preview) && preview.contains(range?.focusNode ?? null) ? range!.toString().slice(0,8000) : '');
+    };
+    document.addEventListener('selectionchange', update);
+    return () => document.removeEventListener('selectionchange', update);
+  }, [file, canQuoteSelection]);
   const sequence = useRef(0);
   const refresh = useCallback(async () => {
     const latest = ++sequence.current;
@@ -67,7 +82,7 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
     if (!owner) return;
     void refresh();
     return () => { sequence.current++; };
-  }, [owner, refresh, detail.thread.status]);
+  }, [owner, refresh, detail.thread.status, publication]);
   const roots = index?.roots;
   const active = roots?.find(entry => entry.path === folder) ?? roots?.[0];
   const external = active && active.source !== 'workspace' ? active.path : '';
@@ -109,12 +124,14 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
   const recent = label('Recent outputs');
   const readOnly = label('Read only');
   return <>
-    <div className="thread-files" hidden={Boolean(props.renderPreview)} onKeyDown={event => { if (event.key === 'Escape' && panel) { event.stopPropagation(); setPanel(null); } }}>
+    <div ref={header} className="thread-files" hidden={Boolean(props.renderPreview)} onKeyDown={event => { if (event.key === 'Escape' && panel) { event.stopPropagation(); setPanel(null); } }}>
       <div className="tf-row">
         <button type="button" className="tf-name" title={active.path} aria-expanded={panel === 'folders'} onClick={() => toggle('folders')}>
           <FolderOpen /><MiddleName name={nameOf(active.path)} />{external && !editable && <Lock aria-label={readOnly} />}<ChevronDown />
         </button>
         {index.artifacts.length > 0 && <button type="button" title={recent} aria-expanded={panel === 'artifacts'} onClick={() => toggle('artifacts')}><FileClock />{recent} · {index.artifacts.length}</button>}
+        {file && quote && <button type="button" title={label(selection ? 'Add selection to draft' : 'Add file to draft')} aria-label={label(selection ? 'Add selection to draft' : 'Add file to draft')}
+          onMouseDown={event => event.preventDefault()} onClick={() => quote(selection ? `${file}\n${selection.split('\n').map(line => `> ${line}`).join('\n')}` : file)}><MessageSquarePlus /></button>}
         <button type="button" title={add} aria-label={add} aria-expanded={panel === 'add'} onClick={() => toggle('add')}><FolderPlus /></button>
         <button type="button" title={label('Refresh folders and outputs')} disabled={busy} onClick={() => void refresh()}><RefreshCw /></button>
         {error && <ErrorMark message={error} />}
@@ -144,7 +161,7 @@ export function ThreadFiles({ device, owner, ...props }: Props) {
       </div>}
     </div>
     <ThreadGraphWorkspacePanel {...props} key={external} workspaceAdapter={adapter ?? null} focusPathRequest={focus ?? null}
-      renderPreview={props.renderPreview && ((content, path) => props.renderPreview!(content, path && external && !absolute(path) ? `${external}/${path}` : path))}
+      renderPreview={props.renderPreview && ((content, path, html) => props.renderPreview!(content, path && external && !absolute(path) ? `${external}/${path}` : path, html))}
       detail={external ? { ...detail, workspace: { ...detail.workspace, id: JSON.stringify([device, detail.workspace.id, external]), label: nameOf(external), absPath: external } } : detail}
       onActiveFileChange={path => props.onActiveFileChange?.(path && external ? `${external}/${path}` : path)} />
   </>;

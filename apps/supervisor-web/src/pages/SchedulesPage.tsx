@@ -768,9 +768,10 @@ export interface SchedulesContentProps {
   contextDeviceId?: string | null | undefined;
   /** Current thread ID when rendered inside a thread dock; scopes to "This thread" by default. */
   contextThreadId?: string | null | undefined;
+  deliveryTarget?: {path:string} | null;
 }
 
-export function SchedulesContent({ dock = false, contextDeviceId, contextThreadId }: SchedulesContentProps = {}) {
+export function SchedulesContent({ dock = false, contextDeviceId, contextThreadId, deliveryTarget }: SchedulesContentProps = {}) {
   useI18n();
   const { loads, error, refresh, refreshDevice, refreshTick } = useScheduleLoads();
   const pins = useSchedulePins();
@@ -1099,6 +1100,22 @@ export function SchedulesContent({ dock = false, contextDeviceId, contextThreadI
   const threadEmptyWithOthers = Boolean(
     threadScoped && !initialLoading && (threadView?.total ?? 0) === 0 && fullView.total > 0 && threadGroup?.load.status === 'ok',
   );
+  const pageRef = useRef<HTMLDivElement>(null);
+  const revealed = useRef<typeof deliveryTarget>(null);
+  useEffect(() => {
+    if (!deliveryTarget) return;
+    revealed.current = null;
+    setScope('thread'); setFilter('all'); setSearch('');
+  }, [deliveryTarget]);
+  useEffect(() => {
+    if (!deliveryTarget || !threadScoped || revealed.current === deliveryTarget) return;
+    const row = threadRows.find(entry => entry.automation.id === deliveryTarget.path);
+    if (!row) return;
+    revealed.current = deliveryTarget;
+    setExpandedKey(row.key);
+    Array.from(pageRef.current?.querySelectorAll<HTMLElement>('[data-schedule-id]') ?? [])
+      .find(entry => entry.dataset.scheduleId === row.automation.id)?.scrollIntoView?.({block:'nearest'});
+  }, [threadRows, threadScoped, deliveryTarget]);
   const hideSingleLocalHeading = !relay && devices.length <= 1;
 
   const segments: Array<{ id: ScheduleFilter; label: string; count: number }> = [
@@ -1132,6 +1149,7 @@ export function SchedulesContent({ dock = false, contextDeviceId, contextThreadI
 
   return (
     <div
+      ref={pageRef}
       className={dock ? 'schedules-page is-dock' : 'schedules-page'}
       data-testid="schedules-page"
       data-dock={dock || undefined}

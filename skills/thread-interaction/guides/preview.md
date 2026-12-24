@@ -4,6 +4,23 @@ Web previews: show a local web app to the user.
 
 ## Show a local website to the user
 
+For a static deliverable use `pockymoe files publish report.html --show preview`
+instead of starting a server. For JavaScript, navigation or HMR, use the private
+gateway. If the app is meant to run inside the thread, reserve with `--embed`,
+start the loopback service serving just the app, then request display:
+
+```bash
+pockymoe preview create --port 4013 --label "Dashboard" --embed
+# Start the app on that port, then:
+pockymoe preview show 4013 --path /dashboard
+```
+
+`show` checks for HTTP 2xx at that path and a matching embeddable mapping still
+held by the calling thread. It does not create a mapping or change its framing
+rules. Use a non-secret local path without query or fragment. A successful
+delivery is not proof the browser rendered it. Give the user `openUrl` as well.
+If the app already updates itself with HMR, do not repeatedly reload the dock.
+
 When the user asks to view an app, or your task calls for delivering a runnable
 web preview, reserve its address **before starting the HTTP service**:
 
