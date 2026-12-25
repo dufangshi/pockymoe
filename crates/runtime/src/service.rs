@@ -1756,7 +1756,75 @@ impl Supervisor {
         for thread in &mut rows {
             self.apply_loaded_flag(thread);
         }
+        self.reconcile_list_statuses(&mut rows)?;
         Ok(rows)
+    }
+
+    /// A list read must agree with the detail read even when a process restart
+    /// left the denormalized thread status one event behind its turn journal.
+    /// Keep this in-memory so a listing never mutates storage while it is being
+    /// rendered, and let the normal turn/recovery paths repair the durable row.
+    fn reconcile_list_statuses(&self, rows: &mut [ThreadDto]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ids = rows
+            .iter()
+            .map(|thread| thread.id.clone())
+            .collect::<Vec<_>>();
+        let ids_json = serde_json::to_string(&ids)?;
+        let (active, latest): (HashMap<String, String>, HashMap<String, String>) = self.db.with(|conn| {
+            let mut active = HashMap::new();
+            let mut statement = conn.prepare(
+                "SELECT thread_id,id FROM thread_turns
+                 WHERE status='inProgress' AND thread_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            for row in statement.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (thread_id, turn_id) = row?;
+                active.insert(thread_id, turn_id);
+            }
+
+            let mut latest = HashMap::new();
+            let mut statement = conn.prepare(
+                "SELECT thread_id,status FROM (
+                   SELECT thread_id,status,
+                          ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC,rowid DESC) AS number
+                   FROM thread_turns
+                   WHERE thread_id IN (SELECT value FROM json_each(?1))
+                 ) WHERE number=1",
+            )?;
+            for row in statement.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (thread_id, status) = row?;
+                latest.insert(thread_id, status);
+            }
+            Ok((active, latest))
+        })?;
+
+        for thread in rows {
+            if let Some(turn_id) = active.get(&thread.id) {
+                thread.active_turn_id = Some(turn_id.clone());
+                thread.status = "running".into();
+                continue;
+            }
+            if thread.status != "running" {
+                continue;
+            }
+            if let Some(status) = latest.get(&thread.id) {
+                thread.status = match status.as_str() {
+                    "completed" => "idle",
+                    "failed" => "failed",
+                    "interrupted" => "interrupted",
+                    "recovering" => "recovering",
+                    _ => continue,
+                }
+                .into();
+            }
+        }
+        Ok(())
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadDto> {
@@ -5967,6 +6035,25 @@ mod get_thread_tests {
         );
         assert_eq!(thread.active_turn_id.as_deref(), Some("now"));
         assert_eq!(thread.status, "running");
+        let listed = s
+            .list_threads(None, true)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        assert_eq!(listed.active_turn_id.as_deref(), Some("now"));
+        assert_eq!(listed.status, "running");
+
+        sql("UPDATE thread_turns SET status='completed' WHERE id='now' AND thread_id=?1");
+        sql("UPDATE threads SET status='running' WHERE id=?1");
+        let listed = s
+            .list_threads(None, true)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        assert_eq!(listed.active_turn_id, None);
+        assert_eq!(listed.status, "idle");
         assert!(s
             .get_thread("missing")
             .unwrap_err()

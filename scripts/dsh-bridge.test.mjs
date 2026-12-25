@@ -567,7 +567,8 @@ function get(port, headers, path = '/') {
   });
 }
 
-test('the native console proxy holds DSH cookie device-side, injects on HTTP & WS, strips Set-Cookie, and fences hosts', async () => {
+for (const contract of ['connection', 'entry-url'])
+test(`the native console proxy (${contract}) holds DSH cookie device-side, injects on HTTP & WS, strips Set-Cookie, and fences hosts`, async () => {
   const { server, port, connection } = await supervisor();
   const seen = [];
   const wsSeen = [];
@@ -598,7 +599,13 @@ test('the native console proxy holds DSH cookie device-side, injects on HTTP & W
   const webPort = web.address().port;
   const dsh = fakeDsh({
     webServer: { port: webPort },
-    connection: { authenticatedUrl: base => `${base}?token=launch-token` },
+    connection: contract === 'connection' ? { authenticatedUrl: base => `${base}?token=launch-token` } : {},
+    emit(web, event, base, entries) {
+      assert.equal(web, this.webServer);
+      assert.equal(event, 'webserver/entry-url');
+      entries.push({ open: true, url: 'https://other.invalid/?token=other' },
+        { open: true, url: `${base}?token=launch-token` });
+    },
   });
   try {
     apply(dsh.ctx, { port, token: 't' });
@@ -668,9 +675,10 @@ test('the native console proxy holds DSH cookie device-side, injects on HTTP & W
   }
 });
 
-test('compositions without a Web host report no console or run modes', async () => {
+for (const services of [{}, { webServer: { port: 1234 }, connection: {}, emit() {} }])
+test(`compositions without ${services.webServer ? 'a login entry' : 'a Web host'} report no console or run modes`, async () => {
   const { server, port, connection } = await supervisor();
-  const dsh = fakeDsh();
+  const dsh = fakeDsh(services);
   try {
     apply(dsh.ctx, { port, token: 't' });
     dsh.ready();
@@ -1098,8 +1106,9 @@ test('version check classifies tested, newer, older and unknown DSH releases', a
   assert.equal(checkVersionCompatibility(TESTED_VERSION_MIN, 'operator-default').status, 'supported');
   assert.equal(checkVersionCompatibility('0.2.1-rc.2', 'peer-required').status, 'supported');
   assert.equal(checkVersionCompatibility(TESTED_VERSION_MAX, 'peer-required').status, 'supported');
-  assert.equal(checkVersionCompatibility('0.2.2', 'peer-required').status, 'newer');
-  assert.equal(checkVersionCompatibility('0.2.3-alpha.1', 'peer-required').status, 'newer');
+  assert.equal(checkVersionCompatibility('0.2.2', 'peer-required').status, 'supported');
+  assert.equal(checkVersionCompatibility('0.3.0-rc.4', 'peer-required').status, 'supported');
+  assert.equal(checkVersionCompatibility('0.3.0-rc.5', 'peer-required').status, 'newer');
   assert.equal(checkVersionCompatibility('0.3.0', 'peer-required').status, 'newer');
   assert.equal(checkVersionCompatibility('0.1.9', 'operator-default').status, 'older');
   assert.equal(checkVersionCompatibility(null, 'peer-required').status, 'unknown');

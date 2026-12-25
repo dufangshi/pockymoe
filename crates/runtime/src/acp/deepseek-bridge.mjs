@@ -16,7 +16,7 @@ export const inject = ['llm', 'appReady'];
 export const PROTOCOL = 1;
 // DSH release range verified against the bridge's gateway and service contracts.
 export const TESTED_VERSION_MIN = '0.2.0-rc.2';
-export const TESTED_VERSION_MAX = '0.2.2-rc.5';
+export const TESTED_VERSION_MAX = '0.3.0-rc.4';
 export const TESTED_VERSION_RANGE = `${TESTED_VERSION_MIN} – ${TESTED_VERSION_MAX}`;
 const MAX_LINE = 1 << 20;
 const MAX_ERROR_MESSAGE = 500;
@@ -512,13 +512,12 @@ export function apply(ctx, config) {
   // DSH's auth cookie on every forwarded HTTP and WebSocket request so neither
   // the token nor the DSH cookie ever leaves the device or reaches the browser.
   async function openConsole() {
-    const web = ctx.get('webServer');
-    const connection = ctx.get('connection');
-    if (!web?.port || typeof connection?.authenticatedUrl !== 'function') {
+    const portNumber = ctx.get('webServer')?.port;
+    if (!portNumber) {
       throw new Error('This DSH composition has no native console');
     }
     // One proxy per process, even when two panels ask at once.
-    consoleServer ??= startConsoleProxy(web.port, connection).catch(error => { consoleServer = null; throw error; });
+    consoleServer ??= startConsoleProxy(portNumber, ctx).catch(error => { consoleServer = null; throw error; });
     const port = (await consoleServer).address().port;
     return { port, path: '/' };
   }
@@ -661,9 +660,31 @@ function rewriteConsoleResponseHeaders(rawHeaders, authNames) {
   return headers;
 }
 
-function exchangeLaunchCookie(targetPort, connection) {
+function consoleEntry(ctx, targetPort) {
+  const web = ctx.get('webServer');
+  const connection = ctx.get('connection');
+  if (!targetPort || web?.port !== targetPort || !connection) return null;
+  const base = `http://127.0.0.1:${targetPort}/`;
+  const entries = [];
+  try {
+    if (typeof connection.authenticatedUrl === 'function') {
+      entries.push({ url: connection.authenticatedUrl(base), open: true });
+    } else {
+      ctx.emit(web, 'webserver/entry-url', base, entries);
+    }
+  } catch { return null; }
+  for (const entry of entries) {
+    if (!entry?.open || typeof entry.url !== 'string' || !URL.canParse(entry.url)) continue;
+    const url = new URL(entry.url);
+    if (`${url.origin}${url.pathname}` === base && url.searchParams.get('token')) return url;
+  }
+  return null;
+}
+
+async function exchangeLaunchCookie(targetPort, ctx) {
   const authority = `127.0.0.1:${targetPort}`;
-  const url = new URL(connection.authenticatedUrl(`http://${authority}/`));
+  const url = consoleEntry(ctx, targetPort);
+  if (!url) throw new Error('This DSH composition has no native console');
   return new Promise((resolve, reject) => {
     const req = httpRequest(
       {
@@ -676,7 +697,8 @@ function exchangeLaunchCookie(targetPort, connection) {
       reply => {
         const cookies = parseSetCookies(reply.headers['set-cookie']);
         reply.destroy();
-        resolve(cookies);
+        if (!cookies.size) reject(new Error('DSH console sign-in failed'));
+        else resolve(cookies);
       },
     );
     req.on('error', reject);
@@ -684,7 +706,7 @@ function exchangeLaunchCookie(targetPort, connection) {
   });
 }
 
-async function startConsoleProxy(targetPort, connection) {
+async function startConsoleProxy(targetPort, ctx) {
   const authority = `127.0.0.1:${targetPort}`;
   // Device-side auth cookie store: never sent to the browser, never logged.
   let authCookies = new Map();
@@ -692,7 +714,7 @@ async function startConsoleProxy(targetPort, connection) {
   const ensureAuthCookies = async (force = false) => {
     if (!force && authCookies.size > 0) return authCookies;
     if (!authPending) {
-      authPending = exchangeLaunchCookie(targetPort, connection)
+      authPending = exchangeLaunchCookie(targetPort, ctx)
         .then(cookies => {
           authCookies = cookies;
           return authCookies;
@@ -1122,7 +1144,7 @@ export async function snapshot(ctx, invoker = createRemoteInvoker(ctx), version 
       pluginManager: Boolean(plugins),
       settings: Boolean(ctx.get('settings')),
       runModes: Boolean(registry),
-      console: Boolean(ctx.get('webServer') && ctx.get('connection')),
+      console: Boolean(consoleEntry(ctx, ctx.get('webServer')?.port)),
       fork: typeof ctx.get('agents')?.create === 'function' && Boolean(ctx.get('sessionQuery')),
       contextInspection: typeof ctx.get('tokenMeter')?.measure === 'function'
         && typeof ctx.get('sessionProjections')?.snapshot === 'function',

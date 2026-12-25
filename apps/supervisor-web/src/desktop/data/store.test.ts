@@ -87,6 +87,19 @@ describe('desktop cached index', () => {
     expect(store.getSnapshot().threads[1]).toBe(previous[1]); expect(unread(store.getSnapshot().threads[0]!)).toBe(true);
     store.markRead('a:same'); expect(unread(store.getSnapshot().threads[0]!)).toBe(false); store.stop();
   });
+  it('clears a cached active turn when a terminal thread update arrives', async () => {
+    const { store } = setup(); await store.refresh();
+    const previous = store.getSnapshot().threads[0]!;
+    store.applyEvent('a', { type: 'thread.turn.started', threadId: 'same', timestamp: '2026-11-01T00:00:00Z', payload: { turnId: 'turn' } });
+    expect(store.getSnapshot().threads[0]!.activeTurnId).toBe('turn');
+    store.applyEvent('a', { type: 'thread.updated', threadId: 'same', timestamp: '2026-11-01T00:01:00Z', payload: { status: 'idle', turnId: 'turn' } });
+    const current = store.getSnapshot().threads[0]!;
+    expect(current.activeTurnId).toBeNull();
+    expect(current.lastTurnId).toBe('turn');
+    expect(current.lastTurnCompletedAt).toBe('2026-11-01T00:01:00Z');
+    expect(current).not.toBe(previous);
+    store.stop();
+  });
   it('preserves a warm tree during revalidation', async () => {
     const { store } = setup(); await store.refresh();
     const sizes: number[] = []; store.subscribe(() => sizes.push(store.getSnapshot().threads.length)); await store.refresh();
