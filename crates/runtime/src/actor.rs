@@ -160,6 +160,7 @@ struct EventScope {
     thread_id: String,
     turn_id: String,
     open: std::sync::atomic::AtomicBool,
+    started: std::sync::atomic::AtomicBool,
 }
 
 type EventPersister = dyn Fn(&mut ThreadEventEnvelope) -> Result<()> + Send + Sync;
@@ -185,6 +186,7 @@ impl EventBus {
             thread_id: thread_id.into(),
             turn_id: turn_id.into(),
             open: std::sync::atomic::AtomicBool::new(true),
+            started: std::sync::atomic::AtomicBool::new(false),
         }));
         bus
     }
@@ -210,6 +212,13 @@ impl EventBus {
                     .get("turnId")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|id| id != scope.turn_id)
+            {
+                return;
+            }
+            if event.event_type == pockymoe_protocol::ThreadEventType::ThreadTurnStarted
+                && scope
+                    .started
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 return;
             }

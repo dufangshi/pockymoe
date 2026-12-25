@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use pockymoe_protocol::{
     now_rfc3339, toolbox_from_capabilities, AgentBackendDto, AgentBackendInstallationDto,
@@ -228,6 +228,9 @@ pub struct FakeRuntime {
     profile_launch: std::sync::atomic::AtomicBool,
     /// The launch profile each start and fork ran in (`launch_profile`).
     launch_profiles: Mutex<Vec<(&'static str, Option<String>)>>,
+    /// Test-only admission failures returned before a prompt reaches the fake
+    /// harness. This lets Supervisor tests exercise safe retry behavior.
+    start_turn_failures: Mutex<Vec<String>>,
 }
 
 /// The default work time of a long fake prompt, which E2E suites rely on to
@@ -265,7 +268,13 @@ impl FakeRuntime {
             unloadable: Default::default(),
             profile_launch: std::sync::atomic::AtomicBool::new(true),
             launch_profiles: Default::default(),
+            start_turn_failures: Default::default(),
         }
+    }
+
+    /// Make the next visible turn fail before the prompt is admitted.
+    pub fn fail_next_turn_before_admission(&self, error: impl Into<String>) {
+        self.start_turn_failures.lock().unwrap().push(error.into());
     }
 
     /// Stand for a runtime that cannot launch in a personal profile.
@@ -681,7 +690,11 @@ impl AgentRuntime for FakeRuntime {
     }
 
     async fn start_session(&self, input: StartSessionInput) -> Result<StartSessionResult> {
-        let id = format!("e2e-session-{}", Uuid::new_v4());
+        let id = if input.agent_id.as_deref() == Some("deepseek") {
+            format!("deepseek::e2e-session-{}", Uuid::new_v4())
+        } else {
+            format!("e2e-session-{}", Uuid::new_v4())
+        };
         self.record_launch_profile("start");
         self.starts.lock().unwrap().push(input.clone());
         // A harness that was there when the thread was created and is gone when
@@ -749,6 +762,9 @@ impl AgentRuntime for FakeRuntime {
     ) -> Result<Vec<ThreadHistoryItemDto>> {
         if input.hidden {
             return Ok(vec![]);
+        }
+        if let Some(error) = self.start_turn_failures.lock().unwrap().pop() {
+            return Err(anyhow!(error));
         }
         // An opt-in lab fixture exercises the same per-thread CLI environment
         // that an ACP harness receives. No identity is written to test state.

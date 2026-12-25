@@ -47,6 +47,38 @@ test('DSH switch compaction uses the destination while keeping session and polic
   assert.equal(routeSwitchCompaction({}), undefined);
 });
 
+test('DSH switch compaction does not wrap an already patched engine again', async () => {
+  const previous = { provider: 'old', model: 'old-model' };
+  const target = { provider: 'next', model: 'next-model' };
+  const compactPressure = function (agent) {
+    return this.summarize(agent);
+  };
+  const engine = {
+    config: { modelPolicies: [], summarizationProvider: '', summarizationModel: '' },
+    compactPressure,
+    summarize(agent) {
+      return this.config.summarizationModel || agent.session.requestHeader().config.model;
+    },
+  };
+  const firstRestore = routeSwitchCompaction(engine);
+  const installed = engine.compactPressure;
+  const secondRestore = routeSwitchCompaction(engine);
+  assert.equal(engine.compactPressure, installed);
+  assert.deepEqual(
+    engine.compactPressure(
+      { session: { requestHeader: () => ({ config: previous }) } },
+      { config: target },
+      undefined,
+      true,
+    ),
+    target.model,
+  );
+  secondRestore();
+  assert.equal(engine.compactPressure, installed);
+  firstRestore();
+  assert.equal(engine.compactPressure, compactPressure);
+});
+
 // A minimal DSH context: event listeners, injected services and appReady.
 function fakeDsh(overrides = {}) {
   const listeners = new Map();

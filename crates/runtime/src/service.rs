@@ -85,6 +85,13 @@ fn thread_session_settings(thread: &ThreadDto) -> SessionSettings {
     }
 }
 
+fn is_dsh_unqueued_stack_overflow(error: &anyhow::Error) -> bool {
+    let text = error.to_string();
+    text.contains("ACP session/prompt failed")
+        && text.contains("prompt was not queued")
+        && text.contains("Maximum call stack size exceeded")
+}
+
 struct GoalSubmission {
     wire_prompt: String,
     goal: GoalState,
@@ -3571,28 +3578,61 @@ impl Supervisor {
         };
         let context_delivered = self.harness_context_delivered(&thread.id, &session_id);
         let bus = self.bus.for_turn(&thread.id, &turn_id);
+        let start_input = StartTurnInput {
+            provider_session_id: session_id.clone(),
+            prompt,
+            model,
+            reasoning_effort: effort,
+            sandbox_mode: thread.sandbox_mode.clone(),
+            collaboration_mode: Some(thread.collaboration_mode.clone()),
+            approval_mode: Some(thread.approval_mode.clone()),
+            performance_mode: thread.fast_mode.then_some(true),
+            thread_id: thread.id.clone(),
+            turn_id: turn_id.clone(),
+            hidden: false,
+            images,
+            title: Some(title.clone().unwrap_or_else(|| thread.title.clone())),
+            context_delivered,
+        };
+        let retry_input = start_input.clone();
+        let initial_session_id = start_input.provider_session_id.clone();
+        let is_dsh = Self::thread_harness_id(&thread) == "deepseek";
         let result = runtime
-            .start_turn(
-                StartTurnInput {
-                    provider_session_id: session_id,
-                    prompt,
-                    model,
-                    reasoning_effort: effort,
-                    sandbox_mode: thread.sandbox_mode.clone(),
-                    collaboration_mode: Some(thread.collaboration_mode.clone()),
-                    approval_mode: Some(thread.approval_mode.clone()),
-                    performance_mode: thread.fast_mode.then_some(true),
-                    thread_id: thread.id.clone(),
-                    turn_id: turn_id.clone(),
-                    hidden: false,
-                    images,
-                    title: Some(title.clone().unwrap_or_else(|| thread.title.clone())),
-                    context_delivered,
-                },
-                bus.clone(),
-                cancel.clone(),
-            )
+            .start_turn(start_input, bus.clone(), cancel.clone())
             .await;
+        let result = if is_dsh
+            && !cancel.is_cancelled()
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(is_dsh_unqueued_stack_overflow)
+        {
+            tracing::warn!(
+                thread_id = %thread.id,
+                "DSH rejected an unqueued prompt after exhausting the JavaScript stack; rebuilding the session and retrying once"
+            );
+            let cwd = self.session_cwd(&thread);
+            match self
+                .resume_thread_session(
+                    &thread,
+                    &initial_session_id,
+                    cwd.as_deref(),
+                    HarnessLoadReason::Turn,
+                )
+                .await
+            {
+                Ok(session_id) => {
+                    let mut retry_input = retry_input;
+                    retry_input.provider_session_id = session_id;
+                    runtime
+                        .start_turn(retry_input, bus.clone(), cancel.clone())
+                        .await
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            result
+        };
         // The runtime has settled; a later detach/stop must not turn its
         // completed result into an interruption (and change durable
         // notification outcomes that observers already saw).
