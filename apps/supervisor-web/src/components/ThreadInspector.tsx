@@ -107,6 +107,7 @@ export function useThreadInspector({
   toolPanels: WorkbenchToolPanel[];
   inspector: WorkbenchInspector | null;
   filesHeaderActions: ReactNode;
+  openDock(view: DockBuiltInView, path?: string): void;
   openDshConsole(): void;
 } {
   const { locale } = useI18n();
@@ -251,6 +252,9 @@ export function useThreadInspector({
   };
 
   const scope = `${deviceId ?? 'local'}:${thread?.id ?? ''}`;
+  const [link, setLink] = useState<{scope:string; panel:DockBuiltInView; path:string; key:number} | null>(null);
+  const target = link?.scope === scope && link.panel === shown ? link : null;
+  useEffect(() => { if (!target) setLink(null); }, [target]);
   const inspector: WorkbenchInspector | null = shown && thread ? {
     id: shown,
     title: shown === 'git'
@@ -282,11 +286,11 @@ export function useThreadInspector({
     // thread's diff, request, schedules scope or decision target.
     content: <Suspense fallback={<div className="product-skeleton h-24" aria-busy="true" />}>
       {shown === 'git'
-      ? <ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
+      ? <ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} deliveryTarget={target} initialPullRequest={target ? undefined : pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
       : shown === 'web' && deviceId && webPreview
-        ? <SitePreview key={scope} deviceId={deviceId} {...webPreview} />
+        ? <SitePreview key={`${scope}:${webPreview.delivery?.id ?? ''}`} deviceId={deviceId} {...webPreview} />
       : shown === 'schedules'
-        ? <SchedulesContent key={`schedules:${scope}`} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
+        ? <SchedulesContent key={`schedules:${scope}`} deliveryTarget={target} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
         : shown === 'dsh-console' && openDshConsoleAction
           ? (
             <DshConsoleEmbed
@@ -307,6 +311,11 @@ export function useThreadInspector({
 
   return {
     toolPanels,
+    openDock: (panel, path) => {
+      if (!builtInViews.includes(panel) || (filesOpen && closeFiles() === false)) return;
+      setLink(path ? {scope, panel, path, key: Date.now()} : null);
+      setView(panel);
+    },
     inspector,
     filesHeaderActions: fileDock && filesOpen
       ? <InspectorSwitch items={switchItems} value={fileDock.view} onChange={switchView} /> : null,

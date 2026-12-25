@@ -34,7 +34,7 @@ pub(crate) fn require_command(state: &Supervisor, input: &Value) -> anyhow::Resu
     }
     if matches!(
         operation,
-        "previewCreate" | "previewList" | "previewCheck" | "previewStop"
+        "previewCreate" | "previewList" | "previewCheck" | "previewShow" | "previewStop"
     ) {
         require_feature(caps.previews, "previews")?;
     }
@@ -162,6 +162,7 @@ mod tests {
             "previewCreate",
             "previewList",
             "previewCheck",
+            "previewShow",
             "previewStop",
             "deviceProjects",
             "projectList",

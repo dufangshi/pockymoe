@@ -2520,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe"
-version = "0.14.50"
+version = "0.14.51"
 dependencies = [
  "anyhow",
  "clap",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-protocol"
-version = "0.14.50"
+version = "0.14.51"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-relay"
-version = "0.14.50"
+version = "0.14.51"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2598,7 +2598,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-runtime"
-version = "0.14.50"
+version = "0.14.51"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-supervisor"
-version = "0.14.50"
+version = "0.14.51"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2698,7 +2698,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-treer"
-version = "0.14.50"
+version = "0.14.51"
 dependencies = [
  "anyhow",
  "pockymoe-protocol",

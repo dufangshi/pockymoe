@@ -1,5 +1,6 @@
 use crate::{config::home_dir, file_documents::root_revision, Supervisor};
 use anyhow::{ensure, Result};
+use pockymoe_protocol::{now_rfc3339, ThreadEventEnvelope, ThreadEventType};
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -324,6 +325,32 @@ impl Supervisor {
     }
 
     pub fn set_thread_location(&self, thread: &str, path: &str, kind: &str) -> Result<Value> {
+        self.update_location(thread, path, kind, "auto", false)
+    }
+
+    pub fn publish_file(&self, thread: &str, input: &Value) -> Result<Value> {
+        let view = input["show"].as_str().unwrap_or("auto");
+        ensure!(
+            matches!(view, "auto" | "card" | "preview" | "canvas" | "source"),
+            "invalidPresentation"
+        );
+        self.update_location(
+            thread,
+            input["path"].as_str().unwrap_or_default(),
+            "publish",
+            view,
+            input["snapshot"] == true,
+        )
+    }
+
+    fn update_location(
+        &self,
+        thread: &str,
+        path: &str,
+        kind: &str,
+        view: &str,
+        snapshot: bool,
+    ) -> Result<Value> {
         let target = self.get_thread(thread)?;
         ensure!(
             Path::new(path).is_absolute() || path.starts_with("~/"),
@@ -346,20 +373,135 @@ impl Supervisor {
             "invalidLocation"
         );
         let revision = (kind == "edit").then(|| root_revision(&path)).transpose()?;
-        let path = path.to_string_lossy();
         let _gate = crate::file_documents::mutation_guard();
+        let content = if snapshot {
+            let workspace = self.get_workspace(&target.workspace_id)?;
+            let root = Path::new(&workspace.abs_path).canonicalize()?;
+            let relative = path
+                .strip_prefix(root)?
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalidPath"))?;
+            let doc = self.file_document(&workspace.id, relative)?;
+            ensure!(
+                !doc.truncated && doc.content.is_some(),
+                "snapshotUnavailable"
+            );
+            doc.content
+        } else {
+            None
+        };
+        let path = path.to_string_lossy();
+        let delivery =
+            (kind == "publish").then(|| json!({"kind":"file","path":path,"presentation":view}));
+        let mut result = json!({"path":path});
         self.db.with(|conn| {
+            let conn = conn.unchecked_transaction()?;
             if kind == "remove" {
                 conn.execute("DELETE FROM thread_file_locations WHERE thread_id=?1 AND path=?2", params![target.id,path])?;
             } else {
+                if kind == "publish" {
+                    conn.execute("DELETE FROM thread_file_locations WHERE thread_id=?1 AND path=?2 AND kind='publish'",params![thread,path])?;
+                }
                 conn.execute("INSERT INTO thread_file_locations(thread_id,path,kind,revision) VALUES(?1,?2,?3,?4)
                   ON CONFLICT(thread_id,path) DO UPDATE SET kind=excluded.kind,revision=excluded.revision
                   WHERE excluded.kind NOT IN ('suggest','publish') OR thread_file_locations.kind IN ('suggest','publish')", params![target.id,path,kind,revision])?;
                 conn.execute("DELETE FROM thread_file_locations WHERE rowid IN (SELECT rowid FROM thread_file_locations WHERE thread_id=?1 AND kind=?2 AND kind IN ('publish','suggest') ORDER BY rowid DESC LIMIT -1 OFFSET 32)", params![target.id,kind])?;
             }
+            if let Some(data) = delivery {
+                result["delivery"] = record_delivery(&conn, thread, data, content)?;
+            }
+            conn.commit()?;
             Ok(())
         })?;
-        Ok(json!({"path":path}))
+        if kind == "publish" {
+            self.notify_delivery(thread, &result["delivery"]);
+        }
+        Ok(result)
+    }
+
+    pub fn deliver_site(
+        &self,
+        thread: &str,
+        mapping: &str,
+        path: &str,
+        port: u16,
+    ) -> Result<Value> {
+        self.deliver_link(
+            thread,
+            json!({"kind":"site","mappingId":mapping,"port":port,"path":path,"presentation":"web"}),
+        )
+    }
+
+    pub fn dock_link(&self, thread: &str, panel: &str, target: &str) -> Result<Value> {
+        ensure!(
+            !target.is_empty() && target.len() <= 4096 && !target.chars().any(char::is_control),
+            "invalidTarget"
+        );
+        let title = match panel {
+            "git" => {
+                ensure!(
+                    !target.contains('\\')
+                        && !target.starts_with('/')
+                        && !target
+                            .split('/')
+                            .any(|part| matches!(part, "" | "." | "..")),
+                    "repositoryRelativePathRequired"
+                );
+                target.to_owned()
+            }
+            "schedules" => self.automation_show(thread, target)?["definition"]["name"]
+                .as_str()
+                .unwrap_or(target)
+                .to_owned(),
+            _ => anyhow::bail!("invalidPanel"),
+        };
+        self.deliver_link(
+            thread,
+            json!({"kind":"dock","presentation":panel,"path":target,"title":title}),
+        )
+    }
+
+    fn deliver_link(&self, thread: &str, metadata: Value) -> Result<Value> {
+        let delivery = self.db.with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let data = record_delivery(&tx, thread, metadata, None)?;
+            tx.commit()?;
+            Ok(data)
+        })?;
+        self.notify_delivery(thread, &delivery);
+        Ok(delivery)
+    }
+
+    fn notify_delivery(&self, thread: &str, data: &Value) {
+        self.bus.emit(ThreadEventEnvelope {
+            event_type: ThreadEventType::ThreadUpdated,
+            thread_id: thread.into(),
+            timestamp: now_rfc3339(),
+            payload: json!({"reason":"artifact_published","deliveryId":data["id"]}),
+        });
+    }
+
+    pub fn thread_deliveries(&self, thread: &str) -> Result<Value> {
+        self.get_thread(thread)?;
+        self.db.with(|conn| {
+            let mut query = conn.prepare("SELECT seq,metadata FROM thread_deliveries WHERE thread_id=?1 ORDER BY seq DESC LIMIT 32")?;
+            let mut rows = query.query([thread])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                let mut data: Value = serde_json::from_str(&row.get::<_,String>(1)?)?;
+                data["revision"] = json!(row.get::<_,i64>(0)?);
+                items.push(data);
+            }
+            Ok(json!({"deliveries":items}))
+        })
+    }
+
+    pub fn delivery_snapshot(&self, thread: &str, id: &str) -> Result<Value> {
+        self.get_thread(thread)?;
+        self.db.with(|conn| {
+            let text: String = conn.query_row("SELECT snapshot FROM thread_deliveries WHERE thread_id=?1 AND id=?2 AND snapshot IS NOT NULL",params![thread,id],|row|row.get(0))?;
+            Ok(json!({"content": text}))
+        })
     }
 
     pub fn thread_files(&self, thread: &str) -> Result<Value> {
@@ -471,6 +613,25 @@ impl Supervisor {
         let artifacts = Evidence::artifacts(evidence.files);
         Ok(json!({"roots":roots,"artifacts":artifacts}))
     }
+}
+
+fn record_delivery(
+    conn: &rusqlite::Connection,
+    thread: &str,
+    mut data: Value,
+    snapshot: Option<String>,
+) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let turn: Option<String> = conn.query_row("SELECT id FROM thread_turns WHERE thread_id=?1 AND status='inProgress' ORDER BY ordinal DESC LIMIT 1",[thread],|row|row.get(0)).optional()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    data["id"] = json!(id);
+    data["turnId"] = json!(turn);
+    data["createdAt"] = json!(now_rfc3339());
+    data["snapshot"] = json!(snapshot.is_some());
+    conn.execute("INSERT INTO thread_deliveries(id,thread_id,turn_id,metadata,snapshot) VALUES(?1,?2,?3,?4,?5)",params![id,thread,turn,data.to_string(),snapshot])?;
+    data["revision"] = json!(conn.last_insert_rowid());
+    conn.execute("DELETE FROM thread_deliveries WHERE seq IN (SELECT seq FROM thread_deliveries WHERE thread_id=?1 ORDER BY seq DESC LIMIT -1 OFFSET 32)",[thread])?;
+    Ok(data)
 }
 
 #[cfg(test)]

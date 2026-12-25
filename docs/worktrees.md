@@ -116,8 +116,36 @@ published. Older or unreported files can still be opened from the tree.
 
 From inside its own thread an agent can run `pockymoe files add-root PATH`
 to suggest a folder or `pockymoe files publish PATH` to highlight a finished
-file. These commands point to local files, never upload or share them. Refresh
-Explorer to pick up changes during a running turn.
+file. Publishing points to a local file, not an upload or a new sharing grant.
+
+### Deliveries in the thread dock
+
+The device owner sees the most recent 32 explicit deliveries for a thread,
+alongside the turn that published them (at the end for an idle thread). The
+file button opens the **current** contents; republish after a meaningful change.
+`--show preview` requests the rendered view, `--show canvas` a resizable review
+surface, `--show source` the file viewer, and `--show card` no automatic opening.
+Plain `files publish PATH` suggests an automatic preview only for visual files.
+The browser preference on the latest card can limit this to explicit requests or
+cards only. History, inferred outputs, background threads and phone views do not
+take over the dock. The same open preview can refresh without resetting the canvas
+size and zoom. Reopening a sandboxed document may reset its internal scroll.
+
+`--snapshot` additionally keeps a small complete UTF-8 workspace document in the
+device database (up to 50 KiB, subject to document limits); use it only for text
+safe to retain. No external folders, linked assets or website responses are
+copied. Comparison shows the published snapshot beside the current file. Restore
+requires confirmation and uses the ordinary conditional save on supported devices.
+Rewinding a turn removes its cards and snapshots, not the file on disk.
+
+`files changes src/main.rs` links to the current repository-relative Git change,
+not a saved patch. `files schedule ID` links to an existing schedule in this
+thread. Neither command performs the action. The Git panel can copy up to 12,000
+characters of the displayed patch to the chat draft. Files can add a path or
+selected code/Markdown text (up to 8,000 characters). Nothing sends automatically.
+
+For interactive sites see [port previews](port-previews.md). On older devices,
+Files and manually opened port previews continue to work without delivery cards.
 
 ## Service boundaries
 

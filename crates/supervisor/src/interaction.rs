@@ -179,7 +179,7 @@ async fn run_as(
         | "sandboxShow" | "sandboxStart" | "sandboxStop" | "sandboxRebuild" | "sandboxDelete" => {
             crate::environments::cli(state, &input, caller.as_deref(), peer).await
         }
-        "previewCreate" | "previewList" | "previewCheck" | "previewStop" => {
+        "previewCreate" | "previewList" | "previewCheck" | "previewShow" | "previewStop" => {
             // Only the authenticated credential names the thread, never `fromThreadId`.
             crate::preview_cli::run(state, &input, caller.as_deref()).await
         }
@@ -210,8 +210,8 @@ async fn run_as(
             }
             state.source_control_action(id, action, scoped).await
         }
-        "fileSuggest" | "filePublish" | "threadRewind" | "worktreeCreate" | "worktreeList"
-        | "worktreeCurrent" | "worktreeShow" | "worktreeAdopt" | "worktreeUse"
+        "fileSuggest" | "filePublish" | "dockLink" | "threadRewind" | "worktreeCreate"
+        | "worktreeList" | "worktreeCurrent" | "worktreeShow" | "worktreeAdopt" | "worktreeUse"
         | "worktreeRemove" => {
             anyhow::ensure!(
                 !peer,

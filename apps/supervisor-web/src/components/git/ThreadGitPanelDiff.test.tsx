@@ -124,6 +124,17 @@ beforeEach(() => {
 });
 
 describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
+  it('locates a delivered change and inserts just that patch into the draft', async () => {
+    vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_id, copy, input) => ({
+      workingCopyId:copy, area:input.area, patch:input.path === 'src/b.ts' ? PATCH_B : PATCH_A, truncated:false,
+    }));
+    const add = vi.fn();
+    render(<ThreadGitPanel threadId="t1" deliveryTarget={{path:'src/b.ts'}} canWrite onAskAgent={add} />);
+    await waitFor(() => expect(document.querySelector('[data-text="const b = 2;"]')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button',{name:'Add diff to draft'}));
+    expect(add).toHaveBeenCalledWith(`Git diff · src/b.ts\n\n${PATCH_B}`);
+  });
+
   it('clears the previous file and shows loading text when switching files, while keeping same-file ignore-whitespace refreshes inline (G2-12, G1-17)', async () => {
     const slowFileB = pending<git.GitDiff>();
     const slowWsDiff = pending<git.GitDiff>();

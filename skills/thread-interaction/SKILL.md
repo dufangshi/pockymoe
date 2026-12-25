@@ -17,14 +17,15 @@ delivery state.
 | Goal | Start with | Details |
 | --- | --- | --- |
 | Create and manage a persistent sandbox (a separate Linux computer) | `sandbox connections`, then `sandbox create [--size S] [--mount P] [--sign-in H] [--start]`, `sandbox list`, `sandbox status` | `guide sandboxes` |
-| Show the user a local web app | `preview create --port P` **before** starting the server; give the user `openUrl` | `guide preview` |
+| Show the user a local web app | `preview create --port P --embed` **before** starting a site intended for the dock; `preview show P --path /` once ready; give the user `openUrl` | `guide preview` |
 | Delegate work and collect it | `thread create --name N --kind task --subject S --text-file F`, then `thread wait N`, then `thread close N` | `guide delegate` |
 | Send a peer a result, question, task or correction | `thread send ID --kind K --subject S` | `guide messaging` |
 | Read or wait for your mail | `inbox`, `inbox wait --kind result --kind question`, `inbox ack` | `guide inbox` |
 | Ask when blocked and get the answer | `thread ask parent --subject S --text T` | `guide inbox` |
 | Split ordered work across delegates | `task add`, `task claim --wait`, `task done` | `guide tasks` |
 | Create or inspect a thread's Git worktrees | `worktree create --name N`, `worktree current`, `worktree list` | `guide worktrees` |
-| Highlight a finished local deliverable or another project folder in Files | `files publish PATH`, `files add-root DIR` | `files --help` |
+| Deliver a finished visual file, revision or project folder | `files publish PATH --show preview` (design review: `--show canvas`), `files add-root DIR` | `files --help` |
+| Point to a changed file or schedule without running anything | `files changes REPO_RELATIVE_PATH`, `files schedule ID` | `files --help` |
 | Use another device's threads or files | `device list`, `thread ... --device`, `fs` | `guide devices` |
 | Write to a thread on another person's device in your project | `project threads`, then `thread send project:DEVICE/THREAD` | `guide devices` |
 | Read a peer's history, or retry a send safely | `transcript ID`, `--request-id` | `guide transcript` |
@@ -37,6 +38,16 @@ delivery state.
 | Fix connection or credential problems | | `guide connection` |
 
 ## Rules
+
+When the user wants a visual result, publish the main finished HTML, Markdown,
+image, PDF or diagram once when ready, and again after meaningful revisions to
+the same path. Use `--show card` for supporting files and `--show source` for a
+requested code review. Only add `--snapshot` for non-sensitive, small workspace
+text that should be retained for comparison. Do not publish credentials, build
+output trees or intermediate frames. Static HTML does not run scripts. For a
+working app follow `guide preview`; never expose a workspace to serve one file.
+The reader chooses whether to open; report the path or link, not that it opened.
+On older devices fall back to `files publish PATH` or the existing `openUrl`.
 
 Choosing a delivery for an existing peer:
 

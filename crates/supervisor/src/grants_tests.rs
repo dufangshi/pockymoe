@@ -1738,7 +1738,15 @@ async fn a_whole_device_grant_with_write_previews_files_outside_the_workspace() 
     for (workspace_access, allowed) in [("read", false), ("write", true)] {
         g.workspace_access = workspace_access.into();
         put(&state.db, &g.grant_id, &g, &owner, owner_trust::now()).unwrap();
-        for action in ["index", "tree", "document", "edit", "save"] {
+        for action in [
+            "index",
+            "tree",
+            "document",
+            "edit",
+            "save",
+            "deliveries",
+            "snapshot",
+        ] {
             let route = format!("/api/threads/{thread}/file-locations/{action}");
             let method = if matches!(action, "edit" | "save") {
                 "POST"

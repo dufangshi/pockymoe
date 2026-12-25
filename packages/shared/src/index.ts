@@ -2325,6 +2325,7 @@ export interface ThreadEventPayloadMap {
   'runtime.subscription.updated': { provider: string }; // a harness reported fresher allowance; re-read subscription usage
   'device.ports.changed': { reason: string };
   'thread.updated': {
+    deliveryId?: string;
     pendingSteers?: ThreadDetailDto['pendingSteers'];
     status?: ThreadStatusDto | string | null;
     title?: string | null;

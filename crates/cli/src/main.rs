@@ -404,10 +404,43 @@ mod tests {
             vec!["preview", "create", "--port", "4013", "--path", "/app?q=1"],
             vec!["preview", "list"],
             vec!["preview", "check", "4013", "--websocket-path", "/ws"],
+            vec!["preview", "show", "4013", "--path", "/dashboard"],
             vec!["preview", "stop", "4013"],
         ] {
             assert!(Cli::try_parse_from(std::iter::once("pockymoe").chain(args)).is_ok());
         }
+    }
+
+    #[test]
+    fn files_cli_accepts_delivery_modes_and_rejects_unknown_views() {
+        for view in ["preview", "source", "canvas", "card"] {
+            assert!(Cli::try_parse_from([
+                "pockymoe",
+                "files",
+                "publish",
+                "site.html",
+                "--show",
+                view,
+                "--snapshot"
+            ])
+            .is_ok());
+        }
+        for args in [
+            ["changes", "src/main.rs"],
+            ["schedule", "daily"],
+            ["publish", "site.html"],
+        ] {
+            assert!(Cli::try_parse_from(["pockymoe", "files"].into_iter().chain(args)).is_ok());
+        }
+        assert!(Cli::try_parse_from([
+            "pockymoe",
+            "files",
+            "publish",
+            "site.html",
+            "--show",
+            "invalid"
+        ])
+        .is_err());
     }
 
     #[test]

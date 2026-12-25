@@ -130,6 +130,12 @@ More: pockymoe guide preview"#)]
         #[arg(long)]
         websocket_path: Option<String>,
     },
+    /// Probe this thread's embeddable mapping, then offer it in the Web dock.
+    Show {
+        target: String,
+        #[arg(long, default_value = "/")]
+        path: String,
+    },
     /// Revoke a mapping and terminate its preview connections.
     Stop { target: String },
 }
@@ -1354,6 +1360,9 @@ fn preview_input(command: PreviewCommand) -> Value {
             json!({"operation":"previewCreate","port":port,"label":label,"path":path,"originMode":origin,"embed":embed})
         }
         PreviewCommand::List => json!({"operation":"previewList"}),
+        PreviewCommand::Show { target, path } => {
+            json!({"operation":"previewShow","target":target,"path":path})
+        }
         PreviewCommand::Check {
             target,
             path,

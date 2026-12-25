@@ -6,7 +6,7 @@ import { getTransportStatus } from './relayTransport';
 import { reusablePreviewLease, type PreviewLease } from './previewLease';
 export type { PreviewLease } from './previewLease';
 
-export interface PortMapping { id: string; port: number; label: string; createdAt: string }
+export interface PortMapping { id: string; port: number; label: string; createdAt: string; threadId?: string; embed?: boolean }
 
 export function loadPortMappings(deviceId: string, signal: AbortSignal) {
   return Promise.all([
