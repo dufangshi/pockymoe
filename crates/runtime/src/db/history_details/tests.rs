@@ -46,7 +46,7 @@ fn upgrade_preserves_wal_commits_once_and_requires_a_verified_backup() -> Result
         super::rollback::restore_search_v42(conn)?;
         conn.execute_batch(
             "ALTER TABLE thread_history_items DROP COLUMN detail_zstd;
-                            DELETE FROM __remote_codex_runtime_migrations WHERE version=43;",
+                            DELETE FROM __remote_codex_runtime_migrations WHERE version>=43;",
         )?;
         Ok(())
     })?;
@@ -110,7 +110,7 @@ fn migration_resumes_and_exports_a_v42_snapshot_without_modifying_the_source() -
     db.with(|conn| {
         super::rollback::restore_search_v42(conn)?;
         conn.execute_batch("ALTER TABLE thread_history_items DROP COLUMN detail_zstd;
-                            DELETE FROM __remote_codex_runtime_migrations WHERE version=43;")?;
+                            DELETE FROM __remote_codex_runtime_migrations WHERE version>=43;")?;
         for id in ["a","b"] {
             conn.execute("INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at)
                           VALUES(?1,'thread','turn',?1,?2,'then','then')",params![id,raw])?;
