@@ -1,6 +1,6 @@
 # DSH（DeepSeek Harness）接入：bridge 架构、差异与路线图
 
-适配验证范围为 npm `@deepseek-ai/dsh@0.2.0-rc.2 – 0.2.2-rc.5`（实测 `0.2.0-rc.2`、`0.2.1-rc.2`、`0.2.2-rc.5`）。升级 DSH 时至少覆盖基线 `0.2.0-rc.2`、当前 latest 与下一个 prerelease。
+适配验证范围为 npm `@deepseek-ai/dsh@0.2.0-rc.2 – 0.3.0-rc.4`（实测 `0.2.0-rc.2`、`0.2.1-rc.2`、`0.2.2-rc.5`，`0.3.0-rc.4` 验证控制台链路）。升级 DSH 时至少覆盖基线 `0.2.0-rc.2`、当前 latest 与下一个 prerelease。
 
 ## 结论
 
@@ -24,7 +24,7 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 - DSH `0.2.1+` 移除了 `operatorPeer()`，要求每次 `typertGateway.invoke()` 都显式携带活跃的 `PeerScope`（`peer-required` 契约）。bridge 优先调用 `connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })`（与 DSH Web 客户端一致，不索取高于 `owner` 的主体，且不截留 `$events` 交互流），其次复用 `connection.browserPeer`，无 `connection` 的纯 ACP 组合则构造同生命周期的本机 `owner` `PeerScope` 并在 `dispose` 时中止。
 - DSH `0.2.2+` 从 `agents` 移除了 `roots()` 与 `isOwnedBy()`，改为由 `subagents.rootOf(agent)` 解析根会话与子代理归属；bridge 同时兼容 `0.2.0–0.2.1` 与 `0.2.2+` 的会话树接口。
 - `snapshot` 与 `session` 不再静默吞掉失败的 `@Remote` 调用，而是按模块把失败记录在 `errors` 中：面板用通俗说明 + `ErrorMark`（含 DSH 原始错误详情与重试）展示不可用项，Supervisor 对每个会话的每一类错误只记一次日志（不随轮询刷屏）。
-- bridge 启动时把已安装的 DSH 版本与已验证范围（`0.2.0-rc.2 – 0.2.2-rc.5`）和网关契约一并写入 `hello.compatibility`；若高于已验证范围，Supervisor 记一次警告日志，面板给出升级提示，而不是静默退化。
+- bridge 启动时把已安装的 DSH 版本与已验证范围和网关契约一并写入 `hello.compatibility`；若高于已验证范围，Supervisor 记一次警告日志，面板给出升级提示，而不是静默退化。
 
 面板入口：`MatterWorkbench` 的 `toolPanels` 选项把 DSH 面板放进侧栏和工具抽屉（`ThreadDetailPage` 的 `dshPanelAvailable`），只看工具抽屉所对应线程的 `agentId`，不看插件状态。
 
@@ -220,7 +220,8 @@ DSH 的运行模式就是 agent preset：每种模式是一套工具与 persona 
 
 - 只接受 `localhost` / `127.0.0.1` / `[::1]` 的 Host；DNS rebinding 或公网名一律 403。
 - 把 Host 改写成 DSH 的回环地址；只有同源请求才改写 Origin，跨源请求保留原 Origin 以继续受 DSH 围栏保护。
-- 代理启动时在设备本机用 DSH 一次性启动 token 换取 DSH 会话 cookie，保存在代理进程私有的内存中，从不返回给浏览器、不写日志、不出现在 URL 中（`console` 接口仅返回 `{ port, path: '/' }`）。
+- 控制台能力检测和打开都使用 DSH 的本机登录入口。旧版调用 `connection.authenticatedUrl`，新版通过 `webserver/entry-url` 事件取得入口，只接受同一回环端口根路径的带 token 登录地址。没有入口时不声明控制台可用。
+- 代理启动时在设备本机用 DSH 启动 token 换取 DSH 会话 cookie，保存在代理进程私有的内存中，从不返回给浏览器、不写日志、不出现在浏览器 URL 中（`console` 接口仅返回 `{ port, path: '/' }`）。
 - 代理为每条发往 DSH 的 HTTP 请求和 WebSocket `upgrade` 自动注入该 cookie（遇到 GET/HEAD 401 时自动重新换取一次），并剥离上游响应中同名的 `Set-Cookie`，同时去除 `X-Frame-Options`、允许本地回环与 Relay 网关按 `embed: true` 策略内嵌。
 - 因此无论本地还是 Relay、桌面还是手机、即使浏览器禁用第三方 cookie，嵌入式控制台都直接进入已登录状态，且首次打开的「Preview Notice → Continue」与各插件设置可直接写入 `profiles/web/cordis.patch.yml` 而不卡死。
 
