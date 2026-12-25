@@ -46,11 +46,13 @@ const SETTINGS = {
   'llm-deepseek': { reasoningEffort: 'string', maxTokens: 'number' },
   'session-log-deepseek': { enabled: 'boolean' },
 };
+const COMPACTION_WRAPPER = Symbol('pockymoe.compactionWrapper');
 
 export function routeSwitchCompaction(engine) {
   const compact = engine?.compactPressure;
   if (typeof compact !== 'function' || typeof engine.summarize !== 'function' ||
       !Array.isArray(engine.config?.modelPolicies) || !Object.isExtensible(engine)) return;
+  if (compact[COMPACTION_WRAPPER]) return () => {};
   const own = Object.getOwnPropertyDescriptor(engine, 'compactPressure');
   if (own && !own.configurable) return;
   function compactPressure(agent, header, signal, switching) {
@@ -77,6 +79,10 @@ export function routeSwitchCompaction(engine) {
     const scoped = Object.create(this, { config: { value: config } });
     return compact.apply(scoped, arguments);
   }
+  Object.defineProperty(compactPressure, COMPACTION_WRAPPER, {
+    configurable: false,
+    value: true,
+  });
   Object.defineProperty(engine, 'compactPressure', { configurable: true, writable: true, value: compactPressure });
   return () => {
     if (Object.getOwnPropertyDescriptor(engine, 'compactPressure')?.value !== compactPressure) return;

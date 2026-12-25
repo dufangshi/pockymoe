@@ -51,6 +51,63 @@ fn setup_with(
     state.spawn_live_item_persister();
     (dir, state)
 }
+
+fn setup_dsh_with_failure(failure: &str) -> (tempfile::TempDir, Arc<Supervisor>) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RuntimeConfig {
+        treer_enabled: false,
+        host_mode: Default::default(),
+        mode: pockymoe_protocol::Mode::Local,
+        host: "127.0.0.1".into(),
+        port: 0,
+        workspace_root: dir.path().into(),
+        database_url: dir.path().join("db.sqlite"),
+        app_name: "test".into(),
+        app_version: "test".into(),
+        environment: "test".into(),
+        auth_required: false,
+        admin_username: None,
+        admin_password: None,
+        session_secret: None,
+        relay_server_url: None,
+        web_origin: None,
+        relay_agent_token: None,
+        enabled_providers: vec![Provider::Acp],
+        acp_command: None,
+        acp_startup_timeout_ms: 1000,
+        fake_runtime: true,
+        supervisor_restart_strategy: Default::default(),
+    };
+    let db = Database::open(&config.database_url).unwrap();
+    let runtime = FakeRuntime::new(Provider::Acp);
+    runtime.fail_next_turn_before_admission(failure);
+    let state = Arc::new(Supervisor::new(config, db, vec![Arc::new(runtime)]));
+    state.spawn_live_item_persister();
+    (dir, state)
+}
+
+async fn deepseek_thread(s: &Supervisor) -> String {
+    let ws = s
+        .create_workspace(CreateWorkspaceInput {
+            abs_path: Some(s.config.workspace_root.to_string_lossy().into()),
+            git_url: None,
+            label: Some("test".into()),
+        })
+        .unwrap();
+    s.create_thread(CreateThreadInput {
+        workspace_id: ws.id,
+        title: None,
+        provider: Some(Provider::Acp),
+        agent_id: Some("deepseek".into()),
+        model: "deepseek-v4.1".into(),
+        reasoning_effort: None,
+        approval_mode: "yolo".into(),
+        parent_thread_id: None,
+    })
+    .await
+    .unwrap()
+    .id
+}
 async fn thread(s: &Supervisor, p: Provider) -> String {
     let ws = s
         .list_workspaces()
@@ -327,6 +384,100 @@ async fn until(mut check: impl FnMut() -> bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn dsh_unqueued_stack_overflow_rebuilds_once_without_duplicate_turns() {
+    let (_dir, state) = setup_dsh_with_failure(
+        "ACP session/prompt failed: prompt was not queued: Maximum call stack size exceeded",
+    );
+    let id = deepseek_thread(&state).await;
+    let mut events = state.bus.subscribe();
+    state
+        .accept_prompt(&id, &typed("retry after the harness stack overflow"))
+        .await
+        .unwrap();
+    state.dispatch_inbox(id.clone());
+
+    until(|| state.get_thread(&id).unwrap().status == "running").await;
+    until(|| state.get_thread(&id).unwrap().status != "running").await;
+    let thread = state.get_thread(&id).unwrap();
+    assert_eq!(thread.status, "idle");
+    assert!(thread.last_error.is_none());
+
+    let prompts = pockymoe_runtime::fake::model_prompts(&id);
+    assert_eq!(prompts, ["retry after the harness stack overflow"]);
+    let started = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| event.event_type == "thread.turn.started")
+        .count();
+    assert_eq!(started, 1);
+    state
+        .db
+        .with(|conn| {
+            let turns: i64 = conn.query_row(
+                "SELECT count(*) FROM thread_turns WHERE thread_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(turns, 1);
+            let status: String = conn.query_row(
+                "SELECT status FROM thread_turns WHERE thread_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, "completed");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn non_dsh_stack_overflow_is_not_automatically_replayed() {
+    let (_dir, state) = setup_dsh_with_failure(
+        "ACP session/prompt failed: prompt was not queued: Maximum call stack size exceeded",
+    );
+    let ws = state
+        .list_workspaces()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            state
+                .create_workspace(CreateWorkspaceInput {
+                    abs_path: Some(state.config.workspace_root.to_string_lossy().into()),
+                    git_url: None,
+                    label: Some("test".into()),
+                })
+                .unwrap()
+        });
+    let id = state
+        .create_thread(CreateThreadInput {
+            workspace_id: ws.id,
+            title: None,
+            provider: Some(Provider::Acp),
+            agent_id: Some("grok".into()),
+            model: "grok-4".into(),
+            reasoning_effort: None,
+            approval_mode: "yolo".into(),
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    state
+        .accept_prompt(&id, &typed("do not replay this non-DSH request"))
+        .await
+        .unwrap();
+    state.dispatch_inbox(id.clone());
+
+    until(|| state.get_thread(&id).unwrap().status == "failed").await;
+    let thread = state.get_thread(&id).unwrap();
+    assert_eq!(thread.status, "failed");
+    assert!(thread
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("Maximum call stack size exceeded")));
+    assert!(pockymoe_runtime::fake::model_prompts(&id).is_empty());
 }
 
 #[tokio::test]
