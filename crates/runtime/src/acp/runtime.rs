@@ -2771,9 +2771,11 @@ impl AgentRuntime for AcpRuntime {
             }
             return Err(error);
         }
-        // DSH fixes ACP `promptCapabilities.image` at process boot. If an idle
-        // DSH thread switched to a model that declares image input and this turn
-        // carries a photo, resume the session in a fresh DSH booted on that route.
+        // DSH fixes ACP `promptCapabilities.image` at process boot, and its
+        // image path can retain broken state after ordinary text turns. A
+        // vision prompt therefore starts from a fresh resumed DSH process even
+        // when the model did not change; this prevents intermittent image-only
+        // failures while preserving the conversation/session history.
         let prompt_has_images = input.prompt.contains("[PHOTO ") || !input.images.is_empty();
         if prompt_has_images {
             let recycle = {
@@ -2782,7 +2784,6 @@ impl AgentRuntime for AcpRuntime {
                     let model = live.model.as_deref()?;
                     let wants_vision = live.dsh.is_some()
                         && live.active.is_none()
-                        && !(live.negotiated.image && live.dsh_route.as_deref() == Some(model))
                         && live.harness_models.iter().any(|entry| {
                             entry.model == model
                                 && entry.input.iter().any(|k| k.eq_ignore_ascii_case("image"))

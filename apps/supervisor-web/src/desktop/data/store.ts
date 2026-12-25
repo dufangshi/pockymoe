@@ -435,7 +435,11 @@ export class DesktopIndexStore {
         case 'thread.updated': {
           const status = event.payload.status;
           const allowed = ['running', 'recovering', 'idle', 'interrupted', 'failed', 'not_loaded', 'system_error'];
-          return { ...row, title: event.payload.title ?? row.title, status: status && allowed.includes(status) ? status as DesktopThread['status'] : row.status,
+          const nextStatus = status && allowed.includes(status) ? status as DesktopThread['status'] : row.status;
+          const terminal = nextStatus === 'idle' || nextStatus === 'interrupted' || nextStatus === 'failed' || nextStatus === 'system_error';
+          return { ...row, title: event.payload.title ?? row.title, status: nextStatus,
+            ...(terminal ? { activeTurnId: null, lastTurnCompletedAt: event.timestamp } : {}),
+            ...(typeof event.payload.turnId === 'string' ? { lastTurnId: event.payload.turnId } : {}),
             closedAt: event.payload.reason === 'closed' ? event.timestamp : row.closedAt ?? null,
             updatedAt: event.payload.reason ? row.updatedAt : event.timestamp };
         }

@@ -2470,11 +2470,13 @@ export function ThreadDetailPage() {
         refreshSubscriptionUsage(relayRouteDeviceId, event.payload.provider);
         return;
       }
+      // The list is also the source for the sidebar and open tabs. Refresh it
+      // for the current thread too; previously only other-thread events did so,
+      // leaving a completed turn marked as running until navigation or polling.
+      if (THREAD_LIST_EVENT_TYPES.has(event.type) && !isPendingSteerUpdate(event)) {
+        threadListRef.current.refresh();
+      }
       if (event.threadId !== id) {
-        // The current thread reaches the list through its own detail reads.
-        if (THREAD_LIST_EVENT_TYPES.has(event.type) && !isPendingSteerUpdate(event)) {
-          threadListRef.current.refresh();
-        }
         return;
       }
       if (event.type === 'thread.updated' && event.payload.reason === 'artifact_published') {
