@@ -337,17 +337,20 @@ async fn upgrade_preserves_existing_index_and_defers_resumed_reply() {
     let thread = spawn(&s, &workspace(&s), None).await.id;
     // Restore the original schema and triggers on a disposable database.
     s.db.with(|c| {
-        c.execute_batch("DELETE FROM __remote_codex_runtime_migrations WHERE name='streaming_conversation_search';
+        c.execute_batch(
+            "DELETE FROM __remote_codex_runtime_migrations WHERE version>=44;
             DROP TRIGGER search_turn_settle;
             DROP TRIGGER search_history_insert; DROP TRIGGER search_history_update;
             DROP TRIGGER search_history_delete; DROP TRIGGER search_turn_delete;
             DROP TRIGGER search_thread_delete; DROP TRIGGER search_thread_insert;
             DROP TRIGGER search_thread_title; DROP TRIGGER search_thread_source;
             DROP VIEW search_history_projection;
-            DROP TABLE search_documents_fts; DROP TABLE search_documents;")?;
+            DROP TABLE search_documents_fts; DROP TABLE search_documents;",
+        )?;
         c.execute_batch(include_str!("../../src/search_index.sql"))?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     start(&s, &thread);
     insert_message(&s, &thread, "old", "archive", "agentMessage", "archived");
     measure_writes(&s);
