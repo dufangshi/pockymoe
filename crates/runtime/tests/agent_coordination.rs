@@ -872,6 +872,15 @@ async fn roles_supply_defaults_and_prefix_only_the_first_turn() {
     )
     .unwrap();
     let role = load_role(dir.path(), "reviewer").unwrap();
+    std::fs::write(
+        agents.join("writer.md"),
+        "---\nagent: deepseek\nrunMode: plugin:notes\n---\nWrite notes.",
+    )
+    .unwrap();
+    assert_eq!(
+        load_role(dir.path(), "writer").unwrap().run_mode.as_deref(),
+        Some("plugin:notes")
+    );
     assert_eq!(role.model.as_deref(), Some("gpt-x"));
     assert_eq!(role.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(role.instructions, "Report only actionable findings.");

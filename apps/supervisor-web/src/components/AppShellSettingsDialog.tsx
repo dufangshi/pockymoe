@@ -9,6 +9,7 @@ import { preferencesText } from '../lib/preferencesI18n';
 import { RuntimeManagement } from './RuntimeManagement';
 import { LocalPasscodeSettings } from './LocalPasscodeSettings';
 import { UpstreamsSettings } from './UpstreamsSettings';
+import { ThreadTemplatesSettings } from './ThreadTemplatesSettings';
 import { HarnessResourceSettings } from './HarnessResourceSettings';
 import { DokploySettings } from './DokploySettings';
 import { environmentText } from '../lib/environmentI18n';
@@ -35,7 +36,7 @@ import { WorkspaceDefaultsSettings } from './WorkspaceDefaultsSettings';
 import { VsCodeTunnelSettings } from './VsCodeTunnelSettings';
 
 /** The tabs that administer one device; the others belong to this browser or the account. */
-const DEVICE_SECTIONS = new Set(['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'device', 'workspace', 'outside-agents', 'plugins', 'vscode']);
+const DEVICE_SECTIONS = new Set(['harnesses', 'sourceControl', 'upstreams', 'templates', 'resources', 'environments', 'device', 'workspace', 'outside-agents', 'plugins', 'vscode']);
 
 export function AppShellSettingsDialog({
   embedded = false,
@@ -256,6 +257,7 @@ export function AppShellSettingsDialog({
 
           {section === 'workspace' && !target.missing && <WorkspaceDefaultsSettings key={target.deviceId ?? 'local'} deviceId={target.deviceId} />}
           {section === 'upstreams' && !target.missing && <UpstreamsSettings deviceId={target.deviceId} />}
+          {section === 'templates' && !target.missing && <ThreadTemplatesSettings key={target.deviceId ?? 'local'} deviceId={target.deviceId ?? null} />}
           {section === 'sourceControl' && !target.missing && <SourceControlSettings {...(target.deviceId !== undefined ? { deviceId: target.deviceId } : {})} />}
           {section === 'resources' && !target.missing && <HarnessResourceSettings deviceId={target.deviceId} />}
           {section === 'environments' && !target.missing && <DokploySettings deviceId={target.deviceId} />}
@@ -298,7 +300,7 @@ export function AppShellSettingsDialog({
 /** The tabs that administer one device and, in Relay mode, live in the device
  * settings window and on that device's own page (issue #115), not in the account
  * settings window. */
-const DEVICE_PAGE_SECTIONS = ['device', 'harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'];
+const DEVICE_PAGE_SECTIONS = ['device', 'harnesses', 'sourceControl', 'upstreams', 'templates', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'];
 
 /** Every section that belongs to the device settings window in Relay mode. */
 export const DEVICE_SETTINGS_SECTIONS = new Set(['general', ...DEVICE_PAGE_SECTIONS]);
@@ -325,7 +327,7 @@ export function deviceSettingsSections(deviceId: string, general: ReactNode): Se
     { id: 'general', label: translate('devices.settingsGeneral'), description: translate('devices.settingsGeneralDescription'), content: general },
     // "Supervisor" here: the window or page already names the device.
     { ...byId('device'), label: 'Supervisor', content: <AppShellSettingsDialog key={deviceId} embedded section="device" deviceId={deviceId} /> },
-    ...['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'].map(id => ({
+    ...DEVICE_PAGE_SECTIONS.filter(id => id !== 'device').map(id => ({
       ...byId(id),
       content: <AppShellSettingsDialog key={deviceId} embedded section={id} deviceId={deviceId} />,
     })),
@@ -360,6 +362,11 @@ function settingsSectionList({ scoped }: { scoped: boolean }): Omit<SettingsSect
       id: 'upstreams',
       label: translate('settings.upstreamsTab'),
       description: translate('settings.upstreamsDescription'),
+    },
+    {
+      id: 'templates',
+      label: preferencesText('templates'),
+      description: preferencesText('templatesHint'),
     },
     {
       id: 'resources',

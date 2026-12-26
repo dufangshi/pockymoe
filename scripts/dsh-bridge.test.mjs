@@ -505,6 +505,32 @@ test('native Web presets use their isolated compactor for resume, switching and 
   assert.equal(modes.minimal.compactPressure, compactPressure);
 });
 
+test('run mode discovery and selection include plugins registered after appReady', async () => {
+  const { server, port, connection } = await supervisor();
+  const selected = [];
+  const registry = presets(selected);
+  const rows = await registry.list();
+  registry.list = async () => rows;
+  const dsh = fakeDsh({ agentPresets: registry });
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const socket = await connection;
+    const next = lines(socket);
+    await next();
+    const send = (id, method, preset) => socket.write(JSON.stringify({ id, method, params: { sessionId: 'session-1', preset } }) + '\n');
+    send(1, 'runModes');
+    setTimeout(() => rows.push({ id: 'plugin:notes', name: 'Notes' }), 200);
+    assert.equal((await next()).result.at(-1).id, 'plugin:notes');
+    send(2, 'selectPreset', 'plugin:later');
+    setTimeout(() => rows.push({ id: 'plugin:later' }), 200);
+    assert.deepEqual((await next()).result, { agentPreset: 'plugin:later' });
+    send(3, 'selectPreset', 'draft');
+    assert.match((await next()).error.message, /missing plugin/);
+    assert.deepEqual(selected, [['select', 'session-1', 'plugin:later']]);
+  } finally { await stop(server, dsh); }
+});
+
 test('run modes bind before the first turn and are fixed after it', async () => {
   const { server, port, connection } = await supervisor();
   const selected = [];

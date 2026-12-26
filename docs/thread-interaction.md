@@ -38,7 +38,23 @@ pockymoe transcript THREAD_ID --turn TURN_ID --item ITEM_ID --raw
 
 `model` calls model APIs through the saved connections the owner opened to agents, without their keys; see [upstream connections](upstream-connections.md#agent-access).
 
-`thread create` also accepts `--text` / `--text-file` for an initial prompt. Without a managed caller, specify `--workspace`. Model IDs and reasoning levels must be advertised by the target harness. Creation inherits the caller's workspace and approval mode unless explicitly overridden. It does not copy the caller's history.
+`thread create` also accepts `--text` / `--text-file` for an initial prompt. Without a managed caller, specify `--workspace`. Creation defaults to the caller's workspace, not its history or approval settings. New CLI threads use full access (`yolo`); there is no approval flag or template field. Existing threads and non-CLI creation are unchanged.
+
+### Device templates and harness discovery
+
+```sh
+pockymoe thread capabilities --agent deepseek
+pockymoe thread modes --agent deepseek
+pockymoe thread template create --name 研究者 --description 'Compare sources' --agent deepseek --model "$MODEL_ID" --reasoning-effort high --run-mode "$MODE_ID"
+pockymoe thread templates
+pockymoe thread create --template 研究者 --name research-1 --kind task --subject 'Compare sources' --text-file brief.txt
+```
+
+The CLI and **Settings → Templates** share one Supervisor database. Names are unique on that device, not restricted to ASCII and separate from the thread title and lineage name. Descriptions are one line of discovery metadata, never prompt text. `thread template update` replaces the named configuration with all supplied fields; `thread template delete --name NAME` removes it without changing existing threads. Use either a template or explicit settings / a file role (`runMode` is supported in role front matter). A template stores only the name, description, provider, agent key, model, optional effort and optional DSH mode.
+
+In Relay mode choose an online device you own under **Sync from another device** and copy individual templates to the current device. The browser reads and writes the two devices over their normal authenticated channels. This is a one-time copy, not a subscription. A same-name replacement needs confirmation; concurrent edits are rejected. It copies no sign-ins, models or plugins. Remote CLI creation resolves `--template` on the target, not the caller; use `thread templates --device DEVICE` to check first.
+
+`thread capabilities` includes the models with input modalities and reasoning levels, effective harness controls, and modes. `thread modes` returns the mode IDs, default, descriptions and availability, including broken plugin modes. Both accept `--workspace` and `--device`. Use `--run-mode ID` with `--agent deepseek` or store it in the template. Creation checks the live mode and its session projection before publishing the thread or sending the task. Unknown, broken or unconfirmed modes fail closed; no default is substituted. Configured creates use a distinct CLI operation so an older Supervisor cannot ignore the requested settings.
 
 A thread credential always creates as itself: the new thread is the caller's child even when `fromThreadId` is omitted (for example an empty `POCKYMOE_THREAD_ID`), a `fromThreadId` naming another thread is refused with `forbidden:`, and a raw `parentThreadId` is replaced by the caller. The machine credential acts for the owner: it may name any thread with `--from`, or none for a top-level thread.
 
@@ -49,7 +65,7 @@ A thread credential always creates as itself: the new thread is the caller's chi
 - It has no parent and is its own lineage root (`parentThreadId` and `rootThreadId` null, depth 0). It does not count toward the caller's depth limit or the 20 open threads per root, and it is not in the caller's `thread tree`. It is listed as a top-level thread.
 - The creator gets no ancestor powers over it: `thread stop`, `thread unqueue`, `thread close` and `thread delete` are refused as for an unrelated thread. It can still be read, waited for and sent work like any thread the caller can reach. Only the person (Web or machine credential) manages it.
 - The creator is recorded in `createdByThreadId` (column `threads.created_by_thread_id`, runtime migration 26) for audit. It appears in `thread show`/`status`, `thread list` and the thread DTO, and grants nothing.
-- The workspace defaults to the creator's; `--workspace` picks another, and [agent isolation](agent-isolation.md) applies as to any create. It does not inherit the creator's approval mode: without `--approval-mode` it starts `guarded`, because the person is the only one supervising it.
+- The workspace defaults to the creator's; `--workspace` picks another, and [agent isolation](agent-isolation.md) applies as to any create. Like other CLI-created threads it starts with full access.
 - `--name` is refused with `--detach`: names are addresses within a lineage and a detached thread starts its own. Use `--title`, and address it by thread id. `--role` and `--worktree` work as for a child; the worktree stays until the thread or the person removes it, since the creator cannot `close --remove-worktree` it.
 - Budget: a lineage (the creator's root and every thread under it) may create at most 10 detached threads per rolling hour (`MAX_DETACHED_PER_HOUR`); the next is refused with `conflict:`. A lineage that was itself started with `--detach` cannot detach again (`forbidden:`), so detached threads cannot chain without bound.
 - `--notify-on-complete` is optional and delivers the passive result to the creator's inbox, as for any send with a caller.

@@ -66,6 +66,7 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 
 - Rust 调用：
   - `snapshot`：含 `runModes`，以及 `console`/`runModes` 功能位；
+  - `runModes`：新建线程、设备模板和 CLI 发现使用同一次探测中的模型与运行模式。插件可能在 `appReady` 后才注册，读取 `agentPresets.list()` 直到 ID 列表稳定 1.2 秒，最多轮询 5 秒；不以启动快照或其他工作区的缓存代替。显式选择时若模式还未注册，在新会话内最多轮询 5 秒，拒绝损坏的模式，并核对 `agentPreset` 投影后才允许提交首轮；
   - `session`：projection、全部命令、运行状态、`presetLocked`；
   - `watchTurn`：提交前按根会话和 Pockymoe 轮次登记失败监听，等待 bridge 确认后才发请求；
   - `invoke`：白名单 Remote；

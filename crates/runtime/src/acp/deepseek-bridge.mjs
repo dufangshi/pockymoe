@@ -426,6 +426,7 @@ export function apply(ctx, config) {
         return { outcome: 'injected' };
       }
       case 'snapshot': return snapshot(ctx, invoker);
+      case 'runModes': return registeredModes(ctx);
       case 'watchTurn': {
         const agent = liveRoot(params.sessionId);
         turnWatches.set(agent, { turnId: params.turnId, turn: null });
@@ -453,10 +454,14 @@ export function apply(ctx, config) {
         return invoker.invoke('commands', 'execute', { agentId: params.sessionId, line, submittedAttachments: [] });
       }
       case 'selectPreset': {
+        const agent = liveRoot(params.sessionId);
+        const modes = await registeredModes(ctx, params.preset);
         const registry = ctx.get('agentPresets');
         if (!registry) throw new Error('This DSH composition has no run modes');
-        const agent = liveRoot(params.sessionId);
-        const agentPreset = await registry.select(agent, String(params.preset));
+        const mode = modes.find(entry => entry.id === params.preset);
+        if (!mode) throw new Error(`Unknown DSH run mode: ${params.preset}`);
+        if (mode.broken) throw new Error(`Unavailable DSH run mode ${mode.id}: ${mode.broken}`);
+        const agentPreset = await registry.select(agent, mode.id);
         bindPreset(agent, registry);
         return { agentPreset };
       }
@@ -1079,6 +1084,31 @@ function displayText(value, fallback = '') {
   return fallback;
 }
 
+async function listModes(registry) {
+  return (await registry.list()).map(mode => ({
+    id: mode.id, name: displayText(mode.name, null), description: displayText(mode.description, null),
+    isDefault: mode.id === registry.defaultId,
+    broken: mode.broken ?? (mode.id === 'ptc' && !process.features?.typescript ? 'needs Node.js with TypeScript support' : null),
+  }));
+}
+
+async function registeredModes(ctx, wanted) {
+  const deadline = Date.now() + 5000;
+  let stableSince = Date.now();
+  let previous;
+  for (;;) {
+    const registry = ctx.get('agentPresets');
+    const modes = registry ? await listModes(registry) : [];
+    const now = Date.now();
+    const ids = JSON.stringify(modes.map(mode => mode.id));
+    if (ids !== previous) stableSince = now;
+    previous = ids;
+    if (wanted ? modes.some(mode => mode.id === wanted) : now - stableSince >= 1200) return modes;
+    if (now >= deadline) return modes;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+}
+
 export async function snapshot(ctx, invoker = createRemoteInvoker(ctx), version = dshVersion()) {
   const errors = {};
   const capture = (part, endpoint, promise) => promise.then(
@@ -1095,7 +1125,7 @@ export async function snapshot(ctx, invoker = createRemoteInvoker(ctx), version 
     capture('plugins', 'pluginManager/listPlugins', invoker.invoke('pluginManager', 'listPlugins')),
     capture('bundles', 'pluginManager/listBundles', invoker.invoke('pluginManager', 'listBundles')),
     capture('providers', 'llm/listConfigurableProviders', invoker.invoke('llm', 'listConfigurableProviders')),
-    registry ? capture('runModes', 'agentPresets/list', Promise.resolve().then(() => registry.list())) : null,
+    registry ? capture('runModes', 'agentPresets/list', listModes(registry)) : null,
   ]);
   const gatewayContract = invoker.contract();
   return {
@@ -1126,13 +1156,7 @@ export async function snapshot(ctx, invoker = createRemoteInvoker(ctx), version 
     providers: (providers ?? []).map(provider => ({
       id: provider.provider, name: provider.displayName, declared: provider.declared !== false,
     })),
-    runModes: (runModes ?? []).map(mode => ({
-      id: mode.id, name: mode.name ?? null, description: mode.description ?? null,
-      isDefault: mode.id === registry.defaultId,
-      // PTC's run_code executes TypeScript in this Node; distro builds can lack it.
-      broken: mode.broken
-        ?? (mode.id === 'ptc' && !process.features?.typescript ? 'needs Node.js with TypeScript support' : null),
-    })),
+    runModes: runModes ?? [],
     features: {
       steer: Boolean(ctx.get('agentLoop')),
       stream: true,

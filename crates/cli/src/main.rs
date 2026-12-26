@@ -201,6 +201,30 @@ mod tests {
     }
 
     #[test]
+    fn thread_templates_keep_the_delegate_name_and_configuration_separate() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["pockymoe", "thread", "create"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--template", "研究者", "--name", "research-1"]).is_ok());
+        assert!(parse(&["--agent", "deepseek", "--run-mode", "plugin:notes"]).is_ok());
+        for flag in [
+            "--provider",
+            "--agent",
+            "--model",
+            "--run-mode",
+            "--reasoning-effort",
+            "--role",
+        ] {
+            assert!(parse(&["--template", "notes", flag, "other"]).is_err());
+        }
+        assert!(parse(&["--approval-mode", "guarded"]).is_err());
+    }
+
+    #[test]
     fn thread_create_detach_parses_and_refuses_a_name_or_another_device() {
         let cli = Cli::try_parse_from(["pockymoe", "thread", "create", "--detach", "--text", "go"])
             .unwrap();

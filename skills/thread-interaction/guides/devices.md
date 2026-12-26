@@ -77,7 +77,9 @@ pockymoe outbox
 
 The delivery policy is the same across devices: queue needs `--kind task`, and
 direct/steer need `--interrupt-reason`. Remote creation requires an existing target workspace and creates no local lineage;
-it does not inherit your approval mode. Remote send supports inbox/direct/queue/steer
+it uses full access. `thread templates --device DEVICE` lists the target's own
+templates; `thread create --device DEVICE --workspace ID --template NAME` resolves
+the name there. Remote send supports inbox/direct/queue/steer
 and `--notify-on-complete`; results return to your local passive inbox. Reply to
 cross-device mail using its `replyTo` (`DEVICE/THREAD_UUID`). Remote wait, wake, tree,
 task, close, delete and inbox operations are unavailable; the results come to your

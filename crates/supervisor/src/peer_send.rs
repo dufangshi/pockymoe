@@ -25,6 +25,10 @@ const REMOTE_OPERATIONS: &[&str] = &[
     "send",
     "backends",
     "models",
+    "modes",
+    "capabilities",
+    "templates",
+    "createConfigured",
     "create",
 ];
 
@@ -186,6 +190,11 @@ async fn intercept_remote(
         );
         return Ok(None);
     };
+    if operation == "templates" || input["template"].is_string() {
+        if let Some(caller) = caller {
+            state.ensure_owner_host_allowed(caller)?;
+        }
+    }
     let device = resolve_device(state, target).await?;
     let mut request = input.clone();
     request
@@ -235,7 +244,7 @@ async fn intercept_remote(
                 .await?
             }));
         }
-        "send" | "create" => {
+        "send" | "create" | "createConfigured" => {
             if let Some(from) = from {
                 state.get_thread(from)?;
                 crate::peer_api::note_contact(state, &device.id, from)?;
@@ -251,7 +260,7 @@ async fn intercept_remote(
         input.get("attachments").is_none(),
         "attachments are only supported by send"
     );
-    if operation == "create" {
+    if matches!(operation, "create" | "createConfigured") {
         ensure!(
             request["workspaceId"]
                 .as_str()
@@ -758,6 +767,10 @@ mod tests {
             "transcript",
             "backends",
             "models",
+            "modes",
+            "capabilities",
+            "templates",
+            "createConfigured",
             "create",
         ] {
             let error = intercept(&state, None, &json!({"operation":operation,"deviceId":remote,"workspaceId":"ws","threadId":Uuid::new_v4()})).await.unwrap_err();

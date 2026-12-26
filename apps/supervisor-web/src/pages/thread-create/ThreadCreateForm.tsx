@@ -441,28 +441,24 @@ export function ThreadCreateForm({
     setError(null);
     // Nothing to ask yet: the adapter (ACP) or the agent's own CLI (native) is missing.
     if (selectedAgent?.acpAgent?.availability === 'adapter_missing' || selectedAgent?.acpAgent?.availability === 'base_missing') return;
-    fetchAgentBackendModelsFor('acp', { agentId, cwd: selectedWorkspace.absPath, signal: controller.signal, ...(device !== undefined ? { deviceId: device } : {}) })
-      .then((records) => {
+    const query = { agentId, cwd: selectedWorkspace.absPath, signal: controller.signal, ...(device !== undefined ? { deviceId: device } : {}) };
+    const canSelect = !hostScope && agentId === 'deepseek';
+    const owner = canSelect && routeDeviceId
+      ? fetchRelayAccess({ deviceId: routeDeviceId }).then((access) => access.kind === 'owner', () => false)
+      : Promise.resolve(canSelect);
+    const catalog = canSelect
+      ? fetchAgentHarnessCatalog<{ models?: ModelOptionDto[]; runModes?: DshRunMode[] }>('acp', query).catch(() => null)
+      : null;
+    Promise.all([owner, catalog])
+      .then(async ([isOwner, inventory]) => {
+        if (cancelled) return;
+        const records = inventory?.models ?? await fetchAgentBackendModelsFor('acp', query);
         if (cancelled) return;
         applyModels(records);
-        if (hostScope || agentId !== 'deepseek') return;
-        // The model probe booted DSH, so its run modes are cached by now.
-        // They are optional: without them the thread uses DSH's default mode.
-        // Applying one is a device-owner action on Relay.
-        const owner = routeDeviceId
-          ? fetchRelayAccess({ deviceId: routeDeviceId }).then((access) => access.kind === 'owner', () => false)
-          : Promise.resolve(true);
-        return Promise.all([owner, fetchAgentHarnessCatalog<{ runModes?: DshRunMode[] }>('acp', {
-          agentId,
-          cwd: selectedWorkspace.absPath,
-          signal: controller.signal,
-          ...(device !== undefined ? { deviceId: device } : {}),
-        })]).then(([isOwner, catalog]) => {
-          if (cancelled || !isOwner) return;
-          const modes = catalog?.runModes ?? [];
-          setRunModes(modes);
-          setRunMode(modes.find((mode) => mode.isDefault && !mode.broken)?.id ?? '');
-        }, () => undefined);
+        if (!isOwner) return;
+        const modes = inventory?.runModes ?? [];
+        setRunModes(modes);
+        setRunMode(modes.find((mode) => mode.isDefault && !mode.broken)?.id ?? '');
       })
       .catch((caught) => {
         if (!cancelled) {

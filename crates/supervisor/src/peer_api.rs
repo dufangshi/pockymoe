@@ -125,6 +125,10 @@ pub(crate) async fn cli(
         "transcript",
         "backends",
         "models",
+        "modes",
+        "capabilities",
+        "templates",
+        "createConfigured",
         "create",
         "send",
     ]
@@ -197,7 +201,8 @@ pub(crate) async fn cli(
             // A remote thread ID has no meaning in this device's lineage or defaults.
             let fields = input.as_object_mut().unwrap();
             fields.remove("fromThreadId");
-            if operation == "create" {
+            let creating = matches!(operation.as_str(), "create" | "createConfigured");
+            if creating {
                 if !fields
                     .get("workspaceId")
                     .and_then(Value::as_str)
@@ -213,7 +218,7 @@ pub(crate) async fn cli(
             let result = crate::interaction::run_from_peer(&state, input)
                 .await
                 .map_err(map_err)?;
-            if operation == "create" {
+            if creating {
                 if let Some(id) = result["threadId"].as_str() {
                     state
                         .db
@@ -482,7 +487,17 @@ mod tests {
             workspaces,
             json!([{"id": workspace, "name":"Peer workspace", "absPath":state.config.workspace_root.to_string_lossy()}])
         );
-        for operation in ["list", "show", "status", "transcript", "backends", "models"] {
+        for operation in [
+            "list",
+            "show",
+            "status",
+            "transcript",
+            "backends",
+            "models",
+            "modes",
+            "capabilities",
+            "templates",
+        ] {
             let (status, body) = request(
                 &router,
                 json!({
@@ -558,6 +573,26 @@ mod tests {
             origin,
             json!({"deviceId":"device-a","deviceName":"Peer laptop","threadId":local_parent})
         );
+    }
+
+    #[tokio::test]
+    async fn peer_cli_uses_the_targets_template_but_cannot_edit_it() {
+        let (_dir, state, router, workspace) = setup();
+        state.set_peer_access(true).unwrap();
+        let create = json!({"operation":"templateCreate","template":{"name":"research", "provider":"codex", "agentId":"codex", "model":"ios-e2e-stream", "reasoningEffort":"high"}});
+        let (status, _) = request(&router, create.clone(), Some(caller("device-a"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        crate::interaction::run(&state, create, None).await.unwrap();
+        let (status, result) = request(&router, json!({"operation":"createConfigured", "workspaceId":workspace, "template":"research", "name":"local-only", "fromThreadId":"remote"}), Some(caller("device-a"))).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["template"], "research");
+        assert_eq!(result["reasoningEffort"], "high");
+        assert!(result["name"].is_null());
+        let saved = state
+            .get_thread(result["threadId"].as_str().unwrap())
+            .unwrap();
+        assert!(saved.parent_thread_id.is_none());
+        assert_eq!(saved.approval_mode, "yolo");
     }
 
     #[tokio::test]

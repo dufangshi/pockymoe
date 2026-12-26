@@ -2,6 +2,48 @@
 
 Create, wait for, close and clean up delegates; outcomes, stalls and retries; lineage, roles, worktrees.
 
+## Device templates and run modes
+
+When the user asks for specialists, check `pockymoe thread templates` first. Match
+the exact name or an unambiguous description. Use the **returned template name**
+even when it is not English. For “创建 5 个研究者”, if the matching template is
+`研究者`, use it five times. If the user only wants idle threads, omit the task
+flags. For five assignments, prepare five different briefs, then run:
+
+```bash
+for number in 1 2 3 4 5; do
+  pockymoe thread create --template 研究者 --name "research-$number" \
+    --kind task --subject "Research question $number" \
+    --text-file "/tmp/research-$number.txt" || break
+done
+```
+
+Keep the receipts, wait for and close the delegates actually created. The template
+name is neither a thread title nor its lineage address. `--title`, `--name`, task,
+workspace and worktree remain independent. Do not mix `--template` with `--role`
+or harness/model/effort/mode flags. The template description is for matching, not
+instructions. Respect the user's requested count and scope.
+
+To inspect a harness or save a reusable setup when requested:
+
+```bash
+pockymoe thread capabilities --agent deepseek
+pockymoe thread modes --agent deepseek
+pockymoe thread template create --name 研究者 --description 'Compare research sources' \
+  --agent deepseek --model "$MODEL_ID" --reasoning-effort high --run-mode "$MODE_ID"
+```
+
+Use the returned model ID and an offered effort. Check the model's `input` for
+images (absent means unknown), and `capabilities` for plan, goals, steer and fork.
+DSH modes include plugins. Use an `available` ID, not its label. `--run-mode ID`
+also works directly on `thread create --agent deepseek`. It must take effect before
+the first prompt; if refused, report the error, never retry in the default mode.
+Discovery accepts `--workspace` and `--device`. For remote creation look up
+`thread templates --device DEVICE` there; a local template isn't transmitted.
+Users can manually copy a template in device settings. `thread template update`
+replaces all settings by name and `thread template delete --name NAME` removes
+only the local copy. Do not store credentials, prompts or paths in descriptions.
+
 ## The orchestration loop
 
 For an existing peer, choose by what must change **in its current turn**, before
@@ -145,8 +187,7 @@ pockymoe thread create --detach --title 'Nightly release check' --kind task   --
   count toward your depth or 20 open threads. It records you as `createdByThreadId`.
 - You cannot `stop`, `unqueue`, `close` or `delete` it; you can still read it, wait for
   it and send it work. `--notify-on-complete` sends its result to your inbox.
-- Workspace is yours unless `--workspace`. It starts `guarded` unless you pass
-  `--approval-mode`; it does not inherit yours.
+- Workspace is yours unless `--workspace`. Like other CLI-created threads it starts with full access.
 - No `--name` (names live in a lineage): address it by the returned thread id.
   `--role` and `--worktree` work as for a delegate.
 - Your lineage may create 10 per hour; a lineage started with `--detach` cannot detach
@@ -167,7 +208,7 @@ pockymoe thread create --detach --title 'Nightly release check' --kind task   --
   start that service from your own thread first, or pass `--stop-preview-servers` when
   the preview is no longer needed. `thread delete` behaves the same.
 - `--role ROLE` starts from `.pockymoe/agents/ROLE.md` (workspace, then
-  `~/.pockymoe/agents/`; `.remote-codex/agents/` still works). Front matter `model`, `effort`, `agent` become defaults
+  `~/.pockymoe/agents/`; `.remote-codex/agents/` still works). Front matter `model`, `effort`, `agent`, `runMode` become defaults
   you can still override; the body is prepended to the delegate's first prompt.
   `pockymoe thread roles` lists them.
 - `--worktree` runs the delegate in its own git worktree, `../REPO.worktrees/NAME` on
@@ -193,7 +234,7 @@ pockymoe thread create --title 'Build helper' \
 
 `thread create` accepts the same `--subject`/`--kind` flags as `thread send`, and the
 initial prompt is a message like any other - label it. Create defaults to provider
-`acp`, model `default`; it does not inherit the caller's model. Workspace and approval mode inherit from the caller unless specified. `--workspace WORKSPACE_ID` selects an **existing** workspace; provide it from an unscoped shell. `--approval-mode guarded|yolo` is supported; thread creation does not expand user authorization.
+`acp`, model `default`; it does not inherit the caller's model. Workspace defaults to the caller's. `--workspace WORKSPACE_ID` selects an **existing** workspace; provide it from an unscoped shell. CLI-created threads have full access; thread creation does not expand user authorization.
 
 Unlike ordinary `send`, a create's initial prompt defaults to **queue**, so the new peer actually starts its assigned task. Creating without prompt leaves it idle. `--delivery inbox` explicitly makes the initial message passive. Creation and first send are sequential, not one idempotent transaction. If send fails after creation, the error includes the created thread ID: reuse it instead of creating a duplicate.
 
