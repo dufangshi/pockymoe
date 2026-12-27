@@ -25,6 +25,8 @@ type DebugEvent = {
   change: string;
 };
 
+type PersistenceStatus = 'connecting' | 'saved' | 'offline';
+
 function queryValue(name: string, fallback: string) {
   return new URLSearchParams(location.search).get(name) ?? fallback;
 }
@@ -74,6 +76,10 @@ class PromptDebugRecorder {
   private lastContent = '';
   private editor: HTMLElement | null = null;
   private detach: (() => void) | null = null;
+  private persistQueue: DebugEvent[] = [];
+  private persistTimer: number | null = null;
+  private persistenceStatus: PersistenceStatus = 'connecting';
+  private logPath = '';
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -88,8 +94,53 @@ class PromptDebugRecorder {
     return this.lastContent;
   }
 
+  get persistence() {
+    return { status: this.persistenceStatus, path: this.logPath };
+  }
+
   private notify() {
     this.listeners.forEach(listener => listener());
+  }
+
+  private async connectPersistence() {
+    try {
+      const response = await fetch('/__pockymoe_input_debug__/events');
+      if (!response.ok) throw new Error('debug persistence unavailable');
+      const payload = await response.json() as { path?: string };
+      this.logPath = payload.path ?? '';
+      this.persistenceStatus = 'saved';
+    } catch {
+      this.persistenceStatus = 'offline';
+    }
+    this.notify();
+    if (this.persistQueue.length > 0) this.schedulePersist();
+  }
+
+  private schedulePersist() {
+    if (this.persistTimer !== null) return;
+    this.persistTimer = window.setTimeout(() => {
+      this.persistTimer = null;
+      void this.flushPersistence();
+    }, 180);
+  }
+
+  private async flushPersistence() {
+    if (this.persistQueue.length === 0) return;
+    const batch = this.persistQueue.splice(0);
+    try {
+      const response = await fetch('/__pockymoe_input_debug__/events', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ events: batch }),
+        keepalive: true,
+      });
+      if (!response.ok) throw new Error('debug persistence failed');
+      this.persistenceStatus = 'saved';
+    } catch {
+      this.persistenceStatus = 'offline';
+      this.persistQueue = [...batch, ...this.persistQueue].slice(-800);
+    }
+    this.notify();
   }
 
   private snapshot(phase: DebugEvent['phase'], event: string, detail: Partial<Pick<DebugEvent, 'inputType' | 'data'>> = {}, content = this.editor ? readEditorContent(this.editor) : this.lastContent) {
@@ -110,6 +161,8 @@ class PromptDebugRecorder {
     if (detail.inputType !== undefined) entry.inputType = detail.inputType;
     if (detail.data !== undefined) entry.data = detail.data;
     this.entries = [...this.entries, entry].slice(-800);
+    this.persistQueue.push(entry);
+    this.schedulePersist();
     this.notify();
   }
 
@@ -164,9 +217,15 @@ class PromptDebugRecorder {
 
   clear() {
     this.entries = [];
+    this.persistQueue = [];
     this.startedAt = performance.now();
     this.sequence = 0;
+    void fetch('/__pockymoe_input_debug__/events', { method: 'DELETE' }).catch(() => undefined);
     this.notify();
+  }
+
+  startPersistence() {
+    void this.connectPersistence();
   }
 
   report() {
@@ -192,6 +251,7 @@ function DebugPanel({ recorder }: { recorder: PromptDebugRecorder }) {
   const [, refresh] = useState(0);
   useEffect(() => recorder.subscribe(() => refresh(value => value + 1)), [recorder]);
   const entries = recorder.entriesSnapshot;
+  const persistence = recorder.persistence;
   const copy = useCallback(async () => {
     await navigator.clipboard?.writeText(recorder.report());
   }, [recorder]);
@@ -208,7 +268,7 @@ function DebugPanel({ recorder }: { recorder: PromptDebugRecorder }) {
     <header className="input-debug-preview-debug-header">
       <div>
         <h2>Prompt 输入调试</h2>
-        <p>本地记录内容、事件顺序、光标与 React 状态回写。触发问题后复制 JSON 发回即可。</p>
+        <p>每条事件自动落盘到本机 JSONL；无需复制。记录内容、事件顺序、光标与 React 状态回写。</p>
       </div>
       <div className="input-debug-preview-debug-actions">
         <button type="button" onClick={() => void copy}><Copy size={13} aria-hidden="true" /> 复制</button>
@@ -216,6 +276,10 @@ function DebugPanel({ recorder }: { recorder: PromptDebugRecorder }) {
         <button type="button" onClick={() => recorder.clear()}><Eraser size={13} aria-hidden="true" /> 清空</button>
       </div>
     </header>
+    <div className="input-debug-preview-debug-storage" role="status">
+      <span className={`input-debug-preview-debug-storage-dot is-${persistence.status}`} aria-hidden="true" />
+      {persistence.status === 'saved' ? `自动落盘 · ${persistence.path}` : persistence.status === 'connecting' ? '正在连接本机日志文件…' : '本机日志服务暂不可用，当前仅保存在页面内'}
+    </div>
     <section className="input-debug-preview-debug-current">
       <h3>当前内容 · {entries.length} 条日志</h3>
       <pre>{recorder.currentContent || '（空）'}</pre>
@@ -250,6 +314,7 @@ function Preview() {
     });
   }, [recorder]);
   useEffect(() => {
+    recorder.startPersistence();
     const timer = window.setInterval(() => {
       const editor = document.querySelector<HTMLElement>('[role="textbox"][contenteditable]');
       if (editor) recorder.attach(editor);
@@ -272,11 +337,11 @@ function Preview() {
           <Message role="user" name="你" time="10:24">请先整理一下语音输入可能造成文字顺序错乱的几种情况，并告诉我需要记录哪些浏览器事件。</Message>
           <Message role="agent" name="研究者 · GPT-5.4" time="10:25">重点观察 compositionstart / compositionupdate / compositionend、beforeinput、input，以及语音键盘在光标前后执行替换时的 selection 变化。还要记录 React 状态回写是否在键盘的中间步骤覆盖了 DOM。</Message>
           <Message role="user" name="你" time="10:26">好的。我会在下面输入区里先打字，再点手机键盘的语音按钮，故意连续说两三句，观察日志。</Message>
-          <Message role="agent" name="研究者 · GPT-5.4" time="10:26">可以。这里不会真的发送或调用模型；输入区仍然使用生产环境的 contenteditable Composer。触发后点击右侧「复制」，把完整 JSON 发回即可。</Message>
+          <Message role="agent" name="研究者 · GPT-5.4" time="10:26">可以。这里不会真的发送或调用模型；输入区仍然使用生产环境的 contenteditable Composer。每条事件会自动落盘到本机，复现后直接告诉我即可。</Message>
           <p className="input-debug-preview-hint"><MessageSquareText size={14} aria-hidden="true" /> 你可以从已有文字中间开始语音输入，也可以先移动光标后再说话。</p>
         </div>
         <div className="input-debug-preview-composer">
-          <p className="input-debug-preview-composer-note">只调试输入，不会发送；日志默认包含你输入的完整文字，仅保存在当前页面内。</p>
+          <p className="input-debug-preview-composer-note">只调试输入，不会发送；日志默认包含你输入的完整文字，并自动保存到本机。</p>
           <ThreadComposer
             sendShortcut="ctrlEnter"
             draftPrompt={draft.prompt}
