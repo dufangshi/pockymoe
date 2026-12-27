@@ -8,6 +8,7 @@ import { preferencesText as text } from '../lib/preferencesI18n';
 import { useDeviceResource } from '../lib/useDeviceResource';
 import { dshRunModeHint, dshRunModeName, type DshRunMode } from './DshHarnessPanel';
 import { FormDialog } from './FormDialog';
+import { ManagedObjectMenu } from './managed/ManagedObjectMenu';
 import { SettingsSkeleton } from './SettingsSkeleton';
 import { sortOwnedDevices, usePortalDevices } from './SettingsDeviceBar';
 
@@ -24,7 +25,7 @@ interface Template {
 const empty: Template = { name: '', description: '', provider: 'acp', agentId: '', model: 'default', reasoningEffort: null, runMode: null };
 const path = 'api/management/thread-templates';
 const primary = 'relay-button-primary inline-flex min-h-11 items-center justify-center gap-1 rounded-lg px-3 text-[13px] font-semibold sm:min-h-9';
-const secondary = 'host-secondary-button min-h-10 rounded-lg border px-3 text-[13px] sm:min-h-9';
+const secondary = 'host-secondary-button inline-flex min-h-10 items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-3 text-[13px] sm:min-h-9';
 const icon = 'host-icon-button inline-flex size-10 items-center justify-center rounded-lg sm:size-9';
 const control = 'mt-1 min-h-10 w-full min-w-0 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-strong)] px-2 py-1.5 text-sm text-[var(--theme-fg)]';
 const muted = 'text-xs leading-5 text-[var(--theme-fg-muted)]';
@@ -48,11 +49,11 @@ function TemplateRow({ item, modelName, children }: { item: Template; modelName:
     item.runMode && dshRunModeName({ id: item.runMode, name: null, description: null, isDefault: false, broken: null }),
   ].filter(Boolean);
   return (
-    <li className="flex flex-wrap items-center gap-2 border-b border-[var(--theme-border)] py-3 last:border-0">
+    <li className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-panel)] px-3 py-3">
       <div className="min-w-0 flex-1 basis-44 [overflow-wrap:anywhere]">
         <h4 className="text-sm font-semibold">{item.name}</h4>
         {item.description && <p className="mt-0.5 text-[13px]">{item.description}</p>}
-        <p className={`${muted} mt-1`}>{summary.join(' · ')}</p>
+        <p className={`${muted} mt-1 overflow-hidden text-ellipsis whitespace-nowrap`} title={summary.join(' · ')}>{summary.join(' · ')}</p>
       </div>
       <div className="ml-auto flex items-center gap-2">{children}</div>
     </li>
@@ -115,7 +116,7 @@ export function ThreadTemplatesSettings({ deviceId }: { deviceId: string | null 
   return (
     <section aria-label={text('templates')} className="min-w-0 space-y-3 py-1">
       <div className="flex flex-wrap items-center gap-2">
-        <button className={primary} disabled={busy || !local.data} onClick={() => edit('new')}>
+        <button className={secondary} disabled={busy || !local.data} onClick={() => edit('new')}>
           <Plus size={16} />{text('templateAdd')}
         </button>
         <button className={icon} disabled={busy || local.refreshing} aria-label={text('templateRefresh')} title={text('templateRefresh')}
@@ -129,10 +130,12 @@ export function ThreadTemplatesSettings({ deviceId }: { deviceId: string | null 
       <p className={muted}>{text('templatesScope')}</p>
       {local.loading && <SettingsSkeleton />}
       {local.data?.length === 0 && <p className={muted}>{text('templateEmpty')}</p>}
-      <ul>{local.data?.map(({ item, modelName }) => (
+      <ul className="space-y-2">{local.data?.map(({ item, modelName }) => (
         <TemplateRow key={item.name} item={item} modelName={modelName}>
-          <button className={icon} disabled={busy} aria-label={`${text('templateEdit')} · ${item.name}`} title={text('templateEdit')} onClick={() => edit(item)}><Pencil size={16} /></button>
-          <button className={icon} disabled={busy} aria-label={`${text('templateDelete')} · ${item.name}`} title={text('templateDelete')} onClick={() => void remove(item)}><Trash2 size={16} /></button>
+          <ManagedObjectMenu name={item.name} className={icon} items={[
+            { id: 'edit', label: text('templateEdit'), icon: <Pencil size={15} />, onSelect: () => edit(item) },
+            { id: 'delete', label: text('templateDelete'), icon: <Trash2 size={15} />, onSelect: () => void remove(item), separator: true, tone: 'danger' },
+          ]} />
         </TemplateRow>
       ))}</ul>
       {Boolean(devices.error) && <ErrorMark message={String(devices.error)} onRetry={() => void devices.reload()} />}
@@ -148,7 +151,7 @@ export function ThreadTemplatesSettings({ deviceId }: { deviceId: string | null 
           {remote.loading && <SettingsSkeleton />}
           {Boolean(remote.error) && <ErrorMark message={String(remote.error)} onRetry={() => void remote.reload()} />}
           {remote.data?.length === 0 && <p className={muted}>{text('templateEmpty')}</p>}
-          <ul>{remote.data?.map(({ item, modelName }) => {
+          <ul className="space-y-2">{remote.data?.map(({ item, modelName }) => {
             const previous = local.data?.find(entry => entry.item.name === item.name)?.item;
             const same = previous && sameTemplate(previous, item);
             return (
