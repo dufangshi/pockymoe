@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Check, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Minus, Plus, Search, Undo2, X } from 'lucide-react';
-import { CopyButton, diffTokenColor, diffWordMarks, markTokens, MiddleName, PathChip, type PromptQuote, type WordRange, matchesModKey, useAppShellNav, useThemeFeature } from '@pockymoe/thread-ui';
+import { ChangeLetter, CopyButton, diffTokenColor, diffWordMarks, markTokens, MiddleName, PathChip, type PromptQuote, type WordRange, matchesModKey, useAppShellNav, useThemeFeature } from '@pockymoe/thread-ui';
 import { formatNumber, translate } from '@pockymoe/thread-ui/i18n';
 import { FormDialog } from '../FormDialog';
 import { gitText as gt } from '../../lib/gitI18n';
@@ -14,7 +14,6 @@ import {
   type DiffLineTokens,
   type DiffTokenSpan,
 } from './diffHighlight';
-import { CHANGE_LETTER } from './GitFileList';
 import { parsePatch, type FileChange, type ParsedPatch, type PatchFile, type PatchLine } from './patch';
 import type { Write } from './GitActions';
 import './git-diff.css';
@@ -711,7 +710,7 @@ export function ReviewPatch({
                 >
                   {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
                 </button>
-                <span className="thread-git-letter" data-change={change} aria-hidden="true">{CHANGE_LETTER[change]}</span>
+                <ChangeLetter change={change} />
                 {!single ? (
                   <button
                     type="button"

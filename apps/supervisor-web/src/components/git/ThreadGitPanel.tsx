@@ -23,7 +23,7 @@ import {
   WrapText,
   X,
 } from 'lucide-react';
-import { CopyButton, ErrorMark, MiddleName, PathChip, confirmAsync, formatShortTimestamp, matchesModKey, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { ChangeLetter, CopyButton, ErrorMark, MiddleName, PathChip, confirmAsync, formatShortTimestamp, matchesModKey, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { threadFileLabel } from '../../lib/threadFilesI18n';
 import { ApiError, request } from '../../lib/api';
@@ -84,6 +84,7 @@ import {
 import { parsePatch, patchFileHasConflictMarkers, type PatchFile } from './patch';
 import { ReviewPatch } from './ReviewPatch';
 import { WorkingCopySelectors } from './WorkingCopySelectors';
+import { threadChangesStore } from '../../lib/threadChanges';
 import './thread-git.css';
 import './git-notices.css';
 import './git-diff.css';
@@ -583,6 +584,15 @@ export function ThreadGitPanel({
       setRevision(value => value + 1);
     }
   }, []);
+
+  // The file tree and the tab bar show the same changes: while this panel follows
+  // the thread's own checkout, its answers are theirs and they ask for nothing.
+  const primaryCopyId = context?.primaryWorkingCopyId ?? null;
+  const changesStore = useMemo(() => threadChangesStore(threadId, deviceId), [threadId, deviceId]);
+  useEffect(() => { if (status) changesStore.publish(status, primaryCopyId); }, [changesStore, status, primaryCopyId]);
+  useEffect(() => (
+    visible && topView !== 'pr' && primaryCopyId && selected === primaryCopyId ? changesStore.hold() : undefined
+  ), [changesStore, visible, topView, selected, primaryCopyId]);
 
   const selectedCopyForWrite = allContextWorkingCopies(context).find(item => item.id === selected);
   const gitWriteState = useGitWrite(threadId, selected, deviceId, running, refresh, {
@@ -2370,7 +2380,7 @@ export function ThreadGitPanel({
                                   aria-pressed={selectedRow}
                                   onClick={() => chooseConflicted(entry)}
                                 >
-                                  <span className="thread-git-letter" data-change="conflicted" aria-hidden="true">!</span>
+                                  <ChangeLetter change="conflicted" />
                                   <MiddleName name={baseName(entry.path)} className="thread-git-file-name" />
                                   {dirName(entry.path) ? <MiddleName name={dirName(entry.path)} className="thread-git-file-dir" /> : null}
                                   <span className="thread-git-sr">{gt('conflicted')}</span>

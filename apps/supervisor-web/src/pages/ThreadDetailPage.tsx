@@ -1,6 +1,7 @@
 import { useHandoffModelNames } from './useHandoffModelNames';
 import { getLocale } from '@pockymoe/thread-ui/i18n';
-import type { QuoteScope } from '@pockymoe/thread-ui';
+import { FileChangesContext, type QuoteScope } from '@pockymoe/thread-ui';
+import { useThreadChangesStore } from '../lib/threadChanges';
 import type { RespondThreadActionRequestInput } from '@pockymoe/shared';
 import { RewindDialog } from '../components/git/RewindDialog';
 import { RelayUserMenu } from '../components/RelayUserMenu';
@@ -1244,6 +1245,17 @@ export function ThreadDetailPage() {
     (target: DshConsoleTarget) => dshConsoleUrl(detail!.thread.id, target, relayRouteDeviceId),
     [detail?.thread.id, relayRouteDeviceId],
   );
+  // Uncommitted changes, read once per thread for the file tree, the tab bar and finished turns.
+  const threadRunning = (value: ThreadDetailDto | null) => value?.thread.status === 'running' || value?.thread.status === 'recovering';
+  const gitChanges = useThreadChangesStore({
+    threadId: detail?.thread.id, deviceId: relayRouteDeviceId, enabled: !hostScope && relayThreadReadsLinkedFiles,
+    revision: detail?.thread.updatedAt, running: threadRunning(detail),
+  });
+  const referenceChanges = useThreadChangesStore({
+    threadId: toolsUseReference ? toolsDetail?.thread.id : null, deviceId: toolsDevice,
+    enabled: toolsUseReference && !hostScope && (!toolsRelay || toolsAccess?.kind === 'owner'),
+    revision: toolsUseReference ? toolsDetail?.thread.updatedAt : null, running: toolsUseReference && threadRunning(toolsDetail),
+  });
   const threadInspector = useThreadInspector({
     onAskAgent: prompt => setChatDraft(draft => ({ ...draft, prompt: draft.prompt ? `${draft.prompt}\n\n${prompt}` : prompt })),
     onReviewQuote: quote => gitQuoteScope.current?.insert(quote) ?? false,
@@ -4917,7 +4929,7 @@ export function ThreadDetailPage() {
       threadActionsButton={threadActionsButton}
       surfaceActions={surfaceActions}
       workspaceFeatures={SUPERVISOR_WORKSPACE_FEATURES}
-      workspaceContent={<div className="workbench-tool-target flex min-h-0 flex-1 flex-col" data-testid="workbench-tool-target" data-device={toolsDevice} data-workspace={toolsDetail?.workspace.id ?? ''} data-thread={toolsDetail?.thread.id ?? ''}>{toolsDetail ? <ThreadFiles key={JSON.stringify([toolsDevice,toolsDetail.thread.id,workspaceAdapter?.resourceScopeKey])} device={toolsDevice} owner={!hostScope && (!toolsRelay || toolsAccess?.kind === 'owner')} detail={toolsDetail} status={toolsUseReference ? null : status} plugins={plugins} workspaceAdapter={workspaceAdapter} activeView="chat" features={SUPERVISOR_WORKSPACE_FEATURES} focusPathRequest={workspaceFocusPathRequest} onActiveFileChange={setToolsFile}
+      workspaceContent={<FileChangesContext.Provider value={toolsUseReference ? referenceChanges : gitChanges}><div className="workbench-tool-target flex min-h-0 flex-1 flex-col" data-testid="workbench-tool-target" data-device={toolsDevice} data-workspace={toolsDetail?.workspace.id ?? ''} data-thread={toolsDetail?.thread.id ?? ''}>{toolsDetail ? <ThreadFiles key={JSON.stringify([toolsDevice,toolsDetail.thread.id,workspaceAdapter?.resourceScopeKey])} device={toolsDevice} owner={!hostScope && (!toolsRelay || toolsAccess?.kind === 'owner')} detail={toolsDetail} status={toolsUseReference ? null : status} plugins={plugins} workspaceAdapter={workspaceAdapter} activeView="chat" features={SUPERVISOR_WORKSPACE_FEATURES} focusPathRequest={workspaceFocusPathRequest} onActiveFileChange={setToolsFile}
         file={toolsFile} publication={toolsUseReference ? undefined : deliveries.items[0]?.revision}
         quote={toolsCanControl ? text => {
           setToolsDraft(draft => ({...draft,prompt:[draft.prompt,text].filter(Boolean).join('\n\n')}));
@@ -4941,7 +4953,7 @@ export function ThreadDetailPage() {
           value={toolsDraft.prompt} attachmentCount={toolsDraft.attachments.length}
           onChange={prompt => setToolsDraft(draft => ({ ...draft, prompt }))}
           file={toolsFile}
-          onSend={sendFromFiles} /> : null}</div>}
+          onSend={sendFromFiles} /> : null}</div></FileChangesContext.Provider>}
       workspaceFocusPathRequest={workspaceFocusPathRequest}
       activeView={activeView}
       liveOutput={liveOutput}

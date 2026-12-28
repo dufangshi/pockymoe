@@ -238,7 +238,8 @@ with reduced motion; only short request animations need a reduced-motion rule.
   rows, `data-effort`, `data-variant`, `thread-composer-usage-tag`;
 - transcript: `data-turn-status` on turns, `.thread-usage-details` and
   `.thread-usage-details-total` for the token and price breakdown;
-- Explorer: `workspace-node-icon is-<kind>`, `workspace-file-alert`;
+- Explorer: `workspace-node-icon is-<kind>`, `workspace-file-alert`, and the
+  uncommitted-change marks `change-letter[data-change]` (also in Git) and `change-dot`;
 - thread map: `thread-map-dialog`, `thread-map-section` (`data-kind` `device` or
   `workspace`), `thread-map-tile`, both with `data-heat` (0–4) and `data-running`;
   `thread-map-agent[data-agent]` (shows `--theme-agent-avatar` from the active

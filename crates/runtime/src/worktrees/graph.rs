@@ -211,6 +211,22 @@ fn count_untracked_lines(root: &Path, paths: &[String]) -> u64 {
     lines
 }
 
+/// Lines added and removed since the last commit, staged or not, with the lines
+/// of untracked text files (bounded in number and size).
+pub(super) fn change_totals(root: &Path, has_head: bool, untracked: &[String]) -> (u64, u64) {
+    let mut args = vec!["diff", "--numstat", "--no-ext-diff", "--no-textconv"];
+    args.push(if has_head { "HEAD" } else { "--cached" });
+    let (additions, deletions) = git(root, &args)
+        .map(|out| parse_numstat_totals(&String::from_utf8_lossy(&out.bytes)))
+        .unwrap_or((0, 0));
+    let new_lines = if untracked.is_empty() {
+        0
+    } else {
+        count_untracked_lines(root, untracked)
+    };
+    (additions.saturating_add(new_lines), deletions)
+}
+
 fn dirty_summary(root: &Path, has_head: bool) -> Option<Value> {
     let out = git(
         root,
@@ -238,37 +254,7 @@ fn dirty_summary(root: &Path, has_head: bool) -> Option<Value> {
     if files == 0 {
         return None;
     }
-    let numstat = if has_head {
-        git(
-            root,
-            &[
-                "diff",
-                "--numstat",
-                "--no-ext-diff",
-                "--no-textconv",
-                "HEAD",
-            ],
-        )
-        .ok()
-    } else {
-        git(
-            root,
-            &[
-                "diff",
-                "--cached",
-                "--numstat",
-                "--no-ext-diff",
-                "--no-textconv",
-            ],
-        )
-        .ok()
-    };
-    let (mut additions, deletions) = numstat
-        .map(|o| parse_numstat_totals(&String::from_utf8_lossy(&o.bytes)))
-        .unwrap_or((0, 0));
-    if !untracked.is_empty() {
-        additions = additions.saturating_add(count_untracked_lines(root, &untracked));
-    }
+    let (additions, deletions) = change_totals(root, has_head, &untracked);
     Some(json!({
         "files": files,
         "additions": additions,

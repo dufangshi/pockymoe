@@ -292,6 +292,31 @@ async fn git_status_preserves_rename_paths_and_untracked_files() {
 }
 
 #[tokio::test]
+async fn git_status_counts_changed_lines_staged_or_not_and_names_its_checkout() {
+    let f = Fixture::new().await;
+    let clean = f.state.worktree_git_status(&f.thread, None).unwrap();
+    assert_eq!(
+        (&clean["additions"], &clean["deletions"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(
+        std::fs::canonicalize(clean["path"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&f.repo).unwrap()
+    );
+    let lines = std::fs::read_to_string(f.repo.join("tracked.txt"))
+        .unwrap()
+        .lines()
+        .count();
+    std::fs::write(f.repo.join("tracked.txt"), "one\ntwo\n").unwrap();
+    run_git(&f.repo, &["add", "tracked.txt"]);
+    std::fs::write(f.repo.join("tracked.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(f.repo.join("new.txt"), "a\nb").unwrap();
+    let dirty = f.state.worktree_git_status(&f.thread, None).unwrap();
+    assert_eq!(dirty["additions"], 5);
+    assert_eq!(dirty["deletions"], lines);
+}
+
+#[tokio::test]
 async fn staged_and_worktree_diff_read_their_own_git_states() {
     let f = Fixture::new().await;
     std::fs::write(f.repo.join("tracked.txt"), "staged content\n").unwrap();

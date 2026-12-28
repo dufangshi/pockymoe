@@ -1,3 +1,5 @@
+import type { FileChange } from '@pockymoe/thread-ui';
+
 /** A unified or combined (`diff --cc`) diff split into files and classified
     lines for display. Regular unified text stays unchanged; combined conflict
     diffs also extract structured conflict blocks so they render as current vs.
@@ -283,7 +285,7 @@ export function parsePatch(patch: string): ParsedPatch {
   return { preamble, files };
 }
 
-export type FileChange = 'untracked' | 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'conflicted' | 'typeChanged' | 'changed';
+export type { FileChange };
 /** What one porcelain status column means. */
 export function fileChange(code: string, other = ' '): FileChange {
   if (code === 'U' || other === 'U' || (code === 'A' && other === 'A') || (code === 'D' && other === 'D')) return 'conflicted';
