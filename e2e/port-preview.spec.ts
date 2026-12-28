@@ -89,6 +89,20 @@ test('device settings and CLI share the same revocable guest link on a protected
     await panel.getByRole('button', { name: 'Revoke guest link' }).click();
     await expect.poll(() => visit(shared.sharing.url)).toBe(404);
     expect((await cli('list')).mappings[0].sharing.mode).toBe('private');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => localStorage.setItem('pockymoe.phoneDock', 'on'));
+    await page.goto(device.url);
+    await page.getByRole('navigation', { name: 'Thread navigation' }).getByRole('button', { name: 'More actions' }).click();
+    const more = page.getByRole('dialog', { name: 'More actions' });
+    await more.getByRole('button', { name: /^Port mappings/ }).click();
+    await expect(more).toBeHidden();
+    const dock = page.getByTestId('workbench-inspector');
+    await expect(dock.getByTestId('thread-ports')).toContainText('Guest site');
+    await dock.locator('[data-dock-view="web"]').click();
+    await dock.getByRole('button', { name: 'Port mappings', exact: true }).click();
+    await expect(dock.getByTestId('thread-ports')).toContainText('Guest site');
+    await dock.getByTestId('workbench-close-inspector').click();
+    await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toBeVisible();
   } finally {
     await fixture.close();
     service.closeAllConnections(); service.close();
@@ -174,10 +188,11 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     expect((await cli('check', String(port), '--websocket-path', '/missing-ws')).check.websocket).toBe('handshakeFailed');
     expect((await cli('list')).mappings[0].id).toBe(reserved.id);
     await page.goto(device.url);
-    await page.locator('[aria-controls="matter-thread-tools"]').click();
-    const managerButton = page.getByRole('button', { name: 'Port mappings', exact: true });
+    const managerButton = page.getByRole('button', { name: /^Port mappings/, pressed: false });
+    await expect(managerButton.getByTestId('ports-count')).toHaveText('1');
     await managerButton.click();
-    const manager = page.getByRole('dialog', { name: 'Port mappings', exact: true });
+    const manager = page.getByTestId('workbench-inspector').getByTestId('thread-ports');
+    await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toBeEditable();
     await expect(manager.getByRole('button', { name: 'Enable', exact: true })).toBeEnabled();
     const bounds = (await manager.boundingBox())!;
     expect(bounds.x).toBeGreaterThanOrEqual(0);
@@ -192,6 +207,8 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     await manager.getByRole('button', { name: 'Check now' }).click();
     await expect(manager.getByText('Online', { exact: true })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('port-mappings-manager.png') });
+    await page.getByTestId('workbench-close-inspector').click();
+    await expect(manager).toBeHidden();
     const mapping = (await api(deviceApi + '/port-mappings', 'GET', undefined, owner)).data.mappings[0];
     // Idempotent enabling, validation and owner-only control.
     expect((await api(deviceApi + '/port-mappings', 'POST', { port }, owner)).data.id).toBe(mapping.id);
@@ -204,7 +221,6 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     expect((await api(openPath, 'POST', { path: '/' }, other)).status).toBe(403);
     expect((await api(openPath, 'POST', { path: '//evil.test' }, owner)).status).toBe(400);
     await fixture.bind(account, device);
-    await page.locator('[aria-controls="matter-thread-tools"]').click();
     await managerButton.click();
     // Real browser navigation through the public-style distinct origin, including WS.
     const direct = await context.newPage();
@@ -280,8 +296,9 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     await expect(preview.locator('#ws')).toHaveText('Disconnected');
     url.pathname = '/'; expect((await fetchPreview(url, cookie)).status).toBe(404);
     // A chat-localhost link prompts; cancelling cannot re-enable the stopped port.
-    await manager.getByRole('button', { name: 'Close', exact: true }).click();
-    await expect(managerButton).not.toBeVisible();
+    await page.getByTestId('workbench-close-inspector').click();
+    await expect(managerButton).toBeVisible();
+    await expect(managerButton.getByTestId('ports-count')).toHaveCount(0);
     await page.locator('.thread-graph-scroll-content').evaluate((node, port) => {
       const link = document.createElement('a'); link.href = `http://localhost:${port}/app?q=1#section`;
       link.textContent = 'Open local test app'; node.prepend(link);

@@ -73,7 +73,7 @@ import { PortMappingsControl } from '../components/PortMappingsControl';
 import { VsCodeOpenLink } from '../components/VsCodeOpenLink';
 import { startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { Download, Link2, MessageCircleQuestion, MonitorSmartphone, Network, Puzzle, Users } from 'lucide-react';
+import { Download, Link2, MessageCircleQuestion, MonitorSmartphone, Puzzle, Users } from 'lucide-react';
 
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import {
@@ -596,8 +596,6 @@ export function ThreadDetailPage() {
   activeThreadIdRef.current = id;
   const location = useLocation();
   const relayRouteDeviceId = relayDeviceIdFromPath(location.pathname);
-  const [portsOpen, setPortsOpen] = useState(false);
-  useEffect(() => setPortsOpen(false), [relayRouteDeviceId]);
   const routeKey = `${relayRouteDeviceId ?? 'local'}:${id}`;
   const activeRouteRef = useRef(routeKey);
   activeRouteRef.current = routeKey;
@@ -1294,7 +1292,7 @@ export function ThreadDetailPage() {
         setFileView(next);
       },
     } : undefined,
-    webPreview: previews && !hostScope && relayDeviceRouteActive ? { managerOpen: portsOpen, manage: () => setPortsOpen(true), delivery: siteRequest, threadId: id ?? '', clearDelivery: () => setSiteRequest(null) } : undefined,
+    webPreview: previews && !hostScope && relayDeviceRouteActive ? { delivery: siteRequest, threadId: id ?? '', clearDelivery: () => setSiteRequest(null) } : undefined,
     closeFiles: () => changePresentation(closeFilesPatch(workbenchPresentation.value)),
   });
   const composerBranch = useComposerBranch({
@@ -4379,7 +4377,6 @@ export function ThreadDetailPage() {
     [relayAccess, i18nLocale, relayRouteDeviceId, detail?.workspace.id, detail?.thread.id, threadProfile],
   );
   const threadActionsButton = <div>
-    {relayThreadIsOwner && relayRouteDeviceId && <HostFeatureGate feature="previews"><button aria-label={translate("workbench.portMappings")} title={translate("workbench.portMappings")} onClick={() => setPortsOpen(true)}><Network data-icon="ports" /></button></HostFeatureGate>}
     {/* Sharing goes through a Relay: on a local address both stay, greyed, with the reason on a mark (docs/ui-principles.md §11). */}
     {!hostScope && (relaySharingActive()
       ? <button aria-label={translate("workbench.shareAsLink")} title={translate("workbench.createAndCopyReadOnlyLink")} onClick={() => { setActionMode('link'); setExportDialogOpen(true); }}><Link2 data-icon="share-link" /></button>
@@ -4953,7 +4950,7 @@ export function ThreadDetailPage() {
     <ImageFallbackProvider value={recoverChatImage}>
     <ImageDiagnosisProvider value={diagnoseChatImage}>
     {nativeResult && <LongTextDialog open title={nativeResult.title} text={nativeResult.text} onClose={() => setNativeResult(null)} />}
-    {relayThreadIsOwner && relayRouteDeviceId && <HostFeatureGate feature="previews"><PortMappingsControl key={relayRouteDeviceId} deviceId={relayRouteDeviceId} open={portsOpen} onOpenChange={setPortsOpen} /></HostFeatureGate>}
+    {relayThreadIsOwner && relayRouteDeviceId && <HostFeatureGate feature="previews"><PortMappingsControl key={relayRouteDeviceId} deviceId={relayRouteDeviceId} /></HostFeatureGate>}
     <ThreadDetailSurface
       restrictedNavigation={Boolean(hostScope)}
       scopedSettings={Boolean(hostScope)}

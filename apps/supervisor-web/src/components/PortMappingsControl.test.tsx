@@ -1,10 +1,17 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PortMappingsControl, parseLocalPreviewLink } from './PortMappingsControl';
-import { request } from '../lib/api';
+import { AppShellNavContext, type AppShellNavContextValue } from './AppShellNavContext';
+import { ApiError, fetchRuntimeConfig, request } from '../lib/api';
+import { clearDeviceResourceCache } from '../lib/useDeviceResource';
 
-vi.mock('../lib/api', () => ({ request: vi.fn(), ApiError: class extends Error {} }));
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.mocked(request).mockReset(); });
+vi.mock('../lib/api', () => ({
+  request: vi.fn(), fetchRuntimeConfig: vi.fn(), relayModeActive: () => true,
+  ApiError: class extends Error { constructor(public statusCode: number, payload: { message: string }) { super(payload.message); } },
+}));
+type RuntimeConfig = Awaited<ReturnType<typeof fetchRuntimeConfig>>;
+beforeEach(() => { vi.mocked(fetchRuntimeConfig).mockResolvedValue({ appVersion: '0.14.56' } as RuntimeConfig); });
+afterEach(() => { cleanup(); clearDeviceResourceCache(); vi.restoreAllMocks(); vi.mocked(request).mockReset(); });
 
 describe('device port mappings', () => {
   it('keeps the local path, query and fragment and rejects other origins/schemes', () => {
@@ -41,8 +48,7 @@ describe('device port mappings', () => {
   it('shows configuration failure without creating a mapping, and allows stopping an existing one', async () => {
     const mapping = { id: 'a'.repeat(32), port: 4013, label: 'Test website', createdAt: new Date().toISOString() };
     vi.mocked(request).mockImplementation(async (url, init) => String(url).endsWith('/config') ? { available: false } : init?.method === 'DELETE' ? {} : { mappings: [mapping] });
-    render(<PortMappingsControl deviceId="device-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Port mappings' }));
+    render(<PortMappingsControl deviceId="device-1" embedded />);
     // The reason is a mark after the disabled Enable button; a tap shows it.
     fireEvent.click(await screen.findByRole('button', { name: 'Why it is unavailable' }));
     expect(screen.getByText('Port previews are not configured on this Relay yet.')).toBeVisible();
@@ -85,5 +91,40 @@ describe('device port mappings', () => {
     await waitFor(() => expect(screen.queryByRole('link')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
     await screen.findByText('No enabled ports.');
+  });
+
+  const legacy = { id: 'a'.repeat(32), port: 4013, label: 'Site', createdAt: 'now' };
+  const current = { ...legacy, health: 'online', sharing: { canShare: true, mode: 'private' } };
+  it.each([
+    { name: 'mappings without health and sharing', mappings: [legacy], appVersion: '0.14.56', shown: true },
+    { name: 'an empty list on 0.14.53', mappings: [], appVersion: '0.14.53', shown: true },
+    { name: 'an empty list on 0.14.54', mappings: [], appVersion: '0.14.54', shown: false },
+    { name: 'an empty list and an unreadable version', mappings: [], appVersion: 'dev', shown: false },
+    { name: 'current mappings', mappings: [current], appVersion: '0.14.56', shown: false },
+  ])('says an older device needs an update, and leads there: $name', async ({ mappings, appVersion, shown }) => {
+    vi.mocked(fetchRuntimeConfig).mockResolvedValue({ appVersion } as RuntimeConfig);
+    vi.mocked(request).mockImplementation(async url => String(url).endsWith('/config') ? { available: true } : { mappings });
+    const openDeviceSettings = vi.fn();
+    render(<AppShellNavContext.Provider value={{ openDeviceSettings } as unknown as AppShellNavContextValue}><PortMappingsControl deviceId="device-1" embedded /></AppShellNavContext.Provider>);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Enable' })).toBeEnabled());
+    if (!shown) {
+      if (!mappings.length) await waitFor(() => expect(fetchRuntimeConfig).toHaveBeenCalledWith('device-1'));
+      expect(screen.queryByTestId('ports-update-notice')).toBeNull();
+      return;
+    }
+    expect(await screen.findByText('Update the device to enable public sharing and automatic health checks.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Update device' }));
+    expect(openDeviceSettings).toHaveBeenCalledWith('device-1', 'device');
+  });
+
+  it('says a device without port mappings needs an update', async () => {
+    vi.mocked(request).mockImplementation(async url => {
+      if (String(url).endsWith('/config')) return { available: true };
+      throw new ApiError(404, { code: 'not_found', message: 'Not found' });
+    });
+    render(<PortMappingsControl deviceId="device-1" embedded />);
+    expect(await screen.findByText('Update the device to enable port mappings.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Enable' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Why it is unavailable' })).toBeNull();
   });
 });

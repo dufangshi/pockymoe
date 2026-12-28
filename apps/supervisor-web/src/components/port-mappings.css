@@ -33,7 +33,17 @@
 .port-access[aria-expanded='true'] { background: var(--theme-hover); }
 .port-access[aria-expanded='true'] svg:last-child { transform: rotate(180deg); }
 .port-editor { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); padding: 14px; margin-top: 10px; border-radius: 12px; background: var(--theme-surface); }
+.port-update {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 12px; padding: 8px 8px 8px 12px;
+  border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-surface); font-size: 12px; line-height: 1.5;
+}
+.port-update > svg { flex: none; color: var(--theme-fg-muted); }
+.port-update > span { flex: 1 1 180px; min-width: 0; }
+.port-update > button { min-height: 36px; margin-inline-start: auto; padding: 0 10px; border-radius: 8px; color: var(--theme-accent-strong); font-weight: 600; white-space: nowrap; }
+.port-update > button:active { background: var(--theme-hover); }
+:root[data-theme-preset='terminal'] :is(.port-update, .port-update > button, .port-editor, .port-tool, .port-manager .copy-button, .port-editor .product-segmented, .port-editor .product-segment) { border-radius: 0; }
 @media (hover: hover) {
+  .port-update > button:hover { background: var(--theme-hover); }
   .port-tool:hover:not(:disabled), .port-manager .copy-button:hover { background: var(--theme-hover); }
 }
 @container (max-width: 540px) {
@@ -43,6 +53,7 @@
   .port-access { grid-row: 2; grid-column: 1; }
   .port-tool, .port-manager .copy-button { min-width: 42px; min-height: 42px; }
   .port-editor { padding: 10px; }
+  .port-update > button { min-height: 42px; }
 }
 @container (max-width: 320px) {
   .port-create { grid-template-columns: 1fr auto; }

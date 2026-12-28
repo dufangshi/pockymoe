@@ -1,12 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { AppWindow, CalendarClock, Code2, Eye, FolderOpen, Frame, GitBranch, Globe, PanelRight, RotateCw } from 'lucide-react';
+import { AppWindow, CalendarClock, Code2, Eye, FolderOpen, Frame, GitBranch, Globe, Network, PanelRight, RotateCw } from 'lucide-react';
 import type { WebPanelContribution, WorkbenchInspector, WorkbenchToolPanel } from '@pockymoe/thread-ui';
 import { QuoteScopeContext, StatusMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto } from '@pockymoe/shared';
 import { environmentText as et } from '../lib/environmentI18n';
 import { threadFileLabel } from '../lib/threadFilesI18n';
+import { preferencesText } from '../lib/preferencesI18n';
+import { usePortMappingCount } from '../lib/portMappingCount';
+import { PortMappingsControl } from './PortMappingsControl';
 import { SitePreview, type SitePreviewControls } from './SitePreview';
 import { useSchedulesAttention } from '../lib/schedules/data';
 import { DshConsoleEmbed } from './DshConsoleEmbed';
@@ -19,7 +22,9 @@ const ThreadGitPanel = lazy(() => import('./git/ThreadGitPanel').then(module => 
 const SchedulesContent = lazy(() => import('../pages/SchedulesPage').then(module => ({ default: module.SchedulesContent })));
 const PullRequestsPanel = lazy(() => import('./git/pr/PullRequestsPanel').then(module => ({ default: module.PullRequestsPanel })));
 
-export type DockBuiltInView = 'git' | 'schedules' | 'web';
+export type DockBuiltInView = 'git' | 'schedules' | 'web' | 'ports';
+/** The views behind the shared rail entry; Ports has an entry of its own. */
+type SharedView = Exclude<DockBuiltInView, 'ports'>;
 export type FileView = 'files' | 'preview' | 'canvas';
 export type InspectorView = DockBuiltInView | 'dsh-console' | `panel:${string}`;
 
@@ -30,8 +35,10 @@ export type InspectorView = DockBuiltInView | 'dsh-console' | `panel:${string}`;
 const STORAGE_KEY = 'pockymoe.workbench.inspector';
 const LAST_VIEW_KEY = 'pockymoe.workbench.inspector.last';
 
-const isBuiltInView = (value: string | null | undefined): value is DockBuiltInView =>
+const isSharedView = (value: string | null | undefined): value is SharedView =>
   value === 'git' || value === 'schedules' || value === 'web';
+const isBuiltInView = (value: string | null | undefined): value is DockBuiltInView =>
+  value === 'ports' || isSharedView(value);
 
 const readOpenView = (): DockBuiltInView | null => {
   try {
@@ -42,12 +49,12 @@ const readOpenView = (): DockBuiltInView | null => {
   }
 };
 
-const readLastView = (): DockBuiltInView => {
+const readLastView = (): SharedView => {
   try {
     const value = localStorage.getItem(LAST_VIEW_KEY);
-    if (isBuiltInView(value)) return value;
+    if (isSharedView(value)) return value;
     const open = localStorage.getItem(STORAGE_KEY);
-    return isBuiltInView(open) ? open : 'git';
+    return isSharedView(open) ? open : 'git';
   } catch {
     return 'git';
   }
@@ -58,7 +65,8 @@ const readLastView = (): DockBuiltInView => {
  * plugin web panels. Left stays navigation (rail and thread list), the center
  * the conversation; this dock inspects the open thread beside it without
  * covering it. A single rail entry toggles the built-in views (reopening the
- * last-used view, defaulting to Git), the dock header switches between them,
+ * last-used view, defaulting to Git); Ports has its own entry, which counts the
+ * device's mapped ports. The dock header switches between all of them,
  * Files shares the dock (opening one closes the other) and on a phone the dock
  * is a full view that Back closes (docs/ui-principles.md §4).
  */
@@ -122,17 +130,17 @@ export function useThreadInspector({
   // Git dock on that PR's review once; the URL keeps no other dock state.
   const pullRequest = new URLSearchParams(useLocation().search).get('pr') ?? undefined;
   const [view, setViewState] = useState<InspectorView | null>(() => pullRequest ? 'git' : readOpenView());
-  const [lastView, setLastView] = useState<DockBuiltInView>(() => pullRequest ? 'git' : readLastView());
+  const [lastView, setLastView] = useState<SharedView>(() => pullRequest ? 'git' : readLastView());
 
   const setView = useCallback((next: InspectorView | null) => {
     setViewState(next);
     // A web panel or DSH console is not reopened by a reload: opening one starts its service.
     if (next === 'dsh-console' || next?.startsWith('panel:')) return;
     if (isBuiltInView(next)) {
-      setLastView(next);
+      if (isSharedView(next)) setLastView(next);
       try {
         localStorage.setItem(STORAGE_KEY, next);
-        localStorage.setItem(LAST_VIEW_KEY, next);
+        if (isSharedView(next)) localStorage.setItem(LAST_VIEW_KEY, next);
       } catch {
         /* Optional preference. */
       }
@@ -156,16 +164,19 @@ export function useThreadInspector({
   }, [pullRequest]);
 
   const allowWeb = Boolean(canManage && deviceId && webPreview);
-  const builtInViews: DockBuiltInView[] = [
+  const allowPorts = allowWeb;
+  const sharedViews: SharedView[] = [
     ...(gitAvailable ? (['git'] as const) : []),
     ...(schedulesAvailable ? (['schedules'] as const) : []),
     ...(allowWeb ? (['web'] as const) : []),
   ];
+  const builtInViews: DockBuiltInView[] = [...sharedViews, ...(allowPorts ? (['ports'] as const) : [])];
 
   const panel = webPanels.find(entry => webPanelView(entry) === view);
   const shown: InspectorView | null =
     view === 'git' && gitAvailable ? 'git'
       : view === 'web' && allowWeb ? 'web'
+      : view === 'ports' && allowPorts ? 'ports'
       : view === 'schedules' && schedulesAvailable ? 'schedules'
           : view === 'dsh-console' && dshConsoleAvailable && openDshConsoleAction ? 'dsh-console'
             : panel ? webPanelView(panel) : null;
@@ -180,15 +191,24 @@ export function useThreadInspector({
 
   const combinedAttention = schedulesAttention?.status;
 
+  const portCount = usePortMappingCount(deviceId, {
+    enabled: allowPorts && !deviceOffline,
+    paused: shown === 'ports',
+    refreshKey: thread?.status ?? '',
+  });
+  const portsLabel = portCount
+    ? preferencesText('portsCount').replace('{count}', String(portCount))
+    : translate('devices.portMappings');
+
   const toggleBuiltInDock = () => {
-    if (shownBuiltIn) { setView(null); return; }
+    if (isSharedView(shown)) { setView(null); return; }
     // Files stays open when the reader keeps unsaved documents: then nothing switches.
     if (filesOpen && closeFiles() === false) return;
-    const target = builtInViews.includes(lastView) ? lastView : builtInViews[0];
+    const target = sharedViews.includes(lastView) ? lastView : sharedViews[0];
     if (target) setView(target);
   };
 
-  const toggleWebPanel = (next: `panel:${string}`) => {
+  const toggleOwnEntry = (next: 'ports' | `panel:${string}`) => {
     if (shown === next) { setView(null); return; }
     if (filesOpen && closeFiles() === false) return;
     setView(next);
@@ -196,7 +216,7 @@ export function useThreadInspector({
 
   const schedulesLabel = schedulesAttention ? schedulesAttention.label : translate('schedules.title');
 
-  const viewSummary = builtInViews
+  const viewSummary = sharedViews
     .map(item => item === 'git' ? 'Git' : item === 'web' ? label('Web preview') : translate('schedules.title'))
     .join(' · ');
   const attentionReasons = schedulesAttention ? schedulesAttention.label : '';
@@ -209,6 +229,7 @@ export function useThreadInspector({
     : translate('workbench.threadDockWithViews', { views: viewSummary });
 
   const switchItems: InspectorSwitchItem[] = builtInViews.map(id => {
+    if (id === 'ports') return { id, label: preferencesText('portsShort'), icon: <Network aria-hidden="true" /> };
     if (id === 'web') return { id, label: label('Web preview'), icon: <Globe aria-hidden="true" /> };
     if (id === 'git') {
       return { id, label: 'Git', ariaLabel: 'Git', title: 'Git', icon: <GitBranch aria-hidden="true" /> };
@@ -234,22 +255,30 @@ export function useThreadInspector({
   };
 
   const toolPanels: WorkbenchToolPanel[] = [
-    ...(builtInViews.length > 0 ? [{
+    ...(sharedViews.length > 0 ? [{
       id: 'thread-dock',
       label: dockLabel,
       shortLabel: dockShortLabel,
       tooltip: dockTooltip,
-      active: Boolean(shownBuiltIn),
+      active: isSharedView(shown),
       attention: combinedAttention,
       icon: <DockRailIcon attention={combinedAttention} />,
       onToggle: toggleBuiltInDock,
-      commands: builtInViews.map(id => ({ id, label: switchItems.find(item => item.id === id)!.label, icon: switchItems.find(item => item.id === id)!.icon, run: () => switchView(id) })),
+      commands: sharedViews.map(id => ({ id, label: switchItems.find(item => item.id === id)!.label, icon: switchItems.find(item => item.id === id)!.icon, run: () => switchView(id) })),
+    }] : []),
+    ...(allowPorts ? [{
+      id: 'thread-ports',
+      label: portsLabel,
+      shortLabel: translate('devices.portMappings'),
+      active: shown === 'ports',
+      icon: <PortsRailIcon count={portCount} />,
+      onToggle: () => toggleOwnEntry('ports'),
     }] : []),
     ...webPanels.map(entry => ({
       id: webPanelView(entry),
       label: entry.label,
       active: shown === webPanelView(entry),
-      onToggle: () => toggleWebPanel(webPanelView(entry)),
+      onToggle: () => toggleOwnEntry(webPanelView(entry)),
       icon: entry.icon === 'code'
         ? <Code2 data-icon="web-panel" aria-hidden="true" />
         : <AppWindow data-icon="web-panel" aria-hidden="true" />,
@@ -265,6 +294,7 @@ export function useThreadInspector({
     title: shown === 'git'
       ? 'Git'
       : shown === 'web' ? label('Web preview')
+      : shown === 'ports' ? translate('devices.portMappings')
       : shown === 'schedules'
         ? translate('schedules.title')
         : shown === 'dsh-console'
@@ -293,7 +323,12 @@ export function useThreadInspector({
       {shown === 'git'
       ? <QuoteScopeContext.Provider value={quoteScope ?? null}><ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} deliveryTarget={target} initialPullRequest={target ? undefined : pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} /></QuoteScopeContext.Provider>
       : shown === 'web' && deviceId && webPreview
-        ? <SitePreview key={`${scope}:${webPreview.delivery?.id ?? ''}`} deviceId={deviceId} {...webPreview} />
+        ? <SitePreview key={`${scope}:${webPreview.delivery?.id ?? ''}`} deviceId={deviceId} {...webPreview} manage={() => setView('ports')} />
+      : shown === 'ports' && deviceId
+        ? <div className="dock-ports" data-testid="thread-ports">
+          <p className="settings-note host-muted">{preferencesText('portsHint')}</p>
+          <PortMappingsControl key={deviceId} deviceId={deviceId} embedded />
+        </div>
       : shown === 'schedules'
         ? <SchedulesContent key={`schedules:${scope}`} deliveryTarget={target} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
         : shown === 'dsh-console' && openDshConsoleAction
@@ -330,6 +365,16 @@ export function useThreadInspector({
       setView('dsh-console');
     },
   };
+}
+
+/** The Ports entry: how many the device has mapped, in the corner (the name says it too). */
+function PortsRailIcon({ count }: { count: number }) {
+  return (
+    <span className="inspector-rail-icon">
+      <Network data-icon="ports" aria-hidden="true" />
+      {count ? <span className="inspector-rail-count" data-testid="ports-count" aria-hidden="true">{count > 99 ? '99+' : count}</span> : null}
+    </span>
+  );
 }
 
 /** Single rail entry icon for the right thread dock (Git and schedules). Any view needing attention shows the highest-priority thread

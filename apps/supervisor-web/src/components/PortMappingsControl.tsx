@@ -1,11 +1,14 @@
-import { loadPortMappings, openDevicePortPreview, privatePreviewUrl, type PortMapping as Mapping, type PreviewAccess } from '../lib/portPreview';
+import { lacksPortSharing, loadPortMappings, openDevicePortPreview, privatePreviewUrl, type PortMapping as Mapping, type PreviewAccess } from '../lib/portPreview';
 import { confirmAsync, CopyButton, ErrorMark } from '@pockymoe/thread-ui';
 import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ExternalLink, Globe, KeyRound, LockKeyhole, Network, Plus, RefreshCw, Square } from 'lucide-react';
+import { ArrowUpCircle, ChevronDown, ExternalLink, Globe, KeyRound, LockKeyhole, Plus, RefreshCw, Square } from 'lucide-react';
 import { preferencesText as text } from '../lib/preferencesI18n';
 import { DeviceStateMark } from './DeviceStateMark';
 import { ApiError, request } from '../lib/api';
+import { fetchCachedRuntimeConfig } from '../lib/hostCapabilities';
+import { publishPortMappingCount } from '../lib/portMappingCount';
+import { useAppShellNav } from './AppShellNavContext';
 import { FormDialog } from './FormDialog';
 import './port-mappings.css';
 
@@ -57,16 +60,41 @@ function AccessEditor({ sharing, busy, save }: {
   </form>;
 }
 
-export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChange, embedded = false }: {
-  deviceId: string; open?: boolean; onOpenChange?: (open: boolean) => void; embedded?: boolean;
-}) {
+/** The version decides only while the list is empty; unread, nothing is claimed. */
+async function readOutdated(deviceId: string, mappings: Mapping[]): Promise<boolean> {
+  if (mappings.length) return lacksPortSharing(mappings, undefined);
+  return fetchCachedRuntimeConfig(deviceId).then(config => lacksPortSharing(mappings, config?.appVersion), () => false);
+}
+
+/**
+ * What an older Supervisor cannot do, with the way to update it. Exception to
+ * docs/ui-principles.md §11 (a reason sits behind a mark): the missing access
+ * button and health check have no control left to put a mark on, so without this
+ * line the panel would look complete.
+ */
+function UpdateNotice({ deviceId, message }: { deviceId: string; message: string }) {
+  const shellNav = useAppShellNav();
+  return <div className="port-update" role="status" data-testid="ports-update-notice">
+    <ArrowUpCircle size={16} aria-hidden="true" />
+    <span>{message}</span>
+    <button type="button" onClick={event => {
+      event.currentTarget.focus();
+      shellNav?.openDeviceSettings?.(deviceId, 'device');
+    }}>{text('portsUpdate')}</button>
+  </div>;
+}
+
+/**
+ * Embedded: the port manager, in the thread's dock and in the device's settings.
+ * Otherwise it draws nothing until a local address in the conversation is
+ * pressed, then asks whether to map and open it.
+ */
+export function PortMappingsControl({ deviceId, embedded = false }: { deviceId: string; embedded?: boolean }) {
   useI18n();
-  const [internalOpen, setInternalOpen] = useState(false);
-  const manager = embedded || (controlledOpen ?? internalOpen);
-  const setManager = onOpenChange ?? setInternalOpen;
   const [link, setLink] = useState<LocalLink | null>(null);
   const [mappings, setMappings] = useState<Mapping[]>([]);
   const [available, setAvailable] = useState<boolean | null>(null);
+  const [outdated, setOutdated] = useState<'sharing' | 'api' | null>(null);
   const [port, setPort] = useState('');
   const [label, setLabel] = useState('');
   const [working, setWorking] = useState('');
@@ -93,32 +121,37 @@ export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChan
       if (!target) return;
       event.preventDefault();
       event.stopPropagation();
-      setManager(false);
       setError(null);
       setLink(target);
     };
     document.addEventListener('click', intercept, true);
     return () => document.removeEventListener('click', intercept, true);
-  }, [setManager, embedded]);
+  }, [embedded]);
   useEffect(() => {
-    if (!manager && !link) return;
+    if (!embedded && !link) return;
     const controller = new AbortController();
     setAvailable(null);
     setMappings([]);
+    setOutdated(null);
     setExpanded('');
     setError(null);
     void loadPortMappings(deviceId, controller.signal).then(([list, config]) => {
-      if (!controller.signal.aborted) { setMappings(list.mappings); setAvailable(config.available); setBase(config.baseUrl); }
+      if (controller.signal.aborted) return;
+      setMappings(list.mappings); setAvailable(config.available); setBase(config.baseUrl);
+      if (embedded) void readOutdated(deviceId, list.mappings).then(value => { if (!controller.signal.aborted) setOutdated(value ? 'sharing' : null); });
     }).catch(cause => {
-      if (!controller.signal.aborted) setError(cause instanceof ApiError && cause.statusCode === 404
-        ? { at: 'load', kind: 'unavailable', message: translate("devices.updateThisDeviceSSupervisorToEnable_827e58") }
-        : { at: 'load', kind: 'error', message: cause instanceof Error ? cause.message : translate("devices.couldNotLoadPortMappings") });
+      if (controller.signal.aborted) return;
+      if (cause instanceof ApiError && cause.statusCode === 404) {
+        setOutdated('api');
+        setError({ at: 'load', kind: 'unavailable', message: translate("devices.updateThisDeviceSSupervisorToEnable_827e58") });
+      } else setError({ at: 'load', kind: 'error', message: cause instanceof Error ? cause.message : translate("devices.couldNotLoadPortMappings") });
     });
     return () => controller.abort();
-  }, [deviceId, manager, link, attempt]);
+  }, [deviceId, embedded, link, attempt]);
+  useEffect(() => { if (available !== null) publishPortMappingCount(deviceId, mappings.length); }, [deviceId, mappings, available]);
 
   useEffect(() => {
-    if (!manager || busy || available !== true) return;
+    if (!embedded || busy || available !== true) return;
     const controller = new AbortController();
     const generation = revision.current;
     let pending = false;
@@ -126,13 +159,15 @@ export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChan
       if (document.hidden || pending) return;
       pending = true;
       void request<{ mappings: Mapping[] }>(api, { signal: controller.signal }).then(list => {
-        if (!controller.signal.aborted && generation === revision.current) setMappings(list.mappings);
+        if (controller.signal.aborted || generation !== revision.current) return;
+        setMappings(list.mappings);
+        return readOutdated(deviceId, list.mappings).then(value => { if (!controller.signal.aborted) setOutdated(value ? 'sharing' : null); });
       }).catch(() => {}).finally(() => { pending = false; });
     };
     const timer = window.setInterval(refresh, 10_000);
     document.addEventListener('visibilitychange', refresh);
     return () => { controller.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
-  }, [manager, api, busy, available]);
+  }, [embedded, deviceId, api, busy, available]);
 
   async function action(at: string, run: (signal: AbortSignal) => Promise<void>) {
     const signal = lifetime.current!.signal;
@@ -187,7 +222,8 @@ export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChan
   const blocked = available === false
     ? <ErrorMark kind="unavailable" message={translate("devices.portPreviewsAreNotConfiguredOnThis")} />
     : mark('load');
-  const panel = <div className="port-manager">
+  if (embedded) return <div className="port-manager">
+    {outdated && <UpdateNotice deviceId={deviceId} message={text(outdated === 'api' ? 'portsUnsupported' : 'portsOutdated')} />}
     {readiness}
     <form className="port-create" onSubmit={event => {
       event.preventDefault();
@@ -197,7 +233,7 @@ export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChan
       <input className={inputClass} aria-label={translate('devices.portLabel')} placeholder={text('portOptional')} maxLength={40} value={label} onChange={event => setLabel(event.target.value)} disabled={busy} />
       <span className="flex items-center gap-1">
         <button className={primary} disabled={busy || available !== true}><Plus size={15} />{translate('devices.enable')}</button>
-        {blocked}{mark('enable')}
+        {outdated !== 'api' && blocked}{mark('enable')}
       </span>
     </form>
     {mappings.length === 0 && available === true && <p className="host-muted py-6 text-center text-sm">{translate('devices.noEnabledPorts')}</p>}
@@ -243,12 +279,9 @@ export function PortMappingsControl({ deviceId, open: controlledOpen, onOpenChan
         </li>;
       })}
     </ul>
-    <p className="settings-note host-muted text-xs leading-5">{mappings.some(item => !item.health) ? translate('devices.stoppingAMappingClosesItsConnectionsThe') : text('portsLifecycle')}</p>
+    <p className="settings-note host-muted text-xs leading-5">{outdated ? translate('devices.stoppingAMappingClosesItsConnectionsThe') : text('portsLifecycle')}</p>
   </div>;
-  if (embedded) return panel;
   return <>
-    {controlledOpen === undefined && <button aria-label={translate('devices.portMappings')} title={translate('devices.portMappings')} onClick={() => setManager(true)}><Network /></button>}
-    {manager && <FormDialog secondary className="sm:!max-w-[42rem]" title={translate('devices.portMappings')} description={text('portsHint')} busy={busy} onClose={() => setManager(false)}>{panel}</FormDialog>}
     {link && <FormDialog title={translate("devices.openDeviceWebService")} description={translate("devices.enableAPrivateMappingFor1270", { value1: link.port })} busy={busy} onClose={() => setLink(null)}>
       <div className="space-y-4 min-w-0">
         <p className="host-muted text-sm break-all">{link.path}</p>
