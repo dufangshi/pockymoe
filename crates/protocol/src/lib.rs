@@ -566,6 +566,24 @@ pub struct ThreadPendingSteerDto {
     /// Set when someone other than the device owner sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<MessageSenderDto>,
+    /// Why a `paused` message waits: the task before it was `stopped`, `failed`
+    /// or ended at a usage `limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+}
+
+/// The latest turn ended because the account's allowance ran out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUsageLimitDto {
+    pub turn_id: String,
+    pub at: String,
+    /// When the allowance comes back, if the harness or the account says.
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    /// Continue the task once it is back.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// A `thread wait --wake` registration: one report reaches the thread when
@@ -683,6 +701,8 @@ pub struct ThreadDetailDto {
     /// Delegate wakes this thread registered that have not fired yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_wakes: Vec<ThreadPendingWakeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<ThreadUsageLimitDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_notes: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]

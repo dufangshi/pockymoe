@@ -128,6 +128,7 @@ import {
 import { closeFilesPatch, openFilesPatch, permissionModeOf, usePlugins } from '@pockymoe/thread-ui';
 import {
   isInvisibleThreadError,
+  sendWasNotAnswered,
   ApiError,
   compactThread,
   fetchThreadContext,
@@ -171,6 +172,8 @@ import {
   refreshChatImageUrl,
   recoverChatImage,
   cancelPendingSteer,
+  resumePendingPrompt,
+  setUsageLimitResume,
   steerPendingPrompt,
   steerSubmittedPrompt,
   threadPluginAdapter,
@@ -831,6 +834,10 @@ export function ThreadDetailPage() {
   const [deletingThread, setDeletingThread] = useState<ThreadDto | null>(null);
   const [deletingThreadBusy, setDeletingThreadBusy] = useState(false);
   const [error, setError] = useScopedState<string | null>(routeKey, null);
+  // The last send got no answer, so it may have arrived. Sending the same text
+  // again carries the same id, which the Supervisor accepts only once.
+  const [sendUnconfirmed, setSendUnconfirmed] = useScopedState(routeKey, false);
+  const unconfirmedSend = useRef<{ routeKey: string; prompt: string; attachments: number; clientRequestId: string } | null>(null);
   // A connection failure ("offline", "busy") shown here clears itself once the
   // thread reads again; other errors stay until the next action.
   const connectionErrorRef = useRef<string | null>(null);
@@ -3286,7 +3293,12 @@ export function ThreadDetailPage() {
       : null;
     const optimisticModel = effectiveThread?.model ?? null;
     const optimisticReasoningEffort = effectiveThread?.reasoningEffort ?? null;
-    const clientRequestId = createClientRequestId();
+    const typed = { routeKey, prompt: input.prompt, attachments: input.attachments?.length ?? 0 };
+    const earlier = unconfirmedSend.current;
+    const resending = earlier && earlier.routeKey === typed.routeKey && earlier.prompt === typed.prompt && earlier.attachments === typed.attachments ? earlier : null;
+    unconfirmedSend.current = null;
+    setSendUnconfirmed(false);
+    const clientRequestId = resending?.clientRequestId ?? createClientRequestId();
     const optimisticTurnId = `optimistic-${Date.now()}`;
     const optimisticSteerId = `optimistic-steer-${clientRequestId}`;
     const optimisticStartedAt = new Date().toISOString();
@@ -3457,7 +3469,26 @@ export function ThreadDetailPage() {
           : {}),
         ...(input.attachments?.length ? { attachments: input.attachments } : {}),
       };
-      const thread = await sendThreadPrompt(id, promptInput);
+      let thread: ThreadDto;
+      try {
+        thread = await sendThreadPrompt(id, promptInput);
+      } catch (caught) {
+        if (sendWasNotAnswered(caught)) {
+          unconfirmedSend.current = { ...typed, clientRequestId };
+          setSendUnconfirmed(true);
+          throw caught;
+        }
+        // The id is taken: the send that got no answer had arrived.
+        if (!resending || !(caught instanceof ApiError && caught.statusCode === 409)) throw caught;
+        thread = (await fetchThreadDelivery(id)).thread;
+      }
+      if (resending && activeRouteRef.current === routeKey) {
+        // It may have run and ended meanwhile: show what the device has.
+        setOptimisticSteers((current) => current.filter((steer) => steer.clientRequestId !== clientRequestId));
+        setOptimisticTurn((current) => current && current.id === optimisticTurnId ? null : current);
+        await runDetailMutation(() => fetchThreadDetail(id, {}, relayRouteDeviceId));
+        return true;
+      }
       if (activeRouteRef.current !== routeKey) return true;
       const nextThread =
         pendingThreadSettingsRef.current &&
@@ -4007,6 +4038,27 @@ export function ThreadDetailPage() {
     [runDetailMutation],
   );
 
+  const handleResumePendingPrompt = useCallback(
+    async (threadId: string, pendingSteerId: string) => {
+      setError(null);
+      try {
+        await runDetailMutation(() => resumePendingPrompt(threadId, pendingSteerId));
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : translate("workbench.unableToSendPausedPrompt"));
+        throw caught;
+      }
+    },
+    [runDetailMutation],
+  );
+
+  // The bar shows its own failure.
+  const handleUsageLimitResume = useCallback(
+    async (threadId: string, resume: boolean) => {
+      await runDetailMutation(() => setUsageLimitResume(threadId, resume));
+    },
+    [runDetailMutation],
+  );
+
   async function handleCompactThread() {
     if (!detail) {
       return;
@@ -4441,6 +4493,7 @@ export function ThreadDetailPage() {
         busy: activeView === 'chat' ? busy : false,
         settingsBusy,
         error: null,
+        sendUnconfirmed,
         model: detail.thread.model,
         agentLabel: composerAgentLabel(detail.thread, agentOptions),
         reasoningEffort: detail.thread.reasoningEffort,
@@ -4650,7 +4703,7 @@ export function ThreadDetailPage() {
       ...(relayThreadIsOwner || hostScope ? { deleteThread: setDeletingThread } : {}),
       ...(relayThreadCanControl ? { cancelPendingSteer: handleCancelPendingSteer } : {}),
       ...(relayThreadCanControl
-        ? { steerPendingPrompt: handleSteerPendingPrompt }
+        ? { steerPendingPrompt: handleSteerPendingPrompt, resumePendingPrompt: handleResumePendingPrompt, setUsageLimitResume: handleUsageLimitResume }
         : {}),
       ...(canForkAtTurn ? { forkTurn: onForkTurn } : {}),
       sendPrompt: handlePrompt,
@@ -4678,6 +4731,8 @@ export function ThreadDetailPage() {
       handleCompactThread,
       handleCancelPendingSteer,
       handleSteerPendingPrompt,
+      handleResumePendingPrompt,
+      handleUsageLimitResume,
       handleInterrupt,
       handleLoadHistoryItemDetail,
       handleLoadTurnDetail,

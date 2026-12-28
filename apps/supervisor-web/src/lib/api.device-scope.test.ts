@@ -26,6 +26,9 @@ import {
   savePluginSettings,
   threadPluginAdapter,
   ApiError,
+  resumePendingPrompt,
+  sendWasNotAnswered,
+  setUsageLimitResume,
 } from './api';
 vi.mock('./portPreview', () => ({ openDevicePortPreview: vi.fn() }));
 vi.mock('./relayTransport', () => ({
@@ -222,4 +225,18 @@ it('routes one conversation\'s plugin scope to its own device and keeps 409 conf
   const error = await adapter.saveSettings('t 1', 'pockymoe.content-quality', input).catch(caught => caught);
   expect(error).toBeInstanceOf(ApiError);
   expect((error as ApiError).statusCode).toBe(409);
+});
+
+it('sends paused prompts on and sets the usage limit switch on the thread\'s device', async () => {
+  await resumePendingPrompt('thread', 'paused', 'other-device');
+  await setUsageLimitResume('thread', true, 'other-device');
+  const calls = vi.mocked(encryptedBrowserFetch).mock.calls.map(([url, init]) => `${init?.method} ${String(url)} ${String(init?.body ?? '')}`);
+  expect(calls[0]).toMatch(/^POST .*other-device.*threads\/thread\/pending-steers\/paused\/resume/);
+  expect(calls[1]).toMatch(/^PUT .*other-device.*threads\/thread\/usage-limit \{"resume":true\}/);
+});
+
+it('tells a send that got no answer from one that was refused', () => {
+  const refused = (status: number) => new ApiError(status, { code: 'x', message: 'x' });
+  expect([new TypeError('Failed to fetch'), refused(502), refused(504)].map(sendWasNotAnswered)).toEqual([true, true, true]);
+  expect([new Error('x'), refused(400), refused(409), refused(500)].map(sendWasNotAnswered)).toEqual([false, false, false, false]);
 });

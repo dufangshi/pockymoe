@@ -112,7 +112,8 @@ only piling up in its queue.
   `removed`, `queuedCount` and a `next` hint. A thread that is not running is left
   alone (`stopped: false`).
 - `thread queue ID` lists the waiting messages, oldest first: `messageId`, `state`
-  (`queued`, `held`, `steered` or `resume`), `fromThreadId`, `mine`, `createdAt`
+  (`queued`, `paused`, `held`, `steered` or `resume`; `paused` is a person's message
+  behind a task that was stopped or failed, and waits for them), `fromThreadId`, `mine`, `createdAt`
   and a 240-character `preview`.
 - `thread unqueue ID MESSAGE_ID...` or `--all` withdraws waiting messages.
 

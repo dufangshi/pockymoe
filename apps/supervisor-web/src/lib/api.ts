@@ -128,6 +128,12 @@ export class ApiError extends Error {
   }
 }
 
+/** A request that may have arrived although no answer came back: the connection
+    broke, or a gateway between gave up waiting. */
+export function sendWasNotAnswered(error: unknown) {
+  return error instanceof TypeError || (error instanceof ApiError && [408, 502, 503, 504].includes(error.statusCode));
+}
+
 /** A definitive response removes stale shortcuts; offline/transient errors do not. */
 export function isInvisibleThreadError(error: unknown) {
   return error instanceof ApiError && (error.statusCode === 404 ||
@@ -2013,6 +2019,24 @@ export function cancelPendingSteer(id: string, pendingSteerId: string,
   );
 }
 
+/** Sends a paused message on; `paused` names all of them. */
+export function resumePendingPrompt(id: string, pendingSteerId: string,
+  deviceId?: string | null,
+) {
+  return deviceRequest<ThreadDetailDto>(deviceId,
+    `api/threads/${id}/pending-steers/${encodeURIComponent(pendingSteerId)}/resume`, { method: 'POST' },
+  );
+}
+
+/** Continue the thread by itself once its used-up allowance is back. */
+export function setUsageLimitResume(id: string, resume: boolean,
+  deviceId?: string | null,
+) {
+  return deviceRequest<ThreadDetailDto>(deviceId, `api/threads/${id}/usage-limit`, {
+    method: 'PUT', body: JSON.stringify({ resume }),
+  });
+}
+
 export async function fetchThreadDelivery(id: string,
   deviceId?: string | null,
 ) {
@@ -2033,7 +2057,7 @@ export async function steerPendingPrompt(id: string, pendingSteerId: string,
       `api/threads/${id}/pending-steers/${encodeURIComponent(pendingSteerId)}/steer`, {method:'POST'},
     );
   } catch (error) {
-    if (!(error instanceof TypeError) && !(error instanceof ApiError && [408,502,503,504].includes(error.statusCode))) throw error;
+    if (!sendWasNotAnswered(error)) throw error;
     // A gateway timeout says nothing about delivery. Check the same durable ID;
     // never repeat the POST or treat a missing queue entry as proof of delivery.
     for (let attempt=0; attempt<4; attempt++) {

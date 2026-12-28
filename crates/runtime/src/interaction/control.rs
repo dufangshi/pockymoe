@@ -101,6 +101,9 @@ impl Supervisor {
                     // `held` never runs by itself: it targeted a turn that ended.
                     "state": match message.delivery.as_str() {
                         "cli-steer" => "held",
+                        // A person's, behind a task that was stopped or failed:
+                        // it waits until they send it on.
+                        "paused" => "paused",
                         "update-resume" => "resume",
                         // Already handed to the running turn; nothing left to withdraw.
                         "steer" => "steered",
@@ -214,7 +217,9 @@ impl Supervisor {
             self.interrupt(thread).await?;
         }
         let after = self.get_thread(thread)?;
-        let remaining = self.queued(thread)?.len();
+        let queue = self.queued(thread)?;
+        let remaining = queue.len();
+        let paused = queue.iter().filter(|m| m.delivery == "paused").count();
         Ok(json!({
             "threadId": thread,
             "stopped": was_running,
@@ -224,7 +229,9 @@ impl Supervisor {
             "queuedCount": remaining,
             "reason": reason,
             // What the caller most needs to know next.
-            "next": if remaining > 0 {
+            "next": if remaining > 0 && paused == remaining {
+                "What remains in the queue is a person's and stays paused until they send it on. New messages run normally."
+            } else if remaining > 0 {
                 "Messages remain in the queue and run next, in order. Inspect them with `pockymoe thread queue`."
             } else if was_running {
                 "The thread is stopped with an empty queue. Send its new instructions with `pockymoe thread send --delivery direct`."

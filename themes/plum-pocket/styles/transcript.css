@@ -274,6 +274,7 @@
 }
 :theme .thread-usage-details [data-slot='tooltip-arrow'] { fill: var(--theme-border-strong); }
 :theme .thread-usage-details-total { border-bottom: 1.5px dashed color-mix(in srgb, var(--plum-stitch) 60%, transparent); }
+:theme .thread-ui-shell .thread-graph-worked-interrupted + .thread-graph-worked-sep { visibility: hidden; font-size: 6px; }
 :theme .thread-ui-shell .thread-graph-worked-interrupted {
   display: inline-flex;
   align-items: center;

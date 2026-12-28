@@ -670,6 +670,12 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/threads/{id}/pending-steers/{pendingSteerId}/steer",
             post(steer_pending_prompt),
         )
+        // `paused` in place of an id means every paused message.
+        .route(
+            "/api/threads/{id}/pending-steers/{pendingSteerId}/resume",
+            post(resume_pending_steer),
+        )
+        .route("/api/threads/{id}/usage-limit", put(set_usage_limit_resume))
         .route("/api/threads/{id}/export-turns", get(export_turns))
         .route("/api/threads/{id}/publications", post(create_publication))
         .route(
@@ -3195,16 +3201,55 @@ async fn thread_respond(
     ))
 }
 
-async fn cancel_pending_steer(
+#[derive(Deserialize)]
+struct UsageLimitInput {
+    /// Continue the task once the allowance is back.
+    resume: bool,
+}
+
+async fn set_usage_limit_resume(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Json(input): Json<UsageLimitInput>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(
+        serde_json::to_value(
+            state
+                .set_limit_resume(&id, input.resume)
+                .await
+                .map_err(map_err)?,
+        )
+        .unwrap(),
+    ))
+}
+
+async fn resume_pending_steer(
     Path((id, pending_steer_id)): Path<(String, String)>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     Ok(Json(
         serde_json::to_value(
             state
-                .cancel_pending_steer(&id, &pending_steer_id)
+                .resume_paused_prompts(&id, &pending_steer_id)
                 .await
                 .map_err(map_err)?,
+        )
+        .unwrap(),
+    ))
+}
+
+async fn cancel_pending_steer(
+    Path((id, pending_steer_id)): Path<(String, String)>,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(
+        serde_json::to_value(
+            if pending_steer_id == pockymoe_runtime::ALL_PAUSED {
+                state.clear_paused_prompts(&id).await
+            } else {
+                state.cancel_pending_steer(&id, &pending_steer_id).await
+            }
+            .map_err(map_err)?,
         )
         .unwrap(),
     ))

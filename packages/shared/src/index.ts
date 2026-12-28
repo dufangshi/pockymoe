@@ -1251,7 +1251,6 @@ export interface ThreadPeerWorkDto {
 
 export type ThreadItemKindDto =
   | 'harnessSwitch'
-  | 'answeredRequest'
   | 'userMessage'
   | 'agentMessage'
   | 'artifact'
@@ -1873,10 +1872,23 @@ export interface ThreadPendingSteerDto {
   clientRequestId: string | null;
   turnId: string;
   prompt: string;
-  delivery: 'steer' | 'continuation';
+  /** `paused` waits for the person: the task before it did not finish. */
+  delivery: 'steer' | 'continuation' | 'paused';
   createdAt: string;
   /** Set when someone other than the device owner sent it. */
   sender?: MessageSenderDto | null;
+  /** Why a paused message waits. */
+  pausedReason?: 'stopped' | 'failed' | 'limit' | null;
+}
+
+/** The latest turn ended because the account's allowance ran out. */
+export interface ThreadUsageLimitDto {
+  turnId: string;
+  at: string;
+  /** When it comes back, if the harness or the account says. */
+  resetsAt: string | null;
+  /** Continue the task once it is back. */
+  resume: boolean;
 }
 
 /** A `thread wait --wake` (`kind: "threads"`) or `inbox wait --wake` (`kind: "mail"`)
@@ -1943,6 +1955,7 @@ export interface ThreadDetailDto {
   activeSubagents?: ThreadSubagentDto[];
   /** Delegate wakes this thread registered; absent from older devices. */
   pendingWakes?: ThreadPendingWakeDto[];
+  usageLimit?: ThreadUsageLimitDto | null;
   activityNotes?: ThreadActivityNoteDto[];
   goal?: ThreadGoalDto | null;
   goalHistory?: ThreadGoalDto[];

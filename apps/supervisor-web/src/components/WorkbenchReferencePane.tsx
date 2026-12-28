@@ -119,6 +119,8 @@ export function WorkbenchReferencePane({
               sendPrompt: controller.send,
               ...(controller.canControl ? {
                 cancelPendingSteer: async (_threadId, queueId) => { await controller.cancelQueued(queueId); },
+                resumePendingPrompt: async (_threadId: string, queueId: string) => { await controller.resumeQueued(queueId); },
+                setUsageLimitResume: async (_threadId: string, resume: boolean) => { await controller.setLimitResume(resume); },
                 ...(controller.capabilities?.turns.steer ? { steerPendingPrompt: async (_threadId: string, queueId: string) => { await controller.steerQueued(queueId); } } : {}),
               } : {}),
             }}

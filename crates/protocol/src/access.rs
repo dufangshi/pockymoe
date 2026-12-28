@@ -551,7 +551,7 @@ pub fn shared_thread_path_allowed(
     match method {
         "PATCH" => matches!(suffix, "/goal" | "/settings"),
         "DELETE" => suffix == "/goal",
-        "PUT" => suffix == "/hooks",
+        "PUT" => matches!(suffix, "/hooks" | "/usage-limit"),
         "POST" => {
             if matches!(
                 suffix,
@@ -571,7 +571,7 @@ pub fn shared_thread_path_allowed(
             let parts: Vec<&str> = suffix.split('/').filter(|part| !part.is_empty()).collect();
             parts.len() == 3
                 && ((parts[0] == "requests" && parts[2] == "respond")
-                    || (parts[0] == "pending-steers" && parts[2] == "steer"))
+                    || (parts[0] == "pending-steers" && matches!(parts[2], "steer" | "resume")))
         }
         _ => false,
     }

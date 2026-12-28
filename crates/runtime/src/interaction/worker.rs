@@ -32,6 +32,7 @@ pub(crate) const BASE_PASS: Duration = Duration::from_millis(500);
 /// without an event, the Plane plugin's background task.
 const RECOVERY: Duration = Duration::from_secs(30);
 const INBOX_REMINDER: Duration = Duration::from_secs(30);
+const USAGE_LIMIT: Duration = Duration::from_secs(30);
 const COMMAND_CLEANUP: Duration = Duration::from_secs(30);
 const RECEIPT_PRUNE: Duration = Duration::from_secs(600);
 /// Passes woken by events are at least this far apart, so a burst of updates
@@ -111,6 +112,8 @@ pub(super) struct Worker {
     cleanup_running: Arc<AtomicBool>,
     next_recovery: Instant,
     next_inbox_reminder: Instant,
+    next_usage_limit: Instant,
+    limit_running: Arc<AtomicBool>,
     next_command_cleanup: Instant,
     next_receipt_prune: Instant,
     /// Pending wakes and asks are read only when something that can make one
@@ -151,6 +154,8 @@ impl Worker {
             cleanup_running: Default::default(),
             next_recovery: now,
             next_inbox_reminder: now,
+            next_usage_limit: now,
+            limit_running: Default::default(),
             next_command_cleanup: now,
             next_receipt_prune: now,
             wakes_dirty: true,
@@ -260,6 +265,20 @@ impl Worker {
                 tracing::warn!(%error, "unread inbox reminder failed");
             }
             self.next_inbox_reminder = Instant::now() + INBOX_REMINDER;
+        }
+        // Beside the worker: it may ask the account when its allowance is back.
+        if Instant::now() >= self.next_usage_limit
+            && !self.limit_running.swap(true, Ordering::SeqCst)
+        {
+            self.next_usage_limit = Instant::now() + USAGE_LIMIT;
+            let state = state.clone();
+            let running = self.limit_running.clone();
+            tokio::spawn(async move {
+                if let Err(error) = state.usage_limit_tick(chrono::Utc::now()).await {
+                    tracing::warn!(%error, "usage limit check failed");
+                }
+                running.store(false, Ordering::SeqCst);
+            });
         }
         // Proving a held command stopped can wait on its guardian, so it runs
         // beside the worker rather than delaying the next pass.

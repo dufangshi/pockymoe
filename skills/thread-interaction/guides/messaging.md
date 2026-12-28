@@ -147,7 +147,7 @@ pockymoe thread stop NAME --clear-queue --reason "..."   # withdraw yours, then 
   its work, use `--clear-queue` and then send the new instructions with
   `thread send NAME --kind task --now`: on a stopped thread it starts a new turn at once.
 - A stopped delegate keeps its history and its slot. It is not closed or deleted.
-- In `thread queue`, `queued` runs in order, `held` is a steer whose turn ended (it never
+- In `thread queue`, `queued` runs in order, `paused` is a person's message that waits until they send it on, `held` is a steer whose turn ended (it never
   runs; withdraw it or resend), and `steered` is already in the running turn.
 - A delegate whose last 3 or more turns failed refuses your next task until you look:
   `thread status NAME` (its `outcome` and `consecutiveFailures`) and `transcript NAME

@@ -1222,13 +1222,48 @@ async fn pending_prompt_routes_match_the_frontend_contract() {
     assert_eq!(receipt["turns"], json!([]));
     assert_eq!(receipt["acceptedSteerIds"], json!([steer_id]));
 
+    // What a person queued waits for them after a stop.
+    for prompt in ["then commit", "then push"] {
+        json(
+            &client,
+            client
+                .post(format!("{base}/api/threads/{thread_id}/prompt"))
+                .json(&json!({"prompt":prompt})),
+        )
+        .await;
+    }
     json(
         &client,
         client.post(format!("{base}/api/threads/{thread_id}/interrupt")),
     )
     .await;
     let settled = wait_thread(&client, &base, thread_id).await;
-    assert_eq!(settled["pendingSteers"].as_array().map(Vec::len), Some(0));
+    let paused = settled["pendingSteers"].as_array().unwrap();
+    assert_eq!(paused.len(), 2);
+    assert_eq!(paused[0]["delivery"], "paused");
+    assert_eq!(paused[0]["pausedReason"], "stopped");
+    let first = paused[0]["id"].as_str().unwrap();
+    let resume = |id: &str| format!("{base}/api/threads/{thread_id}/pending-steers/{id}/resume");
+    json(&client, client.post(resume(first))).await;
+    let left = wait_for_pending_count(&client, &base, thread_id, 1).await;
+    assert_eq!(left["pendingSteers"][0]["prompt"], "then push");
+    let cleared = json(
+        &client,
+        client.delete(format!(
+            "{base}/api/threads/{thread_id}/pending-steers/paused"
+        )),
+    )
+    .await;
+    assert_eq!(cleared["pendingSteers"], json!([]));
+    let nothing = client.post(resume("paused")).send().await.unwrap();
+    assert!(nothing.status().is_client_error());
+    let limit = client
+        .put(format!("{base}/api/threads/{thread_id}/usage-limit"))
+        .json(&json!({"resume":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limit.status(), reqwest::StatusCode::CONFLICT);
 }
 
 #[tokio::test]

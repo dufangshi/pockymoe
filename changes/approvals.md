@@ -9,6 +9,14 @@ New: **What was decided stays in the conversation.** Under each command or edit 
   readable after the turn folds.
 New: The sidebar and the bell say what a thread waits for ("Approve: npm test"), and the
   bell can allow or deny a plain command without opening the thread.
+Changed: Messages you queued no longer run by themselves after you stop a task or it fails.
+  They wait above the message box; send them on, edit them or clear them.
+New: When a usage limit ends a task, the thread shows when it resets and can continue by
+  itself then, if you switch that on.
+Changed: A turn that failed or was interrupted says so on its work line, and the latest
+  failed one has a Retry button.
+Fixed: A message whose confirmation got lost was reported as not sent, and sending it
+  again ran it twice.
 Changed: Lasting permissions moved into a small menu beside "Allow once", and commands
   that cannot be undone ask once more. Three or more questions are asked one at a time.
 New: **Permissions in the composer.** Threads still start with full access. The lock

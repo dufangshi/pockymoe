@@ -5,7 +5,7 @@ import type {
   RespondThreadActionRequestInput, ThreadDetailDto, ThreadEventEnvelope, UpdateThreadSettingsInput,
 } from '@pockymoe/shared';
 import {
-  isInvisibleThreadError, connectSupervisorEvents, cancelPendingSteer, fetchRelayAccess, fetchThreadCapabilitySnapshot,
+  isInvisibleThreadError, connectSupervisorEvents, cancelPendingSteer, resumePendingPrompt, setUsageLimitResume, fetchRelayAccess, fetchThreadCapabilitySnapshot,
   fetchThreadDetail, fetchThreadModels, interruptThread, relayModeActive,
   respondToThreadRequest, resumeThread, sendThreadPrompt, steerPendingPrompt,
   steerSubmittedPrompt, updateThreadSettings, type SendThreadPromptRequestInput,
@@ -214,6 +214,8 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
     uploadProgress: attachmentUploads.progress, cancelUpload: attachmentUploads.cancel,
     interrupt: () => mutate(() => interruptThread(threadId!, {}, device)),
     cancelQueued: (queueId: string) => mutate(() => cancelPendingSteer(threadId!, queueId, device)),
+    resumeQueued: (queueId: string) => mutate(() => resumePendingPrompt(threadId!, queueId, device)),
+    setLimitResume: (resume: boolean) => mutate(() => setUsageLimitResume(threadId!, resume, device)),
     steerQueued: (queueId: string) => mutate(() => steerPendingPrompt(threadId!, queueId, device)),
     updateSettings: (input: UpdateThreadSettingsInput) => mutate(() => updateThreadSettings(threadId!, input, device)),
     respond: async (requestId: string, input: RespondThreadActionRequestInput) => {

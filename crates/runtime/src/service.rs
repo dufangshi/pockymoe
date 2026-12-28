@@ -21,6 +21,8 @@ pub use side_chat::{SideChatCreated, SideChatInput};
 mod import_sync;
 mod inbox_reminder;
 pub(crate) mod peer_work;
+mod queue_pause;
+pub use queue_pause::ALL_PAUSED;
 mod quick_ask;
 mod reliability;
 mod rewind;
@@ -33,6 +35,7 @@ pub(crate) mod thread_delete;
 pub(crate) mod thread_summary;
 mod turn_selection;
 mod update;
+mod usage_limit;
 mod watches;
 mod workspace_opens;
 
@@ -2800,6 +2803,7 @@ impl Supervisor {
             pending_steers: self.load_steers(id)?,
             active_subagents,
             pending_wakes: self.pending_wakes(id)?,
+            usage_limit: self.usage_limit(id)?,
             activity_notes: None,
             goal: self
                 .stored_goal(id)?
@@ -2905,6 +2909,7 @@ impl Supervisor {
             pending_steers,
             active_subagents,
             pending_wakes: self.pending_wakes(id)?,
+            usage_limit: self.usage_limit(id)?,
             activity_notes: Some(vec![]),
             goal,
         })
@@ -3348,7 +3353,8 @@ impl Supervisor {
     fn load_steers(&self, thread_id: &str) -> Result<Vec<ThreadPendingSteerDto>> {
         self.db.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT s.id, s.client_request_id, s.turn_id, s.display_prompt, s.delivery, s.created_at, k.value
+                "SELECT s.id, s.client_request_id, s.turn_id, s.display_prompt, s.delivery, s.created_at, k.value,
+                 CASE WHEN s.delivery='paused' THEN json_extract(s.payload_json,'$.paused.reason') END
                  FROM thread_pending_steers s LEFT JOIN kv k ON k.key='prompt-sender:'||s.id
                  WHERE s.thread_id=?1 AND s.delivery!='update-resume' ORDER BY s.created_at ASC",
             )?;
@@ -3363,6 +3369,7 @@ impl Supervisor {
                     sender: row
                         .get::<_, Option<String>>(6)?
                         .and_then(|raw| serde_json::from_str(&raw).ok()),
+                    paused_reason: row.get(7)?,
                 })
             })?;
             Ok(rows.filter_map(|r| r.ok()).collect())
@@ -3814,6 +3821,13 @@ impl Supervisor {
         now: &str,
     ) -> Result<()> {
         let available = self.plugins.availability(self);
+        let exhausted_until = (status == "failed")
+            .then(|| self.get_thread(thread_id).ok())
+            .flatten()
+            .and_then(|thread| {
+                self.subscription_usage
+                    .exhausted_until(Self::thread_harness_id(&thread))
+            });
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let conn = &tx;
@@ -3857,6 +3871,18 @@ impl Supervisor {
                  WHERE thread_id=?1 AND turn_id=?2 AND delivery='steer'",
                 params![thread_id, turn_id],
             )?;
+            let limit = status == "failed" && error.is_some_and(usage_limit::is_limit);
+            if let Some(reason) = match status {
+                "interrupted" => Some(queue_pause::STOPPED),
+                "failed" if limit => Some(queue_pause::LIMIT),
+                "failed" => Some(queue_pause::FAILED),
+                _ => None,
+            } {
+                queue_pause::pause(conn, thread_id, turn_id, reason, now)?;
+            }
+            if limit {
+                usage_limit::record(conn, thread_id, turn_id, error.unwrap_or_default(), exhausted_until, now)?;
+            }
             crate::interaction::finish_notification(conn, thread_id, turn_id, status, now)?;
             if matches!(status, "completed" | "failed" | "interrupted") {
                 // Plugin configuration errors must not roll back the agent's completed turn.
@@ -3919,7 +3945,7 @@ impl Supervisor {
                 Ok(conn
                     .query_row(
                         "SELECT id,submitted_prompt,payload_json,turn_id FROM thread_pending_steers
-                 WHERE thread_id=?1 AND delivery='continuation' ORDER BY CASE WHEN id LIKE 'environment-continuation:%' THEN 0 ELSE 1 END,created_at,rowid LIMIT 1",
+                 WHERE thread_id=?1 AND delivery='continuation' ORDER BY CASE WHEN id LIKE 'environment-continuation:%' OR id LIKE 'limit-continuation:%' THEN 0 ELSE 1 END,created_at,rowid LIMIT 1",
                         params![thread_id],
                         |r| {
                             Ok((
@@ -4121,7 +4147,7 @@ impl Supervisor {
         let pending = self
             .find_pending_steer(thread_id, pending_steer_id)?
             .ok_or_else(|| anyhow!("Pending queued prompt was not found."))?;
-        if !["continuation", "cli-steer"].contains(&pending.delivery.as_str()) {
+        if !["continuation", "cli-steer", "paused"].contains(&pending.delivery.as_str()) {
             bail!("conflict: This prompt has already been steered.");
         }
         let active_turn_id = thread
@@ -4247,6 +4273,13 @@ impl Supervisor {
         };
         drop(live_turns);
         if !had_live_turn {
+            // Before the turn is settled: a pass of the queue in between would
+            // send what the person queued behind it.
+            if let Some(turn) = &interrupted_turn_id {
+                self.db.with(|conn| {
+                    queue_pause::pause(conn, thread_id, turn, queue_pause::STOPPED, &now_rfc3339())
+                })?;
+            }
             if let Ok(thread) = self.get_thread(thread_id) {
                 if let Some(session) = thread.provider_session_id {
                     let _ = self
@@ -4409,11 +4442,16 @@ impl Supervisor {
         }
         self.db.with(|connection| {
             let conn = connection.unchecked_transaction()?;
+            if recover {
+                // Choosing a model for a failed DSH thread asks for its queue
+                // to go on (docs/execution-reliability.md).
+                queue_pause::release(&conn, id, None, Some(queue_pause::FAILED), &now_rfc3339())?;
+            }
             if let Some(model) = model {
                 if recover && thread.model.as_ref() != Some(&model) {
                     conn.execute(
                         "UPDATE thread_pending_steers SET payload_json=json_set(payload_json,'$.model',?1,'$.reasoningEffort',?2)
-                         WHERE thread_id=?3 AND delivery='continuation' AND payload_json IS NOT NULL
+                         WHERE thread_id=?3 AND delivery IN ('continuation','paused') AND payload_json IS NOT NULL
                            AND json_extract(payload_json,'$.model')=?4
                            AND (json_extract(payload_json,'$.reasoningEffort') IS NULL
                                 OR json_extract(payload_json,'$.reasoningEffort')=?5)",
@@ -5216,6 +5254,7 @@ impl Supervisor {
                 sender,
             )
             .await?;
+        self.keep_after_refusal(&saved)?;
         if let Err(error) = self
             .settle_request(id, request_id, false, None, Some(message.trim()), sender)
             .await

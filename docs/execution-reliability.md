@@ -28,6 +28,23 @@ For a failed or stalled DSH thread without a live turn, explicitly selecting a m
 
 This provides durable acceptance and deduplicated dispatch, not exactly-once external side effects. If a backend connection disappears after a tool changed a file or made a network request, its effects cannot be inferred solely from the transport. Reconnection/maintenance continuation tells the agent to inspect existing state before repeating work.
 
+### Queued messages after a stop or a failure
+
+What a person queued behind a task was written for its result. When that turn is stopped, fails or ends at a usage limit, those messages become `paused` (`service/queue_pause.rs`): they keep their order and wait until the person sends them on, one or all, or clears them. `pausedReason` says why (`stopped`, `failed`, `limit`). A new message runs normally and leaves them waiting.
+
+- Only messages a person wrote pause. Automations, wakes, delegate and peer tasks and Treer messages go on as before.
+- A message sent after Stop was pressed is the next instruction and is not paused. Neither are the words written to refuse a request.
+- A Supervisor update or restart is not a stop: it continues the same task and its queue. After a crash, the queue waits for reconnection as described above and then goes on.
+- Choosing a model for a failed DSH thread also sends on what that failure paused.
+
+`POST /api/threads/{id}/pending-steers/{pendingSteerId}/resume` sends one, or all with `paused` in place of the id; `DELETE …/pending-steers/paused` clears them.
+
+### When the allowance runs out
+
+A turn whose error says the account's allowance is used up (`service/usage_limit.rs`; a passing `429 Too Many Requests` does not count) leaves `usageLimit` on the thread detail: the turn, when the allowance comes back, and `resume`. The time comes from the error, else from the harness's allowance report (the last full window to reset), and is looked up again every 30 seconds while unknown.
+
+`PUT /api/threads/{id}/usage-limit` with `{"resume":true}` continues the task by itself about a minute after that time: one Supervisor-written prompt, then the messages that waited for it. It is off until someone turns it on, is stored (so it survives a restart), fires once, and ends when any other turn starts in the thread.
+
 ## Manual restart and access
 
 `GET /api/management/supervisor` includes `startedAt`, monotonic `uptimeSeconds`, `processId`, and `canRestart`. Settings displays elapsed uptime and a manual restart action.
