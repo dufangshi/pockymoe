@@ -1594,17 +1594,6 @@
   color: var(--theme-accent-fg, #fff);
 }
 
-.thread-git-comment-quote {
-  margin: 8px 0;
-  padding: 6px 10px;
-  border-left: 3px solid var(--theme-accent-solid);
-  background: var(--theme-surface);
-  font: 12px/1.5 var(--font-mono, ui-monospace, monospace);
-  white-space: pre-wrap;
-  max-height: 160px;
-  overflow-y: auto;
-}
-
 .thread-git-find-bar {
   position: sticky;
   top: var(--thread-git-head);

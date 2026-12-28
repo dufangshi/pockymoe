@@ -94,7 +94,7 @@ export interface ThreadGitPanelProps {
   onAskAgent?: ((prompt: string) => void) | undefined;
   running?: boolean;
   canWrite?: boolean;
-  onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
+  onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote, options?: import('@pockymoe/thread-ui').InsertQuoteOptions) => boolean) | undefined;
   onViewThread?: (() => void) | undefined;
   onOpenFile?: ((path: string) => void) | undefined;
   onOpenThread?: ((threadId: string) => void) | undefined;
@@ -110,7 +110,8 @@ export interface ThreadGitPanelProps {
   }) => ReactNode) | undefined;
   /** Open the PR view on this pull request (a thread link with `?pr=`). */
   initialPullRequest?: string | undefined;
-  deliveryTarget?: {path:string} | null;
+  /** A file to show among the uncommitted changes, and a line in it. */
+  deliveryTarget?: {path:string; key?: number; at?: { line: number; side: 'old' | 'new' } | undefined} | null;
   deviceId?: string | null | undefined;
   /** True when Relay reports this device offline or realtime connection is down. */
   deviceOffline?: boolean | undefined;
@@ -1173,6 +1174,7 @@ export function ThreadGitPanel({
     revealed.current = deliveryTarget;
     setSelectedFile({area:entry.area, path:entry.path}); setOpened(true);
   }, [flatNavigationList, isUncommitted, topView, deliveryTarget]);
+  const revealLine = useMemo(() => deliveryTarget?.at ? { path: deliveryTarget.path, ...deliveryTarget.at, key: deliveryTarget.key ?? 1 } : undefined, [deliveryTarget]);
   const activeFileStat = activeFileEntry?.stat
     ?? (selectedFile && parsed?.files.length === 1 ? parsed.files[0] : undefined);
   const activeOldPath = activeFileEntry?.originalPath
@@ -2749,6 +2751,7 @@ export function ThreadGitPanel({
                             onSelect={path => chooseFromPatch(path, 'index')}
                             onReviewQuote={onReviewQuote}
                             onViewThread={onViewThread}
+                            reveal={revealLine}
                             onOpenFile={onOpenFile}
                             split={Boolean(preferences.split)}
                             collapsed={Boolean(preferences.collapsed)}
@@ -2792,6 +2795,7 @@ export function ThreadGitPanel({
                             onSelect={path => chooseFromPatch(path, 'worktree')}
                             onReviewQuote={onReviewQuote}
                             onViewThread={onViewThread}
+                            reveal={revealLine}
                             onOpenFile={onOpenFile}
                             split={Boolean(preferences.split)}
                             collapsed={Boolean(preferences.collapsed)}
@@ -2836,6 +2840,7 @@ export function ThreadGitPanel({
                     onSelect={chooseFromPatch}
                     onReviewQuote={onReviewQuote}
                     onViewThread={onViewThread}
+                            reveal={revealLine}
                     onOpenFile={onOpenFile}
                     split={Boolean(preferences.split)}
                     collapsed={Boolean(preferences.collapsed)}

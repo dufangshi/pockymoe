@@ -20,7 +20,6 @@
 }
 
 .thread-git-diff-notice,
-.thread-git-quote-notice,
 .thread-git-rename-banner {
   display: flex;
   align-items: center;
@@ -34,8 +33,7 @@
   line-height: 1.4;
 }
 
-.thread-git-diff-notice-text,
-.thread-git-quote-notice-text {
+.thread-git-diff-notice-text {
   flex: 1 1 180px;
   min-width: 0;
 }
@@ -67,16 +65,6 @@
   .thread-git-diff-notice-action:hover {
     background: var(--theme-hover);
   }
-}
-
-.thread-git-quote-notice {
-  background: var(--status-success-bg, var(--theme-surface));
-  color: var(--theme-fg);
-}
-
-.thread-git-quote-notice-icon {
-  flex: none;
-  color: var(--status-success-fg);
 }
 
 .thread-git-rename-banner {
@@ -130,8 +118,9 @@
   font-style: italic;
 }
 
+/* Over the line's own color: a removed line stays a removed one. */
 .thread-git-row[data-comment-range] {
-  background: color-mix(in oklch, var(--theme-accent-solid) 16%, transparent);
+  background-image: linear-gradient(color-mix(in srgb, var(--theme-fg) 9%, transparent) 0 0);
 }
 
 .thread-git-row:has([data-match='true']) {
@@ -210,6 +199,7 @@
   opacity: 1;
 }
 
+
 @media (hover: hover) and (pointer: fine) {
   .thread-git-line-add {
     position: absolute;
@@ -227,7 +217,7 @@
     background: var(--theme-panel);
   }
 
-  .thread-git-line-add:hover {
+  .thread-git-row .thread-git-line-add:hover {
     opacity: 1;
     border-color: var(--theme-accent-solid);
     background: var(--theme-accent-solid);
@@ -235,16 +225,21 @@
   }
 }
 
+.thread-git-row[data-comment-range] .thread-git-line-add {
+  border-color: var(--theme-accent-solid);
+  background: var(--theme-accent-solid);
+  color: var(--theme-accent-fg, #fff);
+}
+
 @media (hover: none), (pointer: coarse) {
   .thread-git-line-add {
     opacity: 0.55;
   }
 
-  .thread-git-line-add::after {
-    content: '';
-    position: absolute;
-    inset: -9px -8px;
-  }
+  /* The whole gutter is the target: rows are too close together for a taller one,
+     which would take the taps of the lines above and below. */
+  .thread-git-gutter[data-quoting] { cursor: pointer; }
+  .thread-git-gutter[data-quoting]:active { background: color-mix(in oklch, var(--theme-accent-solid) 24%, transparent); }
 }
 
 /* Override base .thread-git-line padding/bg inside .thread-git-row so sign + code stay cleanly aligned. */
@@ -316,13 +311,17 @@
   }
 
   .thread-git-review[data-split] .thread-git-hunk-line,
-  .thread-git-review[data-split] .thread-git-annotation,
+  .thread-git-review[data-split] .thread-git-under,
   .thread-git-review[data-split] .thread-git-row {
     grid-column: 1 / -1;
     min-width: 0;
     max-width: 100%;
     overflow: hidden;
   }
+
+  .thread-git-review[data-split] .thread-git-under { position: static; width: auto; overflow: visible; }
+  .thread-git-review[data-split] .thread-git-under[data-side='old'] { grid-column: 1; }
+  .thread-git-review[data-split] .thread-git-under[data-side='new'] { grid-column: 2; }
 
   .thread-git-review[data-split] .thread-git-row[data-row-kind='del'] {
     grid-column: 1;
@@ -354,13 +353,17 @@
   }
 
   .thread-git-review[data-split] .thread-git-hunk-line,
-  .thread-git-review[data-split] .thread-git-annotation,
+  .thread-git-review[data-split] .thread-git-under,
   .thread-git-review[data-split] .thread-git-row {
     grid-column: 1 / -1;
     min-width: 0;
     max-width: 100%;
     overflow: hidden;
   }
+
+  .thread-git-review[data-split] .thread-git-under { position: static; width: auto; overflow: visible; }
+  .thread-git-review[data-split] .thread-git-under[data-side='old'] { grid-column: 1; }
+  .thread-git-review[data-split] .thread-git-under[data-side='new'] { grid-column: 2; }
 
   .thread-git-review[data-split] .thread-git-row[data-row-kind='del'] {
     grid-column: 1;
@@ -384,55 +387,37 @@
   }
 }
 
-/* 2. Comment / Quote-in-thread dialog (G1-18) */
-.thread-git-comment-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.thread-git-comment-form .path-chip {
-  align-self: flex-start;
-  max-width: 100%;
-}
-
-.thread-git-comment-form .path-chip-tail {
-  max-width: none;
-}
-
-.thread-git-comment-hint {
-  margin: 0;
-  color: var(--theme-fg-muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.thread-git-comment-input {
-  display: block;
-  width: 100%;
-  min-height: 92px;
-  max-height: 240px;
-  padding: 8px 10px;
-  border: 1px solid var(--theme-border-strong, var(--theme-border));
-  border-radius: 6px;
-  background: var(--theme-surface);
-  color: var(--theme-fg);
-  font: inherit;
-  font-size: 13px;
-  line-height: 1.5;
-  resize: vertical;
+/* 2. What is written under a line: comments waiting in the composer, the comment
+   being written, a review's threads and drafts. The diff scrolls sideways; this
+   stays in view, as wide as the diff's box (in split view, as its side). */
+.thread-git-under {
+  position: sticky;
+  left: 0;
   box-sizing: border-box;
+  width: 100cqw;
+  max-width: 100%;
+  white-space: normal;
 }
 
-.thread-git-comment-input::placeholder {
-  color: var(--theme-fg-muted);
+.thread-git-under > .line-notes {
+  position: static;
+  width: auto;
 }
 
-.thread-git-comment-input:focus-visible {
-  outline: 2px solid var(--theme-accent-solid);
-  outline-offset: -1px;
-  border-color: var(--theme-accent-solid);
+.thread-git-note-adrift {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--theme-border);
+}
+
+.thread-git-note-adrift > .path-chip { justify-self: start; max-width: 100%; }
+
+.thread-git-view-message { justify-self: start; }
+
+/* Beside the conversation the message is in view already. */
+@media (min-width: 640px) {
+  .thread-git-view-message { display: none; }
 }
 
 /* 3. Compare with base searchable branch picker (G1-19) */
@@ -838,9 +823,6 @@
     max-width: none;
   }
 
-  .thread-git-comment-input {
-    font-size: 16px;
-  }
 
   .thread-git-view-toggle {
     width: 34px;
@@ -858,7 +840,6 @@
   .thread-git-diff-notice-action,
   .thread-git-line-add,
   .thread-git-hunk-reason,
-  .thread-git-comment-input,
   .thread-git-compare-trigger,
   .thread-git-compare-option,
   .thread-git-view-toggle,

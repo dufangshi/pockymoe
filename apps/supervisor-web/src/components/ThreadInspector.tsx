@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNod
 import { useLocation, useNavigate } from 'react-router-dom';
 import { AppWindow, CalendarClock, Code2, Eye, FolderOpen, Frame, GitBranch, Globe, PanelRight, RotateCw } from 'lucide-react';
 import type { WebPanelContribution, WorkbenchInspector, WorkbenchToolPanel } from '@pockymoe/thread-ui';
-import { StatusMark } from '@pockymoe/thread-ui';
+import { QuoteScopeContext, StatusMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto } from '@pockymoe/shared';
 import { environmentText as et } from '../lib/environmentI18n';
@@ -79,6 +79,7 @@ export function useThreadInspector({
   webPreview,
   closeFiles,
   onReviewQuote,
+  quoteScope,
   onAskAgent,
   onOpenFile,
 }: {
@@ -87,7 +88,9 @@ export function useThreadInspector({
   deviceOffline?: boolean | undefined;
   deviceLabel?: string | undefined;
   onAskAgent?: ((prompt: string) => void) | undefined;
-  onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
+  onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote, options?: import('@pockymoe/thread-ui').InsertQuoteOptions) => boolean) | undefined;
+  /** The conversation's quoting: comments waiting in its composer show in the diffs. */
+  quoteScope?: import('@pockymoe/thread-ui').QuoteScope | null | undefined;
   onOpenFile?: ((path: string) => void) | undefined;
   canManage: boolean;
   gitAvailable: boolean;
@@ -108,7 +111,7 @@ export function useThreadInspector({
   inspector: WorkbenchInspector | null;
   filesHeaderActions: ReactNode;
   /** With a path (empty: none in particular) the view goes to what it names. */
-  openDock(view: DockBuiltInView, path?: string): void;
+  openDock(view: DockBuiltInView, path?: string, at?: { line: number; side: 'old' | 'new' }): void;
   openDshConsole(): void;
 } {
   const { locale } = useI18n();
@@ -253,7 +256,7 @@ export function useThreadInspector({
   };
 
   const scope = `${deviceId ?? 'local'}:${thread?.id ?? ''}`;
-  const [link, setLink] = useState<{scope:string; panel:DockBuiltInView; path:string; key:number} | null>(null);
+  const [link, setLink] = useState<{scope:string; panel:DockBuiltInView; path:string; key:number; at?: { line: number; side: 'old' | 'new' } | undefined} | null>(null);
   const target = link?.scope === scope && link.panel === shown ? link : null;
   useEffect(() => { if (!target) setLink(null); }, [target]);
   const inspector: WorkbenchInspector | null = shown && thread ? {
@@ -287,7 +290,7 @@ export function useThreadInspector({
     // thread's diff, request, schedules scope or decision target.
     content: <Suspense fallback={<div className="product-skeleton h-24" aria-busy="true" />}>
       {shown === 'git'
-      ? <ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} deliveryTarget={target} initialPullRequest={target ? undefined : pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
+      ? <QuoteScopeContext.Provider value={quoteScope ?? null}><ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} deliveryTarget={target} initialPullRequest={target ? undefined : pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} /></QuoteScopeContext.Provider>
       : shown === 'web' && deviceId && webPreview
         ? <SitePreview key={`${scope}:${webPreview.delivery?.id ?? ''}`} deviceId={deviceId} {...webPreview} />
       : shown === 'schedules'
@@ -312,9 +315,9 @@ export function useThreadInspector({
 
   return {
     toolPanels,
-    openDock: (panel, path) => {
+    openDock: (panel, path, at) => {
       if (!builtInViews.includes(panel) || (filesOpen && closeFiles() === false)) return;
-      setLink(path !== undefined ? {scope, panel, path, key: Date.now()} : null);
+      setLink(path !== undefined ? {scope, panel, path, at, key: Date.now()} : null);
       setView(panel);
     },
     inspector,

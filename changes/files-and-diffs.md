@@ -2,6 +2,10 @@ Summary: Files, diffs and the terminal are easier to read and act on
 New: **Changed words stand out in diffs.** In the conversation, on request cards
   and in the Git panel, the words that changed within a line have a deeper
   background.
+New: **Comments on diff lines.** Press + on a line in the Git panel or in the
+  conversation's diffs (tap its number on a phone) and write under it. Comments
+  collect with your quotes as annotations in the prompt.
+New: Annotations can be sent to another thread from their ⋯ menu.
 New: **The file tree shows what changed.** Files with uncommitted changes carry
   the same letter as in Git, and folders with changes inside a small dot.
 New: **Uncommitted changes at a glance.** The tab bar (on a phone, More) shows how

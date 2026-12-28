@@ -728,10 +728,10 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   });
   await addedLine.dispatchEvent('mouseup');
   await dock.getByRole('button', { name: 'Quote in thread', exact: true }).click();
-  await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Review this change');
-  await page.getByRole('button', { name: 'Add to message', exact: true }).click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
-  await expect(dock.getByTestId('git-quote-notice')).toContainText('Added to message (src/main.rs:2)');
+  await dock.getByRole('textbox', { name: 'Quote in thread src/main.rs:2', exact: true }).fill('Review this change');
+  await dock.getByRole('button', { name: 'Add', exact: true }).click();
+  // The comment stays under its line until the prompt is sent.
+  await expect(dock.locator('.line-note-text')).toHaveText('Review this change');
   await page.getByTestId('workbench-close-inspector').click();
   // The quote joins the composer's annotation stack; its excerpt names the file and lines.
   await expect(page.locator('.composer-quote-stack-open')).toBeVisible();
