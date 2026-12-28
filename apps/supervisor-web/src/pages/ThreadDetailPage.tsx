@@ -1319,7 +1319,7 @@ export function ThreadDetailPage() {
   const openDelivery = (item: Delivery, target?: FileView) => {
     if (!detail || !deliveryThread || sideChat.opening || !focusPane('primary')) return;
     if (item.kind === 'dock') {
-      threadInspector.openDock(item.presentation, item.path);
+      threadInspector.openDock(item.presentation, item.path || undefined);
       return;
     }
     if (item.kind === 'site') {
@@ -4652,9 +4652,17 @@ export function ThreadDetailPage() {
       turns: prependTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
     } : current);
   }, [id, relayRouteDeviceId]);
+  // A finished turn's files that are still uncommitted open in this thread's Git panel.
+  const openInGitRef = useRef<(path?: string) => void>(() => {});
+  openInGitRef.current = path => {
+    const root = gitChanges?.get()?.root;
+    threadInspector.openDock('git', root && path?.startsWith(`${root}/`) ? path.slice(root.length + 1) : '');
+  };
+  const fileChanges = useMemo(() => gitChanges ? { source: gitChanges, open: (path?: string) => openInGitRef.current(path) } : null, [gitChanges]);
   const surfaceAdapter = useMemo(
     () => ({
       openThread,
+      ...(fileChanges ? { fileChanges } : {}),
       onQuoteScope: registerGitQuoteScope,
       // The selection's second segment is the quick ask; side chats stay in the thread tools.
       ...(quickAskOffered ? { quickAsk: quickAsk.begin } : {}),
@@ -4686,6 +4694,7 @@ export function ThreadDetailPage() {
       ...(terminalAvailable ? { shell: localShellAdapter } : {}),
     }),
     [
+      fileChanges,
       registerGitQuoteScope, revealQuoteTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
       canForkAtTurn,
       onForkTurn,
@@ -4894,7 +4903,7 @@ export function ThreadDetailPage() {
         inspector: threadInspector.inspector,
         storageFailed: workbenchPresentation.storageFailed,
       }, subscriptionUsage, subscriptionUsageModel, statusActions: detail ? <><ThreadSubagentsControl key={`subagents-${detail.thread.id}`} detail={detail} /><UnscopedOnly><ThreadWatchesControl key={`watches-${detail.thread.id}`} thread={detail.thread} />{relayThreadIsOwner && <ThreadSourceLinksControl key={`source-links-${relayRouteDeviceId}:${detail.thread.id}`} threadId={detail.thread.id} deviceId={relayRouteDeviceId} refreshKey={detail.thread.updatedAt} />}</UnscopedOnly><ThreadPluginsControl key={`plugins-${detail.thread.id}`} readOnly={!relayThreadCanControl} {...(relayThreadIsOwner ? {} : { hiddenPluginIds: [TERMINAL_PLUGIN_ID] })} />{relayThreadIsOwner && !hostScope && !detail.thread.sideOfThreadId && <SideChatsControl key={`side-chats-${relayRouteDeviceId ?? 'local'}:${detail.thread.id}`} count={detail.thread.sideChatCount ?? 0} activeId={referenceShown && referenceIsSide ? referenceId : null} load={sideChat.load} onAsk={() => sideChat.ask()} onOpen={thread => { selectSplitThread({ deviceId: null, workspaceId: thread.workspaceId, threadId: thread.id, title: thread.title }); sideChat.bringForward(); }} onDelete={async thread => { await sideChat.remove(thread); setDetail(current => current && current.thread.id === id ? { ...current, thread: { ...current.thread, sideChatCount: Math.max(0, (current.thread.sideChatCount ?? 1) - 1) } } : current); }} />}<WorkbenchThreadPicker deviceId={relayRouteDeviceId} workspaceId={detail.workspace.id} threadId={detail.thread.id} threads={threads} navigationThreads={[...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads]} reference={referenceId ? {deviceId: referenceDevice === 'local' ? null : referenceDevice, threadId:referenceId} : null} splitActive={referenceShown} onSelect={selectSplitThread} onRestore={() => changePresentation({mode:'thread'})} onClose={() => changePresentation({mode:'focus'})} onCollaboration={() => changePresentation({mode:'collaboration'})} /></> : null, renderThreadMenu: (thread, context, row) => <RecentThreadMenu thread={thread} context={context} row={row} currentKey={workbenchNavigation.currentKey} onFavorite={workbenchNavigation.onToggleThreadFavorite} onRenamed={workbenchNavigation.onThreadRenamed} onRemoved={workbenchNavigation.onThreadRemoved} hrefAfterRemoving={workbenchNavigation.hrefAfterRemoving} onNavigate={navigate} />, harnessSessionId: detail?.thread.providerSessionId ?? null, harnessSessionUrl: detail?.thread.providerSessionId && (detail.thread.provider === 'codex' || detail.thread.agentId === 'codex') ? `codex://threads/${encodeURIComponent(detail.thread.providerSessionId)}` : null, activeView: toolsTerminalOpen ? 'shell' : 'chat', terminalEnabled: toolsTerminalAvailable, onViewChange: view => { if (view === 'shell') toggleTerminal(); },
-        toolPanels: [...threadInspector.toolPanels, ...(quickAskOffered && phoneWidth ? [{ id: 'quick-ask', label: translate('workbench.quickAsk'), tooltip: quickAskMark?.label ?? translate('workbench.quickAskOpen'), icon: <MessageCircleQuestion data-icon="quick-ask" />, active: quickAsk.open, onToggle: () => { if (quickAsk.open) quickAsk.close(); else quickAsk.begin(); }, ...(quickAskMark ? { attention: quickAskMark.status } : {}) }] : []), ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigateFromWorkbench, onPrefetchThread: prefetchThread, onSearch: () => setSearchOpen(true), searchOpen, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
+        ...(fileChanges ? { changes: fileChanges } : {}), toolPanels: [...threadInspector.toolPanels, ...(quickAskOffered && phoneWidth ? [{ id: 'quick-ask', label: translate('workbench.quickAsk'), tooltip: quickAskMark?.label ?? translate('workbench.quickAskOpen'), icon: <MessageCircleQuestion data-icon="quick-ask" />, active: quickAsk.open, onToggle: () => { if (quickAsk.open) quickAsk.close(); else quickAsk.begin(); }, ...(quickAskMark ? { attention: quickAskMark.status } : {}) }] : []), ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigateFromWorkbench, onPrefetchThread: prefetchThread, onSearch: () => setSearchOpen(true), searchOpen, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
         deviceLabel={relayRouteDeviceId ?? searchLabels.localDevice}
         allowGlobal={!hostScope && (relayThreadIsOwner || (relayAccess?.scope === 'device' && (relayAccess.threadAccess === 'read' || relayAccess.threadAccess === 'control')))}
         onNavigate={(match, query) => {

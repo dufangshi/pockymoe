@@ -1161,6 +1161,8 @@ export function ThreadGitPanel({
   useEffect(() => {
     if (!deliveryTarget) return;
     revealed.current = null;
+    // Links are to the thread's own checkout, whichever one was looked at last.
+    if (primaryExistingCopy) selectCopy(primaryExistingCopy.id);
     setTopView('changes'); setScope({kind:'uncommitted'}); setCommit(null);
     setSelectedFile(null); setOpened(false);
   }, [deliveryTarget]);

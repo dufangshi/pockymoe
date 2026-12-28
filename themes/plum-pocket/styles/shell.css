@@ -640,6 +640,8 @@
 :theme .matter-tabs-row .matter-toolbar-toggle { --plum-icon: var(--plum-icon-tools); }
 /* Notifications bell and the online count sit on the chrome in both modes. */
 :theme .thread-ui-shell .matter-workbench .matter-tabs-end > button { color: var(--plum-chrome-soft); }
+/* Its colours are those of a dark surface: the chrome is dark in both modes. */
+:theme .thread-ui-shell .matter-workbench .matter-tabs-end > .changes-button { color-scheme: dark; }
 :theme .thread-ui-shell .matter-workbench .matter-tabs-end > button[aria-expanded='true'] { color: var(--plum-chrome-fg); }
 :theme .thread-ui-shell .matter-workbench .matter-tabs-end .matter-connection { color: var(--plum-chrome-muted); }
 @media (hover: hover) { :theme .thread-ui-shell .matter-workbench .matter-tabs-end > button:hover { color: var(--plum-chrome-fg); background: var(--plum-chrome-hover); } }

@@ -107,6 +107,7 @@ export function useThreadInspector({
   toolPanels: WorkbenchToolPanel[];
   inspector: WorkbenchInspector | null;
   filesHeaderActions: ReactNode;
+  /** With a path (empty: none in particular) the view goes to what it names. */
   openDock(view: DockBuiltInView, path?: string): void;
   openDshConsole(): void;
 } {
@@ -313,7 +314,7 @@ export function useThreadInspector({
     toolPanels,
     openDock: (panel, path) => {
       if (!builtInViews.includes(panel) || (filesOpen && closeFiles() === false)) return;
-      setLink(path ? {scope, panel, path, key: Date.now()} : null);
+      setLink(path !== undefined ? {scope, panel, path, key: Date.now()} : null);
       setView(panel);
     },
     inspector,
