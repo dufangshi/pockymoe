@@ -1303,6 +1303,8 @@ export interface ThreadHistoryItemDto {
   transcriptOrder?: number | null;
   sourceTurnId?: string | null;
   origin?: string | null;
+  /** Set on what a native sub-agent did: the tool call that started it. */
+  parentToolCallId?: string | null;
   /** A harness notice's level (`origin: 'sessionNotice'`). */
   severity?: 'info' | 'warning' | 'error' | null;
   taskStatus?: string | null;

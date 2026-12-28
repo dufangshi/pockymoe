@@ -236,7 +236,7 @@ it('sends paused prompts on and sets the usage limit switch on the thread\'s dev
 });
 
 it('tells a send that got no answer from one that was refused', () => {
-  const refused = (status: number) => new ApiError(status, { code: 'x', message: 'x' });
+  const refused = (status: number) => new ApiError(status, { code: 'conflict', message: 'x' });
   expect([new TypeError('Failed to fetch'), refused(502), refused(504)].map(sendWasNotAnswered)).toEqual([true, true, true]);
   expect([new Error('x'), refused(400), refused(409), refused(500)].map(sendWasNotAnswered)).toEqual([false, false, false, false]);
 });

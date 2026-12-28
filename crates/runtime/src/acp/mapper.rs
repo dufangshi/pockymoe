@@ -600,6 +600,26 @@ impl TurnMapper {
                         item.created_at = Some(created_at);
                     }
                     item.sequence = existing_sequence.or_else(|| Some(self.next_sequence()));
+                    if item.kind == "agentToolCall"
+                        && item
+                            .status
+                            .as_deref()
+                            .is_some_and(|status| status != "running")
+                    {
+                        // When the agent was done: its row tells how long it worked.
+                        let ended = self
+                            .tools
+                            .iter()
+                            .find(|candidate| candidate.id == item.id)
+                            .and_then(|candidate| candidate.extra.get("updatedAt").cloned())
+                            .unwrap_or_else(|| {
+                                Value::String(created_at.clone().unwrap_or_else(|| {
+                                    chrono::Utc::now()
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                                }))
+                            });
+                        item.extra.insert("updatedAt".into(), ended);
+                    }
                     if let Some(existing) = self
                         .tools
                         .iter_mut()
@@ -614,11 +634,10 @@ impl TurnMapper {
                         if matches!(status.as_str(), "completed" | "failed" | "interrupted") {
                             self.subagents.remove(tool_id);
                         } else {
-                            let name = payload
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .or_else(|| payload.get("title").and_then(Value::as_str))
-                                .map(str::to_string);
+                            // The title says what this agent does; the tool's name
+                            // ("Task") is the same for all of them.
+                            let name = nonempty_string(payload.get("title"))
+                                .or_else(|| nonempty_string(payload.get("name")));
                             let started_at = existing_created_at
                                 .clone()
                                 .or_else(|| item.created_at.clone())

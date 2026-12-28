@@ -13,6 +13,8 @@ Changed: Messages you queued no longer run by themselves after you stop a task o
   They wait above the message box; send them on, edit them or clear them.
 New: When a usage limit ends a task, the thread shows when it resets and can continue by
   itself then, if you switch that on.
+New: Each subagent is one line in the conversation: its task, what it is doing now and for
+  how long. Its own commands are inside, and its name opens its window.
 Changed: A turn that failed or was interrupted says so on its work line, and the latest
   failed one has a Retry button.
 Fixed: A message whose confirmation got lost was reported as not sent, and sending it

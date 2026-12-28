@@ -8,6 +8,13 @@ support mouse hover and touch. The panel refreshes every three seconds while
 open; running children keep the toolbar count fresh even after their parent turn
 finishes. Hidden pages pause reads and refresh when visible again.
 
+In the transcript each subagent is one row: its task, what it does now (or what it
+did), its time and its state. Operations a harness reports with `parentToolCallId`
+are drawn inside that row instead of among the main agent's own
+(`timeline/subagents.ts`); Codex children report none, so their row shows the latest
+activity from the list below. Selecting the name opens this window at that agent:
+the Web's control publishes its list to the transcript through `SubagentDirectory`.
+
 ## Data sources and API
 
 The device Supervisor reads the native session files without starting, resuming
