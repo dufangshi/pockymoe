@@ -78,6 +78,19 @@ it('keeps the browser and the account in the window: a device\'s own tabs are on
   expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Preferences', 'Notifications', 'Plugins']);
 });
 
+it('heads each tab of the window with where it is kept, naming the device Plugins act on', async () => {
+  open('/desktop/devices/device-0', 'preferences');
+  expect(await screen.findByText(': MacBook Pro')).toBeVisible();
+  expect(screen.getAllByRole('tab').map(tab => tab.getAttribute('aria-describedby')).map(id => document.getElementById(id!)!.textContent))
+    .toEqual(['This browser', 'Account', 'Device: MacBook Pro']);
+});
+
+it('needs no heading where every tab is one device\'s', () => {
+  devicePage('/desktop/devices/device-0', 'general');
+  expect(screen.getAllByRole('tab').length).toBeGreaterThan(5);
+  expect(document.querySelector('.settings-group-label')).toBeNull();
+});
+
 it('reads and saves workspace defaults on the device whose page is open, not the remembered one', async () => {
   devicePage('/desktop/devices/device-0', 'workspace');
   const field = await screen.findByLabelText('Dev home');

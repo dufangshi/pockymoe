@@ -20,3 +20,6 @@ Changed: **The new-thread window starts with your message.** The prompt box come
 Changed: Closing the new-thread window asks first when you have written a prompt.
 Fixed: Opening a search result far back in a thread put it above newer parts out of
   order and hid that turns were missing; the gap is now shown and can be loaded.
+Changed: **Settings say where they are kept.** The tabs stand under "This browser",
+  "Account" and "Device: name". Without a relay, model prices moved to Upstreams and
+  the Device tab is now called Supervisor.

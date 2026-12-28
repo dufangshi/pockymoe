@@ -26,12 +26,13 @@ import {
   PhoneHandChoice,
   SettingsPanels,
   SettingsDialog,
+  type SettingsGroup,
   type SettingsSection,
 } from '@pockymoe/thread-ui';
 import { useAppShellNav } from './AppShellNavContext';
 import { themeOptions } from './appShellNavigationModel';
 import { PluginsSettings } from './PluginsSettings';
-import { DeviceSettingsLink, SettingsDeviceBar } from './SettingsDeviceBar';
+import { DeviceSettingsLink, SettingsDeviceBar, usePortalDevices } from './SettingsDeviceBar';
 import { WorkspaceDefaultsSettings } from './WorkspaceDefaultsSettings';
 import { VsCodeTunnelSettings } from './VsCodeTunnelSettings';
 
@@ -246,7 +247,10 @@ export function AppShellSettingsDialog({
             </section>
           )}
           {section === 'plugins' && !target.missing && <PluginsSettings deviceId={target.deviceId} />}
-          {section === 'preferences' && !hostScope && !relayModeActive() && (
+          {section === 'workspace' && !target.missing && <WorkspaceDefaultsSettings key={target.deviceId ?? 'local'} deviceId={target.deviceId} />}
+          {section === 'upstreams' && !target.missing && <UpstreamsSettings deviceId={target.deviceId} />}
+          {/* Kept on this Supervisor, so it stands with the device's tabs; with a relay, prices are the account's (Account page). */}
+          {section === 'upstreams' && !hostScope && !relayModeActive() && (
             <details className="settings-detail">
               <summary>{translate("files.modelPricing")}</summary>
               <div>
@@ -254,9 +258,6 @@ export function AppShellSettingsDialog({
               </div>
             </details>
           )}
-
-          {section === 'workspace' && !target.missing && <WorkspaceDefaultsSettings key={target.deviceId ?? 'local'} deviceId={target.deviceId} />}
-          {section === 'upstreams' && !target.missing && <UpstreamsSettings deviceId={target.deviceId} />}
           {section === 'templates' && !target.missing && <ThreadTemplatesSettings key={target.deviceId ?? 'local'} deviceId={target.deviceId ?? null} />}
           {section === 'sourceControl' && !target.missing && <SourceControlSettings {...(target.deviceId !== undefined ? { deviceId: target.deviceId } : {})} />}
           {section === 'resources' && !target.missing && <HarnessResourceSettings deviceId={target.deviceId} />}
@@ -314,8 +315,34 @@ export function appSettingsSections({ scoped = false }: { scoped?: boolean } = {
   const relay = relayModeActive();
   return settingsSectionList({ scoped }).filter(section => scoped || !relay || !DEVICE_PAGE_SECTIONS.includes(section.id)).map((section) => ({
     ...section,
+    // Two tabs of a hub need no headings.
+    ...(scoped ? {} : { group: settingsGroup(section.id, relay) }),
     content: <AppShellSettingsDialog embedded section={section.id} />,
   }));
+}
+
+/**
+ * Where a tab's settings are kept (§15). Notifications belong to the account; without
+ * a relay the account is this Supervisor's own, so they are the device's like the rest.
+ */
+function settingsGroup(id: string, relay: boolean): SettingsGroup {
+  if (id === 'preferences') return { id: 'browser', label: translate('settings.groupBrowser') };
+  if (id === 'notifications' && relay) return { id: 'account', label: translate('settings.groupAccount'), title: translate('settings.accountScope') };
+  return { id: 'device', label: <DeviceGroupLabel /> };
+}
+
+/** "Device: mac": this machine, or the device chosen for Plugins in Relay mode. */
+function DeviceGroupLabel() {
+  useI18n();
+  const relay = relayModeActive();
+  const target = useSettingsDevice();
+  const { data: devices } = usePortalDevices(relay);
+  const local = useLocalDeviceName(!relay);
+  const name = relay ? devices?.find(device => device.id === target.deviceId)?.name : local;
+  return <>
+    <span>{translate('settings.groupDevice')}</span>
+    {name ? <span className="settings-group-name" title={name}>{translate('settings.groupDeviceName', { device: name })}</span> : null}
+  </>;
 }
 
 /** The Settings tab of a device's page and the device settings window: the device's
@@ -325,8 +352,7 @@ export function deviceSettingsSections(deviceId: string, general: ReactNode): Se
   const byId = (id: string) => sections.find(section => section.id === id)!;
   return [
     { id: 'general', label: translate('devices.settingsGeneral'), description: translate('devices.settingsGeneralDescription'), content: general },
-    // "Supervisor" here: the window or page already names the device.
-    { ...byId('device'), label: 'Supervisor', content: <AppShellSettingsDialog key={deviceId} embedded section="device" deviceId={deviceId} /> },
+    { ...byId('device'), content: <AppShellSettingsDialog key={deviceId} embedded section="device" deviceId={deviceId} /> },
     ...DEVICE_PAGE_SECTIONS.filter(id => id !== 'device').map(id => ({
       ...byId(id),
       content: <AppShellSettingsDialog key={deviceId} embedded section={id} deviceId={deviceId} />,
@@ -345,7 +371,6 @@ function settingsSectionList({ scoped }: { scoped: boolean }): Omit<SettingsSect
       id: 'notifications',
       label: translate('settings.notificationsTab'),
       description: translate('settings.notificationsDescription'),
-      account: true,
     },
     {
       id: 'harnesses',
@@ -380,7 +405,8 @@ function settingsSectionList({ scoped }: { scoped: boolean }): Omit<SettingsSect
     },
     {
       id: 'device',
-      label: translate("files.device"),
+      // "Device" already heads the group, names the window or names the page.
+      label: scoped ? translate("files.device") : 'Supervisor',
       description: translate("files.supervisorMaintenanceAndReusableDeviceTemplates"),
     },
     {
@@ -414,6 +440,18 @@ function settingsSectionList({ scoped }: { scoped: boolean }): Omit<SettingsSect
 let localName: string | null = null;
 let localNameRequest: Promise<string | null> | null = null;
 
+function useLocalDeviceName(enabled: boolean) {
+  const [name, setName] = useState(localName);
+  useEffect(() => {
+    if (!enabled || localName) return;
+    let alive = true;
+    localNameRequest ??= fetchStorageOverview().then(overview => overview.deviceName || null).catch(() => { localNameRequest = null; return null; });
+    void localNameRequest.then(value => { localName = value; if (alive) setName(value); });
+    return () => { alive = false; };
+  }, [enabled]);
+  return name;
+}
+
 /**
  * What the settings window shows around its tabs, for the app shell's window and
  * the thread page's: in Relay mode one line to the device's own settings page;
@@ -423,14 +461,7 @@ export function useAppSettingsChrome(): { title: string | undefined; description
   useI18n();
   const relay = relayModeActive();
   const hostScope = useHostScope();
-  const [name, setName] = useState(localName);
-  useEffect(() => {
-    if (relay || hostScope || localName) return;
-    let alive = true;
-    localNameRequest ??= fetchStorageOverview().then(overview => overview.deviceName || null).catch(() => { localNameRequest = null; return null; });
-    void localNameRequest.then(value => { localName = value; if (alive) setName(value); });
-    return () => { alive = false; };
-  }, [relay, hostScope]);
+  const name = useLocalDeviceName(!relay && !hostScope);
   return {
     title: !relay && !hostScope && name ? `${translate('files.settings')} · ${name}` : undefined,
     // In Relay mode the window holds this browser's and the account's settings only.

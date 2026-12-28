@@ -433,6 +433,9 @@
      key on the title. Lower, it hung over the 「设备设置」 row below and took its taps. */
   :theme .thread-graph-dialog.thread-graph-settings-dialog > [data-slot='dialog-close'] { top: 4px; margin-top: 0; }
   :theme .settings-navigation { gap: 0; padding: 4px 8px; overflow-x: hidden; }
+  /* Grouped tabs leave no room for every icon at once: the row scrolls, and says +N. */
+  :theme .settings-navigation:has(.settings-group-label) { overflow-x: auto; }
+  :theme .settings-navigation:has(.settings-group-label) [role='tab'] { flex-basis: 44px; min-width: 44px; }
   :theme .settings-navigation [role='tab'] {
     position: relative;
     flex: 1 1 0;
@@ -441,7 +444,7 @@
     min-height: 44px;
     padding: 0;
   }
-  :theme .settings-navigation [role='tab'] > span:not(.settings-account-mark) {
+  :theme .settings-navigation [role='tab'] > span {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -449,8 +452,6 @@
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  :theme .settings-navigation [role='tab'] > .settings-account-mark { position: absolute; top: 3px; right: 1px; width: 12px; height: 12px; margin: 0; }
-  :theme .settings-account-mark svg { width: 11px; height: 11px; }
   :theme .settings-navigation [role='tab']::before { width: 18px; height: 18px; }
   :theme .settings-navigation [role='tab'][aria-selected='true'] { background: transparent; }
   :theme .settings-navigation [role='tab'][aria-selected='true']::after {

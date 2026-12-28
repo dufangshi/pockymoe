@@ -61,7 +61,7 @@ With network access, setup prints the address to use, such as
 `http://192.168.1.20:8787`. Anyone who can reach that address can use Pockymoe
 until you set a passcode:
 
-1. Open **Settings → Device → Access passcode**.
+1. Open **Settings → Supervisor → Access passcode**.
 2. Enter a passcode (at least 4 characters) and choose **Turn on**.
 
 Other browsers then sign in once with the passcode; the browser that set it stays
@@ -88,7 +88,7 @@ the connection is plain HTTP; to use Pockymoe from outside your network, use a
 
 ## Updates
 
-**Settings → Device → Check for updates** installs the latest release and restarts
+**Settings → Supervisor → Check for updates** installs the latest release and restarts
 Pockymoe, like on relay devices. Rerunning the setup command does the same.
 
 ## Together with a relay device

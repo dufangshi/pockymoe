@@ -54,7 +54,7 @@ raw token records are unchanged.
 Existing device overrides can be imported from the selected device in Account
 settings. Import keeps existing account overrides and retains the original local
 configuration. Standalone local mode continues to edit prices in
-Settings → Preferences → Model pricing in that Supervisor's database.
+Settings → Upstreams → Model pricing in that Supervisor's database.
 
 The cost tooltip separates uncached input, cache reads, cache writes, output and
 reported reasoning tokens. Each row shows tokens and USD. Reasoning is part of
