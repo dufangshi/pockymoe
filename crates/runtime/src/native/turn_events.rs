@@ -26,7 +26,7 @@ pub(crate) fn finished<T>(
     input: &StartTurnInput,
     outcome: &anyhow::Result<T>,
     interrupted: bool,
-    items: Option<&[ThreadHistoryItemDto]>,
+    items: Option<&mut Vec<ThreadHistoryItemDto>>,
 ) {
     if input.hidden {
         return;
@@ -43,13 +43,8 @@ pub(crate) fn finished<T>(
         timestamp: now_rfc3339(),
         payload: json!({ "turnId": input.turn_id, "activeSubagents": [] }),
     });
-    for item in items.into_iter().flatten() {
-        bus.emit(ThreadEventEnvelope {
-            event_type: ThreadEventType::ThreadItemCompleted,
-            thread_id: input.thread_id.clone(),
-            timestamp: now_rfc3339(),
-            payload: json!({ "turnId": input.turn_id, "item": item }),
-        });
+    if let Some(items) = items {
+        bus.emit_final_items(&input.thread_id, &input.turn_id, items);
     }
     bus.emit(ThreadEventEnvelope {
         event_type: ThreadEventType::ThreadTurnCompleted,

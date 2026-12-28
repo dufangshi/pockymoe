@@ -2773,8 +2773,13 @@ async fn thread_prompt(
 async fn thread_interrupt(
     Path(id): Path<String>,
     State(state): State<AppState>,
+    body: Option<Json<pockymoe_protocol::InterruptTurnInput>>,
 ) -> Result<Json<Value>, ApiErr> {
-    state.interrupt(&id).await.map_err(map_err)?;
+    let expected = body.and_then(|Json(input)| input.turn_id);
+    state
+        .request_interrupt(&id, expected.as_deref())
+        .await
+        .map_err(map_err)?;
     Ok(Json(
         serde_json::to_value(state.get_thread(&id).map_err(map_err)?).unwrap(),
     ))

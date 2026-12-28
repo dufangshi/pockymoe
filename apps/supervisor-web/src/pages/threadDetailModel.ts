@@ -5,6 +5,7 @@ import {
   type ModelOptionDto,
   type ThreadDetailDto,
   type ThreadDto,
+  type ThreadEventEnvelope,
   type ThreadHistoryItemDto,
   type ThreadLivePlanDto,
   type ThreadTurnPriceEstimateDto,
@@ -396,6 +397,36 @@ function isTerminalStatus(status: ThreadDetailDto['turns'][number]['status'] | u
   return status === 'completed' || status === 'failed' || status === 'interrupted';
 }
 
+export function applyTurnSettlement(
+  detail: ThreadDetailDto,
+  event: Extract<ThreadEventEnvelope, { type: 'thread.updated' | 'thread.turn.completed' | 'thread.turn.failed' }>,
+): ThreadDetailDto {
+  const { thread, turns } = detail;
+  const turnId = event.payload.turnId;
+  const latest = turns.at(-1);
+  if (event.threadId !== thread.id || !turnId || (thread.activeTurnId ?? latest?.id) !== turnId) return detail;
+  if (event.type === 'thread.turn.failed' && event.payload.willRetry) return detail;
+  const reported = event.type === 'thread.turn.failed' ? 'failed' : event.payload.status;
+  const status = reported === 'idle' ? 'completed' : reported;
+  if (status !== 'interrupted' && status !== 'completed' && status !== 'failed' && status !== 'recovering') return detail;
+  if (isTerminalStatus(latest?.status) && latest?.id === turnId &&
+    (status === 'recovering' || event.type !== 'thread.updated')) return detail;
+  const error = event.type !== 'thread.updated' ? event.payload.error :
+    status === 'failed' || status === 'recovering' ? thread.lastError : null;
+  const completedAt = status === 'recovering' ? null : event.timestamp;
+  return {
+    ...detail,
+    thread: {
+      ...thread,
+      status: status === 'completed' ? 'idle' : status,
+      activeTurnId: null,
+      lastError: error,
+      lastTurnCompletedAt: completedAt ?? thread.lastTurnCompletedAt,
+    },
+    turns: turns.map(turn => turn.id === turnId ? { ...turn, status, completedAt, error } : turn),
+  };
+}
+
 function turnLatestActivityMs(turn: ThreadDetailDto['turns'][number] | undefined): number {
   if (!turn) return -1;
   let latest = -1;
@@ -441,6 +472,10 @@ export function compareThreadDetailFreshness(
   current: ThreadDetailDto,
   incoming: ThreadDetailDto,
 ): number {
+  const currentLastTurn = current.turns.at(-1);
+  const incomingLastTurn = incoming.turns.at(-1);
+  if (currentLastTurn && currentLastTurn.id === incomingLastTurn?.id &&
+    isTerminalStatus(currentLastTurn.status) && !isTerminalStatus(incomingLastTurn.status)) return -1;
   const currentUpdated = parseTimestampMs(current.thread.updatedAt);
   const incomingUpdated = parseTimestampMs(incoming.thread.updatedAt);
   if (
@@ -457,8 +492,6 @@ export function compareThreadDetailFreshness(
     return incomingCount > currentCount ? 1 : -1;
   }
 
-  const currentLastTurn = current.turns.at(-1);
-  const incomingLastTurn = incoming.turns.at(-1);
   if (
     currentLastTurn &&
     incomingLastTurn &&

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ApiError } from '../lib/api';
 import type { ContextInspectionSnapshotDto, ThreadDetailDto } from '../../../../packages/shared/src/index';
 import {
+  applyTurnSettlement,
   compareThreadDetailFreshness,
   mergeMonotonicThreadDetail,
   mergePendingRequests,
@@ -12,6 +13,42 @@ import {
 
 const base = { availability: 'available' as const, remainingPercent: 90, tokensInContextWindow: 10, modelContextWindow: 100, updatedAt: '2026-11-01T00:00:00Z' };
 const details = { source: 'codexTrace', usedTokens: 8 } as ContextInspectionSnapshotDto;
+
+it('settles a recovering turn from a stop notice before history arrives', () => {
+  const waiting = makeDetail({ status: 'recovering' });
+  waiting.thread.activeTurnId = null;
+  waiting.thread.lastError = 'unconfirmed';
+  waiting.turns[0]!.status = 'recovering';
+  waiting.turns[0]!.error = 'unconfirmed';
+  const timestamp = '2026-11-01T00:11:00.000Z';
+  const stopped = applyTurnSettlement(waiting, {
+    type: 'thread.updated', threadId: waiting.thread.id, timestamp,
+    payload: { turnId: 'turn-2', status: 'interrupted' },
+  });
+  expect(stopped.thread).toMatchObject({ status: 'interrupted', lastError: null, activeTurnId: null });
+  expect(stopped.turns[0]).toMatchObject({ status: 'interrupted', completedAt: timestamp, error: null });
+  expect(stopped.turns[0]!.items).toBe(waiting.turns[0]!.items);
+  waiting.thread.updatedAt = '2026-11-01T00:12:00.000Z';
+  expect(mergeMonotonicThreadDetail(stopped, waiting).accepted).toBe(false);
+  expect(applyTurnSettlement(stopped, {
+    type: 'thread.turn.completed', threadId: waiting.thread.id, timestamp,
+    payload: { turnId: 'turn-2', status: 'recovering', error: 'unconfirmed' },
+  })).toBe(stopped);
+});
+
+it('does not stop the next turn or mistake an uncertain result for idle', () => {
+  const running = makeDetail();
+  const event = {
+    type: 'thread.turn.completed' as const, threadId: running.thread.id, timestamp: running.thread.updatedAt,
+    payload: { turnId: 'turn-1', status: 'interrupted' as const, error: null },
+  };
+  expect(applyTurnSettlement(running, event)).toBe(running);
+  const uncertain = applyTurnSettlement(running, {
+    ...event, payload: { turnId: 'turn-2', status: 'recovering', error: 'unconfirmed' },
+  });
+  expect(uncertain.thread.status).toBe('recovering');
+  expect(uncertain.turns[0]!.completedAt).toBeNull();
+});
 
 it('keeps the last analysis through a plain usage update, and takes a newer one', () => {
   expect(mergeThreadContextUsage({ ...base, details }, base).details).toBe(details);

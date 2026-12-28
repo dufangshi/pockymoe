@@ -679,8 +679,8 @@ impl AgentRuntime for CodexRuntime {
             }
         }
         drop(pending);
-        let items = mapper.finish(interrupted || result.is_err());
-        crate::native::turn_events::finished(&bus, &input, &result, interrupted, Some(&items));
+        let mut items = mapper.finish(interrupted || result.is_err());
+        crate::native::turn_events::finished(&bus, &input, &result, interrupted, Some(&mut items));
         result?;
         Ok(items)
     }
@@ -1268,8 +1268,8 @@ impl CodexRuntime {
             let update = mapper.apply(&json!({"sessionUpdate":"agent_message_chunk","messageId":format!("{}:command",input.turn_id),"content":{"type":"text","text":text}}));
             crate::acp::emit_mapped(bus, &input.thread_id, &input.turn_id, update, input.hidden);
         }
-        let items = mapper.finish(result.is_err());
-        crate::native::turn_events::finished(bus, input, &result, false, Some(&items));
+        let mut items = mapper.finish(result.is_err());
+        crate::native::turn_events::finished(bus, input, &result, false, Some(&mut items));
         result?;
         Ok(items)
     }

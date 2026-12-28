@@ -386,6 +386,17 @@ a.dm-na:active { color: var(--theme-accent-strong); }
    GPU and VRAM on the second. Below 400px only CPU stays, so the icons keep their
    size; the dialog has every reading. */
 @media (max-width: 639px) {
+  .matter-topbar:not(.is-search-open) > .matter-topbar-search { flex: none; }
+  .matter-topbar:not(.is-status-only) > .matter-topbar-end { flex: 1 1 0; min-width: 0; justify-content: flex-end; }
+  .thread-ui-shell .matter-workbench .matter-topbar:not(.is-status-only) .matter-topbar-end > button.device-monitor-button {
+    container: phone-readings / inline-size;
+    flex: 0 1 152px;
+    min-width: 44px;
+    grid-template-columns: max-content;
+    grid-auto-columns: max-content;
+    justify-content: center;
+    overflow: hidden;
+  }
   .thread-ui-shell .matter-workbench .matter-topbar-end > button.device-monitor-button {
     display: grid;
     flex: none;
@@ -395,7 +406,19 @@ a.dm-na:active { color: var(--theme-accent-strong); }
     padding: 2px 4px;
   }
 }
+@container phone-readings (width >= 136px) {
+  .device-monitor-button .dm-summary-reading + .dm-summary-reading { grid-column: 2; }
+}
+@container phone-readings (width < 136px) {
+  .device-monitor-button .dm-summary-reading:first-child { grid-column: 1; }
+  .device-monitor-button .dm-summary-reading + .dm-summary-reading { display: none; }
+}
+@container phone-readings (width < 65px) {
+  .device-monitor-button .dm-summary-reading { flex-direction: column; align-items: center; gap: 0; }
+  .device-monitor-button .dm-summary-row + .dm-summary-row { display: none; }
+}
 @media (max-width: 399px) {
+  .thread-ui-shell .matter-workbench .matter-topbar:not(.is-status-only) .matter-topbar-end > button.device-monitor-button { flex-basis: 82px; }
   .thread-ui-shell .matter-workbench .matter-topbar-end > button.device-monitor-button { font-size: 12px; }
   .thread-ui-shell .matter-workbench .matter-topbar-end > button.device-monitor-button :is(.dm-summary-row + .dm-summary-row, .dm-summary-reading + .dm-summary-reading) { display: none; }
 }

@@ -87,6 +87,87 @@ fn emit(supervisor: &Supervisor, thread_id: &str, event_type: &str, payload: Val
 }
 
 #[tokio::test]
+async fn parent_stop_settles_recovering_turn_without_loading_history() {
+    let (_dir, supervisor, thread) = running_thread().await;
+    supervisor.db.with(|conn| {
+        conn.execute("UPDATE threads SET status='recovering', last_error='unconfirmed' WHERE id=?1", [&thread])?;
+        conn.execute("UPDATE thread_turns SET status='recovering', error='unconfirmed' WHERE thread_id=?1", [&thread])?;
+        Ok(())
+    }).unwrap();
+    let mut events = supervisor.bus.subscribe();
+    supervisor
+        .request_interrupt(&thread, Some("older-turn"))
+        .await
+        .unwrap();
+    assert_eq!(supervisor.get_thread(&thread).unwrap().status, "recovering");
+    let receipt = supervisor
+        .stop_thread_for_agent(&thread, Some("done"), false, Some("parent"))
+        .await
+        .unwrap();
+    assert_eq!(receipt["stopped"], true);
+    assert_eq!(receipt["stoppedTurnId"], "live-turn");
+    assert_eq!(receipt["status"], "interrupted");
+    assert!(supervisor.get_thread(&thread).unwrap().last_error.is_none());
+    let turn = supervisor
+        .get_thread_turn_detail(&thread, "live-turn")
+        .await
+        .unwrap();
+    assert_eq!(turn.status, "interrupted");
+    assert!(turn.completed_at.is_some() && turn.error.is_none());
+    let mut found = false;
+    while let Ok(event) = events.try_recv() {
+        found |= event.payload["status"] == "interrupted" && event.payload["turnId"] == "live-turn";
+    }
+    assert!(found);
+}
+
+#[tokio::test]
+async fn tail_skips_old_compressed_details_and_preserves_interleaved_prompts() {
+    let (_dir, supervisor, thread) = running_thread().await;
+    supervisor.spawn_live_item_persister();
+    for (id, kind) in [
+        ("first", "userMessage"),
+        ("old", "commandExecution"),
+        ("recent", "agentMessage"),
+        ("steer", "userMessage"),
+        ("last", "commandExecution"),
+    ] {
+        emit(
+            &supervisor,
+            &thread,
+            "thread.item.completed",
+            json!({"turnId":"live-turn", "item":{"id":id,"kind":kind,"text":id,"status":"completed"}}),
+        );
+    }
+    supervisor
+        .db
+        .with(|conn| {
+            conn.execute(
+                "UPDATE thread_history_items SET detail_zstd=x'FF' WHERE item_id='old'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let tail = supervisor
+        .get_thread_turn_detail_tail(&thread, "live-turn", Some(2))
+        .await
+        .unwrap();
+    assert_eq!(tail.earlier_item_count, Some(1));
+    assert_eq!(
+        tail.items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "recent", "steer", "last"]
+    );
+    assert!(supervisor
+        .get_thread_turn_detail(&thread, "live-turn")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn tool_details_are_durable_but_not_broadcast() {
     let (_dir, supervisor, thread_id) = running_thread().await;
     supervisor.spawn_live_item_persister();

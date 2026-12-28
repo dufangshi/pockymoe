@@ -327,6 +327,7 @@ pub(crate) fn is_substantive_answer(item: &ThreadHistoryItemDto) -> bool {
 /// so opening a long active thread stays bounded instead of shipping dozens of
 /// older narration paragraphs up front.
 pub const RUNNING_TURN_SUMMARY_TAIL_ITEMS: usize = 12;
+pub(crate) const TURN_EVENT_TAIL: usize = 30;
 
 fn keep_user_and_tail_items(
     items: Vec<ThreadHistoryItemDto>,
@@ -357,7 +358,10 @@ fn keep_user_and_tail_items(
 /// Keep a running turn's prompts and latest conversation items in summary pages;
 /// earlier items stay deferred and load on demand.
 pub fn summarize_running_turn(mut turn: ThreadTurnDto, max_tail_items: usize) -> ThreadTurnDto {
-    if turn.status != "inProgress" {
+    if !matches!(
+        turn.status.as_str(),
+        "inProgress" | "recovering" | "interrupted"
+    ) {
         return turn;
     }
     let (kept, skipped) = keep_user_and_tail_items(turn.items, max_tail_items);
