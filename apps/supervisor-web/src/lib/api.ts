@@ -1693,6 +1693,13 @@ export function searchThreadMessages(id: string, query: string, signal?: AbortSi
     { signal: signal ?? null },
   );
 }
+/** File names below the thread's working directory (`crates/runtime/src/file_search.rs`). */
+export function searchThreadFiles(id: string, query: string, signal?: AbortSignal, deviceId?: string | null) {
+  return deviceRequest<{ files: Array<{ path: string }>; truncated: boolean }>(deviceId,
+    `api/threads/${encodeURIComponent(id)}/files/search?${new URLSearchParams({ q: query, limit: '20' })}`,
+    { signal: signal ?? null, cache: 'no-store' }, id,
+  );
+}
 // Older Supervisors have no search endpoint. A full conversation page avoids
 // the old summary + one detail request per turn; fetch only after a query.
 export function fetchThreadConversationPage(id: string, beforeTurnId?: string, signal?: AbortSignal, deviceId?: string | null) {

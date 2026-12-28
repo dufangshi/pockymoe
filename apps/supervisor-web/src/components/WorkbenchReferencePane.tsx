@@ -1,7 +1,7 @@
 import { useHandoffModelNames } from '../pages/useHandoffModelNames';
 import { TurnNotification } from './TurnNotification';
 import { useMemo } from 'react';
-import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, permissionModeOf, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
+import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, permissionModeOf, promptHistoryFromTurns, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
 import { composerAgentLabel } from '../pages/threadAgentLabel';
 import { translate as t, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
@@ -19,6 +19,7 @@ import {
 import { filesConfinedToWorkspace } from '../lib/shareRules';
 import type { useWorkbenchReference } from '../pages/useWorkbenchReference';
 import { resolveThreadContextUsage } from '../pages/threadDetailModel';
+import { useThreadFileSearch } from '../pages/useThreadFileSearch';
 
 export function WorkbenchReferencePane({
   controller,
@@ -60,6 +61,7 @@ export function WorkbenchReferencePane({
     !relayReference || controller.access?.kind === 'owner' || canReadLinkedFiles(controller.access);
   const referenceConfined = filesConfinedToWorkspace(controller.access, relayReference);
   const referenceAccessPending = relayReference && !controller.accessReady;
+  const searchFiles = useThreadFileSearch({ threadId, deviceId: controller.deviceId, enabled: !referenceAccessPending && referenceWorkspaceAccess !== 'none' });
   const adapter = useMemo(
     () => ({
       getImageAssetUrl: ({
@@ -167,6 +169,10 @@ export function WorkbenchReferencePane({
               draftPrompt: draft.prompt,
               draftAttachments: draft.attachments,
               onDraftChange,
+              onSearchFiles: searchFiles,
+              // A guest's own prompts need their account, which this pane does not know.
+              promptHistory: () => !relayReference || controller.access?.kind === 'owner' ? promptHistoryFromTurns(detail.turns) : [],
+              livePlan: detail.livePlan && detail.livePlan.turnId === detail.thread.activeTurnId ? detail.livePlan : null,
               canInterrupt: Boolean(controller.canControl && detail.thread.activeTurnId),
               ...(controller.canControl ? {
                 ...(onOpenHarness ? { onOpenHarness } : {}),
