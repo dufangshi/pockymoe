@@ -589,6 +589,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/threads/{id}/linked-files/{action}",
             get(crate::linked_files::read),
         )
+        .route(
+            "/api/threads/{id}/files/search",
+            get(crate::file_search::search_files),
+        )
         .route("/api/threads/{id}/settings", patch(thread_settings))
         .route("/api/threads/{id}/prompt", post(thread_prompt))
         .route("/api/threads/{id}/interrupt", post(thread_interrupt))

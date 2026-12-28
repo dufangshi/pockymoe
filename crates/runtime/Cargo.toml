@@ -46,6 +46,8 @@ tracing.workspace = true
 tiktoken-rs = "0.12.1"
 url.workspace = true
 uuid.workspace = true
+# `@` file search: walks a working directory by its ignore rules.
+ignore.workspace = true
 walkdir.workspace = true
 which.workspace = true
 zip.workspace = true

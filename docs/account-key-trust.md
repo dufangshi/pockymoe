@@ -1049,6 +1049,12 @@ only a whole-device grant with workspace write access reaches them
 (`access::linked_files_allowed`, enforced by the relay and by a bound device);
 narrower grants see those paths as plain text.
 
+`GET /api/threads/{id}/files/search`, the composer's `@` list, answers a recipient
+only when their grant reads the workspace's files, and only with names inside
+that workspace: a thread that works in a worktree elsewhere gives them none. The
+relay and the device apply the same rule (`access::access_allows`), and the device
+also checks the directory (`crates/supervisor/src/file_search.rs`).
+
 Validation: a recipient key must hash to its ID and must not be the device's own
 key (`grantee_is_owner`); one recipient key maps to one user and public key across
 grants; device-scope grants need `workspaceScope: "all"`; workspace-scope grants
