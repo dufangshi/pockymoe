@@ -64,4 +64,4 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread", "test-util"] }

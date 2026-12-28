@@ -408,8 +408,7 @@ impl AgentRuntime for ProtocolRouter {
         allow: bool,
         answer: Option<&str>,
     ) -> Result<()> {
-        // Native requests carry a backend prefix. ACP tolerates unknown ids,
-        // so broadcasting responses would silently swallow native approvals.
+        // Native requests carry a backend prefix; ACP does not know their ids.
         let agent = if request_id.starts_with("native-codex:") {
             Some("codex")
         } else if request_id.starts_with("claude-native:") {

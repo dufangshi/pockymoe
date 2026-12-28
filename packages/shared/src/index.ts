@@ -1206,6 +1206,8 @@ export interface ThreadDto {
   sideOfThreadId?: string | null;
   /** How many side chats this thread has; absent when none. */
   sideChatCount?: number | null;
+  /** Set in lists while the thread waits for an approval or an answer. */
+  pendingRequest?: ThreadPendingRequestDto | null;
 }
 
 /** A thread's turns (all time), the time they ran in all and since `since`, and its latest prompt. */
@@ -1598,6 +1600,8 @@ export interface ThreadActionQuestionDto {
   multiSelect?: boolean;
   isOther: boolean;
   isSecret: boolean;
+  /** A tool's form can leave this one open. */
+  optional?: boolean;
   options: ThreadActionQuestionOptionDto[] | null;
 }
 
@@ -1610,6 +1614,15 @@ export interface ThreadActionRequestDto {
   itemId: string | null;
   createdAt: string;
   questions: ThreadActionQuestionDto[];
+  /** A refusal can carry words for the agent. Absent on older devices. */
+  acceptsMessage?: boolean;
+}
+
+/** That a running thread waits for a person, for lists; what it asks stays in the thread. */
+export interface ThreadPendingRequestDto {
+  count: number;
+  kind: ThreadActionRequestDto['kind'];
+  createdAt: string;
 }
 
 export interface ThreadAnsweredRequestNoteDto {
@@ -2314,7 +2327,8 @@ export interface ThreadActionRequestAnswerDto {
  */
 export type RespondThreadActionRequestInput =
   | { answers: Record<string, ThreadActionRequestAnswerDto>; allow?: undefined }
-  | { allow: boolean; answers?: undefined };
+  /** `message` goes with a refusal: the agent reads it as the person's next message. */
+  | { allow: boolean; answers?: undefined; message?: string };
 
 export interface ThreadEventPayloadMap {
   'thread.harness.ready': { turnId: string; instanceId: string };

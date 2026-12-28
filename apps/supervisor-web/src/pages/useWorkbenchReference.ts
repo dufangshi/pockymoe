@@ -13,7 +13,7 @@ import {
 import { translate as t } from '@pockymoe/thread-ui/i18n';
 import { useAttachmentUploads } from '../lib/threadUploads';
 import { useThreadView } from '../lib/threadView';
-import { createClientRequestId, prependTurns } from './threadDetailModel';
+import { createClientRequestId, prependTurns, requestIsGone } from './threadDetailModel';
 import { useScopedState } from './useScopedState';
 
 /** Events that arrive many times a second while a thread writes its answer. */
@@ -217,9 +217,21 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
     steerQueued: (queueId: string) => mutate(() => steerPendingPrompt(threadId!, queueId, device)),
     updateSettings: (input: UpdateThreadSettingsInput) => mutate(() => updateThreadSettings(threadId!, input, device)),
     respond: async (requestId: string, input: RespondThreadActionRequestInput) => {
+      // The card shows a failure itself, so it is thrown on instead of reported
+      // for the whole pane.
       setRespondingRequestId(requestId);
-      try { await mutate(() => respondToThreadRequest(threadId!, requestId, input, device)); }
-      finally { setRespondingRequestId(null); }
+      let failure: unknown = null;
+      let answered = false;
+      try {
+        const ran = await mutate(async () => {
+          try { await respondToThreadRequest(threadId!, requestId, input, device); answered = true; }
+          catch (caught) { failure = caught; }
+        });
+        if (!ran && !failure) throw new Error(disabledReason ?? t('workbench.unableToAnswerThisRequest'));
+      } finally { setRespondingRequestId(null); }
+      if (answered) return;
+      if (requestIsGone(failure)) return 'gone' as const;
+      throw failure;
     },
     retry: () => { setError(null); setRevision(r => r + 1); },
   };

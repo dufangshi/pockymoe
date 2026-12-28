@@ -1,7 +1,7 @@
 import { useHandoffModelNames } from '../pages/useHandoffModelNames';
 import { TurnNotification } from './TurnNotification';
 import { useMemo } from 'react';
-import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
+import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, permissionModeOf, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
 import { composerAgentLabel } from '../pages/threadAgentLabel';
 import { translate as t, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
@@ -148,6 +148,7 @@ export function WorkbenchReferencePane({
               agentLabel: composerAgentLabel(detail.thread) ?? detail.thread.provider,
               reasoningEffort: detail.thread.reasoningEffort,
               collaborationMode: detail.thread.collaborationMode,
+              permissionMode: permissionModeOf(detail.thread),
               fastMode: detail.thread.fastMode ?? false,
               modelOptions: controller.models,
               contextUsage: resolveThreadContextUsage(detail),

@@ -1,6 +1,6 @@
 import { useHostScope } from '../../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { Select, ErrorMark, PathChip, agentDisplayName, formatReasoningEffortLabel, matchesSendModKey } from '@pockymoe/thread-ui';
+import { Select, ErrorMark, PathChip, agentDisplayName, formatReasoningEffortLabel, matchesSendModKey, permissionHint, PERMISSION_LABEL } from '@pockymoe/thread-ui';
 import type { FormEvent, ReactNode } from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { mySetupHref } from '../../lib/devicesRoute';
@@ -213,6 +213,8 @@ export function ThreadCreateForm({
   const [runModes, setRunModes] = useState<DshRunMode[]>([]);
   const [runMode, setRunMode] = useState('');
   // Created, but startup or run mode still has to be applied: never create twice.
+  // Full access unless this thread is told to ask; the choice is not remembered.
+  const [askFirst, setAskFirst] = useState(false);
   const [created, setCreated] = useState<ThreadDto | null>(null);
   const [routeDeviceId] = useState(() => (deviceId !== undefined ? deviceId : currentRelayDeviceIdFromPath()));
   // Requests name the device only when the window chose one; otherwise they go where the page's go.
@@ -514,7 +516,7 @@ export function ThreadCreateForm({
     const trimmed = title.trim();
     const input = {
       workspaceId, provider, ...(provider === 'acp' ? { agentId } : {}), model: nextModel,
-      ...(nextEffort ? { reasoningEffort: nextEffort } : {}), approvalMode: 'yolo',
+      ...(nextEffort ? { reasoningEffort: nextEffort } : {}), approvalMode: askFirst ? 'guarded' : 'yolo',
       ...(trimmed ? { title: trimmed } : {}),
     } as const;
     const thread = created ?? await (sharedWorkspaceId && sharedWorkspaceId === workspaceId
@@ -1011,6 +1013,20 @@ export function ThreadCreateForm({
           </Field>
         ) : null}
       </div>
+
+      <fieldset>
+        <legend className="host-form-label text-xs font-medium">{translate('chat.permission')}</legend>
+        <div aria-label={translate('chat.permission')} className="product-segmented mt-1.5 !grid grid-cols-2 sm:!flex" role="radiogroup">
+          {(['full', 'ask'] as const).map((mode) => (
+            <label className="product-segment relative min-w-0 flex-1 truncate" key={mode}>
+              <input type="radio" className="sr-only" name={`${formId}-permission`} value={mode} disabled={fieldsLocked}
+                checked={askFirst === (mode === 'ask')} onChange={() => setAskFirst(mode === 'ask')} />
+              {translate(PERMISSION_LABEL[mode])}
+            </label>
+          ))}
+        </div>
+        <p className="host-muted mt-1.5 text-xs">{translate(permissionHint(askFirst ? 'ask' : 'full', provider === 'acp' ? agentId : provider))}</p>
+      </fieldset>
 
       <Field id={`${formId}-thread-title`} label={translate("workbench.title")}>
         <input

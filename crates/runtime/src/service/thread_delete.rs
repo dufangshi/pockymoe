@@ -72,11 +72,43 @@ pub(crate) fn queue_thread_deletion(conn: &Connection, id: &str) -> Result<()> {
         "DELETE FROM thread_pending_steers WHERE thread_id=?1",
         params![id],
     )?;
+    // What the thread used stays in the statistics, as one line of deleted
+    // conversations: tokens, model, times and price tier, no text. Deleting the
+    // `threads` row removes its rows from the accounting table (a trigger from
+    // migration 28), so they go back in afterwards.
+    let spent = take_turn_accounting(conn, id)?;
     conn.execute("DELETE FROM thread_turns WHERE thread_id=?1", params![id])?;
     // Cascades to copy associations; triggers remove the
     // search documents. The history stays for the job.
     conn.execute("DELETE FROM threads WHERE id=?1", params![id])?;
+    for turn in spent {
+        conn.execute(
+            "INSERT OR IGNORE INTO rewound_turn_accounting(id,thread_id,status,started_at,completed_at,model,token_usage_json,pricing_model_key,pricing_tier_key,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params_from_iter(turn),
+        )?;
+    }
     Ok(())
+}
+
+/// The accounting of the thread's own turns, rewound ones included. Turns a
+/// fork copied belong to their source and are left out, which also keeps a
+/// deleted thread out of the attachment lineage.
+fn take_turn_accounting(conn: &Connection, id: &str) -> Result<Vec<Vec<rusqlite::types::Value>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id,a.thread_id,
+                CASE WHEN a.status IN ('inProgress','recovering') THEN 'interrupted' ELSE a.status END,
+                a.started_at,a.completed_at,a.model,a.token_usage_json,a.pricing_model_key,
+                -- The thread's fast mode prices a turn without its own tier.
+                COALESCE(a.pricing_tier_key, CASE WHEN t.fast_mode<>0 THEN 'fast' ELSE 'standard' END),
+                a.origin
+         FROM all_turn_accounting a JOIN threads t ON t.id=a.thread_id
+         WHERE a.thread_id=?1 AND a.history_copy_of IS NULL",
+    )?;
+    let turns = stmt
+        .query_map([id], |row| (0..10).map(|i| row.get(i)).collect())?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(turns)
 }
 
 impl Supervisor {

@@ -36,7 +36,7 @@ import { HarnessSettingsDialog, HarnessSettingsFields } from '../components/Harn
 import { DshPluginPanel, type DshConsoleTarget, type DshPanelAction, type DshPanelResult } from '../components/DshHarnessPanel';
 import { ConversationSearch } from '../components/ConversationSearch';
 import { useSearchMessages } from '../components/searchMessages';
-import { useWorkbenchNavigation, workbenchThreadStatus } from './useWorkbenchNavigation';
+import { detailActivity, useWorkbenchNavigation, workbenchThreadStatus } from './useWorkbenchNavigation';
 import {
   beginOpeningThread,
   finishOpeningThread,
@@ -125,7 +125,7 @@ import {
   threadThemeAgentKey,
   type ThreadOpeningMeta,
 } from '@pockymoe/thread-ui';
-import { closeFilesPatch, openFilesPatch, usePlugins } from '@pockymoe/thread-ui';
+import { closeFilesPatch, openFilesPatch, permissionModeOf, usePlugins } from '@pockymoe/thread-ui';
 import {
   isInvisibleThreadError,
   ApiError,
@@ -199,6 +199,7 @@ import {
   mergeThreadContextUsage,
   resolveThreadContextUsage,
   removePendingRequestFromDetail,
+  requestIsGone,
   turnHasPhotoAttachment,
   promptHasPhotoPlaceholder,
   turnHasUserMessage,
@@ -480,7 +481,7 @@ interface WorkspaceFocusPathRequest {
 type PendingThreadSettings = Partial<
   Pick<
     ThreadDto,
-    'model' | 'reasoningEffort' | 'fastMode' | 'collaborationMode'
+    'model' | 'reasoningEffort' | 'fastMode' | 'collaborationMode' | 'sandboxMode' | 'approvalMode'
   >
 >;
 
@@ -589,7 +590,7 @@ export function ThreadDetailPage() {
   const applyDetailResponseRef = useRef<
     (
       detail: ThreadDetailDto,
-      options?: { fromResume?: boolean; authoritative?: boolean },
+      options?: { fromResume?: boolean; authoritative?: boolean; askedAt?: number },
     ) => boolean
   >(() => false);
   // Warm a thread on this device before it opens (a pressed row, a dock swipe
@@ -666,6 +667,7 @@ export function ThreadDetailPage() {
   const interruptingRef = useRef(false);
   const pendingThreadSettingsRef = useRef<PendingThreadSettings | null>(null);
   const resolvedRequestIdsRef = useRef<Set<string>>(new Set());
+  const requestArrivalsRef = useRef<Map<string, number>>(new Map());
   // A conversation seen recently shows at once on the switch's first render: the
   // workbench (tabs, sidebar, composer) stays mounted and only the conversation
   // changes, with no blank frame between. A fresh one is loaded below as before.
@@ -1133,7 +1135,7 @@ export function ThreadDetailPage() {
       ? themeAgentName(threadAgentKey(sourceThread) || sourceThread.provider, agent)
       : agent ? themeAgentName(agent, agent) : null;
     const statusValue = detail
-      ? workbenchThreadStatus(detail.thread)
+      ? workbenchThreadStatus(detailActivity(detail))
       : indexedThread
         ? (indexedThread.requests.length ? 'waiting' : workbenchThreadStatus(indexedThread, indexedThread.lastViewedAt ?? indexedThread.firstIndexedCompletedAt))
         : listedThread
@@ -1579,7 +1581,7 @@ export function ThreadDetailPage() {
   const applyDetailResponse = useCallback(
     (
       detailResponse: ThreadDetailDto,
-      options: { fromResume?: boolean; authoritative?: boolean } = {},
+      options: { fromResume?: boolean; authoritative?: boolean; askedAt?: number } = {},
     ) => {
       if (!caches.isCurrent() || activeRouteRef.current !== routeKey || detailResponse.thread.id !== id) return false;
       const previousDetail = detailRef.current;
@@ -1667,6 +1669,7 @@ export function ThreadDetailPage() {
                 current.pendingRequests,
                 nextDetailWithLiveTimestamps.pendingRequests,
                 resolvedRequestIdsRef.current,
+                { arrivals: requestArrivalsRef.current, askedAt: options.askedAt },
               ),
               ...(current.goalHistory ? { goalHistory: current.goalHistory } : {}),
             }
@@ -1682,6 +1685,7 @@ export function ThreadDetailPage() {
                   current.pendingRequests,
                   nextDetailWithLiveTimestamps.pendingRequests,
                   resolvedRequestIdsRef.current,
+                  { arrivals: requestArrivalsRef.current, askedAt: options.askedAt },
                 ),
               }
             : {
@@ -2030,7 +2034,8 @@ export function ThreadDetailPage() {
       }
 
       detailLoadsInFlightRef.current += 1;
-      detailLoadStartedAtRef.current = Date.now();
+      const askedAt = Date.now();
+      detailLoadStartedAtRef.current = askedAt;
       try {
         const recentPrepareError = !fromRetry && limit === INITIAL_DETAIL_TURN_PAGE_SIZE
           ? recentPrepareErrors.get(routeKey)
@@ -2054,7 +2059,8 @@ export function ThreadDetailPage() {
           return;
         }
 
-        applyDetailResponse(detailResponse, { authoritative });
+        // A response prepared before this load was asked for earlier than this.
+        applyDetailResponse(detailResponse, { authoritative, ...(prefetched ? {} : { askedAt }) });
         freshlyPreparedKeys.delete(routeKey);
         setDetailFresh(true);
         finishOpeningThread(routeKey);
@@ -2171,9 +2177,10 @@ export function ThreadDetailPage() {
           activeDetailLoadRef.current = null;
         }
         try {
+          const askedAt = Date.now();
           const updated = await operation();
           if (activeRouteRef.current === mutationRouteKey && updated.thread.id === activeThreadIdRef.current) {
-            applyDetailResponseRef.current(updated, { authoritative: true });
+            applyDetailResponseRef.current(updated, { authoritative: true, askedAt });
             setDetailFresh(true);
             if (pageContextProviderRef.current !== updated.thread.provider) {
               void loadPageContext({ seedThread: updated.thread });
@@ -2354,6 +2361,7 @@ export function ThreadDetailPage() {
     pendingThreadSettingsRef.current = null;
     terminalTurnPendingRef.current = null;
     resolvedRequestIdsRef.current = new Set();
+    requestArrivalsRef.current = new Map();
     supervisorHealthOkAtRef.current = null;
     supervisorHeartbeatRef.current.reset();
     supervisorRecoveryPendingRef.current = false;
@@ -2831,6 +2839,7 @@ export function ThreadDetailPage() {
         isThreadActionRequest(event.payload.request)
       ) {
         resolvedRequestIdsRef.current.delete(event.payload.request.id);
+        requestArrivalsRef.current.set(event.payload.request.id, Date.now());
         setDetail((current) =>
           current ? mergePendingRequestIntoDetail(current, event.payload.request) : current,
         );
@@ -3829,6 +3838,7 @@ export function ThreadDetailPage() {
     reasoningEffort?: ThreadDto['reasoningEffort'];
     fastMode?: boolean;
     collaborationMode?: ThreadDto['collaborationMode'];
+    sandboxMode?: ThreadDto['sandboxMode'];
   }) {
     if (!detail) {
       return;
@@ -3845,6 +3855,11 @@ export function ThreadDetailPage() {
       ...(input.collaborationMode !== undefined
         ? { collaborationMode: input.collaborationMode }
         : {}),
+      // The Supervisor sets how approvals are answered from the access level.
+      ...(input.sandboxMode ? {
+        sandboxMode: input.sandboxMode,
+        approvalMode: input.sandboxMode === 'danger-full-access' ? 'yolo' as const : 'guarded' as const,
+      } : {}),
     };
     const optimisticThread = {
       ...detail.thread,
@@ -3881,6 +3896,7 @@ export function ThreadDetailPage() {
         ...(input.collaborationMode !== undefined
           ? { collaborationMode: input.collaborationMode }
           : {}),
+        ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}),
       });
       pendingThreadSettingsRef.current = null;
       detailRef.current = previousDetail
@@ -3924,13 +3940,10 @@ export function ThreadDetailPage() {
     requestId: string,
     input: RespondThreadActionRequestInput,
   ) => {
-    if (!relayThreadCanControl) {
-      setError(translate("workbench.thisSharedSessionIsViewOnly"));
-      return;
-    }
+    if (!relayThreadCanControl) throw new Error(translate("workbench.thisSharedSessionIsViewOnly"));
     setRespondingRequestId(requestId);
-    setError(null);
 
+    // The card shows a failure next to the answer it is about, with a retry.
     try {
       await runDetailMutation(async () => {
         const updated = await respondToThreadRequest(id, requestId, input);
@@ -3938,11 +3951,11 @@ export function ThreadDetailPage() {
         return updated;
       });
     } catch (caught) {
-      setError(
-        caught instanceof Error
-          ? caught.message
-          : translate("workbench.unableToAnswerThisRequest"),
-      );
+      if (!requestIsGone(caught)) throw caught;
+      resolvedRequestIdsRef.current.add(requestId);
+      setDetail((current) => current ? removePendingRequestFromDetail(current, requestId) : current);
+      void loadThreadDetailRef.current({ showLoading: false, clearError: false, reportError: false });
+      return 'gone' as const;
     } finally {
       setRespondingRequestId(null);
     }
@@ -4439,6 +4452,7 @@ export function ThreadDetailPage() {
         reasoningEffort: detail.thread.reasoningEffort,
         fastMode: detail.thread.fastMode ?? false,
         collaborationMode: detail.thread.collaborationMode,
+        permissionMode: permissionModeOf(detail.thread),
         modelOptions,
         contextUsage: resolveThreadContextUsage(detail),
         contextInspector,

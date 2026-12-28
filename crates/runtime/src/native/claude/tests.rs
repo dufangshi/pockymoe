@@ -779,13 +779,13 @@ async fn native_claude_router_delivers_permission_to_owning_backend() {
     let (dir, native) = fake();
     let cwd = dir.path().to_str().unwrap();
     let id = start(&native, cwd).await;
-    // Actual ACP deliberately accepts unknown request ids. Routing must not let
-    // that acknowledgment hide an unanswered native Claude request.
+    // ACP has never heard of a native request: routing must reach its owner
+    // instead of reporting it as already answered.
     let acp = Arc::new(crate::acp::AcpRuntime::catalog(None, 5000));
     assert!(acp
         .respond_permission("claude-native:unknown", true, None)
         .await
-        .is_ok());
+        .is_err());
     let router = Arc::new(
         crate::native::ProtocolRouter::new(acp, None, None).with_backend("claude", native.clone()),
     );
@@ -840,6 +840,6 @@ async fn native_claude_router_delivers_permission_to_owning_backend() {
     assert!(router
         .respond_permission("acp-request", false, None)
         .await
-        .is_ok());
+        .is_err());
     native.release_session(&id).await.unwrap();
 }

@@ -39,7 +39,11 @@ interface ThreadReference {
   visitedAt: string;
   readCompletedAt?: string | null;
 }
-type ThreadActivity = { closedAt?: string | null; status: string; lastTurnCompletedAt?: string | null; parentThreadId?: string | null; rootThreadId?: string | null };
+type ThreadActivity = { closedAt?: string | null; status: string; lastTurnCompletedAt?: string | null; parentThreadId?: string | null; rootThreadId?: string | null;
+  /** From a thread list. */ pendingRequest?: { count: number } | null;
+  /** From the shell's live index. */ requests?: readonly unknown[] };
+/** The open thread's activity: its page knows the requests themselves. */
+export const detailActivity = (detail: Pick<ThreadDetailDto, 'thread' | 'pendingRequests'>) => ({ ...detail.thread, requests: detail.pendingRequests });
 /**
  * `readCompletedAt` is the last turn the reader saw in a thread they opened
  * (null: opened, nothing read yet). For a thread never opened in this browser,
@@ -48,7 +52,7 @@ type ThreadActivity = { closedAt?: string | null; status: string; lastTurnComple
  */
 export function workbenchThreadStatus(activity: ThreadActivity | undefined, readCompletedAt?: string | null, firstSeenCompletedAt?: string) {
   if (!activity) return 'unknown';
-  if (['running', 'inProgress', 'recovering'].includes(activity.status)) return 'running';
+  if (['running', 'inProgress', 'recovering'].includes(activity.status)) return activity.pendingRequest?.count || activity.requests?.length ? 'waiting' : 'running';
   if (['failed', 'error', 'system_error'].includes(activity.status)) return 'failed';
   if (['unknown', 'not_loaded'].includes(activity.status)) return 'unknown';
   if (activity.status === 'interrupted') return 'interrupted';
@@ -291,7 +295,7 @@ export function useWorkbenchNavigation(
   const [busy, setBusy] = useState(false);
   const [navigationReady, setNavigationReady] = useState(false);
   const [readAt, setReadAt] = useState(Date.now());
-  const [notificationDetails, setNotificationDetails] = useState<Record<string, { title: string; summary: string; status: 'unread' | 'failed' | 'interrupted' }>>({});
+  const [notificationDetails, setNotificationDetails] = useState<Record<string, { title: string; summary: string; status: 'waiting' | 'unread' | 'failed' | 'interrupted' }>>({});
   const [notificationsOpened, setNotificationsOpened] = useState(0);
   // Renames and deletions made from the sidebar, shown before the device's
   // thread list catches up: a rename holds while the list keeps the old title.
@@ -623,7 +627,7 @@ export function useWorkbenchNavigation(
   const items: WorkbenchThread[] = refs.map((r) => {
     const local =
       r.deviceId === deviceId
-        ? (r.threadId === detail?.thread.id ? detail.thread : threads.find((t) => t.id === r.threadId))
+        ? (r.threadId === detail?.thread.id ? detailActivity(detail) : threads.find((t) => t.id === r.threadId))
         : undefined;
     const activity = local ?? statuses[referenceKey(r)];
     return {
@@ -678,11 +682,13 @@ export function useWorkbenchNavigation(
           const eventTime = Date.parse(notification.occurredAt);
           const turn = value.turns.filter(t => t.completedAt && Math.abs(Date.parse(t.completedAt) - eventTime) < 60_000)
             .sort((a, b) => Math.abs(Date.parse(a.completedAt!) - eventTime) - Math.abs(Date.parse(b.completedAt!) - eventTime))[0];
+          // No turn ended then and something is still asked: it is that notice.
+          const asks = turn ? undefined : value.pendingRequests?.[0];
           const text = [...(turn?.items ?? [])].reverse().find(item => item.kind === 'agentMessage' && item.text.trim())?.text.trim().replace(/\s+/g, ' ') ?? '';
-          const summary = text ? Array.from(text).slice(0, 180).join('') + (Array.from(text).length > 180 ? '…' : '') : translate("workbench.openTheThreadToViewItsResponse");
+          const summary = asks ? asks.title : text ? Array.from(text).slice(0, 180).join('') + (Array.from(text).length > 180 ? '…' : '') : translate("workbench.openTheThreadToViewItsResponse");
           // The mark says how the turn ended, as in the sidebar.
-          const status = turn?.status === 'failed' ? 'failed' as const : turn?.status === 'interrupted' ? 'interrupted' as const : 'unread' as const;
-          if (alive) setNotificationDetails(previous => ({ ...previous, [notification.id]: { title: `${value.thread.title} · ${status === 'failed' ? translate("workbench.failed") : status === 'interrupted' ? translate("workbench.interrupted") : translate("workbench.completed")}`, summary, status } }));
+          const status = asks ? 'waiting' as const : turn?.status === 'failed' ? 'failed' as const : turn?.status === 'interrupted' ? 'interrupted' as const : 'unread' as const;
+          if (alive) setNotificationDetails(previous => ({ ...previous, [notification.id]: { title: `${value.thread.title} · ${status === 'waiting' ? translate("workbench.waitingForYou") : status === 'failed' ? translate("workbench.failed") : status === 'interrupted' ? translate("workbench.interrupted") : translate("workbench.completed")}`, summary, status } }));
         } catch { /* Leave metadata visible; retry unavailable previews when the bell opens again. */ }
       }
     }));
@@ -766,7 +772,7 @@ export function useWorkbenchNavigation(
           ...(thread.parentThreadId ? {parentKey: `${tabContext.deviceId ?? 'local'}:${thread.parentThreadId}`} : {}),
           ...(thread.rootThreadId ? {rootKey: `${tabContext.deviceId ?? 'local'}:${thread.rootThreadId}`} : {}),
           status: reference
-            ? workbenchThreadStatus(thread.id === tabContext.detail?.thread.id ? tabContext.detail.thread : thread, reference.readCompletedAt ?? null)
+            ? workbenchThreadStatus(thread.id === tabContext.detail?.thread.id ? detailActivity(tabContext.detail) : thread, reference.readCompletedAt ?? null)
             : workbenchThreadStatus(thread, undefined, firstSeenOf(key, thread)),
           closedAt: thread.closedAt ?? null,
           ...threadAgentField(thread),
@@ -782,7 +788,7 @@ export function useWorkbenchNavigation(
   const familyByKey = new Map(familyThreads.map(({ deviceId: familyDevice, thread }) => {
     const key = `${familyDevice}:${thread.id}`;
     const reference = snapshot.threads.find(r => referenceKey(r) === key);
-    const activity = familyDevice === (deviceId ?? 'local') && thread.id === detail?.thread.id ? detail.thread : thread;
+    const activity = familyDevice === (deviceId ?? 'local') && thread.id === detail?.thread.id ? detailActivity(detail) : thread;
     // Its own workspace, also for an agent thread working away from its root.
     const rootReference = snapshot.threads.find(r => r.deviceId === familyDevice && r.threadId === (thread.rootThreadId ?? thread.id));
     const place = reference?.workspaceLabel
@@ -819,8 +825,9 @@ export function useWorkbenchNavigation(
     [ownDevice, threads] as const,
     ...Object.entries(deviceLists).filter(([device]) => device !== ownDevice),
   ].flatMap(([device, list]) => list.flatMap(thread => {
-    const activity = device === ownDevice && thread.id === detail?.thread.id ? detail.thread : thread;
-    if (workbenchThreadStatus(activity) !== 'running') return [];
+    const activity = device === ownDevice && thread.id === detail?.thread.id ? detailActivity(detail) : thread;
+    const status = workbenchThreadStatus(activity);
+    if (status !== 'running' && status !== 'waiting') return [];
     const key = `${device}:${thread.id}`;
     const reference = referenceOn(device).find(r => r.threadId === thread.id);
     // How long its turn has run says the most about a running thread.
@@ -836,7 +843,7 @@ export function useWorkbenchNavigation(
       favorite: reference?.favorite ?? false,
       ...(thread.parentThreadId ? { parentKey: `${device}:${thread.parentThreadId}` } : {}),
       ...(thread.rootThreadId ? { rootKey: `${device}:${thread.rootThreadId}` } : {}),
-      status: 'running',
+      status,
       closedAt: thread.closedAt ?? null,
       ...threadAgentField(thread),
     } satisfies WorkbenchThread];

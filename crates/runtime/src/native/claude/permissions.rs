@@ -293,7 +293,7 @@ pub(super) fn dto_parts(
             .then(|| {
                 request["input"]["plan"]
                     .as_str()
-                    .map(|p| truncate(p.trim(), 300))
+                    .map(|p| truncate(p.trim(), crate::acp::PLAN_CHARS))
             })
             .flatten()
     });

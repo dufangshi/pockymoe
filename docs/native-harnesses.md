@@ -112,8 +112,12 @@ session, allow commands with the same prefix from now on, allow or block a
 network host, decline and continue, or decline and stop the turn; permission
 requests can be granted for the turn, for the turn with strict review, or for
 the session. Guarded escalations always ask the user (the approval reviewer is
-the user, never Codex's own reviewer). A card closes when Codex settles the
-request itself or the turn ends. `/review`, `/review-branch <branch>` and `/review-commit <sha>` start
+the user, never Codex's own reviewer). A request has no time limit: its card
+closes when Codex settles the request itself or the turn ends, and a later answer
+gets `409`. Refusing can carry words (`{"allow": false, "message": "…"}` to
+`POST /api/threads/{id}/requests/{requestId}/respond`, offered where the request
+has `acceptsMessage`): the request is refused and the words are steered into the
+turn, or sent next where the harness cannot be steered. `/review`, `/review-branch <branch>` and `/review-commit <sha>` start
 Codex's review mode; `/mcp`, `/skills` and `/status` answer from the
 app-server without a model call. A Plan Mode turn that produces a plan asks
 "Implement this plan?"; yes leaves Plan Mode and runs the implementation in the

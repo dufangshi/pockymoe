@@ -545,6 +545,10 @@ pub enum ExecutionState {
 #[error("Backend connection lost before completion was confirmed: {0}")]
 pub struct ExecutionUncertain(pub String);
 
+/// Someone else answered first, or the turn that asked is over.
+pub const REQUEST_GONE: &str =
+    "conflict: This request was already answered, or the turn that asked has ended.";
+
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
     fn provider(&self) -> Provider;

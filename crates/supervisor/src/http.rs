@@ -2007,14 +2007,13 @@ async fn list_threads(
     Query(query): Query<ThreadListQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(
-        serde_json::to_value(without_side_chats(
-            state
-                .list_threads(query.workspace_id.as_deref(), query.include_agent_threads)
-                .map_err(map_err)?,
-        ))
-        .unwrap(),
-    ))
+    let mut threads = without_side_chats(
+        state
+            .list_threads(query.workspace_id.as_deref(), query.include_agent_threads)
+            .map_err(map_err)?,
+    );
+    state.mark_pending_requests(&mut threads).await;
+    Ok(Json(serde_json::to_value(threads).unwrap()))
 }
 
 /// A side chat is listed under its thread (`/side-chats`), never on its own.
@@ -2069,14 +2068,13 @@ async fn list_workspace_threads(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     state.get_workspace(&id).map_err(map_err)?;
-    Ok(Json(
-        serde_json::to_value(without_side_chats(
-            state
-                .list_threads(Some(&id), query.include_agent_threads)
-                .map_err(map_err)?,
-        ))
-        .unwrap(),
-    ))
+    let mut threads = without_side_chats(
+        state
+            .list_threads(Some(&id), query.include_agent_threads)
+            .map_err(map_err)?,
+    );
+    state.mark_pending_requests(&mut threads).await;
+    Ok(Json(serde_json::to_value(threads).unwrap()))
 }
 
 /// Starts a thread in the workspace the path names; a body naming another
@@ -2881,6 +2879,7 @@ async fn thread_group(
             thread.root_thread_id = Some(id.clone());
         }
     }
+    state.mark_pending_requests(&mut threads).await;
     Ok(Json(serde_json::to_value(threads).unwrap()))
 }
 
@@ -2910,9 +2909,9 @@ async fn thread_side_chats(
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(
-        serde_json::to_value(state.list_side_chats(&id).map_err(map_err)?).unwrap(),
-    ))
+    let mut chats = state.list_side_chats(&id).map_err(map_err)?;
+    state.mark_pending_requests(&mut chats).await;
+    Ok(Json(serde_json::to_value(chats).unwrap()))
 }
 
 async fn create_thread_side_chat(
@@ -3144,13 +3143,40 @@ struct RespondBody {
     allow: Option<bool>,
     #[serde(default)]
     answers: Option<Value>,
+    /// Refuses, and tells the agent what to do instead.
+    #[serde(default)]
+    message: Option<String>,
 }
 
 async fn thread_respond(
     Path((id, request_id)): Path<(String, String)>,
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     body: Option<Json<RespondBody>>,
 ) -> Result<Json<Value>, ApiErr> {
+    if let Some(message) = body
+        .as_ref()
+        .and_then(|body| body.message.as_deref())
+        .filter(|message| !message.trim().is_empty())
+    {
+        if body.as_ref().and_then(|body| body.allow) != Some(false) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "message goes with a refusal: send allow=false",
+            ));
+        }
+        let sender = crate::message_sender::sender(&state, &extensions);
+        return Ok(Json(
+            serde_json::to_value(
+                state
+                    .refuse_request(&id, &request_id, message, sender.as_ref())
+                    .await
+                    .map_err(map_err)?,
+            )
+            .unwrap(),
+        ));
+    }
     let (allow, answer) = match body {
         Some(Json(body)) => (
             body.allow.unwrap_or(true),

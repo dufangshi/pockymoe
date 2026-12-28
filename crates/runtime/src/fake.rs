@@ -329,6 +329,7 @@ impl FakeRuntime {
                                 "options":[{"label":"Staging","description":"Validate before production."},
                                     {"label":"Preview","description":"Use an isolated preview."}]
                             })] } else { vec![] },
+                            accepts_message: true,
                         };
                         self.pending.lock().unwrap().entry(input.thread_id.clone()).or_default().push(request.clone());
                         emit(bus, &input.thread_id, pockymoe_protocol::ThreadEventType::ThreadRequestCreated, json!({"request":request}));
@@ -1398,6 +1399,58 @@ mod fixture_tests {
             .pending_requests(&thread.id)
             .await
             .is_empty());
+
+        // Lists say that the thread waits, and for what since when.
+        state
+            .fixture_event(FixtureEventInput {
+                r#type: "approval".into(),
+                thread_id: thread.id.clone(),
+                text: None,
+            })
+            .await
+            .unwrap();
+        let mut listed = state.list_threads(None, false).unwrap();
+        state.mark_pending_requests(&mut listed).await;
+        let waiting = listed[0].pending_request.clone().unwrap();
+        assert_eq!(
+            (waiting.count, waiting.kind.as_str()),
+            (1, "permissionRequest")
+        );
+        // A refusal with words is refused and steered into the running turn.
+        let request = state
+            .runtime(Provider::Codex)
+            .unwrap()
+            .pending_requests(&thread.id)
+            .await
+            .remove(0);
+        let state = Arc::new(state);
+        let detail = state
+            .refuse_request(&thread.id, &request.id, " Keep the build folder ", None)
+            .await
+            .unwrap();
+        assert!(detail.pending_requests.is_empty());
+        let words = |detail: &pockymoe_protocol::ThreadDetailDto| {
+            detail
+                .turns
+                .iter()
+                .flat_map(|turn| &turn.items)
+                .filter(|item| item.text == "Keep the build folder")
+                .count()
+        };
+        assert_eq!(words(&detail), 1);
+        // Answered elsewhere meanwhile: an error, and no stray message is left.
+        let error = state
+            .refuse_request(&thread.id, &request.id, "Again", None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::actor::REQUEST_GONE);
+        assert!(state
+            .get_thread_detail(&thread.id, None)
+            .await
+            .unwrap()
+            .pending_steers
+            .iter()
+            .all(|steer| steer.prompt != "Again"));
         state
             .fixture_event(FixtureEventInput {
                 r#type: "complete".into(),

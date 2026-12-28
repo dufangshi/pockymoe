@@ -622,7 +622,7 @@ async fn read_loop(
                 dispatch(message, &state, &updates, &requests).await?;
             }
         } else {
-            let message = serde_json::from_slice(&frame)?;
+            let message = super::form_order::parse(&frame)?;
             drop(frame);
             dispatch(message, &state, &updates, &requests).await?;
         }

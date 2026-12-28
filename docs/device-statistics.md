@@ -82,8 +82,9 @@ empty buckets are never dropped); `daily` is zero-filled across the local dates 
 a finite window, while `all` returns only dates with recorded executions. The totals can
 therefore exceed the sum of daily rows by the number of undated turns. For `byThread`, turns
 whose thread row was deleted retain their usage under a single `"deleted"` aggregate entry
-whenever persisted accounting rows still exist (while excluding `history_copy_of` fork copies);
-other orphan rows are never fabricated. No unrelated devices are included; the client aggregates devices.
+(excluding `history_copy_of` fork copies): deleting a thread keeps its accounting rows (tokens,
+model, times and price tier, no text), so totals do not shrink. Threads deleted before 0.14.54
+left no such rows and stay uncounted; orphan rows are never fabricated. No unrelated devices are included; the client aggregates devices.
 
 `today` adds 24 zero-filled local-clock `hourly` rows (`hour: 0..23`). Both repeated
 fall-back hours share their clock-hour bucket; a skipped spring-forward hour stays

@@ -18,7 +18,7 @@ pub(super) fn request(
         id: id.into(),
         kind: "permissionRequest".into(),
         title: "Implement this plan?".into(),
-        description: Some(plan.chars().take(4000).collect()),
+        description: Some(plan.chars().take(crate::acp::PLAN_CHARS).collect()),
         turn_id: Some(turn_id.into()),
         item_id: Some(tool_id(item_id)),
         created_at: pockymoe_protocol::now_rfc3339(),
@@ -33,6 +33,7 @@ pub(super) fn request(
                 {"label": REVISE, "description": "reject once"},
             ],
         })],
+        accepts_message: true,
     }
 }
 

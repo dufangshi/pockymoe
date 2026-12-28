@@ -156,6 +156,36 @@ async fn scripted_guarded_approval_is_visible_and_answerable() {
 }
 
 #[tokio::test]
+async fn full_access_chosen_during_a_turn_answers_what_codex_still_asks() {
+    let (_dir, r) = runtime();
+    let id = r.start_session(input()).await.unwrap().provider_session_id;
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    r.apply_session_settings(
+        &id,
+        SessionSettings {
+            approval_mode: Some("yolo".into()),
+            sandbox_mode: Some("danger-full-access".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let items = tokio::time::timeout(
+        Duration::from_secs(10),
+        r.start_turn(turn(&id, "approval"), bus, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!items.is_empty());
+    while let Ok(event) = rx.try_recv() {
+        assert_ne!(event.event_type, "thread.request.created");
+    }
+    r.release_session(&id).await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires isolated HOME and a real Codex connection"]
 async fn real_codex_smoke() {
     let cwd = std::env::var("NATIVE_CODEX_LAB_WORKSPACE").expect("isolated lab workspace");

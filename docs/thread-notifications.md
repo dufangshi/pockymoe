@@ -48,7 +48,8 @@ Token streaming, tool progress, interruption and uncertain/recovering states do
 not send notifications. Interruption ends a turn subscription without notifying.
 Relay approval/question notices follow the same account scope, preserve the active
 turn subscription, and use `deviceId:requestId` for deduplication. The standalone
-local lifecycle feed continues to record terminal turns only. A terminal
+local lifecycle feed continues to record terminal turns only; the workbench bell lists
+threads that wait for you from the thread list itself, for as long as they wait. A terminal
 turn suppresses delayed request notices; terminal notices still use `deviceId:turnId`.
 The shared Rust `should_notify_turn` policy combines the account settings,
 authenticated device, device-reported workspace and exact turn subscription. A

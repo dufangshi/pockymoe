@@ -72,6 +72,18 @@ it('cancel leaves the adapter untouched; failed installation keeps the form and 
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
   expect(api.install).toHaveBeenCalledTimes(2);
 });
+it('starts with full access, says so, and asks first only when chosen for this thread', async () => {
+  installed = true; const created = mount();
+  const create = await screen.findByRole('button', { name: /New thread/i });
+  await waitFor(() => expect(create).toBeEnabled());
+  expect(screen.getByRole('radio', { name: 'Full access' })).toBeChecked();
+  expect(screen.getByText('Edits files and runs commands without asking')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('radio', { name: 'Ask first' }));
+  expect(screen.getByText(/asks before network access/)).toBeInTheDocument();
+  fireEvent.click(create);
+  await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
+  expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ approvalMode: 'guarded' }));
+});
 it('a ready adapter creates directly without prompting or reinstalling', async () => {
   installed = true; const created = mount();
   const create = await screen.findByRole('button', { name: /New thread/i });

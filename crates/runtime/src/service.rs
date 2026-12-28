@@ -3099,8 +3099,12 @@ impl Supervisor {
                 )?;
                 let mut page = Vec::with_capacity(turns.len());
                 for mut turn in turns {
-                    let (items, total_item_count, activity) =
-                        Self::load_turn_conversation(conn, &thread_id, &turn.id)?;
+                    let (items, total_item_count, activity) = Self::load_turn_conversation(
+                        conn,
+                        &thread_id,
+                        &turn.id,
+                        turn.status == "inProgress",
+                    )?;
                     let conversation_item_count = items.len();
                     turn.items = items;
                     if normalize_imported {
@@ -3135,6 +3139,7 @@ impl Supervisor {
         conn: &Connection,
         thread_id: &str,
         turn_id: &str,
+        working: bool,
     ) -> Result<(Vec<ThreadHistoryItemDto>, usize, Value)> {
         // One ordered pass over the turn: the item total and what a folded
         // summary reports (docs/architecture.md, History payloads).
@@ -3180,6 +3185,14 @@ impl Supervisor {
         }
         drop(cursor);
         let total_item_count = rows.len();
+        // An edit that is still open in a working turn may wait for an approval:
+        // it has not changed its file yet.
+        if working {
+            rows.retain(|row| {
+                row.kind.as_deref() != Some("fileChange")
+                    || !matches!(row.status.as_str(), "running" | "inprogress" | "pending")
+            });
+        }
         let activity = turn_activity(&rows);
         peer_work::annotate(conn, thread_id, turn_id, &mut items, false)?;
         Ok((items, total_item_count, Value::Object(activity)))
@@ -4341,6 +4354,7 @@ impl Supervisor {
         let mut thread = self.get_thread(id)?;
         self.ensure_thread_profile(&thread)?;
         let recover = recovery.is_some() && Self::dsh_needs_recovery(&thread);
+        let permission_changed = sandbox.is_some();
         let approval = sandbox.as_deref().map(|mode| {
             if mode == "danger-full-access" {
                 "yolo".to_string()
@@ -4459,6 +4473,15 @@ impl Supervisor {
         drop((recovery, harness));
         if recover {
             self.dispatch_inbox(id.to_owned());
+        }
+        if permission_changed {
+            // Another open page must not keep showing what the thread was allowed before.
+            self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
+                event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
+                thread_id: id.into(),
+                timestamp: now_rfc3339(),
+                payload: json!({ "reason": "permission_changed" }),
+            });
         }
         self.get_thread(id)
     }
@@ -5114,16 +5137,28 @@ impl Supervisor {
         allow: bool,
         answer: Option<&str>,
     ) -> Result<ThreadDetailDto> {
+        self.settle_request(id, request_id, allow, answer).await?;
+        self.get_thread_detail_view(id, Some(3), true).await
+    }
+
+    async fn settle_request(
+        &self,
+        id: &str,
+        request_id: &str,
+        allow: bool,
+        answer: Option<&str>,
+    ) -> Result<()> {
         let thread = self.get_thread(id)?;
+        let runtime = self.runtime(thread.provider)?;
         ensure!(
-            self.runtime(thread.provider)?
+            runtime
                 .pending_requests(id)
                 .await
                 .iter()
                 .any(|request| request.id == request_id),
-            "request not found in this thread"
+            crate::actor::REQUEST_GONE
         );
-        self.runtime(thread.provider)?
+        runtime
             .respond_permission(request_id, allow, answer)
             .await?;
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
@@ -5132,7 +5167,70 @@ impl Supervisor {
             timestamp: now_rfc3339(),
             payload: json!({ "requestId": request_id }),
         });
+        Ok(())
+    }
+
+    /// Refuse a request and say what to do instead. The words are the person's
+    /// next message: saved before the refusal goes out, so they are never lost,
+    /// then steered into the turn that asked. Where the harness takes no input
+    /// mid-turn, or the refusal ended the turn, they start the next one.
+    pub async fn refuse_request(
+        self: &Arc<Self>,
+        id: &str,
+        request_id: &str,
+        message: &str,
+        sender: Option<&pockymoe_protocol::MessageSenderDto>,
+    ) -> Result<ThreadDetailDto> {
+        let runtime = self.runtime(self.get_thread(id)?.provider)?;
+        ensure!(
+            runtime
+                .pending_requests(id)
+                .await
+                .iter()
+                .any(|request| request.id == request_id),
+            crate::actor::REQUEST_GONE
+        );
+        let saved = self
+            .save_prompt(
+                id,
+                &SendThreadPromptInput {
+                    prompt: message.trim().into(),
+                    client_request_id: None,
+                    model: None,
+                    reasoning_effort: None,
+                    collaboration_mode: None,
+                    images: Vec::new(),
+                },
+                sender,
+            )
+            .await?;
+        if let Err(error) = self.settle_request(id, request_id, false, None).await {
+            let _ = self.cancel_pending_steer(id, &saved).await;
+            return Err(error);
+        }
+        if let Err(error) = self.steer_pending_prompt(id, &saved).await {
+            tracing::info!(thread_id = id, %error, "a refusal's message waits for the next turn");
+        }
+        self.dispatch_inbox(id.into());
         self.get_thread_detail_view(id, Some(3), true).await
+    }
+
+    /// Marks the running threads of a list that wait for a person.
+    pub async fn mark_pending_requests(&self, threads: &mut [ThreadDto]) {
+        for thread in threads.iter_mut().filter(|t| t.status == "running") {
+            let Ok(runtime) = self.runtime(thread.provider) else {
+                continue;
+            };
+            let requests = runtime.pending_requests(&thread.id).await;
+            thread.pending_request = requests
+                .iter()
+                .min_by(|a, b| a.created_at.cmp(&b.created_at))
+                .map(|first| pockymoe_protocol::ThreadPendingRequestDto {
+                    count: requests.len(),
+                    kind: first.kind.clone(),
+                    created_at: first.created_at.clone(),
+                });
+        }
     }
 
     pub fn active_turn_count(&self) -> u32 {
@@ -5755,6 +5853,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> ThreadDto {
         profile_generation: row.get(33).unwrap_or(None),
         side_of_thread_id: row.get(34).unwrap_or(None),
         side_chat_count: row.get::<_, i64>(35).ok().filter(|count| *count > 0),
+        pending_request: None,
     };
     thread.harness_protocol = harness_protocol(&thread, row.get(31).unwrap_or(None));
     thread

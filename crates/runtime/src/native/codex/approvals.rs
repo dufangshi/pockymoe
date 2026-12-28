@@ -284,8 +284,10 @@ pub(super) fn response(
                     .any(|c| &c.option_id == id && (c.option_id == p.trim() || c.name == p.trim()))
             })
         });
+    // A label that names no offered choice refuses, whatever `allow` says.
+    let unmatched = named.is_none() && picked.is_some_and(|p| !p.trim().is_empty());
     let selected = named.or_else(|| {
-        if allow {
+        if allow && !unmatched {
             fallback(&["allow_once", "allow_always"])
         } else {
             decisions

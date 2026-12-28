@@ -11,6 +11,39 @@ fn choice_schema(field: &Value) -> &Value {
     }
 }
 
+/// What a yes/no field offers, and how the answer goes back.
+const YES: &str = "Yes";
+const NO: &str = "No";
+
+/// A field the form does not require. A form that names no required fields at
+/// all says nothing about them, so its answers stay required.
+fn optional(params: &Value, id: &str) -> bool {
+    params
+        .pointer("/requestedSchema/required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| !required.iter().any(|name| name == id))
+}
+
+/// The form's fields in the order it lists them.
+fn fields(params: &Value) -> Vec<(&String, &Value)> {
+    let Some(properties) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let order = &params["requestedSchema"][super::form_order::FIELD_ORDER];
+    let place = |id: &str| {
+        order
+            .as_array()
+            .and_then(|ids| ids.iter().position(|known| known == id))
+            .unwrap_or(usize::MAX)
+    };
+    let mut fields: Vec<_> = properties.iter().collect();
+    fields.sort_by_key(|(id, _)| place(id));
+    fields
+}
+
 fn choices(field: &Value) -> Option<&Vec<Value>> {
     let schema = choice_schema(field);
     schema["oneOf"]
@@ -67,13 +100,34 @@ pub(crate) fn questions(params: &Value, native: bool) -> Result<Vec<Value>> {
             .pointer("/requestedSchema/properties")
             .and_then(Value::as_object)
             .ok_or_else(|| anyhow::anyhow!("Elicitation form has no properties"))?;
-        for (id, field) in properties {
+        let fields = fields(params);
+        // A form with one question can put it in its message.
+        let asked = fields
+            .iter()
+            .filter(|(id, field)| custom_question_id(id, field, properties).is_none())
+            .count();
+        let only = params["message"].as_str().filter(|_| asked == 1);
+        for (id, field) in fields {
+            let text = |key: &str| field[key].as_str();
             if custom_question_id(id, field, properties).is_some() {
                 continue;
             }
             let schema = choice_schema(field);
             let options: Vec<Value> = if let Some(choices) = choices(field) {
-                choices.iter().map(|choice| json!({"label":choice["const"],"description":choice.get("description").and_then(Value::as_str).unwrap_or("")})).collect()
+                choices
+                    .iter()
+                    .map(|choice| {
+                        let text = |key: &str| choice[key].as_str().filter(|text| !text.is_empty());
+                        // The value goes back as it is; a readable title explains it.
+                        let title = text("title").filter(|title| choice["const"] != *title);
+                        json!({"label":choice["const"],"description":text("description").or(title).unwrap_or("")})
+                    })
+                    .collect()
+            } else if field["type"] == "boolean" {
+                vec![
+                    json!({"label":YES,"description":""}),
+                    json!({"label":NO,"description":""}),
+                ]
             } else {
                 schema["enum"]
                     .as_array()
@@ -84,10 +138,10 @@ pub(crate) fn questions(params: &Value, native: bool) -> Result<Vec<Value>> {
             };
             out.push(serde_json::from_value(json!({
                 "id":id,"header":field.get("title").and_then(Value::as_str).unwrap_or("Question"),
-                "question":field.get("description").or_else(||params.get("message")).or_else(||field.get("title")).and_then(Value::as_str).unwrap_or(id),
+                "question":text("description").or(only).or_else(||text("title")).unwrap_or(id),
                 "isOther":custom_field(params, id).is_some() || field.pointer("/_meta/codex/isOther").and_then(Value::as_bool).unwrap_or(options.is_empty()),
                 "isSecret":field.pointer("/_meta/codex/isSecret").and_then(Value::as_bool).unwrap_or(false),
-                "multiSelect":field["type"] == "array", "options":if options.is_empty() {Value::Null} else {json!(options)}
+                "multiSelect":field["type"] == "array", "optional":optional(params, id), "options":if options.is_empty() {Value::Null} else {json!(options)}
             }))?);
         }
     }
@@ -138,6 +192,9 @@ pub(crate) fn response(
             );
         }
         if values.is_empty() {
+            if !native && q["optional"] == true {
+                continue;
+            }
             bail!("Answer required for {}", q["header"]);
         }
         normalized.insert(id.to_string(), json!({"answers":values}));
@@ -186,6 +243,23 @@ pub(crate) fn response(
             }
             continue;
         }
+        let field = &params["requestedSchema"]["properties"][id];
+        let value = match (native, field["type"].as_str(), values[0].trim()) {
+            (false, Some("boolean"), YES) => json!(true),
+            (false, Some("boolean"), NO) => json!(false),
+            (false, Some(kind @ ("integer" | "number")), text) => {
+                let number = if kind == "integer" {
+                    text.parse::<i64>().ok().map(Value::from)
+                } else {
+                    text.parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                };
+                number.ok_or_else(|| anyhow::anyhow!("{} must be a number", q["header"]))?
+            }
+            _ => value,
+        };
         content.insert(id.to_string(), value);
     }
     Ok(if native {
@@ -320,6 +394,53 @@ mod tests {
             response(&form, false, false, None).unwrap(),
             json!({"action":"cancel"})
         );
+    }
+
+    #[test]
+    fn a_tool_form_asks_each_field_as_what_it_is() {
+        let form = json!({"message":"Create the release","requestedSchema":{
+            "x-pockymoe-order":["publish","retries","channel","notes"],
+            "required":["publish","retries","channel"],
+            "properties":{
+                "channel":{"type":"string","title":"Channel","oneOf":[{"const":"next","title":"Early access"},{"const":"latest","title":"latest"}]},
+                "notes":{"type":"string","title":"Notes"},
+                "publish":{"type":"boolean","title":"Publish","description":"Publish at once?"},
+                "retries":{"type":"integer","title":"Retries"}
+        }}});
+        let qs = questions(&form, false).unwrap();
+        let column =
+            |key: &str| -> Vec<Value> { qs.iter().map(|question| question[key].clone()).collect() };
+        assert_eq!(
+            column("id"),
+            ["publish", "retries", "channel", "notes"].map(Value::from)
+        );
+        // The form's message is not repeated as every field's question.
+        assert_eq!(
+            column("question"),
+            ["Publish at once?", "Retries", "Channel", "Notes"].map(Value::from)
+        );
+        assert_eq!(
+            column("optional"),
+            [false, false, false, true].map(Value::from)
+        );
+        assert_eq!(qs[0]["options"][0]["label"], "Yes");
+        assert_eq!(qs[0]["isOther"], false);
+        assert_eq!(qs[2]["options"][0]["description"], "Early access");
+        assert_eq!(qs[2]["options"][1]["description"], "");
+        assert_eq!(
+            answer(
+                &form,
+                json!({"publish":{"answers":["No"]},"retries":{"answers":["3"]},"channel":{"answers":["next"]}})
+            ),
+            json!({"action":"accept","content":{"publish":false,"retries":3,"channel":"next"}})
+        );
+        assert!(response(
+            &form,
+            false,
+            true,
+            Some(r#"{"publish":{"answers":["Yes"]},"retries":{"answers":["many"]},"channel":{"answers":["next"]}}"#)
+        )
+        .is_err());
     }
 
     #[test]

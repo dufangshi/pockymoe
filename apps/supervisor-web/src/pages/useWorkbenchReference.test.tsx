@@ -33,7 +33,8 @@ it('checks the secondary thread ACL independently and fails closed while unresol
     await result.current.interrupt();
     await result.current.cancelQueued('queue-reader');
     await result.current.steerQueued('queue-reader');
-    await result.current.respond('request-reader', { answers: {} });
+    // The card that asked shows why, so the reason is thrown on to it.
+    await expect(result.current.respond('request-reader', { answers: {} })).rejects.toThrow('view only');
     await result.current.updateSettings({ model: 'blocked' });
   });
   for (const mutation of [api.sendThreadPrompt, api.interruptThread, api.cancelPendingSteer, api.steerPendingPrompt, api.respondToThreadRequest, api.updateThreadSettings]) expect(mutation).not.toHaveBeenCalled();
@@ -70,6 +71,17 @@ it('binds each mutation and an in-flight upload to the selected ID and ignores a
   expect(api.cancelPendingSteer).toHaveBeenCalledWith('c', 'queue-c', 'device');
   expect(api.steerPendingPrompt).toHaveBeenCalledWith('c', 'queue-c', 'device');
   expect(api.respondToThreadRequest).toHaveBeenCalledWith('c', 'request-c', { answers: {} }, 'device');
+});
+it('hands an answer\'s failure to the card, and tells it when the request was settled elsewhere', async () => {
+  vi.mocked(api.relayModeActive).mockReturnValue(false);
+  const { result } = renderHook(() => useWorkbenchReference('local', 'asks'));
+  await waitFor(() => expect(result.current.detail?.thread.id).toBe('asks'));
+  vi.mocked(api.respondToThreadRequest).mockRejectedValueOnce(new Error('Device is offline'));
+  await act(async () => { await expect(result.current.respond('r', { allow: true })).rejects.toThrow('Device is offline'); });
+  expect(result.current.error).toBeNull();
+  vi.mocked(api.respondToThreadRequest).mockRejectedValueOnce(new api.ApiError(409, { code: 'conflict', message: 'answered' } as never));
+  await act(async () => { expect(await result.current.respond('r', { allow: true })).toBe('gone'); });
+  expect(result.current.respondingRequestId).toBeNull();
 });
 it('keeps a successful prompt accepted if its follow-up summary fetch fails', async () => {
   vi.mocked(api.relayModeActive).mockReturnValue(false);

@@ -368,6 +368,9 @@ pub struct ThreadDto {
     /// listed under that thread, not on its own (docs/side-chats.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_of_thread_id: Option<String>,
+    /// Set in lists while the thread waits for an approval or an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_request: Option<ThreadPendingRequestDto>,
     /// How many side chats this thread has; absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_chat_count: Option<i64>,
@@ -477,6 +480,20 @@ pub struct ThreadActionRequestDto {
     pub item_id: Option<String>,
     pub created_at: String,
     pub questions: Vec<Value>,
+    /// A refusal can carry a message (`message` in the respond body): the words
+    /// reach the agent as the person's next message. Absent on older devices.
+    #[serde(default)]
+    pub accepts_message: bool,
+}
+
+/// That a running thread waits for a person, for lists: how many requests, the
+/// kind and time of the first. What is asked stays in the thread itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPendingRequestDto {
+    pub count: usize,
+    pub kind: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

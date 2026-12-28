@@ -1488,17 +1488,6 @@ fieldset {
   color: var(--theme-fg);
 }
 
-.timeline-pending-card {
-  border-color: color-mix(in srgb, var(--status-info-border) 78%, var(--theme-border));
-  background: color-mix(in srgb, var(--status-info-bg) 54%, var(--theme-surface));
-  color: var(--theme-fg);
-}
-
-.timeline-question-section {
-  border-color: color-mix(in srgb, var(--theme-border) 68%, transparent);
-  background: color-mix(in srgb, var(--theme-surface) 46%, transparent);
-}
-
 .timeline-note-card {
   border-color: color-mix(in srgb, var(--status-info-border) 70%, var(--theme-border));
   background: color-mix(in srgb, var(--status-info-bg) 48%, var(--theme-surface));
@@ -1888,16 +1877,6 @@ fieldset {
   color: rgb(28 25 23);
 }
 
-:root[data-theme-effective='light'] .timeline-pending-card {
-  border-color: rgb(3 105 161 / 0.22);
-  background: rgb(229 237 237 / 0.68);
-}
-
-:root[data-theme-effective='light'] .timeline-question-section {
-  border-color: rgb(190 181 168 / 0.52);
-  background: rgb(242 237 229 / 0.52);
-}
-
 :root[data-theme-effective='light'] .timeline-note-card {
   border-color: rgb(3 105 161 / 0.2);
   background: rgb(229 237 237 / 0.62);
@@ -2162,19 +2141,6 @@ fieldset {
   .timeline-mobile-section-list {
     margin-top: 0.5rem;
     padding-top: 0.35rem;
-  }
-
-  .timeline-question-section {
-    border-color: transparent;
-    border-top-width: 1px;
-    border-radius: 0;
-    background: transparent;
-    padding: 0.6rem 0 0;
-  }
-
-  .timeline-question-section:first-child {
-    border-top-width: 0;
-    padding-top: 0;
   }
 
   .timeline-live-plan-step {

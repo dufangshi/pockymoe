@@ -107,7 +107,7 @@ impl Process {
                     Ok(_) if bytes.len() > 32 * 1024 * 1024 => break,
                     Ok(_) => {}
                 }
-                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                let Ok(value) = crate::acp::form_order::parse(&bytes) else {
                     break;
                 };
                 if value["type"] == "control_response" {

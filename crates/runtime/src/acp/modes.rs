@@ -74,13 +74,18 @@ pub fn preferred_mode_ids(policy: &ProductSessionPolicy) -> Vec<&'static str> {
     } else {
         // Guarded asks the owner. Claude's `auto` lets its classifier answer
         // instead and refuses a call outright when the classifier has no
-        // verdict, so Claude's `default` (ask) wins over `auto`.
+        // verdict, so Claude's `default` (ask) wins over `auto`. So does any
+        // mode named for asking: `auto` is only for a harness with no other.
         vec![
             "workspace-write",
             "agent",
             "code",
             "build",
             "default",
+            "manual",
+            "ask",
+            "approve",
+            "confirm",
             "auto",
         ]
     }
@@ -217,6 +222,23 @@ pub fn permission_title(params: &Value) -> String {
         .to_string()
 }
 
+/// How much of a plan an approval carries: it is read there before answering.
+pub(crate) const PLAN_CHARS: usize = 20_000;
+
+/// The plan an agent asks to leave planning with.
+fn plan_text(tool_call: &Value) -> Option<String> {
+    let text = match tool_call.pointer("/rawInput/plan").and_then(Value::as_str) {
+        Some(plan) => plan.to_owned(),
+        None => tool_call["content"]
+            .as_array()?
+            .iter()
+            .filter_map(|block| block.pointer("/content/text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    };
+    Some(text.chars().take(PLAN_CHARS).collect())
+}
+
 pub fn permission_description(params: &Value) -> Option<String> {
     let tool_call = params.get("toolCall")?;
     let kind = tool_call
@@ -229,6 +251,14 @@ pub fn permission_description(params: &Value) -> Option<String> {
         .or_else(|| raw_input.and_then(|input| input.get("path")))
         .or_else(|| raw_input.and_then(|input| input.get("url")))
         .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            (kind == "switch_mode")
+                .then(|| plan_text(tool_call))
+                .flatten()
+        });
+    let detail = detail
+        .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
     Some(match detail {
@@ -255,41 +285,47 @@ pub fn permission_questions(title: &str, choices: &[PermissionChoice]) -> Vec<Va
 }
 
 /// Pick the optionId advertised by the agent. Never invent `allow-once`.
+///
+/// `policy_allow` is the thread's own policy answering (full access): it may
+/// take a standing approval. A person's answer never does more than it says:
+/// a label that matches no option is a refusal, and a bare allow means once.
+pub fn policy_permission_option(choices: &[PermissionChoice]) -> Option<String> {
+    by_kind(choices, &["allow_always", "allow_once"])
+        .or_else(|| choices.first().map(|choice| choice.option_id.clone()))
+}
+
 pub fn select_permission_option(
     choices: &[PermissionChoice],
-    auto_allow: bool,
+    allow: bool,
     answer: Option<&str>,
 ) -> Option<String> {
+    let refuse = || by_kind(choices, &["reject_once", "reject_always"]);
     if let Some(answer) = answer.map(str::trim).filter(|value| !value.is_empty()) {
-        if let Some(found) = choices.iter().find(|choice| {
-            choice.option_id == answer
-                || choice.name == answer
-                || ids_match(&choice.option_id, answer)
-                || ids_match(&choice.name, answer)
-        }) {
-            return Some(found.option_id.clone());
-        }
+        return choices
+            .iter()
+            .find(|choice| choice.option_id == answer || choice.name == answer)
+            .or_else(|| {
+                choices.iter().find(|choice| {
+                    ids_match(&choice.option_id, answer) || ids_match(&choice.name, answer)
+                })
+            })
+            .map(|choice| choice.option_id.clone())
+            .or_else(refuse);
     }
-    let preferred_kinds = if auto_allow {
-        ["allow_always", "allow-always", "allow_once", "allow-once"]
+    if allow {
+        by_kind(choices, &["allow_once", "allow_always"])
     } else {
-        [
-            "reject_once",
-            "reject-once",
-            "reject_always",
-            "reject-always",
-        ]
-    };
-    for kind in preferred_kinds {
-        if let Some(found) = choices.iter().find(|choice| ids_match(&choice.kind, kind)) {
-            return Some(found.option_id.clone());
-        }
+        refuse()
     }
-    if auto_allow {
-        choices.first().map(|choice| choice.option_id.clone())
-    } else {
-        None
-    }
+}
+
+fn by_kind(choices: &[PermissionChoice], kinds: &[&str]) -> Option<String> {
+    kinds.iter().find_map(|kind| {
+        choices
+            .iter()
+            .find(|choice| ids_match(&choice.kind, kind))
+            .map(|choice| choice.option_id.clone())
+    })
 }
 
 pub fn resolve_mode_config_value(
@@ -453,6 +489,40 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_never_allows_more_than_it_says() {
+        let choices: Vec<_> = [
+            ("always", "Always allow", "allow_always"),
+            ("once", "Allow", "allow_once"),
+            ("no", "Reject", "reject_once"),
+        ]
+        .into_iter()
+        .map(|(id, name, kind)| PermissionChoice {
+            option_id: id.into(),
+            name: name.into(),
+            kind: kind.into(),
+        })
+        .collect();
+        let pick = |allow, answer| select_permission_option(&choices, allow, answer);
+        assert_eq!(pick(true, None).as_deref(), Some("once"));
+        assert_eq!(pick(false, None).as_deref(), Some("no"));
+        assert_eq!(pick(true, Some("Always allow")).as_deref(), Some("always"));
+        assert_eq!(pick(true, Some("once")).as_deref(), Some("once"));
+        // The HTTP API reads a body without `allow` as an approval, so a label
+        // that matches nothing must refuse instead of falling back to one.
+        assert_eq!(pick(true, Some("Approve it")).as_deref(), Some("no"));
+        assert_eq!(pick(true, Some("Reject")).as_deref(), Some("no"));
+        assert_eq!(
+            select_permission_option(&choices[..2], true, Some("Approve it")),
+            None
+        );
+        // Full access is the thread's own policy: it may take the standing one.
+        assert_eq!(
+            policy_permission_option(&choices).as_deref(),
+            Some("always")
+        );
+    }
+
+    #[test]
     fn claude_full_access_selects_bypass_permissions() {
         for full in [
             policy(None, "yolo"),
@@ -472,6 +542,18 @@ mod tests {
         assert_eq!(
             resolve_mode(&claude_modes(), &policy(Some("workspace-write"), "guarded")).as_deref(),
             Some("default")
+        );
+        // A mode that asks is never passed over for one that decides itself.
+        let asking: Vec<_> = ["auto", "ask"]
+            .into_iter()
+            .map(|id| SessionMode {
+                id: id.into(),
+                name: None,
+            })
+            .collect();
+        assert_eq!(
+            resolve_mode(&asking, &policy(Some("workspace-write"), "guarded")).as_deref(),
+            Some("ask")
         );
         // A harness whose only agent mode is `auto` keeps it.
         let auto_only = vec![SessionMode {

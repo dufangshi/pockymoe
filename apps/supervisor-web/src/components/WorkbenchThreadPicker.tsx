@@ -597,7 +597,7 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
     from the thread itself (running, failed, interrupted or idle). */
 function pickerStatus(thread: ThreadDto, navigationStatus: string | undefined) {
   if (navigationStatus) return navigationStatus;
-  if (thread.status === 'running' || thread.status === 'recovering') return 'running';
+  if (thread.status === 'running' || thread.status === 'recovering') return thread.pendingRequest?.count ? 'waiting' : 'running';
   if (thread.status === 'failed' || thread.status === 'interrupted') return thread.status;
   return 'idle';
 }
