@@ -30,11 +30,11 @@ This provides durable acceptance and deduplicated dispatch, not exactly-once ext
 
 ### Queued messages after a stop or a failure
 
-What a person queued behind a task was written for its result. When that turn is stopped, fails or ends at a usage limit, those messages become `paused` (`service/queue_pause.rs`): they keep their order and wait until the person sends them on, one or all, or clears them. `pausedReason` says why (`stopped`, `failed`, `limit`). A new message runs normally and leaves them waiting.
+What a person queued behind a task was written for its result. When that turn is stopped, fails or ends at a usage limit, those messages become `paused` (`service/queue_pause.rs`): they keep their order and wait until the person sends them on, one or all, or clears them. `pausedReason` says why (`stopped`, `failed`, `limit`, `interrupted`). A new message runs normally and leaves them waiting.
 
 - Only messages a person wrote pause. Automations, wakes, delegate and peer tasks and Treer messages go on as before.
 - A message sent after Stop was pressed is the next instruction and is not paused. Neither are the words written to refuse a request.
-- A Supervisor update or restart is not a stop: it continues the same task and its queue. After a crash, the queue waits for reconnection as described above and then goes on.
+- A Supervisor update or restart is not a stop: it continues the same task and its queue. After a crash, or when the harness went away, the queue first waits for reconnection as described above. If the task then turns out not to have finished, what was queued before it was lost pauses (`interrupted`); a message sent afterwards is the next instruction and runs.
 - Choosing a model for a failed DSH thread also sends on what that failure paused.
 
 `POST /api/threads/{id}/pending-steers/{pendingSteerId}/resume` sends one, or all with `paused` in place of the id; `DELETE …/pending-steers/paused` clears them.

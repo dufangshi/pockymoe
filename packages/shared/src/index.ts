@@ -1880,7 +1880,7 @@ export interface ThreadPendingSteerDto {
   /** Set when someone other than the device owner sent it. */
   sender?: MessageSenderDto | null;
   /** Why a paused message waits. */
-  pausedReason?: 'stopped' | 'failed' | 'limit' | null;
+  pausedReason?: 'stopped' | 'failed' | 'limit' | 'interrupted' | null;
 }
 
 /** The latest turn ended because the account's allowance ran out. */

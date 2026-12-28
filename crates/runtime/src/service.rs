@@ -1129,6 +1129,13 @@ impl Supervisor {
                     let rows = query.query_map([thread_id], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                     rows
                 };
+                for turn in &transitioned {
+                    if turn_status=="interrupted" {
+                        queue_pause::settle_lost(&tx, thread_id, turn, &now)?;
+                    } else {
+                        queue_pause::lost(&tx, turn, &now)?;
+                    }
+                }
                 if turn_status=="interrupted" {
                     for turn in &transitioned {
                         automation::turn_ended(&tx,thread_id,turn,"interrupted",&now)?;
@@ -3874,6 +3881,11 @@ impl Supervisor {
                  WHERE thread_id=?1 AND turn_id=?2 AND delivery='steer'",
                 params![thread_id, turn_id],
             )?;
+            if status == "recovering" {
+                queue_pause::lost(conn, turn_id, now)?;
+            } else {
+                queue_pause::forget_lost(conn, turn_id)?;
+            }
             let limit = status == "failed" && error.is_some_and(usage_limit::is_limit);
             if let Some(reason) = match status {
                 "interrupted" => Some(queue_pause::STOPPED),

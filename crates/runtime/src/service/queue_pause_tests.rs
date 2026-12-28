@@ -304,3 +304,32 @@ async fn sending_a_message_ends_the_wait_for_the_allowance() {
     lab.event("fail", Some("429 Too Many Requests")).await;
     assert!(lab.state.usage_limit(&lab.thread).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_lost_task_pauses_what_was_queued_before_it_was_lost() {
+    let lab = lab().await;
+    lab.say("then commit").await;
+    let turn = lab.state.active_turn_id(&lab.thread).unwrap().unwrap();
+    // What startup and an uncertain harness exit do, then a reconnection that
+    // finds the harness idle.
+    let boundary = now_rfc3339();
+    lab.state
+        .db
+        .with(|conn| queue_pause::lost(conn, &turn, &boundary))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    lab.say("start over").await;
+    lab.state
+        .db
+        .with(|conn| queue_pause::settle_lost(conn, &lab.thread, &turn, &now_rfc3339()))
+        .unwrap();
+    let queue = lab.queue();
+    assert_eq!(queue[0], paused("then commit", "interrupted"));
+    assert_eq!(queue[1].1, "continuation");
+    // Settled once: nothing is left to pause the next instruction with.
+    lab.state
+        .db
+        .with(|conn| queue_pause::settle_lost(conn, &lab.thread, &turn, &now_rfc3339()))
+        .unwrap();
+    assert_eq!(lab.queue()[1].1, "continuation");
+}

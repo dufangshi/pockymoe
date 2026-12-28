@@ -9,6 +9,41 @@ use crate::interaction::coordination::interrupt_key;
 pub(super) const STOPPED: &str = "stopped";
 pub(super) const FAILED: &str = "failed";
 pub(super) const LIMIT: &str = "limit";
+/// The device lost the task: a crash, or a harness that went away.
+pub(super) const INTERRUPTED: &str = "interrupted";
+
+fn lost_key(turn: &str) -> String {
+    format!("queue-lost:{turn}")
+}
+
+/// Notes when a turn's outcome became unknown. What is queued until then was
+/// written for its result; what comes later is the next instruction.
+pub(super) fn lost(conn: &Connection, turn: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO kv(key,value) VALUES(?1,?2)",
+        params![lost_key(turn), now],
+    )?;
+    Ok(())
+}
+
+/// The outcome of a lost turn is known: it did not finish.
+pub(super) fn settle_lost(conn: &Connection, thread: &str, turn: &str, now: &str) -> Result<()> {
+    if let Some(since) = conn
+        .query_row("SELECT value FROM kv WHERE key=?1", [lost_key(turn)], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        pause_before(conn, thread, turn, INTERRUPTED, now, Some(&since))?;
+        forget_lost(conn, turn)?;
+    }
+    Ok(())
+}
+
+pub(super) fn forget_lost(conn: &Connection, turn: &str) -> Result<()> {
+    conn.execute("DELETE FROM kv WHERE key=?1", [lost_key(turn)])?;
+    Ok(())
+}
 
 /// The id that names every paused message of a thread in the queue routes.
 pub const ALL_PAUSED: &str = "paused";
@@ -39,6 +74,17 @@ pub(super) fn pause(
         .as_ref()
         .filter(|_| reason == STOPPED)
         .and_then(|by| by["at"].as_str());
+    pause_before(conn, thread, turn, reason, now, before)
+}
+
+fn pause_before(
+    conn: &Connection,
+    thread: &str,
+    turn: &str,
+    reason: &str,
+    now: &str,
+    before: Option<&str>,
+) -> Result<usize> {
     Ok(conn.execute(
         "UPDATE thread_pending_steers
          SET delivery='paused', updated_at=?4,
