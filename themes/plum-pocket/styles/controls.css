@@ -71,6 +71,7 @@
 :theme .thread-graph-dialog.thread-graph-settings-dialog [data-slot='dialog-title'] { font-family: var(--plum-display); font-size: 18px; font-weight: 600; letter-spacing: 0; }
 :theme .thread-graph-dialog.thread-graph-settings-dialog > [data-slot='dialog-close'] {
   top: 12px;
+  margin-top: 0;
   right: 12px;
   width: 32px;
   height: 32px;
