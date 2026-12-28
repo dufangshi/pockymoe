@@ -116,19 +116,53 @@
   .artifact-bar button:not(:disabled):hover, .site-choices button:hover { background: var(--theme-hover); color: var(--theme-fg); }
 }
 .artifact-bar button.artifact-insert { color: var(--theme-accent-solid); font-weight: 600; }
-.delivery-cards { container-type: inline-size; background: var(--theme-panel); margin: 8px 12px; border: 1px solid var(--theme-border); border-radius: 10px; overflow: hidden; }
-.delivery-actions { display: flex; flex-wrap: wrap; gap: 2px; }
-@container (max-width: 395px) {
-  .delivery-actions { flex-basis: 100%; justify-content: space-between; }
-  .delivery-actions button { flex: 1; }
+/* Delivered files: one line each. A wide card shows the actions as icons; a narrow
+   one (a phone, a split pane) keeps the line whole and puts them in the ⋯ menu. */
+.delivery-cards { container-type: inline-size; background: var(--theme-panel); margin: 4px 0 8px; border: 1px solid var(--theme-border); border-radius: 10px; overflow: hidden; }
+.delivery-item + .delivery-item, .delivery-item + .delivery-more, .delivery-cards > .delivery-mode { border-top: 1px solid var(--theme-border); }
+.delivery-row { gap: 2px; min-height: 40px; padding-block: 3px; border-bottom: 0; }
+.delivery-row .delivery-name { flex: 1 1 0; min-height: 34px; justify-content: flex-start; overflow: hidden; color: var(--theme-fg); font-size: 13px; }
+/* The time ends the name's line; a narrow card puts it below, so the name keeps the width. */
+.delivery-title { display: flex; flex: 1; min-width: 0; align-items: baseline; gap: 10px; text-align: start; }
+.delivery-title > :first-child { flex: 1; min-width: 0; }
+.delivery-cards time { flex: none; color: var(--theme-fg-muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.delivery-row .delivery-history { flex: none; gap: 4px; min-height: 34px; color: var(--theme-fg-muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.delivery-row .delivery-history > svg, .delivery-more > svg { width: 13px; height: 13px; flex: none; transition: transform 140ms ease; }
+:is(.delivery-history, .delivery-more)[aria-expanded='true'] > svg { transform: rotate(90deg); }
+.delivery-actions { display: none; flex: none; gap: 2px; }
+.delivery-row .delivery-menu { width: 34px; min-height: 34px; padding: 0; color: var(--theme-fg-muted); }
+@container (min-width: 560px) {
+  .delivery-actions { display: flex; }
+  .delivery-row .delivery-menu { display: none; }
 }
-:root[data-theme-preset='terminal'] .delivery-cards { border-radius: 0; }
-.delivery-row { flex-wrap: wrap; gap: 2px; }
-.delivery-row:last-child { border-bottom: none; }
-.delivery-row .delivery-name { flex: 1 1 108px; justify-content: flex-start; overflow: hidden; color: var(--theme-fg); }
-.delivery-row time { font-size: 11px; }
-.delivery-mode { font-size: 12px; color: var(--theme-fg-muted); padding: 2px 10px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.delivery-mode .pm-select { background: var(--theme-panel); color: var(--theme-fg); min-height: 40px; margin-inline-start: auto; }
+@container (max-width: 559.98px) {
+  .delivery-title { flex-direction: column; align-items: stretch; gap: 1px; }
+  .delivery-title > :first-child { flex: none; }
+}
+/* Earlier versions wrap as short times; one with a kept copy is a button that compares it. */
+.delivery-earlier { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 0 12px 8px 36px; color: var(--theme-fg-muted); font-size: 11px; }
+.delivery-earlier > time { padding: 3px 4px; }
+.delivery-earlier > button { display: inline-flex; align-items: center; gap: 4px; position: relative; min-height: 26px; padding: 0 8px; border: 1px solid var(--theme-border); border-radius: 6px; color: var(--theme-fg-soft, var(--theme-fg)); font-variant-numeric: tabular-nums; }
+.delivery-earlier > button > svg { width: 12px; height: 12px; }
+.delivery-more { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 34px; padding: 0 14px; color: var(--theme-fg-muted); font-size: 12px; }
+:is(.delivery-more, .delivery-earlier > button):active { background: var(--theme-hover); color: var(--theme-fg); }
+:is(.delivery-more, .delivery-earlier > button):focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: -2px; }
+@media (hover: hover) { :is(.delivery-more, .delivery-earlier > button):hover { background: var(--theme-hover); color: var(--theme-fg); } }
+@media (pointer: coarse) {
+  .delivery-row { min-height: 44px; padding-block: 2px; }
+  .delivery-row :is(.delivery-name, .delivery-history, .delivery-menu), .delivery-more { min-height: 42px; }
+  /* Drawn small, touched at 40px. */
+  .delivery-earlier { row-gap: 14px; padding-block: 4px 12px; }
+  .delivery-earlier > button::after { content: ''; position: absolute; inset: -7px -3px; }
+  .delivery-row .delivery-menu { width: 40px; }
+}
+@media (prefers-reduced-motion: reduce) { :is(.delivery-history, .delivery-more) > svg { transition: none; } }
+:root[data-theme-preset='terminal'] :is(.delivery-cards, .delivery-earlier > button) { border-radius: 0; }
+.delivery-mode { font-size: 12px; color: var(--theme-fg-muted); padding: 2px 8px 2px 14px; display: flex; gap: 6px; align-items: center; }
+.delivery-mode .pm-select { background: var(--theme-panel); color: var(--theme-fg); min-height: 32px; margin-inline-start: auto; }
+@media (pointer: coarse) { .delivery-mode .pm-select { min-height: 40px; } }
+/* A phone never opens a delivery by itself, so the choice has nothing to act on there. */
+@media (max-width: 639px) { .delivery-mode { display: none; } }
 .delivery-compare { display: flex; flex-direction: column; height: min(72dvh,740px); min-width: 0; color: var(--theme-fg); }
 .delivery-pair { display: flex; min-height: 0; flex: 1; }
 .delivery-pair section { display: flex; flex-direction: column; padding: 8px; min-height: 0; min-width: 0; flex: 1; gap: 8px; font-size: 13px; }
