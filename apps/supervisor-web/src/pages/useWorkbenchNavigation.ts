@@ -7,18 +7,18 @@ import { narrationQuery } from '../lib/transcriptPreferences';
 import { useHostScope } from '../lib/hostCapabilities';
 import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { ThreadDetailDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
+import type { ThreadActionRequestDto, ThreadDetailDto, ThreadDto, ThreadPendingRequestDto, WorkspaceDto } from '@pockymoe/shared';
 import type {
   WorkbenchNotification,
   WorkbenchThread,
 } from '@pockymoe/thread-ui';
-import { ApiError, isInvisibleThreadError, relayModeActive, request } from '../lib/api';
+import { ApiError, isInvisibleThreadError, relayModeActive, request, respondToThreadRequest } from '../lib/api';
 import { threadHref, threadsHref } from '../lib/relayRoutes';
 import { devicePageHref } from '../lib/devicesRoute';
 import { useMySandboxes } from '../lib/sandboxSetup';
 import { useOpeningThread } from '../lib/openingThread';
 import { isTourDevice, tourStateKey } from '../lib/tourSandbox/tourDevice';
-import { displayThreadTitle, threadThemeAgentKey } from '@pockymoe/thread-ui';
+import { displayThreadTitle, pendingRequestOf, threadThemeAgentKey } from '@pockymoe/thread-ui';
 
 /** The avatar key a theme shows for a thread's harness. */
 function threadAgentField(thread: { provider?: string | null; agentId?: string | null }): { agent?: string } {
@@ -40,7 +40,7 @@ interface ThreadReference {
   readCompletedAt?: string | null;
 }
 type ThreadActivity = { closedAt?: string | null; status: string; lastTurnCompletedAt?: string | null; parentThreadId?: string | null; rootThreadId?: string | null;
-  /** From a thread list. */ pendingRequest?: { count: number } | null;
+  /** From a thread list. */ pendingRequest?: ThreadPendingRequestDto | null;
   /** From the shell's live index. */ requests?: readonly unknown[] };
 /** The open thread's activity: its page knows the requests themselves. */
 export const detailActivity = (detail: Pick<ThreadDetailDto, 'thread' | 'pendingRequests'>) => ({ ...detail.thread, requests: detail.pendingRequests });
@@ -59,6 +59,23 @@ export function workbenchThreadStatus(activity: ThreadActivity | undefined, read
   const seen = readCompletedAt !== undefined ? readCompletedAt : firstSeenCompletedAt;
   if (activity.lastTurnCompletedAt && (!seen || Date.parse(activity.lastTurnCompletedAt) > Date.parse(seen))) return 'unread';
   return 'idle';
+}
+/** What a waiting thread waits for: from a list, the open page, or the shell's index. */
+function waitingFor(activity: ThreadActivity | undefined): ThreadPendingRequestDto | null {
+  if (activity?.pendingRequest?.count) return activity.pendingRequest;
+  const first = activity?.requests?.[0];
+  if (!first || typeof first !== 'object') return null;
+  if ('questions' in first) return pendingRequestOf(activity!.requests as ThreadActionRequestDto[]);
+  const { kind, summary, createdAt } = first as { kind?: string; summary?: string; createdAt?: string };
+  return { count: activity!.requests!.length, kind: kind === 'input' ? 'requestUserInput' : 'permissionRequest', createdAt: createdAt ?? '', subject: summary ?? null, truncated: true };
+}
+/** Requests answered from the bell, until every list has been read again. */
+const answeredHere = new Set<string>();
+/** A row's status, with what it waits for. */
+function rowActivity(...of: Parameters<typeof workbenchThreadStatus>): Pick<WorkbenchThread, 'status' | 'waitingFor'> {
+  const status = workbenchThreadStatus(...of);
+  const pending = status === 'waiting' ? waitingFor(of[0]) : null;
+  return pending?.id && pending.count === 1 && answeredHere.has(pending.id) ? { status: 'running', waitingFor: null } : { status, waitingFor: pending };
 }
 interface NavigationSnapshot {
   threads: ThreadReference[];
@@ -297,6 +314,7 @@ export function useWorkbenchNavigation(
   const [readAt, setReadAt] = useState(Date.now());
   const [notificationDetails, setNotificationDetails] = useState<Record<string, { title: string; summary: string; status: 'waiting' | 'unread' | 'failed' | 'interrupted' }>>({});
   const [notificationsOpened, setNotificationsOpened] = useState(0);
+  const [, setAnswers] = useState(0);
   // Renames and deletions made from the sidebar, shown before the device's
   // thread list catches up: a rename holds while the list keeps the old title.
   const [localEdits, setLocalEdits] = useState<{ renamed: Record<string, { from: string; to: string }>; removed: string[] }>({ renamed: {}, removed: [] });
@@ -640,7 +658,7 @@ export function useWorkbenchNavigation(
       ...(activity?.parentThreadId ? {parentKey: `${r.deviceId ?? 'local'}:${activity.parentThreadId}`} : {}),
       ...(activity?.rootThreadId ? {rootKey: `${r.deviceId ?? 'local'}:${activity.rootThreadId}`} : {}),
       closedAt: activity?.closedAt ?? null,
-      status: workbenchThreadStatus(activity, r.readCompletedAt ?? null),
+      ...rowActivity(activity, r.readCompletedAt ?? null),
       ...(local ? threadAgentField(local) : {}),
     };
   });
@@ -771,9 +789,9 @@ export function useWorkbenchNavigation(
           href: threadHref(thread.id, tabContext.deviceId), favorite: reference?.favorite ?? false,
           ...(thread.parentThreadId ? {parentKey: `${tabContext.deviceId ?? 'local'}:${thread.parentThreadId}`} : {}),
           ...(thread.rootThreadId ? {rootKey: `${tabContext.deviceId ?? 'local'}:${thread.rootThreadId}`} : {}),
-          status: reference
-            ? workbenchThreadStatus(thread.id === tabContext.detail?.thread.id ? detailActivity(tabContext.detail) : thread, reference.readCompletedAt ?? null)
-            : workbenchThreadStatus(thread, undefined, firstSeenOf(key, thread)),
+          ...(reference
+            ? rowActivity(thread.id === tabContext.detail?.thread.id ? detailActivity(tabContext.detail) : thread, reference.readCompletedAt ?? null)
+            : rowActivity(thread, undefined, firstSeenOf(key, thread))),
           closedAt: thread.closedAt ?? null,
           ...threadAgentField(thread),
         };
@@ -802,7 +820,7 @@ export function useWorkbenchNavigation(
       favorite: reference?.favorite ?? false,
       ...(thread.parentThreadId ? { parentKey: `${familyDevice}:${thread.parentThreadId}` } : {}),
       ...(thread.rootThreadId ? { rootKey: `${familyDevice}:${thread.rootThreadId}` } : {}),
-      status: workbenchThreadStatus(statuses[key]?.status === 'unknown' && familyDevice !== (deviceId ?? 'local')
+      ...rowActivity(statuses[key]?.status === 'unknown' && familyDevice !== (deviceId ?? 'local')
         ? { ...activity, status: 'unknown' } : activity,
         reference ? reference.readCompletedAt ?? null : undefined, reference ? undefined : firstSeenOf(key, activity)),
       closedAt: thread.closedAt ?? null,
@@ -843,7 +861,7 @@ export function useWorkbenchNavigation(
       favorite: reference?.favorite ?? false,
       ...(thread.parentThreadId ? { parentKey: `${device}:${thread.parentThreadId}` } : {}),
       ...(thread.rootThreadId ? { rootKey: `${device}:${thread.rootThreadId}` } : {}),
-      status,
+      ...rowActivity(activity),
       closedAt: thread.closedAt ?? null,
       ...threadAgentField(thread),
     } satisfies WorkbenchThread];
@@ -864,7 +882,7 @@ export function useWorkbenchNavigation(
       subtitle: placeOf(listed.device, listed.thread).filter(Boolean).join(' · '),
       href: threadHref(listed.thread.id, listed.device === 'local' ? null : listed.device),
       favorite: false,
-      status: workbenchThreadStatus(listed.thread),
+      ...rowActivity(listed.thread),
       ...threadAgentField(listed.thread),
     } satisfies WorkbenchThread);
     if (root) activeThreads.push(root);
@@ -1059,6 +1077,18 @@ export function useWorkbenchNavigation(
     notifications,
     unreadCount: notifications.filter((n) => Date.parse(n.occurredAt) > readAt)
       .length,
+    onAnswerRequest: async (key: string, requestId: string, allow: boolean) => {
+      const at = key.indexOf(':');
+      const device = key.slice(0, at);
+      try {
+        await respondToThreadRequest(key.slice(at + 1), requestId, { allow }, device === 'local' ? null : device);
+      } catch (error) {
+        // Answered elsewhere, or its turn has ended: nothing waits here either way.
+        if (!(error instanceof ApiError && error.statusCode === 409)) throw error;
+      }
+      answeredHere.add(requestId);
+      setAnswers(count => count + 1);
+    },
     onReadNotifications: () => { setReadAt(Date.now()); setNotificationsOpened(value => value + 1); },
   };
 }

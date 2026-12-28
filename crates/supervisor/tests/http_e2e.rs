@@ -1001,6 +1001,16 @@ async fn a_waiting_request_shows_in_lists_takes_words_and_can_be_answered_once()
     .await;
     assert_eq!(answered["pendingRequests"], json!([]));
     assert!(answered.to_string().contains("Only the tests"));
+    // The turn keeps who decided what, also once it is read again.
+    for detail in [
+        &answered,
+        &json(&client, client.get(format!("{base}/api/threads/{id}"))).await,
+    ] {
+        let record = &detail["turns"][0]["answeredRequests"][0];
+        assert_eq!(record["outcome"], "denied");
+        assert_eq!(record["message"], "Only the tests");
+        assert!(record.get("sender").is_none());
+    }
     // Answered on another device meanwhile: a conflict, not a failure.
     assert_eq!(status(json!({"allow":true})).await, 409);
 }

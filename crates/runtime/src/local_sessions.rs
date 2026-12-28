@@ -352,6 +352,7 @@ fn load_codex_paginated_history(
                 deferred_item_count: None,
                 earlier_item_count: None,
                 activity: None,
+                answered_requests: Vec::new(),
                 items: items_by_turn.remove(&id).unwrap_or_default(),
             })
             .collect(),
@@ -1061,6 +1062,7 @@ fn empty_codex_turn(id: String, started_at: Option<String>) -> ThreadTurnDto {
         deferred_item_count: None,
         earlier_item_count: None,
         activity: None,
+        answered_requests: Vec::new(),
         items: Vec::new(),
     }
 }
@@ -1211,6 +1213,7 @@ pub(crate) fn read_grok_usage_history(path: &Path) -> Option<Vec<ThreadTurnDto>>
                         deferred_item_count: None,
                         earlier_item_count: None,
                         activity: None,
+                        answered_requests: Vec::new(),
                         items: vec![item(
                             "grok-usage-prompt".into(),
                             "userMessage",
@@ -1290,6 +1293,7 @@ fn parse_grok_history(path: &Path) -> Vec<ThreadTurnDto> {
                     deferred_item_count: None,
                     earlier_item_count: None,
                     activity: None,
+                    answered_requests: Vec::new(),
                     items: vec![item(
                         format!("{id}:user"),
                         "userMessage",
@@ -1551,6 +1555,7 @@ fn parse_claude_jsonl(path: &Path, with_history: bool) -> Option<ImportSessionMe
                     deferred_item_count: None,
                     earlier_item_count: None,
                     activity: None,
+                    answered_requests: Vec::new(),
                     items: vec![item(
                         format!("{id}:user"),
                         "userMessage",

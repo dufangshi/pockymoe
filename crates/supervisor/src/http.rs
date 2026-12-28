@@ -3154,6 +3154,7 @@ async fn thread_respond(
     extensions: axum::http::Extensions,
     body: Option<Json<RespondBody>>,
 ) -> Result<Json<Value>, ApiErr> {
+    let sender = crate::message_sender::sender(&state, &extensions);
     if let Some(message) = body
         .as_ref()
         .and_then(|body| body.message.as_deref())
@@ -3166,7 +3167,6 @@ async fn thread_respond(
                 "message goes with a refusal: send allow=false",
             ));
         }
-        let sender = crate::message_sender::sender(&state, &extensions);
         return Ok(Json(
             serde_json::to_value(
                 state
@@ -3187,7 +3187,7 @@ async fn thread_respond(
     Ok(Json(
         serde_json::to_value(
             state
-                .respond_request(&id, &request_id, allow, answer.as_deref())
+                .respond_request(&id, &request_id, allow, answer.as_deref(), sender.as_ref())
                 .await
                 .map_err(map_err)?,
         )

@@ -567,7 +567,7 @@ impl AgentRuntime for CodexRuntime {
                 }
                 let title=approval_title(&method,&params);
                 let questions=if asks {crate::acp::elicitation::questions(&params,method.contains("requestUserInput"))?} else {approvals::questions(&title,&decisions)};
-                let dto=ThreadActionRequestDto{id:id.clone(),kind:if asks {"requestUserInput"}else{"permissionRequest"}.into(),title,description:approval_description(&method,&params)?,turn_id:Some(input.turn_id.clone()),item_id:params["itemId"].as_str().map(str::to_owned),created_at:now_rfc3339(),questions,accepts_message:true};
+                let dto=ThreadActionRequestDto{id:id.clone(),kind:if asks {"requestUserInput"}else{"permissionRequest"}.into(),title,description:approval_description(&method,&params)?,turn_id:Some(input.turn_id.clone()),item_id:params["itemId"].as_str().map(str::to_owned),created_at:now_rfc3339(),questions,accepts_message:true,operation:(!asks).then(||approvals::operation(&method,&params).into())};
                 self.pending.lock().await.insert(id,Pending{process:session.process.clone(),rpc_id,method,thread:input.thread_id.clone(),dto:dto.clone(),params,bus:bus.clone(),decisions});event(&bus,&input,"thread.request.created",json!({"request":dto}));
             },
             update=updates.recv()=>{let Some(update)=update else {return Err(ExecutionUncertain("app-server notification stream closed".into()).into());};

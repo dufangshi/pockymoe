@@ -1,3 +1,4 @@
+mod answered_requests;
 mod attachment_lineage;
 pub(crate) mod automation;
 mod automation_cron;
@@ -5136,8 +5137,10 @@ impl Supervisor {
         request_id: &str,
         allow: bool,
         answer: Option<&str>,
+        sender: Option<&pockymoe_protocol::MessageSenderDto>,
     ) -> Result<ThreadDetailDto> {
-        self.settle_request(id, request_id, allow, answer).await?;
+        self.settle_request(id, request_id, allow, answer, None, sender)
+            .await?;
         self.get_thread_detail_view(id, Some(3), true).await
     }
 
@@ -5147,20 +5150,29 @@ impl Supervisor {
         request_id: &str,
         allow: bool,
         answer: Option<&str>,
+        message: Option<&str>,
+        sender: Option<&pockymoe_protocol::MessageSenderDto>,
     ) -> Result<()> {
         let thread = self.get_thread(id)?;
         let runtime = self.runtime(thread.provider)?;
-        ensure!(
-            runtime
-                .pending_requests(id)
-                .await
-                .iter()
-                .any(|request| request.id == request_id),
-            crate::actor::REQUEST_GONE
-        );
+        let Some(request) = runtime
+            .pending_requests(id)
+            .await
+            .into_iter()
+            .find(|request| request.id == request_id)
+        else {
+            bail!(crate::actor::REQUEST_GONE);
+        };
         runtime
             .respond_permission(request_id, allow, answer)
             .await?;
+        // The harness has the answer; a record that cannot be written must not
+        // tell the person that it did not get through.
+        if let Err(error) =
+            self.record_answered_request(&thread, &request, allow, answer, message, sender)
+        {
+            tracing::warn!(thread_id = id, %error, "could not record an answered request");
+        }
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadRequestResolved,
             thread_id: id.into(),
@@ -5204,7 +5216,10 @@ impl Supervisor {
                 sender,
             )
             .await?;
-        if let Err(error) = self.settle_request(id, request_id, false, None).await {
+        if let Err(error) = self
+            .settle_request(id, request_id, false, None, Some(message.trim()), sender)
+            .await
+        {
             let _ = self.cancel_pending_steer(id, &saved).await;
             return Err(error);
         }
@@ -5225,11 +5240,7 @@ impl Supervisor {
             thread.pending_request = requests
                 .iter()
                 .min_by(|a, b| a.created_at.cmp(&b.created_at))
-                .map(|first| pockymoe_protocol::ThreadPendingRequestDto {
-                    count: requests.len(),
-                    kind: first.kind.clone(),
-                    created_at: first.created_at.clone(),
-                });
+                .map(|first| answered_requests::waiting(first, requests.len()));
         }
     }
 
@@ -5518,12 +5529,17 @@ fn turn_meta_row(row: &rusqlite::Row<'_>, catalog: &Value) -> rusqlite::Result<T
         deferred_item_count: None,
         earlier_item_count: None,
         activity: None,
+        answered_requests: row
+            .get::<_, Option<String>>(13)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default(),
         items: Vec::new(),
     })
 }
 
 /// Turn metadata columns read by [`turn_meta_row`].
-const TURN_META_COLUMNS: &str = "id, status, error, model, reasoning_effort, token_usage_json, started_at, completed_at, pricing_model_key, pricing_tier_key, origin, provider, agent_id";
+const TURN_META_COLUMNS: &str = "id, status, error, model, reasoning_effort, token_usage_json, started_at, completed_at, pricing_model_key, pricing_tier_key, origin, provider, agent_id, \
+    (SELECT json_group_array(json(r.note)) FROM thread_answered_requests r WHERE r.turn_id=id)";
 
 fn normalize_imported_turns(turns: &mut [ThreadTurnDto]) {
     for turn in turns {

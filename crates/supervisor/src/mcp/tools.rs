@@ -372,7 +372,7 @@ pub async fn call(
         }
         "pockymoe_thread_stop" => Ok(json!({"thread":state.interrupt(id()?).await?})),
         "pockymoe_thread_answer" => Ok(
-            json!({"thread":state.respond_request(id()?,args["requestId"].as_str().context("requestId required")?,args["allow"].as_bool().context("allow required")?,args["answer"].as_str()).await?}),
+            json!({"thread":state.respond_request(id()?,args["requestId"].as_str().context("requestId required")?,args["allow"].as_bool().context("allow required")?,args["answer"].as_str(),None).await?}),
         ),
         "pockymoe_git_status" => state.worktree_git_status(id()?, args["workingCopyId"].as_str()),
         "pockymoe_git_diff" => state.worktree_git_diff(

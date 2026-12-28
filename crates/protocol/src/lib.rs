@@ -449,6 +449,9 @@ pub struct ThreadTurnDto {
     /// what it did without loading its deferred items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<Value>,
+    /// What people answered to the requests of this turn, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered_requests: Vec<ThreadAnsweredRequestDto>,
     pub items: Vec<ThreadHistoryItemDto>,
 }
 
@@ -484,16 +487,71 @@ pub struct ThreadActionRequestDto {
     /// reach the agent as the person's next message. Absent on older devices.
     #[serde(default)]
     pub accepts_message: bool,
+    /// What the agent wants to do: `command`, `edit`, `read`, `network`, `plan`
+    /// or `tool`. Absent for questions, and on older devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
 }
 
-/// That a running thread waits for a person, for lists: how many requests, the
-/// kind and time of the first. What is asked stays in the thread itself.
+/// That a running thread waits for a person, for lists: how many requests, and
+/// the first of them in one line.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadPendingRequestDto {
     pub count: usize,
     pub kind: String,
     pub created_at: String,
+    /// The first request's id, so a list can answer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// The command, file or question; cut to one short line when `truncated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// One question of an answered request and what was said. A secret's answer is
+/// never kept; `secret` only says that there was one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRequestAnswerDto {
+    pub question: String,
+    pub answers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+}
+
+/// What a person answered to a request, kept with the turn that asked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadAnsweredRequestDto {
+    pub id: String,
+    /// The timeline item the request was about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub kind: String,
+    /// As in the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// `allowed`, `denied`, `answered`, or `dismissed` for questions left unanswered.
+    pub outcome: String,
+    /// The command, file or tool that was decided on.
+    pub subject: String,
+    /// The option that was chosen, in the harness's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    /// The words that went with a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<ThreadRequestAnswerDto>,
+    pub created_at: String,
+    /// Set when someone other than the device owner answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<MessageSenderDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

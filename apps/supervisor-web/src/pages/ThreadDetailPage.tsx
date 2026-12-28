@@ -263,9 +263,6 @@ const SOCKET_CONNECTING = 0;
 
 const SOCKET_OPEN = 1;
 const SOCKET_CLOSED = 3;
-const EMPTY_ANSWERED_REQUEST_NOTES: NonNullable<
-  ThreadDetailDto['answeredRequestNotes']
-> = [];
 const EMPTY_ACTIVITY_NOTES: NonNullable<ThreadDetailDto['activityNotes']> = [];
 const EMPTY_PENDING_STEERS: NonNullable<ThreadDetailDto['pendingSteers']> = [];
 const RECENT_PREPARE_ERROR_TTL_MS = 5_000;
@@ -4406,8 +4403,6 @@ export function ThreadDetailPage() {
       loadingEarlier,
       onLoadEarlier: handleLoadEarlierTurns,
       onOpenThread: openThread,
-      answeredRequestNotes:
-        detail?.answeredRequestNotes ?? EMPTY_ANSWERED_REQUEST_NOTES,
       activityNotes: detail?.activityNotes ?? EMPTY_ACTIVITY_NOTES,
       pendingSteers: detail?.pendingSteers ?? EMPTY_PENDING_STEERS,
       optimisticSteers,
@@ -4415,7 +4410,6 @@ export function ThreadDetailPage() {
     }),
     [
       describeHandoffModel,
-      detail?.answeredRequestNotes,
       renderDeliveries,
       detail?.activityNotes,
       detail?.pendingSteers,

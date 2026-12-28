@@ -34,6 +34,7 @@ pub(super) fn request(
             ],
         })],
         accepts_message: true,
+        operation: Some("plan".into()),
     }
 }
 

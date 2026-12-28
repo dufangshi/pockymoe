@@ -131,7 +131,6 @@ export function WorkbenchReferencePane({
               liveItems: detail.liveItems ?? null,
               respondingRequestId: controller.respondingRequestId,
               ...(controller.canControl ? { onRespondToRequest: controller.respond } : {}),
-              answeredRequestNotes: detail.answeredRequestNotes ?? [],
               activityNotes: detail.activityNotes ?? [],
               onLoadEarlier: loadEarlier,
               loadingEarlier,

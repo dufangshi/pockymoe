@@ -33,9 +33,10 @@ use super::catalog::{
 };
 use super::mapper::{MappedUpdate, TurnMapper};
 use super::modes::{
-    parse_available_modes, parse_permission_choices, permission_description, permission_questions,
-    permission_title, policy_permission_option, resolve_mode, resolve_mode_config_value,
-    select_permission_option, PermissionChoice, ProductSessionPolicy, SessionMode,
+    parse_available_modes, parse_permission_choices, permission_description, permission_operation,
+    permission_questions, permission_title, policy_permission_option, resolve_mode,
+    resolve_mode_config_value, select_permission_option, PermissionChoice, ProductSessionPolicy,
+    SessionMode,
 };
 use super::prompt::build_prompt_blocks;
 use super::rpc::{parse_spawn_command, AcpProcess};
@@ -5240,6 +5241,7 @@ async fn ask_permission(
         created_at: now_rfc3339(),
         questions: permission_questions(&title, &choices),
         accepts_message: true,
+        operation: Some(permission_operation(params).into()),
     };
     inner
         .pending_dtos
@@ -5603,6 +5605,7 @@ async fn ask_user(
         created_at: now_rfc3339(),
         questions,
         accepts_message: true,
+        operation: None,
     };
     inner
         .pending_dtos

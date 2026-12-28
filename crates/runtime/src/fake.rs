@@ -330,6 +330,7 @@ impl FakeRuntime {
                                     {"label":"Preview","description":"Use an isolated preview."}]
                             })] } else { vec![] },
                             accepts_message: true,
+            operation: None,
                         };
                         self.pending.lock().unwrap().entry(input.thread_id.clone()).or_default().push(request.clone());
                         emit(bus, &input.thread_id, pockymoe_protocol::ThreadEventType::ThreadRequestCreated, json!({"request":request}));
@@ -1389,7 +1390,7 @@ mod fixture_tests {
         assert_eq!(requests[1].kind, "requestUserInput");
         for request in requests {
             state
-                .respond_request(&thread.id, &request.id, true, Some("staging"))
+                .respond_request(&thread.id, &request.id, true, Some("staging"), None)
                 .await
                 .unwrap();
         }
@@ -1399,6 +1400,14 @@ mod fixture_tests {
             .pending_requests(&thread.id)
             .await
             .is_empty());
+
+        let detail = state.get_thread_detail(&thread.id, None).await.unwrap();
+        let outcomes: Vec<_> = detail.turns[0]
+            .answered_requests
+            .iter()
+            .map(|record| record.outcome.as_str())
+            .collect();
+        assert_eq!(outcomes, ["allowed", "dismissed"]);
 
         // Lists say that the thread waits, and for what since when.
         state

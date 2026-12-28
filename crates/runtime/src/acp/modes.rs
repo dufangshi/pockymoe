@@ -239,6 +239,18 @@ fn plan_text(tool_call: &Value) -> Option<String> {
     Some(text.chars().take(PLAN_CHARS).collect())
 }
 
+/// What the tool call does, for a request's `operation`.
+pub fn permission_operation(params: &Value) -> &'static str {
+    match params.pointer("/toolCall/kind").and_then(Value::as_str) {
+        Some("execute") => "command",
+        Some("edit" | "delete" | "move") => "edit",
+        Some("read") => "read",
+        Some("fetch" | "search") => "network",
+        Some("switch_mode") => "plan",
+        _ => "tool",
+    }
+}
+
 pub fn permission_description(params: &Value) -> Option<String> {
     let tool_call = params.get("toolCall")?;
     let kind = tool_call

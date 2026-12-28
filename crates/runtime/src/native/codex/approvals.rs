@@ -245,6 +245,18 @@ pub(super) fn questions(title: &str, decisions: &[Decision]) -> Vec<Value> {
     permission_questions(title, &choices)
 }
 
+/// What an approval is about, for a request's `operation`.
+pub(super) fn operation(method: &str, params: &Value) -> &'static str {
+    match method {
+        "item/fileChange/requestApproval" | "applyPatchApproval" => "edit",
+        "item/commandExecution/requestApproval" if !params["networkApprovalContext"].is_null() => {
+            "network"
+        }
+        "item/commandExecution/requestApproval" | "execCommandApproval" => "command",
+        _ => "tool",
+    }
+}
+
 /// The JSON-RPC result for the user's choice. `answer` is the label or id the
 /// approval card sent; a bare allow/deny picks the first allow/reject choice.
 pub(super) fn response(

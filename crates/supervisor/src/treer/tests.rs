@@ -790,6 +790,7 @@ async fn gate_provenance_matrix_http_and_websocket() {
         created_at: now_rfc3339(),
         questions: vec![],
         accepts_message: true,
+        operation: None,
     };
     f.fake
         .seed_pending_requests(other_id, vec![pending("other-request")]);

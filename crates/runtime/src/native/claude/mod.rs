@@ -390,6 +390,7 @@ impl ClaudeRuntime {
             created_at: now_rfc3339(),
             questions,
             accepts_message: true,
+            operation: None,
         };
         self.pending.lock().await.insert(
             id,
@@ -630,6 +631,7 @@ impl ClaudeRuntime {
             created_at: now_rfc3339(),
             questions,
             accepts_message: true,
+            operation: (!ask).then(|| permissions::operation(tool).into()),
         };
         let permission = Permission {
             session: session_id.into(),

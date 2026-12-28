@@ -4,6 +4,13 @@ New: **Approvals and questions above the composer.** What an agent waits for now
   a diff, or the full plan, one request at a time. You can deny and say what to do
   instead, a half-written answer is kept, and an answer that did not get through
   says so and can be sent again.
+New: **What was decided stays in the conversation.** Under each command or edit you
+  allowed or denied it says so, with your words; answers to an agent's questions stay
+  readable after the turn folds.
+New: The sidebar and the bell say what a thread waits for ("Approve: npm test"), and the
+  bell can allow or deny a plain command without opening the thread.
+Changed: Lasting permissions moved into a small menu beside "Allow once", and commands
+  that cannot be undone ask once more. Three or more questions are asked one at a time.
 New: **Permissions in the composer.** Threads still start with full access. The lock
   in the message box switches a thread to "Ask first" and back at any time, and the
   new-thread window can start one that way.
@@ -15,3 +22,5 @@ Fixed: Tool forms mixed up their field order, hid yes/no questions and optional
   fields, and sent numbers as text.
 Fixed: Deleting a conversation removed what it had used from the statistics.
 Fixed: Opening a folder in the file tree took a double click on a computer.
+Fixed: Claude's long commands were cut to 400 characters in the request, so you could
+  approve a command without seeing its end.
