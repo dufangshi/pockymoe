@@ -900,7 +900,11 @@ browser (local mode) drop a deleted thread the same way. A tab held and pulled d
 conversation opens split: while it is held, both halves say what a drop there
 does (the half under the pointer deepens); on the right it opens as the split, on
 the left it becomes the conversation and the open one moves to the right. Esc
-cancels the drag. Switching tabs, to another device's conversation too, keeps
+cancels the drag. A file opened with **Open in tab** (its ⋯ menu in the file
+tree) gets a tab right after its conversation's and covers the conversation's
+width; it moves, closes and is remembered with that conversation, and the address
+names it (`?file=`), so a reload or Back returns to it. Unsaved edits are asked
+about before its ✕ closes it. Phones have no tab strip and do not offer it. Switching tabs, to another device's conversation too, keeps
 the page in place (the app is never remounted for another device: its plugins
 and capabilities swap in, from what it answered last) and shows the conversation at once: a conversation read in this visit is
 shown as last read and refreshed quietly, and once a conversation shows, the
