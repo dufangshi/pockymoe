@@ -19,6 +19,7 @@ pub use quick_ask::{
 pub use side_chat::{SideChatCreated, SideChatInput};
 mod import_sync;
 mod inbox_reminder;
+mod live_plan;
 pub(crate) mod peer_work;
 mod quick_ask;
 mod reliability;
@@ -2783,6 +2784,7 @@ impl Supervisor {
             vec![]
         };
         Ok(ThreadDetailDto {
+            live_plan: self.live_plan(&thread)?,
             harness_switches: self.load_harness_switches(id)?,
             thread,
             workspace_path_status: if Path::new(&workspace.abs_path).exists() {
@@ -2894,6 +2896,7 @@ impl Supervisor {
         };
         let thread = self.get_thread(id)?;
         Ok(ThreadDetailDto {
+            live_plan: self.live_plan(&thread)?,
             harness_switches: self.load_harness_switches(id)?,
             thread,
             workspace,

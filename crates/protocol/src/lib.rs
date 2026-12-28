@@ -629,6 +629,9 @@ pub struct ThreadDetailDto {
     pub activity_notes: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal: Option<Value>,
+    /// The running turn's checklist (`ThreadLivePlanDto`), while there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_plan: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
