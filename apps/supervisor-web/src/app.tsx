@@ -1,4 +1,5 @@
 import { devicesHref } from './lib/devicesRoute';
+import { PageSearch } from './components/PageSearch';
 import { useHostSurface } from './desktop/surface';
 import { MobileHostBoundary, MobileActivity } from './mobile/MobileHost';
 import { useSessionRevision } from './lib/useSessionRevision';
@@ -552,7 +553,7 @@ function AppShell({
           </section>
         </main>
       </div>
-      <UnscopedOnly><AppShellSettingsDialog /><DeviceSettingsDialog /></UnscopedOnly>
+      <UnscopedOnly><AppShellSettingsDialog /><DeviceSettingsDialog /><PageSearch /></UnscopedOnly>
       </ScopedTourProvider>
       </ThreadMapProvider>
     </AppShellNavContext.Provider>

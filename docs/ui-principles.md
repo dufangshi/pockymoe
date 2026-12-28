@@ -386,15 +386,22 @@ PR 评审的代码视图复用 Git 面板的差异组件（`ReviewPatch`，使�
 - 「Mod」在 Mac（以及接了键盘的 iPad、iPhone）上是 ⌘，在 Windows 和 Linux 上是 Ctrl。带 Mod 的快捷键只认本平台的那一个键：Mac 上 Ctrl 加字母是系统文本编辑键和终端控制键（Ctrl+F 前进一个字符，Ctrl+K 删到行尾），必须原样交给输入框或终端；其他系统上不处理 ⌘。
 - 判断和显示都用共享 UI 的三个函数（`components/shortcuts.ts`）：`isMacPlatform()`、`matchesModKey(event)`、`formatShortcut('Mod+F')`。桌面客户端以宿主的 `capabilities.platform` 为准（`setHostPlatform`），浏览器先看 `navigator.userAgentData.platform`，再回落到 `navigator.platform`。源码里不直接写 `metaKey || ctrlKey`；`apps/supervisor-web/src/lib/shortcutGuard.test.ts` 检查 Web 和共享 UI。
 - 界面上出现的按键（按钮提示、占位文字、设置说明、引导）都由 `formatShortcut` 按当前平台写出，不写死 Ctrl 或 ⌘：Mac 写 ⌘F、⇧⌘Enter（修饰键顺序 ⌃⌥⇧⌘，不加 `+`），其他系统写 Ctrl+F、Ctrl+Shift+Enter。快捷键提示只是增强（§8），操作本身另有可见入口。
-- 终端（`.xterm`）和代码编辑器（`.monaco-editor`）里的按键先属于它们：Mod+F 是它们自己的查找，Mod+K 不抢走焦点。文件树里 Mod+F 打开文件过滤，不同时打开对话搜索（树上的 `data-native-find`）。
+- 搜索只有一个输入框（`ConversationSearch`），两种打开方式，浏览器和桌面客户端相同：
+  - **查找**（Mod+F）只找当前线程。选中一条后结果列表收起，输入框留下，显示「3 / 12」和上下两个按钮；点正文不关闭，点输入框或按方向键再展开列表。编号从最新的一条开始：对话从底部读起，下一条是更早的一条，箭头朝页面移动的方向（向上是更早）。还没加载的轮次照样能到。最多 100 条，超过时写「100+」。
+  - **搜索线程和动作**（Mod+K、搜索按钮、手机「更多」里的搜索）没有输入时只有两组：「最近线程」（最多 5 个）和「动作」，动作右侧写快捷键，触屏上不写。输入后先过滤这两组，下面再列消息；能搜整台设备的人默认搜整台设备。每次打开都从空白开始。
+  - 动作就是本页工具栏和手机「更多」里的那些，读者没有的不列（分享线程的人没有终端）。新增一个动作时加在 `MatterWorkbench` 或工具面板的 `commands` 上，不在搜索框里另写一份。
+  - 关闭后焦点回到打开之前的位置；执行动作前先还回焦点，动作打开的窗口关闭时才能回到原处。
+  - 窗口或面板盖住页面时，这两个键不打开下面的搜索。没有工作台的页面（本机浏览器的工作区列表等）由 `PageSearch` 把同一个输入框浮在页面顶部。
+- 终端（`.xterm`）和代码编辑器（`.monaco-editor`）里的按键先属于它们：Mod+F 是它们自己的查找，Mod+K 也留给它们。文件树里 Mod+F 打开文件过滤，不同时打开线程搜索（树上的 `data-native-find`）。
 - 现有绑定：
 
   | 操作 | Windows / Linux | Mac |
   | --- | --- | --- |
-  | 搜索对话 | Ctrl+F | ⌘F |
+  | 在当前线程中查找 | Ctrl+F | ⌘F |
+  | 查找时到下一条（更早）、上一条（更新） | Enter、Shift+Enter | Enter、⇧Enter |
+  | 搜索线程和动作 | Ctrl+K | ⌘K |
   | 线程地图弹窗内聚焦筛选框并选中已有文字 | Ctrl+F | ⌘F |
   | 文件过滤（焦点在文件树里） | Ctrl+F | ⌘F |
-  | 搜索（桌面客户端） | Ctrl+K | ⌘K |
   | 地图（桌面客户端） | Ctrl+0 | ⌘0 |
   | 打开或收起终端 | Ctrl+` | ⌃` |
   | 在终端分屏之间移动 | Alt+←/→ | ⌥⌘←/→ |

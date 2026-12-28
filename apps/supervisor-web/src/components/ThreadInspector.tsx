@@ -204,28 +204,6 @@ export function useThreadInspector({
     ? `${translate('workbench.threadDockWithViews', { views: viewSummary })} · ${attentionReasons}`
     : translate('workbench.threadDockWithViews', { views: viewSummary });
 
-  const toolPanels: WorkbenchToolPanel[] = [
-    ...(builtInViews.length > 0 ? [{
-      id: 'thread-dock',
-      label: dockLabel,
-      shortLabel: dockShortLabel,
-      tooltip: dockTooltip,
-      active: Boolean(shownBuiltIn),
-      attention: combinedAttention,
-      icon: <DockRailIcon attention={combinedAttention} />,
-      onToggle: toggleBuiltInDock,
-    }] : []),
-    ...webPanels.map(entry => ({
-      id: webPanelView(entry),
-      label: entry.label,
-      active: shown === webPanelView(entry),
-      onToggle: () => toggleWebPanel(webPanelView(entry)),
-      icon: entry.icon === 'code'
-        ? <Code2 data-icon="web-panel" aria-hidden="true" />
-        : <AppWindow data-icon="web-panel" aria-hidden="true" />,
-    })),
-  ];
-
   const switchItems: InspectorSwitchItem[] = builtInViews.map(id => {
     if (id === 'web') return { id, label: label('Web preview'), icon: <Globe aria-hidden="true" /> };
     if (id === 'git') {
@@ -250,6 +228,29 @@ export function useThreadInspector({
     if (filesOpen && closeFiles() === false) return;
     setView(next);
   };
+
+  const toolPanels: WorkbenchToolPanel[] = [
+    ...(builtInViews.length > 0 ? [{
+      id: 'thread-dock',
+      label: dockLabel,
+      shortLabel: dockShortLabel,
+      tooltip: dockTooltip,
+      active: Boolean(shownBuiltIn),
+      attention: combinedAttention,
+      icon: <DockRailIcon attention={combinedAttention} />,
+      onToggle: toggleBuiltInDock,
+      commands: builtInViews.map(id => ({ id, label: switchItems.find(item => item.id === id)!.label, icon: switchItems.find(item => item.id === id)!.icon, run: () => switchView(id) })),
+    }] : []),
+    ...webPanels.map(entry => ({
+      id: webPanelView(entry),
+      label: entry.label,
+      active: shown === webPanelView(entry),
+      onToggle: () => toggleWebPanel(webPanelView(entry)),
+      icon: entry.icon === 'code'
+        ? <Code2 data-icon="web-panel" aria-hidden="true" />
+        : <AppWindow data-icon="web-panel" aria-hidden="true" />,
+    })),
+  ];
 
   const scope = `${deviceId ?? 'local'}:${thread?.id ?? ''}`;
   const [link, setLink] = useState<{scope:string; panel:DockBuiltInView; path:string; key:number} | null>(null);

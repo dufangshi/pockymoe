@@ -6,6 +6,13 @@ New: **Every prompt at hand.** A long thread shows a column of short ticks along
 New: **What a thread is about, without opening it.** Resting on a thread in the
   sidebar shows its branch, latest changes, model and how the last answer ends. On
   phones the same lines are under the title in the thread's ⋯ menu.
+New: **Ctrl+K (⌘K) in the browser too.** It lists your recent threads and the page's
+  actions, such as a new thread, the terminal, files, Git, the thread map and the
+  theme, with their shortcuts; typing filters them and searches messages. The search
+  button and the phone's search open the same list.
+New: **Step through what you searched.** Finding text in a thread (Ctrl+F, ⌘F) shows
+  "3 / 12" and goes to the next or previous result with Enter and Shift+Enter or two
+  buttons, including results in parts of the thread that are not loaded.
 Changed: **The new-thread window starts with your message.** The prompt box comes
   first and is at least five lines high; device, workspace, agent, model, permission
   and worktree are one row of small buttons with their current values. An agent that

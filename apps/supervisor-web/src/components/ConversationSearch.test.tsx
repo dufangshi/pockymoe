@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import type { ThreadTurnDto } from '@pockymoe/shared';
+import { WorkbenchPaletteContext, type SearchMode, type WorkbenchPalette } from '@pockymoe/thread-ui';
 import { ConversationSearch } from './ConversationSearch';
 import { fetchThreadConversationPage, fetchThreadTurnDetail, searchThreadMessages, searchConversations } from '../lib/api';
 
@@ -13,12 +14,18 @@ vi.mock('../lib/api', () => ({
 afterEach(() => { cleanup(); setLocale('en'); vi.resetAllMocks(); });
 const current = { id: 'live', hasDeferredItems: false, items: [{ id: 'live-msg', kind: 'agentMessage', text: 'Current cobalt reply' }] } as ThreadTurnDto;
 const older = { id: 'old', hasDeferredItems: false, items: [{ id: 'old-msg', kind: 'agentMessage', text: 'Older cobalt decision' }] } as ThreadTurnDto;
-function Harness({ onSelect = vi.fn(), onNavigate = vi.fn(), allowGlobal = false, turns = [current] }: {
-  onSelect?: ReturnType<typeof vi.fn>; onNavigate?: ReturnType<typeof vi.fn>; allowGlobal?: boolean; turns?: ThreadTurnDto[];
+function Harness({ onSelect = vi.fn(), onNavigate = vi.fn(), allowGlobal = false, turns = [current], palette = null }: {
+  onSelect?: ReturnType<typeof vi.fn>; onNavigate?: ReturnType<typeof vi.fn>; allowGlobal?: boolean; turns?: ThreadTurnDto[]; palette?: WorkbenchPalette | null;
 }) {
-  const [open, setOpen] = useState(false);
-  return <ConversationSearch threadId="thread-1" workspaceId="workspace-1" deviceLabel="Local device" allowGlobal={allowGlobal} onNavigate={onNavigate} turns={turns} open={open} onOpen={() => setOpen(true)} onClose={() => setOpen(false)} onSelect={onSelect} />;
+  const [mode, setMode] = useState<SearchMode | null>(null);
+  return <WorkbenchPaletteContext.Provider value={palette}>
+    <input aria-label="Prompt" /><button onClick={() => setMode('find')}>Find</button>
+    <ConversationSearch threadId="thread-1" workspaceId="workspace-1" deviceLabel="Local device" allowGlobal={allowGlobal} onNavigate={onNavigate} turns={turns} open={mode !== null} mode={mode ?? 'palette'} onOpen={setMode} onClose={() => setMode(null)} onSelect={onSelect} />
+  </WorkbenchPaletteContext.Provider>;
 }
+const field = () => screen.getByRole('combobox', { name: 'Search messages' });
+const type = (value: string) => fireEvent.change(field(), { target: { value } });
+const press = (key: string, init: { shiftKey?: boolean } = {}) => fireEvent.keyDown(field(), { key, ...init });
 
 // The scope is our own menu: open it, then choose the item in its order.
 const pickScope = (scope: 'thread' | 'workspace' | 'device') => {
@@ -43,8 +50,11 @@ it('opens without loading history, searches live text immediately, and fetches o
   await waitFor(() => expect(onSelect).toHaveBeenCalledWith([older], 'old', 'old-msg', 'cobalt'));
   expect(fetchThreadTurnDetail).toHaveBeenCalledExactlyOnceWith('thread-1', 'old');
   expect(fetchThreadConversationPage).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Search thread' }));
-  await screen.findByRole('option', { name: /Older cobalt decision/ });
+  // The field stays as the thread's find bar at the chosen hit, its list folded away.
+  expect(screen.getByRole('status')).toHaveTextContent('2 / 2');
+  expect(screen.queryByRole('option')).not.toBeInTheDocument();
+  press('ArrowDown');
+  expect(screen.getByRole('option', { name: /Older cobalt decision/ })).toHaveAttribute('aria-selected', 'true');
   expect(searchThreadMessages).toHaveBeenCalledTimes(1);
   fireEvent.keyDown(screen.getByRole('combobox', { name: 'Search messages' }), { key: 'Escape' });
   expect(screen.queryByRole('combobox', { name: 'Search messages' })).not.toBeInTheDocument();
@@ -210,4 +220,87 @@ it('keeps a failed search to a short line whose mark gives the reason and retrie
 it('names the search glyph with data-icon for theme packs', () => {
   render(<Harness />);
   expect(screen.getByRole('button', { name: 'Search thread' }).querySelector('svg')?.getAttribute('data-icon')).toBe('search');
+});
+
+const hit = (turnId: string, itemId: string, text = `cobalt ${itemId}`) => ({ turnId, itemId, role: 'Assistant', text });
+it('steps through the hits of the thread, loading turns that are not on the page', async () => {
+  // Two messages of one turn come as written; they are numbered newest first.
+  vi.mocked(searchThreadMessages).mockResolvedValue({ matches: [hit('live', 'live-msg'), hit('old', 'old-ask'), hit('old', 'old-msg')], hasMore: false });
+  vi.mocked(fetchThreadTurnDetail).mockResolvedValue(older);
+  const onSelect = vi.fn();
+  render(<Harness onSelect={onSelect} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Find' }));
+  expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  type('cobalt');
+  await screen.findByText('1 / 3');
+  const at = () => onSelect.mock.calls.at(-1)?.slice(1, 3);
+  press('Enter');
+  await waitFor(() => expect(at()).toEqual(['live', 'live-msg']));
+  expect(fetchThreadTurnDetail).not.toHaveBeenCalled();
+  press('Enter');
+  await waitFor(() => expect(at()).toEqual(['old', 'old-msg']));
+  expect(fetchThreadTurnDetail).toHaveBeenCalledWith('thread-1', 'old');
+  expect(screen.getByRole('status')).toHaveAccessibleName('2 of 3');
+  fireEvent.click(screen.getByRole('button', { name: 'Next (earlier)' }));
+  await waitFor(() => expect(at()).toEqual(['old', 'old-ask']));
+  // Past the oldest it starts again; Shift+Enter goes back.
+  press('Enter');
+  await waitFor(() => expect(at()).toEqual(['live', 'live-msg']));
+  press('Enter', { shiftKey: true });
+  await waitFor(() => expect(at()).toEqual(['old', 'old-ask']));
+  // Reading around the hit leaves the bar; a new word starts over.
+  fireEvent.pointerDown(document.body);
+  expect(field()).toBeVisible();
+  type('current');
+  expect(await screen.findByRole('option', { name: /Current cobalt reply/ })).toBeVisible();
+});
+it('says when there are more hits than one search returns', async () => {
+  vi.mocked(searchThreadMessages).mockResolvedValue({ matches: [hit('live', 'live-msg')], hasMore: true });
+  render(<Harness />);
+  fireEvent.click(screen.getByRole('button', { name: 'Find' }));
+  type('cobalt');
+  expect(await screen.findByText('1 / 1+')).toBeVisible();
+});
+
+const thread = (key: string, title: string) => ({ key, title, subtitle: 'Project', href: `/threads/${key}`, status: 'waiting', favorite: false });
+const makePalette = () => ({
+  recents: [thread('local:t1', 'Orders table')], threads: [thread('local:t1', 'Orders table'), thread('local:t2', 'Discount rounding')],
+  commands: [{ id: 'terminal', label: 'Open terminal', shortcut: 'Ctrl+`', run: vi.fn() }, { id: 'settings', label: 'Settings', run: vi.fn() }], onNavigate: vi.fn(),
+});
+it('starts as two groups with shortcuts and filters both while messages are searched below', async () => {
+  vi.mocked(searchConversations).mockResolvedValue({ matches: [
+    { ...globalMatch, threadId: 't2', threadTitle: 'Discount rounding', turnId: null, itemId: null, kind: 'title', role: 'Title' },
+    { ...globalMatch, threadId: 't9', threadTitle: 'Discount codes', turnId: null, itemId: null, kind: 'title', role: 'Title' },
+    { ...globalMatch, threadId: 't9', threadTitle: 'Discount codes', text: 'a discount code' }], hasMore: false, nextOffset: null, scope: 'device' });
+  const palette = makePalette(), onNavigate = vi.fn();
+  render(<Harness allowGlobal palette={palette} onNavigate={onNavigate} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Search thread' }));
+  const groups = () => screen.getAllByRole('group').map(group => [group.getAttribute('aria-label'), within(group).getAllByRole('option').map(option => option.textContent)]);
+  expect(groups()).toEqual([['Recent threads', ['Orders tableProject']], ['Actions', ['Open terminalCtrl+`', 'Settings']]]);
+  expect(searchConversations).not.toHaveBeenCalled();
+  type('discount');
+  await screen.findByRole('group', { name: 'Messages' });
+  // A thread this page does not list is found by title on the device; one it lists is not repeated.
+  expect(groups().slice(0, 1)).toEqual([['Threads', ['Discount roundingProject', 'Discount codesProject']]]);
+  expect(screen.queryByRole('group', { name: 'Actions' })).not.toBeInTheDocument();
+  press('Enter');
+  expect(palette.onNavigate).toHaveBeenCalledExactlyOnceWith('/threads/local:t2');
+  expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+});
+it('runs an action after giving focus back, and starts empty the next time', async () => {
+  const palette = makePalette();
+  render(<Harness palette={palette} />);
+  const prompt = screen.getByLabelText('Prompt');
+  const open = () => { prompt.focus(); fireEvent.click(screen.getByRole('button', { name: 'Search thread' })); };
+  palette.commands[1]!.run.mockImplementation(() => expect(prompt).toHaveFocus());
+  open(); type('sett'); press('Enter');
+  expect(palette.commands[1]!.run).toHaveBeenCalledOnce();
+  open();
+  expect(field()).toHaveValue('');
+  expect(screen.getAllByRole('option')).toHaveLength(3);
+  press('ArrowUp');
+  expect(screen.getByRole('option', { name: /Settings/ })).toHaveAttribute('aria-selected', 'true');
+  press('Escape');
+  expect(prompt).toHaveFocus();
+  expect(palette.commands[1]!.run).toHaveBeenCalledOnce();
 });

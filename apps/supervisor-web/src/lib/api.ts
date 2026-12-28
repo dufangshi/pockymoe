@@ -1691,7 +1691,7 @@ export function searchConversations(query: string, workspaceId: string | undefin
 }
 export function searchThreadMessages(id: string, query: string, signal?: AbortSignal, deviceId?: string | null) {
   return deviceRequest<ConversationSearchResult>(deviceId,
-    `api/threads/${encodeURIComponent(id)}/search?${new URLSearchParams({ q: query, limit: '50' })}`,
+    `api/threads/${encodeURIComponent(id)}/search?${new URLSearchParams({ q: query, limit: '100' })}`,
     { signal: signal ?? null },
   );
 }
