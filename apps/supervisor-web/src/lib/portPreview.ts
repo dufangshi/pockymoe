@@ -14,6 +14,18 @@ export interface PortMapping {
   sharing?: { canShare: boolean; mode: PreviewAccess; url?: string; expiresAt?: number };
 }
 
+/** The first Supervisor that reports `health` and `sharing` on its mappings. */
+const SHARING_SINCE = [0, 14, 54] as const;
+
+/** An older Supervisor leaves both fields out; with no mapping to look at, its version tells. */
+export function lacksPortSharing(mappings: PortMapping[], appVersion: string | undefined): boolean {
+  if (mappings.length) return mappings.some(mapping => !mapping.health || !mapping.sharing);
+  const parts = /^v?(\d+)\.(\d+)\.(\d+)/.exec(appVersion ?? '')?.slice(1).map(Number);
+  if (!parts) return false;
+  const at = SHARING_SINCE.findIndex((value, index) => value !== parts[index]);
+  return at >= 0 && parts[at]! < SHARING_SINCE[at]!;
+}
+
 export function privatePreviewUrl(base: string | undefined, id: string) {
   if (!base || !/^[a-f0-9]{32}$/.test(id)) return;
   try {
@@ -25,9 +37,13 @@ export function privatePreviewUrl(base: string | undefined, id: string) {
   } catch { return; }
 }
 
+export function fetchPortMappings(deviceId: string, signal?: AbortSignal) {
+  return request<{ mappings: PortMapping[] }>(`relay/devices/${encodeURIComponent(deviceId)}/api/port-mappings`, signal ? { signal } : {});
+}
+
 export function loadPortMappings(deviceId: string, signal: AbortSignal) {
   return Promise.all([
-    request<{ mappings: PortMapping[] }>(`relay/devices/${encodeURIComponent(deviceId)}/api/port-mappings`, { signal }),
+    fetchPortMappings(deviceId, signal),
     request<{ available: boolean; baseUrl?: string }>('relay/port-mappings/config', { signal }),
   ]);
 }

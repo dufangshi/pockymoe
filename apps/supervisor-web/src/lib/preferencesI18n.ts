@@ -5,6 +5,11 @@ import { getLocale } from '@pockymoe/thread-ui/i18n';
 const messages = {
   portsHint: ['管理这台设备上的 HTTP 服务和访客链接。', 'Manage HTTP services and guest links on this device.'],
   portsLifecycle: ['仅转发 HTTP 和 WebSocket。服务停止或端口被其他进程接管后，映射会自动关闭。', 'HTTP and WebSocket only. Mappings close automatically when a service stops or its listener changes.'],
+  portsShort: ['端口', 'Ports'],
+  portsCount: ['端口映射 · 已启用 {count} 个', 'Port mappings · {count} enabled'],
+  portsOutdated: ['更新设备以启用公开分享与自动探活。', 'Update the device to enable public sharing and automatic health checks.'],
+  portsUnsupported: ['更新设备以启用端口映射。', 'Update the device to enable port mappings.'],
+  portsUpdate: ['更新设备', 'Update device'],
   portOptional: ['名称（可选）', 'Name (optional)'],
   portCheck: ['立即探测', 'Check now'],
   portChecked: ['上次探测', 'Last checked'],
