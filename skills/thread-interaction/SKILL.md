@@ -18,6 +18,7 @@ delivery state.
 | --- | --- | --- |
 | Create and manage a persistent sandbox (a separate Linux computer) | `sandbox connections`, then `sandbox create [--size S] [--mount P] [--sign-in H] [--start]`, `sandbox list`, `sandbox status` | `guide sandboxes` |
 | Show the user a local web app | `preview create --port P --embed` **before** starting a site intended for the dock; `preview show P --path /` once ready; give the user `openUrl` | `guide preview` |
+| Give guests access without an account | Only on explicit request, after `preview check P`: `preview share P --mode password --password-stdin` or `--mode public`; give `sharing.url`. Revoke with `--mode private` | `guide preview` |
 | Create named specialists, e.g. “创建 5 个研究者” | First `thread templates`, then `thread create --template 研究者 --name research-1 …` once per assignment, with distinct names | `guide delegate` |
 | Discover a harness or save a template | `thread capabilities --agent ID`, `thread modes --agent deepseek`, `thread template create --help` | `guide delegate` |
 | Delegate work and collect it | `thread create --name N --kind task --subject S --text-file F`, then `thread wait N`, then `thread close N` | `guide delegate` |

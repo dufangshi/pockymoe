@@ -183,7 +183,7 @@ impl Mirror {
             }
         }
         if fields.has(Fields::PORTS) {
-            frame["portMappings"] = json!(crate::ports::snapshot(state));
+            frame["portMappings"] = json!(crate::ports::catalog(state));
             frame["previewStreamLimit"] = json!(crate::ports::PREVIEW_STREAMS_PER_MAPPING);
         }
         if fields.has(Fields::UPSTREAMS) {

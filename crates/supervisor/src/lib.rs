@@ -117,6 +117,7 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
     // A tunnel the owner left on starts again with the Supervisor (docs/vscode.md).
     pockymoe_runtime::vscode_tunnel::spawn_autostart(state.clone());
     web_panels::spawn_reaper(&state);
+    let _port_monitor = AbortOnDropHandle::new(tokio::spawn(ports::monitor(state.clone())));
     let _cleanup = distribution::spawn_disk_cleanup(state.clone());
     // A restart with no active turns still needs its startup outcome recorded.
     if state.defer_update_recovery() || distribution::host_managed_pending(&state) {

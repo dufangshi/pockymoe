@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PortMappingsControl, parseLocalPreviewLink } from './PortMappingsControl';
 import { request } from '../lib/api';
@@ -48,7 +48,42 @@ describe('device port mappings', () => {
     expect(screen.getByText('Port previews are not configured on this Relay yet.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Enable' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
-    await waitFor(() => expect(screen.queryByText('Test website · 127.0.0.1:4013')).not.toBeInTheDocument());
+    const confirm = await screen.findByRole('dialog', { name: /Stop mapping/ });
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Stop' }));
+    await waitFor(() => expect(screen.queryByText('Test website')).not.toBeInTheDocument());
     expect(request).toHaveBeenCalledWith(`relay/devices/device-1/api/port-mappings/${mapping.id}`, expect.objectContaining({ method: 'DELETE' }));
+  });
+
+  it('only shares on explicit submission, separates addresses and revokes without stopping', async () => {
+    const mapping = { id: 'a'.repeat(32), port: 4013, label: 'Site', health: 'online', sharing: { canShare: true, mode: 'private' } };
+    const guest = `https://p-${'b'.repeat(32)}.example.test/`;
+    vi.mocked(request).mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/config')) return { available: true, baseUrl: 'https://example.test/' };
+      if (String(url).endsWith('/check')) return { stopped: true };
+      if (String(url).endsWith('/share')) {
+        const { mode } = JSON.parse(String(init?.body));
+        return mode === 'private' ? mapping : { ...mapping, sharing: { canShare: true, mode, url: guest } };
+      }
+      return { mappings: [mapping] };
+    });
+    render(<PortMappingsControl deviceId="sample" embedded />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Private' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Public' }));
+    expect(screen.getByText(/Anyone with the link/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Passphrase' }));
+    expect(screen.getByRole('button', { name: 'Create guest link' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/at least 8/), { target: { value: 'temporary secret' } });
+    expect(vi.mocked(request).mock.calls.every(([, init]) => !init?.method)).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Create guest link' }));
+    expect(await screen.findByRole('link')).toHaveAttribute('href', guest);
+    expect(screen.getByLabelText(/at least 8/)).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Copy private address' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Copy guest link' })).toBeVisible();
+    expect(request).toHaveBeenCalledWith(`relay/devices/sample/api/port-mappings/${mapping.id}/share`, expect.objectContaining({ method: 'POST', body: JSON.stringify({ mode: 'password', password: 'temporary secret' }) }));
+    fireEvent.click(screen.getByRole('button', { name: 'Private' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke guest link' }));
+    await waitFor(() => expect(screen.queryByRole('link')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
+    await screen.findByText('No enabled ports.');
   });
 });

@@ -6,12 +6,29 @@ import { getTransportStatus } from './relayTransport';
 import { reusablePreviewLease, type PreviewLease } from './previewLease';
 export type { PreviewLease } from './previewLease';
 
-export interface PortMapping { id: string; port: number; label: string; createdAt: string; threadId?: string; embed?: boolean }
+export type PreviewAccess = 'private' | 'password' | 'public';
+export interface PortMapping {
+  id: string; port: number; label: string; createdAt: string; threadId?: string; embed?: boolean;
+  health?: 'online' | 'unreachable' | 'starting' | 'checking';
+  checkedAt?: number | null;
+  sharing?: { canShare: boolean; mode: PreviewAccess; url?: string; expiresAt?: number };
+}
+
+export function privatePreviewUrl(base: string | undefined, id: string) {
+  if (!base || !/^[a-f0-9]{32}$/.test(id)) return;
+  try {
+    const address = new URL(base);
+    if (!['https:', 'http:'].includes(address.protocol) || address.username || address.password) return;
+    const host = `p-${id}.${address.hostname}`;
+    address.hostname = host;
+    if (address.hostname === host) return `${address.origin}/`;
+  } catch { return; }
+}
 
 export function loadPortMappings(deviceId: string, signal: AbortSignal) {
   return Promise.all([
     request<{ mappings: PortMapping[] }>(`relay/devices/${encodeURIComponent(deviceId)}/api/port-mappings`, { signal }),
-    request<{ available: boolean }>('relay/port-mappings/config', { signal }),
+    request<{ available: boolean; baseUrl?: string }>('relay/port-mappings/config', { signal }),
   ]);
 }
 

@@ -287,6 +287,14 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
         )
         .route("/api/port-mappings/{id}", delete(crate::ports::remove))
         .route(
+            "/api/port-mappings/{id}/check",
+            post(crate::ports::check_endpoint),
+        )
+        .route(
+            "/api/port-mappings/{id}/share",
+            post(crate::ports::share_endpoint),
+        )
+        .route(
             "/api/port-mappings/{id}/lease",
             post(crate::ports::lease_endpoint),
         )
