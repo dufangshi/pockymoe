@@ -49,18 +49,12 @@ if (typeof window !== 'undefined') {
   });
 }
 
-/** A thread created with its first prompt: the thread page sends it once open. */
-const autoSend = new Set<string>();
-export function seedThreadDraft(key: string, prompt: string, send: boolean) {
+/** Words written elsewhere for a thread: they wait in its composer. */
+export function seedThreadDraft(key: string, prompt: string) {
   if (!key || !prompt.trim()) return;
   kept.set(key, { prompt, attachments: [] });
   keptRevision++;
   storeDrafts();
-  if (send) autoSend.add(key);
-}
-/** True once for a thread whose first prompt waits to be sent. */
-export function takeThreadAutoSend(key: string) {
-  return autoSend.delete(key);
 }
 
 /** The start of the unsent prompt kept for a thread, for its tab and row. */

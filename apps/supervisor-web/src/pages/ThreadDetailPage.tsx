@@ -19,7 +19,7 @@ import { appUrl } from '../lib/webBase';
 import { devicesHref } from '../lib/devicesRoute';
 import { workbenchUrls } from '../lib/workbenchUrls';
 import { HostFeatureGate, useHostCapabilities, useHostScope, UnscopedOnly } from '../lib/hostCapabilities';
-import { takeThreadAutoSend, useThreadDrafts, useThreadDraftTitle } from './useThreadDrafts';
+import { useThreadDrafts, useThreadDraftTitle } from './useThreadDrafts';
 import { useWorkbenchReference } from './useWorkbenchReference';
 import { WorkbenchThreadPicker } from '../components/WorkbenchThreadPicker';
 import { WorkbenchTerminal, terminalTargetKey, type TerminalOpenRequest } from '../components/WorkbenchTerminal';
@@ -3662,16 +3662,6 @@ export function ThreadDetailPage() {
     void handleOpenGoal();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opened thread
   }, [goalsAvailable, detail?.thread.id, routeKey]);
-
-  // A thread created with its first prompt (the new-thread form) sends it once
-  // here, through the same path as the composer; a failure leaves it as a draft.
-  const autoSendDetailId = detail && detail.thread.id === id ? detail.thread.id : null;
-  useEffect(() => {
-    if (!autoSendDetailId || !takeThreadAutoSend(routeKey)) return;
-    const prompt = chatDraft.prompt;
-    if (prompt.trim()) void handlePrompt({ prompt });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opened thread
-  }, [autoSendDetailId, routeKey]);
 
   async function handlePrompt(input: SendThreadPromptRequestInput) {
     if (activeRouteRef.current !== routeKey || promptSubmissionOwner.inFlight) return false;

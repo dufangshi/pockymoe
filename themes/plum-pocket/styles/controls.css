@@ -343,7 +343,6 @@
 }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea { padding: 8px 10px; }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea.pr-long-textarea { min-height: 112px; }
-:theme .host-dialog .thread-create-form textarea.new-thread-prompt { min-height: 138px; }
 :theme :is(.relay-input, .host-form-control, .host-input, .settings-panel :is(input, textarea))::placeholder { color: var(--theme-fg-muted); }
 
 /* ── Buttons: small felt keys, sized to their label ───────────────────────── */

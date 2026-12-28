@@ -360,8 +360,8 @@ export function PullRequestReview({ url, deviceId, threadId, workingCopyId, inDo
     {dialog === 'ask' && <AskDialog context={ask} data={data} onClose={() => setDialog(null)} onSend={(target, prompt) => {
       setDialog(null);
       const key = `${deviceId ?? 'local'}:${target}`;
-      if (target !== 'new') { seedThreadDraft(key, prompt, false); navigate(threadHref(target, deviceId ?? undefined)); return; }
-      // The question is the new thread's first prompt, in the new-thread window over this review.
+      if (target !== 'new') { seedThreadDraft(key, prompt); navigate(threadHref(target, deviceId ?? undefined)); return; }
+      // The question waits in the new thread's composer; the new-thread window opens over this review.
       openNewThread({ deviceId, workspaceId: data.workspace?.id ?? null, title: `PR #${detail.number}`, prompt });
     }} />}
   </div>;
