@@ -9,6 +9,7 @@
 | 风险 | 文件 | 场景 |
 | --- | --- | --- |
 | 创建 workspace/thread、发送首条 prompt | e2e/phase2.spec.ts | receive a hello response |
+| 自动审批：仅在模型支持时出现、模型不支持时退回询问；自动批准、被拦下后仍然允许、无结论交给用户 | e2e/auto-approval.spec.ts | 两个场景按改动选择；桌面与手机布局都有差异时加 mobile-chromium |
 | ACP 状态修复、队列跨刷新只执行一次；断线/后台挂起后运行中的回合补齐漏掉的步骤 | e2e/session-state-recovery.spec.ts | queued composer input survives reload；working turn shows the steps it missed |
 | 两台设备、两个浏览器分别验证加密 | e2e/device-encryption-status.spec.ts | device locks are verified independently |
 | 附件、WS、Origin、会话撤销 | e2e/relay-security.spec.ts | 文件内唯一场景 |

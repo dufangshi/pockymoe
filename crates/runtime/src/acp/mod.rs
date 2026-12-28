@@ -36,6 +36,7 @@ pub(crate) use mapper::TurnMapper;
 mod modes;
 pub(crate) mod prompt;
 pub(crate) mod replay;
+mod reviews;
 pub(crate) mod rpc;
 pub(crate) mod runtime;
 mod terminal;

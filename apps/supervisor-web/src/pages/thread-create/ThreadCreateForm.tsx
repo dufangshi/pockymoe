@@ -1,6 +1,7 @@
 import { useHostScope } from '../../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { AgentChip, ComposerSheetWindow, ErrorMark, ModelChip, PathChip, PermissionChip, Select, agentDisplayName, themeAgentKey, useAgentArt, useTouchKeyboard } from '@pockymoe/thread-ui';
+import { noteAutoApprovalUnavailable } from '../../lib/autoApproval';
+import { AgentChip, ComposerSheetWindow, ErrorMark, ModelChip, PathChip, PermissionChip, Select, agentDisplayName, offersAutoApproval, themeAgentKey, useAgentArt, useTouchKeyboard, type PermissionMode } from '@pockymoe/thread-ui';
 import type { FormEvent, ReactNode } from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { mySetupHref } from '../../lib/devicesRoute';
@@ -153,8 +154,10 @@ export function shortPath(path: string, max = 44) {
 
 /** What the window keeps when the device changes: the reader's words, and the harness they picked. */
 export interface ThreadCreateDraft { title: string; prompt: string; agentId: string }
+const PERMISSION_APPROVAL = { full: 'yolo', auto: 'auto', ask: 'guarded', read: 'guarded' } as const;
+
 /** The other choices, kept while the window steps aside for Settings; not across devices. */
-export interface ThreadCreateChoices { workspaceId: string; askFirst: boolean; worktreeOn: boolean; worktreeBranch: string; worktreeBase: string }
+export interface ThreadCreateChoices { workspaceId: string; permission: PermissionMode; worktreeOn: boolean; worktreeBranch: string; worktreeBase: string }
 
 /**
  * The new-thread form, the body of the one new-thread window (`NewThreadWindow`,
@@ -229,7 +232,7 @@ export function ThreadCreateForm({
   const [runMode, setRunMode] = useState('');
   // Created, but startup or run mode still has to be applied: never create twice.
   // Full access unless this thread is told to ask; the choice is not remembered.
-  const [askFirst, setAskFirst] = useState(initialChoices?.askFirst ?? false);
+  const [permission, setPermission] = useState<PermissionMode>(initialChoices?.permission ?? 'full');
   const [created, setCreated] = useState<ThreadDto | null>(null);
   const [routeDeviceId] = useState(() => (deviceId !== undefined ? deviceId : currentRelayDeviceIdFromPath()));
   // Requests name the device only when the window chose one; otherwise they go where the page's go.
@@ -308,8 +311,8 @@ export function ThreadCreateForm({
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => {
-    onDraftChange?.({ title, prompt: carriedPrompt, agentId }, { workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase });
-  }, [title, carriedPrompt, agentId, workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase, onDraftChange]);
+    onDraftChange?.({ title, prompt: carriedPrompt, agentId }, { workspaceId, permission, worktreeOn, worktreeBranch, worktreeBase });
+  }, [title, carriedPrompt, agentId, workspaceId, permission, worktreeOn, worktreeBranch, worktreeBase, onDraftChange]);
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
   // A workspace added from the window: listed (the list may not have it yet) and chosen.
   useEffect(() => {
@@ -319,6 +322,10 @@ export function ThreadCreateForm({
   }, [addedWorkspace]);
 
   const selectedBackend = backends.find((backend) => backend.provider === provider);
+  const autoApproval = offersAutoApproval(provider === 'acp' ? null : selectedBackend?.capabilities.controls.autoApproval, models, model);
+  // Another agent or model may not review approvals itself: then it asks, which
+  // the button says, and never more than that.
+  const chosenPermission = permission === 'auto' && !autoApproval ? 'ask' : permission;
   const acpAdvertised = backends.some((backend) => backend.provider === 'acp');
   const selectedWorkspace = workspaces.find((workspace) => workspace.id === workspaceId) ?? null;
   const selectedModel = models.find((entry) => entry.model === model) ?? null;
@@ -549,7 +556,7 @@ export function ThreadCreateForm({
     const trimmed = title.trim();
     const input = {
       workspaceId, provider, ...(provider === 'acp' ? { agentId } : {}), model: nextModel,
-      ...(nextEffort ? { reasoningEffort: nextEffort } : {}), approvalMode: askFirst ? 'guarded' : 'yolo',
+      ...(nextEffort ? { reasoningEffort: nextEffort } : {}), approvalMode: PERMISSION_APPROVAL[chosenPermission],
       ...(trimmed ? { title: trimmed } : {}),
     } as const;
     const thread = created ?? await (sharedWorkspaceId && sharedWorkspaceId === workspaceId
@@ -570,6 +577,7 @@ export function ThreadCreateForm({
       }
     }
     if (!alive.current) return;
+    if (input.approvalMode === 'auto' && thread.approvalMode === 'guarded') noteAutoApprovalUnavailable(thread.id);
     setCreated(null);
     seedThreadDraft(`${routeDeviceId ?? 'local'}:${thread.id}`, carriedPrompt);
     onCreated(thread);
@@ -885,8 +893,8 @@ export function ThreadCreateForm({
           />
         ) : null}
         {!loading ? (
-          <PermissionChip value={askFirst ? 'ask' : 'full'} agent={provider === 'acp' ? agentId : provider} disabled={fieldsLocked}
-            onChange={(mode) => setAskFirst(mode === 'ask')} />
+          <PermissionChip value={chosenPermission} agent={provider === 'acp' ? agentId : provider} autoApproval={autoApproval} disabled={fieldsLocked}
+            onChange={setPermission} />
         ) : null}
         {!loading && worktreeAvailable ? (
           <span className="option-chip-field">

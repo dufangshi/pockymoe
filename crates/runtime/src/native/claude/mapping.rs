@@ -97,6 +97,12 @@ impl Mapper {
         }
     }
 
+    /// The tool and input of a call of this turn.
+    pub fn call(&self, id: &str) -> Option<(String, Value)> {
+        let call = self.tools.get(id)?;
+        Some((call["name"].as_str()?.to_owned(), call["rawInput"].clone()))
+    }
+
     pub fn set_stopping(&mut self) {
         self.stopping = true;
     }
@@ -605,6 +611,17 @@ impl Mapper {
                 _ => continue,
             };
             updates.push(self.inner.apply(&stamp(update, parent)));
+        }
+        // Claude's automatic check let the call through.
+        for meta in message["tool_result_meta"].as_array().into_iter().flatten() {
+            let decision = &meta["permission_decision"];
+            if decision["decision"] == "accept" && decision["reason_type"] == "classifier" {
+                if let Some(id) = meta["id"].as_str() {
+                    let review =
+                        crate::auto_review::record(crate::auto_review::APPROVED, None, None);
+                    updates.push(self.inner.auto_review(id, review, None));
+                }
+            }
         }
         if assistant && message["message"]["usage"].is_object() {
             let usage = message["message"]["usage"].clone();

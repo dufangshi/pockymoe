@@ -5,6 +5,8 @@ mod mapping;
 mod notifications;
 mod plan_review;
 mod quick_ask;
+pub(crate) use mapping::strip_shell_prefix;
+pub(crate) mod reviews;
 mod wire;
 use crate::{
     acp::{rpc::AcpProcess, ProductSessionPolicy, TurnMapper},
@@ -36,8 +38,25 @@ struct Session {
     context_delivered: std::sync::atomic::AtomicBool,
     goal_active: std::sync::atomic::AtomicBool,
     context_reader: Option<Arc<std::sync::Mutex<crate::context_inspection::CodexTraceReader>>>,
+    /// This Codex can review approvals itself.
+    auto_review: bool,
+    /// The running turn asks the owner although the thread's reviewer is
+    /// automatic: a review ended without a verdict, or an allowed retry is due.
+    asking: std::sync::atomic::AtomicBool,
+    grants: crate::auto_review::Grants,
 }
 impl Session {
+    /// Who answers this session's approvals now.
+    fn reviewer(&self, policy: &Value) -> Value {
+        if self.auto_review
+            && !self.asking.load(std::sync::atomic::Ordering::SeqCst)
+            && self.grants.is_empty()
+        {
+            policy[reviews::FIELD].clone()
+        } else {
+            json!(reviews::OWNER)
+        }
+    }
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         self.wait(method, self.process.request(method, params))
             .await
@@ -80,6 +99,10 @@ pub struct CodexRuntime {
     pending: Mutex<HashMap<String, Pending>>,
     /// "Implement this plan?" after a Plan Mode turn, answered like an approval.
     plan_reviews: Mutex<HashMap<String, PlanReview>>,
+    /// Automatic reviews that ended without a verdict, for the owner to decide.
+    unchecked: crate::auto_review::Cards,
+    /// Whether this Codex reviews approvals itself, once one process has said.
+    auto_review: RwLock<Option<bool>>,
     events: broadcast::Sender<SessionLifecycle>,
     inspection: RwLock<Option<Arc<crate::context_inspection::InspectionState>>>,
 }
@@ -94,6 +117,8 @@ impl CodexRuntime {
             sessions: RwLock::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             plan_reviews: Mutex::new(HashMap::new()),
+            unchecked: Default::default(),
+            auto_review: RwLock::new(None),
             events,
             inspection: RwLock::new(None),
         }
@@ -158,6 +183,25 @@ impl CodexRuntime {
         process.notify("initialized", json!({})).await?;
         Ok((process, updates, requests))
     }
+    /// Whether this Codex can review approvals itself. A version without the
+    /// feature, or without a way to say so, cannot.
+    async fn reviews_approvals(
+        &self,
+        process: &Arc<AcpProcess>,
+        updates: &mut Notifications,
+    ) -> bool {
+        let features = updates
+            .request(process, "experimentalFeature/list", json!({"limit": 1000}))
+            .await
+            .unwrap_or(Value::Null);
+        let requirements = updates
+            .request(process, "configRequirements/read", json!({}))
+            .await
+            .unwrap_or(Value::Null);
+        let supported = reviews::supported(&features, &requirements);
+        *self.auto_review.write().unwrap() = Some(supported);
+        supported
+    }
     async fn load(
         &self,
         method: &str,
@@ -166,8 +210,12 @@ impl CodexRuntime {
         settings: SessionSettings,
     ) -> Result<StartSessionResult> {
         let (process, mut updates, requests) = self.spawn(cwd).await?;
+        let auto_review = self.reviews_approvals(&process, &mut updates).await;
         let policy = policy(&settings);
         let mut params = json!({"cwd":cwd,"model":settings.model,"approvalPolicy":policy["approvalPolicy"],"sandbox":policy["sandbox"],"persistExtendedHistory":true});
+        if auto_review {
+            params[reviews::FIELD] = policy[reviews::FIELD].clone();
+        }
         if let Some(raw) = raw {
             params["threadId"] = json!(raw);
             // Resume and fork only need metadata. Codex retains the history
@@ -233,6 +281,9 @@ impl CodexRuntime {
                 context_delivered: std::sync::atomic::AtomicBool::new(false),
                 goal_active: std::sync::atomic::AtomicBool::new(false),
                 context_reader,
+                auto_review,
+                asking: Default::default(),
+                grants: Default::default(),
             }),
         );
         Ok(StartSessionResult {
@@ -335,14 +386,19 @@ impl AgentRuntime for CodexRuntime {
         caps.controls.performance_mode = true;
         caps.controls.goals = true;
         caps.controls.live_model_switch = true;
+        caps.controls.auto_approval = self.auto_review.read().unwrap().unwrap_or(false);
         caps
     }
     fn session_negotiated_caps(
         &self,
         agent: Option<&str>,
-        _session_id: &str,
+        session_id: &str,
     ) -> AgentProviderCapabilitiesDto {
-        self.negotiated_caps(agent)
+        let mut caps = self.negotiated_caps(agent);
+        if let Ok(session) = self.session(session_id) {
+            caps.controls.auto_approval = session.auto_review;
+        }
+        caps
     }
     fn toolbox(&self, agent: Option<&str>) -> Vec<ToolboxItemDto> {
         native_toolbox(&self.negotiated_caps(agent))
@@ -354,11 +410,12 @@ impl AgentRuntime for CodexRuntime {
     ) -> Result<Vec<ModelOptionDto>> {
         let (process, mut updates, _requests) = self.spawn(cwd.unwrap_or(".")).await?;
         let result=async {
+            let auto_review=self.reviews_approvals(&process, &mut updates).await;
             let mut models=vec![]; let mut cursor=Value::Null;
             let mut bridge=crate::acp::codex_models::ModelCatalogBridge::default();
             if let Some((_,catalog))=crate::acp::upstream_models::UpstreamModels::new(self.upstreams.clone()).catalog("codex").await? {bridge.set_upstream(catalog);}
             loop {let request=json!({"id":1,"method":"model/list","params":{"cursor":cursor}});bridge.observe_request(&request);let mut response=json!({"id":1,"result":updates.request(&process,"model/list",request["params"].clone()).await?});bridge.observe_response(&mut response);
-                for model in response["result"]["data"].as_array().into_iter().flatten() { let input = model["inputModalities"].as_array().map(|values| pockymoe_protocol::pricing::normalize_input_modalities(values.iter().filter_map(Value::as_str))).unwrap_or_default(); models.push(serde_json::from_value(json!({"id":model["id"],"model":model["model"],"displayName":model["displayName"],"description":model["description"],"isDefault":model["isDefault"],"hidden":model["hidden"].as_bool().unwrap_or(false),"supportedReasoningEfforts":model["supportedReasoningEfforts"],"defaultReasoningEffort":model["defaultReasoningEffort"],"input":input}))?); }
+                for model in response["result"]["data"].as_array().into_iter().flatten() { let input = model["inputModalities"].as_array().map(|values| pockymoe_protocol::pricing::normalize_input_modalities(values.iter().filter_map(Value::as_str))).unwrap_or_default(); models.push(serde_json::from_value(json!({"id":model["id"],"model":model["model"],"displayName":model["displayName"],"description":model["description"],"isDefault":model["isDefault"],"hidden":model["hidden"].as_bool().unwrap_or(false),"supportedReasoningEfforts":model["supportedReasoningEfforts"],"defaultReasoningEffort":model["defaultReasoningEffort"],"input":input,"autoApproval":auto_review}))?); }
                 cursor=response["result"]["nextCursor"].clone();if cursor.is_null(){break;}
             } Ok(models)
         }.await;
@@ -411,6 +468,9 @@ impl AgentRuntime for CodexRuntime {
             .operation
             .try_lock()
             .map_err(|_| anyhow!("conflict: session busy"))?;
+        session
+            .asking
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.apply_session_settings(
             &input.provider_session_id,
             SessionSettings {
@@ -457,6 +517,9 @@ impl AgentRuntime for CodexRuntime {
         )?;
         let content:Vec<Value>=blocks.into_iter().map(|v|match v["type"].as_str(){Some("image")=>json!({"type":"image","url":format!("data:{};base64,{}",v["mimeType"].as_str().unwrap_or("image/png"),v["data"].as_str().unwrap_or(""))}),Some("text")=>json!({"type":"text","text":v["text"]}),_=>json!({"type":"text","text":format!("{}",v["uri"].as_str().unwrap_or(""))})}).collect();
         let mut params = json!({"threadId":native_raw(&input.provider_session_id),"input":content,"model":settings.model,"effort":settings.effort,"approvalPolicy":policy["approvalPolicy"],"sandboxPolicy":policy["sandboxPolicy"]});
+        if session.auto_review {
+            params[reviews::FIELD] = session.reviewer(&policy);
+        }
         if let Some(mode) = &settings.collaboration_mode {
             params["collaborationMode"] = json!({"mode":mode,"settings":{"model":settings.model,"reasoning_effort":settings.effort,"developer_instructions":null}});
         }
@@ -529,6 +592,10 @@ impl AgentRuntime for CodexRuntime {
             && !matches!(command, Some(commands::Command::Review(_)));
         let mut plan: Option<(String, String)> = None;
         let mut reviewed = false;
+        if policy[reviews::FIELD] == reviews::REVIEWER && !session.auto_review {
+            let notice = mapper.apply(&json!({"sessionUpdate":"notice","severity":"warning","title":"Automatic approval is not available","description":"This Codex cannot review approvals itself, so it asks you."}));
+            crate::acp::emit_mapped(&bus, &input.thread_id, &input.turn_id, notice, input.hidden);
+        }
         let result=async {loop {tokio::select! {
             _=usage_tick.tick(), if usage_reader.is_some() => {
                 if let Some(reader)=usage_reader.as_mut() {for usage in reader.poll() {
@@ -560,7 +627,13 @@ impl AgentRuntime for CodexRuntime {
                 let decisions=approvals::decisions(&method,&params);
                 // Full access chosen while this turn runs: Codex keeps the turn's
                 // own policy and still asks, so the answer is given here.
-                let allowed=!asks && acts_alone(&session.settings.read().unwrap());
+                // The owner allowed this very command after an automatic refusal.
+                // A request that also wants more access is another action.
+                let action=(method=="item/commandExecution/requestApproval"&&params["additionalPermissions"].is_null()&&params["networkApprovalContext"].is_null()).then(||reviews::command_action(&params));
+                let granted=action.as_deref().is_some_and(|action|session.grants.take(action));
+                let allowed=!asks && (granted || acts_alone(&session.settings.read().unwrap()));
+                if granted { self.review_again(&session,&input.provider_session_id).await; }
+                if let Some(action)=&action { self.unchecked.replaced(&input.provider_session_id,action); }
                 if allowed {
                     session.process.respond(rpc_id,approvals::response(&method,&params,&decisions,true,None)).await?;
                     continue;
@@ -591,12 +664,26 @@ impl AgentRuntime for CodexRuntime {
                     continue;
                 }
                 if params["threadId"].as_str().is_some_and(|id|id!=native_raw(&input.provider_session_id)){continue;}
+                if update["method"]=="item/autoApprovalReview/completed" {
+                    if let Some(review)=reviews::completed(&input.turn_id,params) {
+                        self.reviewed(&session,&input,&bus,&mut mapper,review).await;
+                    }
+                    continue;
+                }
                 if update["method"]=="item/completed" && params["item"]["type"]=="plan" {
                     plan = Some((params["item"]["id"].as_str().unwrap_or("plan").to_owned(), params["item"]["text"].as_str().unwrap_or("").to_owned()));
                 }
                 if update["method"]=="turn/completed" && params["turn"]["id"]==turn {
                     if params["turn"]["status"]=="failed" {bail!("Codex turn failed: {}",params["turn"]["error"]);}
                     interrupted |= params["turn"]["status"]=="interrupted";
+                    // A review without a verdict still waits for the owner: the turn
+                    // is not over until they have decided (docs/auto-approval.md).
+                    if !interrupted {
+                        tokio::select! {
+                            _=self.unchecked.answered(&input.provider_session_id)=>{},
+                            _=cancel.cancelled()=>interrupted=true,
+                        }
+                    }
                     if in_plan && !interrupted && !reviewed && !input.hidden {
                         if let Some((item, text)) = plan.take().filter(|(_, t)| !t.trim().is_empty()) {
                             reviewed = true;
@@ -659,6 +746,8 @@ impl AgentRuntime for CodexRuntime {
             observer.finish();
         }
         *session.active.write().unwrap() = None;
+        self.unchecked.close_session(&input.provider_session_id);
+        session.grants.expire(&turn);
         session.loaded.write().unwrap().last_activity_at = chrono::Utc::now();
         // Requests still open when the turn ends can no longer be answered:
         // tell viewers, as ACP does when its permission wait ends.
@@ -711,6 +800,7 @@ impl AgentRuntime for CodexRuntime {
     }
     async fn apply_session_settings(&self, id: &str, settings: SessionSettings) -> Result<()> {
         let s = self.session(id)?;
+        let approval_changed = settings.approval_mode.is_some() || settings.sandbox_mode.is_some();
         let (model_changed, effort_changed, tier_changed) = (
             settings.model.is_some(),
             settings.effort.is_some(),
@@ -735,7 +825,11 @@ impl AgentRuntime for CodexRuntime {
         } else {
             Value::Null
         };
-        s.request("thread/settings/update",json!({"threadId":native_raw(id),"model":merged.model,"effort":merged.effort,"sandboxPolicy":policy["sandboxPolicy"],"approvalPolicy":policy["approvalPolicy"],"serviceTier":tier})).await?;
+        let mut update = json!({"threadId":native_raw(id),"model":merged.model,"effort":merged.effort,"sandboxPolicy":policy["sandboxPolicy"],"approvalPolicy":policy["approvalPolicy"],"serviceTier":tier});
+        if s.auto_review {
+            update[reviews::FIELD] = s.reviewer(&policy);
+        }
+        s.request("thread/settings/update", update).await?;
         // A running turn takes a new model, effort or tier from its next model
         // request (`turn/settings/update`); ACP only applies it next turn.
         let live = s.active.read().unwrap().clone();
@@ -749,6 +843,11 @@ impl AgentRuntime for CodexRuntime {
             }
             if tier_changed {
                 change["serviceTier"] = tier;
+            }
+            if approval_changed && s.auto_review {
+                // Full access and asking differ in the turn's own policy, which
+                // Codex keeps; who reviews is all that changes at once.
+                change[reviews::FIELD] = s.reviewer(&policy);
             }
             if change.as_object().is_some_and(|c| c.len() > 2) {
                 // Codex validates the switch (feature enabled at launch, model
@@ -764,6 +863,10 @@ impl AgentRuntime for CodexRuntime {
     async fn respond_permission(&self, id: &str, allow: bool, answer: Option<&str>) -> Result<()> {
         if let Some(review) = self.plan_reviews.lock().await.remove(id) {
             let _ = review.reply.send(plan_review::approved(allow, answer));
+            return Ok(());
+        }
+        // Allowing it is `allow_refused`; either answer takes the card away.
+        if self.unchecked.close(id) {
             return Ok(());
         }
         let mut pending = self.pending.lock().await;
@@ -810,7 +913,27 @@ impl AgentRuntime for CodexRuntime {
                 .filter(|r| r.thread == thread)
                 .map(|r| r.dto.clone()),
         );
+        list.extend(self.unchecked.of_thread(thread));
         list
+    }
+    async fn allow_refused(&self, id: &str, review: &Value) -> Result<()> {
+        let s = self.session(id)?;
+        if let Some(event) = review["allow"].get("event") {
+            // Codex tells its reviewer that the owner approved this action.
+            s.request(
+                "thread/approveGuardianDeniedAction",
+                json!({"threadId":native_raw(id),"event":event}),
+            )
+            .await?;
+            return Ok(());
+        }
+        let action = review["allow"]["action"]
+            .as_str()
+            .context("This refusal cannot be overruled")?;
+        let turn = s.active.read().unwrap().clone();
+        s.grants.add(action.into(), turn);
+        self.review_again(&s, id).await;
+        Ok(())
     }
 
     async fn compact_session(&self, id: &str, thread: &str, bus: EventBus) -> Result<()> {
@@ -1137,6 +1260,67 @@ fn native_toolbox(caps: &AgentProviderCapabilitiesDto) -> Vec<ToolboxItemDto> {
 
 impl CodexRuntime {
     /// Asks "Implement this plan?"; `None` when the turn was cancelled meanwhile.
+    /// Show what a review said; one without a verdict becomes the owner's.
+    async fn reviewed(
+        &self,
+        session: &Arc<Session>,
+        input: &StartTurnInput,
+        bus: &EventBus,
+        mapper: &mut TurnMapper,
+        review: reviews::Review,
+    ) {
+        let title = review
+            .item
+            .starts_with("auto-review-")
+            .then_some(review.title.as_str());
+        let row = mapper.auto_review(&review.item, review.record.clone(), title);
+        crate::acp::emit_mapped(bus, &input.thread_id, &input.turn_id, row, input.hidden);
+        if !review.unchecked || input.hidden {
+            return;
+        }
+        // The rest of the turn asks the owner: a reviewer that just failed
+        // would only refuse the next action too.
+        session
+            .asking
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.review_again(session, &input.provider_session_id).await;
+        self.unchecked
+            .replaced(&input.provider_session_id, &review.action);
+        self.unchecked.open(
+            &input.provider_session_id,
+            &input.thread_id,
+            review.action,
+            crate::auto_review::request(
+                &input.turn_id,
+                &review.item,
+                &review.title,
+                review.operation,
+                review.record["reason"].as_str(),
+            ),
+            bus,
+        );
+    }
+
+    /// Give the running turn the reviewer that holds now.
+    async fn review_again(&self, session: &Arc<Session>, id: &str) {
+        let Some(turn) = session.active.read().unwrap().clone() else {
+            return;
+        };
+        if !session.auto_review {
+            return;
+        }
+        let policy = policy(&session.settings.read().unwrap());
+        let mut change = json!({"threadId":native_raw(id),"turnId":turn});
+        change[reviews::FIELD] = session.reviewer(&policy);
+        // Not awaited: the turn's own loop calls this and must keep reading.
+        let process = session.process.clone();
+        tokio::spawn(async move {
+            if let Err(error) = process.request("turn/settings/update", change).await {
+                tracing::info!(%error, "Codex kept the running turn's approval reviewer");
+            }
+        });
+    }
+
     async fn review_plan(
         &self,
         input: &StartTurnInput,
@@ -1197,14 +1381,14 @@ impl CodexRuntime {
         );
         let settings = session.settings.read().unwrap().clone();
         let policy = policy(&settings);
+        let mut params = json!({"threadId":native_raw(&input.provider_session_id),"input":[{"type":"text","text":plan_review::PROMPT}],
+            "model":settings.model,"effort":settings.effort,"approvalPolicy":policy["approvalPolicy"],"sandboxPolicy":policy["sandboxPolicy"],
+            "collaborationMode":{"mode":"default","settings":{"model":settings.model,"reasoning_effort":settings.effort,"developer_instructions":null}}});
+        if session.auto_review {
+            params[reviews::FIELD] = session.reviewer(&policy);
+        }
         let response = updates
-            .request(
-                &session.process,
-                "turn/start",
-                json!({"threadId":native_raw(&input.provider_session_id),"input":[{"type":"text","text":plan_review::PROMPT}],
-                    "model":settings.model,"effort":settings.effort,"approvalPolicy":policy["approvalPolicy"],"sandboxPolicy":policy["sandboxPolicy"],
-                    "collaborationMode":{"mode":"default","settings":{"model":settings.model,"reasoning_effort":settings.effort,"developer_instructions":null}}}),
-            )
+            .request(&session.process, "turn/start", params)
             .await?;
         let turn = response["turn"]["id"]
             .as_str()

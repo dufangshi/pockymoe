@@ -21,6 +21,7 @@ use crate::actor::{
     SessionLifecycle, SessionSettings, StartSessionInput, StartSessionResult, StartTurnInput,
     TurnRunning,
 };
+use crate::auto_review;
 use crate::import_id::session_ids_match;
 use pockymoe_protocol::{HarnessBusyReason, HarnessLoadReason};
 
@@ -36,6 +37,8 @@ enum FixtureCommand {
     Complete(String),
     Fail(String),
     Request(String, String, tokio::sync::oneshot::Sender<()>),
+    /// A command and what the automatic review said of it.
+    Review(String, tokio::sync::oneshot::Sender<()>),
 }
 
 fn fixture_controllers() -> &'static Mutex<HashMap<String, FixtureController>> {
@@ -65,7 +68,7 @@ impl crate::Supervisor {
         anyhow::ensure!(
             matches!(
                 input.r#type.as_str(),
-                "start" | "complete" | "fail" | "approval" | "input"
+                "start" | "complete" | "fail" | "approval" | "input" | "review"
             ),
             "invalid fixture event type"
         );
@@ -103,6 +106,7 @@ impl crate::Supervisor {
             "fail" => "Fixture: dependency registry unavailable; retry after reconnect.".into(),
             "approval" => "Run the focused regression checks?".into(),
             "input" => "Which rollout environment should be used?".into(),
+            "review" => auto_review::APPROVED.into(),
             _ => "Implemented the change and verified the focused regression checks.".into(),
         });
         match input.r#type.as_str() {
@@ -112,6 +116,11 @@ impl crate::Supervisor {
                 controller
                     .tx
                     .send(FixtureCommand::Request(input.r#type.clone(), text, ack))?;
+                tokio::time::timeout_at(deadline, ready).await??;
+            }
+            "review" => {
+                let (ack, ready) = tokio::sync::oneshot::channel();
+                controller.tx.send(FixtureCommand::Review(text, ack))?;
                 tokio::time::timeout_at(deadline, ready).await??;
             }
             _ => {
@@ -231,6 +240,18 @@ pub struct FakeRuntime {
     /// Test-only admission failures returned before a prompt reaches the fake
     /// harness. This lets Supervisor tests exercise safe retry behavior.
     start_turn_failures: Mutex<Vec<String>>,
+    /// Stand for a harness that reviews approvals itself.
+    reviewing: Mutex<Reviewing>,
+}
+
+#[derive(Default)]
+struct Reviewing {
+    /// The models it reviews with, and the one each session uses.
+    models: Vec<String>,
+    sessions: HashMap<String, String>,
+    /// Every approval mode set, and every refusal the owner overruled.
+    approvals: Vec<String>,
+    allowed: Vec<serde_json::Value>,
 }
 
 /// The default work time of a long fake prompt, which E2E suites rely on to
@@ -269,7 +290,21 @@ impl FakeRuntime {
             profile_launch: std::sync::atomic::AtomicBool::new(true),
             launch_profiles: Default::default(),
             start_turn_failures: Default::default(),
+            reviewing: Default::default(),
         }
+    }
+
+    /// Review approvals automatically with these models only.
+    pub fn set_auto_approval(&self, models: &[&str]) {
+        self.reviewing.lock().unwrap().models = models.iter().map(|m| m.to_string()).collect();
+    }
+
+    pub fn approvals_set(&self) -> Vec<String> {
+        self.reviewing.lock().unwrap().approvals.clone()
+    }
+
+    pub fn refusals_allowed(&self) -> Vec<serde_json::Value> {
+        self.reviewing.lock().unwrap().allowed.clone()
     }
 
     /// Make the next visible turn fail before the prompt is admitted.
@@ -311,10 +346,22 @@ impl FakeRuntime {
             pockymoe_protocol::ThreadEventType::ThreadTurnStarted,
             json!({"turnId":input.turn_id}),
         );
+        let mut reviewed = Vec::new();
         let outcome = loop {
             tokio::select! {
                 _ = cancel.cancelled() => break ("interrupted", String::new()),
                 command = rx.recv() => match command {
+                    Some(FixtureCommand::Review(verdict, ack)) => {
+                        let number = reviewed.len() + 1;
+                        let (row, card) = reviewed_command(&input.turn_id, number, &verdict);
+                        emit(bus, &input.thread_id, pockymoe_protocol::ThreadEventType::ThreadItemCompleted, json!({"turnId":input.turn_id,"item":row}));
+                        reviewed.push(row);
+                        if let Some(request) = card {
+                            self.pending.lock().unwrap().entry(input.thread_id.clone()).or_default().push(request.clone());
+                            emit(bus, &input.thread_id, pockymoe_protocol::ThreadEventType::ThreadRequestCreated, json!({"request":request}));
+                        }
+                        let _ = ack.send(());
+                    }
                     Some(FixtureCommand::Complete(text)) => break ("completed", text),
                     Some(FixtureCommand::Fail(text)) => break ("failed", text),
                     Some(FixtureCommand::Request(kind, text, ack)) => {
@@ -363,9 +410,10 @@ impl FakeRuntime {
                 pockymoe_protocol::ThreadEventType::ThreadItemCompleted,
                 json!({"turnId":input.turn_id,"item":result}),
             );
-            vec![result]
+            reviewed.push(result);
+            reviewed
         } else {
-            vec![]
+            reviewed
         };
         emit(
             bus,
@@ -508,6 +556,7 @@ impl FakeRuntime {
                 default_reasoning_effort: Some("medium".into()),
                 input: vec!["text".into(), "image".into()],
                 context_window: None,
+                auto_approval: None,
                 selection_kind: Some("model".into()),
                 acp_agent: None,
             },
@@ -522,6 +571,7 @@ impl FakeRuntime {
                 default_reasoning_effort: Some("medium".into()),
                 input: vec!["text".into(), "image".into()],
                 context_window: None,
+                auto_approval: None,
                 selection_kind: Some("model".into()),
                 acp_agent: None,
             },
@@ -650,6 +700,38 @@ impl AgentRuntime for FakeRuntime {
         self.caps()
     }
 
+    fn session_negotiated_caps(
+        &self,
+        _agent_id: Option<&str>,
+        session_id: &str,
+    ) -> AgentProviderCapabilitiesDto {
+        let mut caps = self.caps();
+        let reviewing = self.reviewing.lock().unwrap();
+        caps.controls.auto_approval = reviewing
+            .sessions
+            .get(session_id)
+            .is_some_and(|model| reviewing.models.contains(model));
+        caps
+    }
+
+    async fn apply_session_settings(
+        &self,
+        session_id: &str,
+        settings: SessionSettings,
+    ) -> Result<()> {
+        let mut reviewing = self.reviewing.lock().unwrap();
+        if let Some(model) = settings.model {
+            reviewing.sessions.insert(session_id.into(), model);
+        }
+        reviewing.approvals.extend(settings.approval_mode);
+        Ok(())
+    }
+
+    async fn allow_refused(&self, _session_id: &str, review: &serde_json::Value) -> Result<()> {
+        self.reviewing.lock().unwrap().allowed.push(review.clone());
+        Ok(())
+    }
+
     async fn start(&self) -> Result<()> {
         *self.started_at.lock().unwrap() = Some(now_rfc3339());
         Ok(())
@@ -672,6 +754,12 @@ impl AgentRuntime for FakeRuntime {
             sonnet.display_name = "Sonnet 5.5".into();
             models.retain(|model| !model.id.starts_with("gpt"));
             models.extend([opus, sonnet]);
+        }
+        let reviewing = self.reviewing.lock().unwrap();
+        if !reviewing.models.is_empty() {
+            for model in &mut models {
+                model.auto_approval = Some(reviewing.models.contains(&model.model));
+            }
         }
         Ok(models)
     }
@@ -699,6 +787,11 @@ impl AgentRuntime for FakeRuntime {
         };
         self.record_launch_profile("start");
         self.starts.lock().unwrap().push(input.clone());
+        self.reviewing
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(id.clone(), input.model.clone());
         // A harness that was there when the thread was created and is gone when
         // its queue runs, so labs can exercise a delegate that cannot start.
         if input.agent_id.as_deref() == Some(MISSING_HARNESS) {
@@ -722,8 +815,12 @@ impl AgentRuntime for FakeRuntime {
         &self,
         session_id: &str,
         cwd: Option<&str>,
-        _settings: SessionSettings,
+        settings: SessionSettings,
     ) -> Result<StartSessionResult> {
+        if let Some(model) = settings.model {
+            let mut reviewing = self.reviewing.lock().unwrap();
+            reviewing.sessions.insert(session_id.into(), model);
+        }
         if self.unloadable.lock().unwrap().contains(session_id) {
             bail!("fixture: the {MISSING_HARNESS} harness is not installed on this device");
         }
@@ -1294,6 +1391,34 @@ fn reply_for(prompt: &str) -> String {
     } else {
         format!("ok: {}", prompt.chars().take(80).collect::<String>())
     }
+}
+
+/// A command as a reviewing harness reports it: the row, and the owner's card
+/// when there was no verdict.
+fn reviewed_command(
+    turn: &str,
+    number: usize,
+    verdict: &str,
+) -> (ThreadHistoryItemDto, Option<ThreadActionRequestDto>) {
+    let id = format!("{turn}:reviewed-{number}");
+    let text = format!("make {verdict}");
+    let approved = verdict == auto_review::APPROVED;
+    let mut row = item(
+        &id,
+        &text,
+        Some(if approved { "completed" } else { "failed" }),
+    );
+    row.kind = pockymoe_protocol::ThreadItemKind::CommandExecution;
+    let reason = (!approved).then_some("Fixture: outside the workspace.");
+    let mut review = auto_review::record(verdict, reason, None);
+    if !approved {
+        review["requestId"] = json!(auto_review::request_id(turn, &id));
+        review["allow"] = json!({"action": auto_review::action("command", &json!(text))});
+    }
+    row.extra.insert("autoReview".into(), review);
+    let card = (verdict == auto_review::UNCHECKED)
+        .then(|| auto_review::request(turn, &id, &text, "command", reason));
+    (row, card)
 }
 
 fn item(id: &str, text: &str, status: Option<&str>) -> ThreadHistoryItemDto {

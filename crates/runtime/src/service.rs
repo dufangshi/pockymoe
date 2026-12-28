@@ -1,5 +1,6 @@
 mod answered_requests;
 mod attachment_lineage;
+mod auto_approval;
 pub(crate) mod automation;
 mod automation_cron;
 mod automation_statistics;
@@ -2032,7 +2033,8 @@ impl Supervisor {
         let (approval_mode, sandbox_mode) = match input.approval_mode.as_str() {
             "yolo" => ("yolo", "danger-full-access"),
             "guarded" => ("guarded", "workspace-write"),
-            _ => bail!("approvalMode must be yolo or guarded"),
+            crate::auto_review::MODE => (crate::auto_review::MODE, "workspace-write"),
+            _ => bail!("approvalMode must be yolo, guarded or auto"),
         };
         let workspace = self.get_workspace(&input.workspace_id)?;
         // Refuse over-cap or misnamed delegates before a harness session or a
@@ -2241,12 +2243,14 @@ impl Supervisor {
                 .await;
             return Err(error);
         }
-        let thread = self.get_thread(&id)?;
         if let Some(worktree) = &worktree {
             if let Err(error) = self.register_created_worktree(&id, &worktree.path) {
                 tracing::warn!(%error, "could not index created worktree");
             }
         }
+        // Without a reviewer the thread starts by asking first, and says so.
+        self.settle_auto_approval(&id).await?;
+        let thread = self.get_thread(&id)?;
         self.host_thread_created(&thread, origin).await?;
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
@@ -3912,6 +3916,9 @@ impl Supervisor {
                 "completedAt": completed_at
             }),
         });
+        if let Err(error) = self.settle_auto_approval(&thread.id).await {
+            tracing::warn!(thread_id = %thread.id, %error, "could not check automatic approval");
+        }
         drop(harness);
         self.drain_steers(&thread.id).await?;
         Ok(())
@@ -4224,22 +4231,25 @@ impl Supervisor {
         self.thread_action_detail(thread_id).await
     }
 
+    /// One delivery at a time of a queued prompt, or of the answer to a refusal.
+    async fn prompt_lock(&self, thread_id: &str, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.steer_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let key = format!("{thread_id}:{id}");
+        let lock = locks
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| Arc::new(Mutex::new(())));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
     pub async fn steer_pending_prompt(
         &self,
         thread_id: &str,
         pending_steer_id: &str,
     ) -> Result<ThreadDetailDto> {
-        let lock = {
-            let mut locks = self.steer_locks.lock().await;
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            let key = format!("{thread_id}:{pending_steer_id}");
-            let lock = locks
-                .get(&key)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_else(|| Arc::new(Mutex::new(())));
-            locks.insert(key, Arc::downgrade(&lock));
-            lock
-        };
+        let lock = self.prompt_lock(thread_id, pending_steer_id).await;
         let _delivery_guard = lock.lock().await;
         let delivered = self.db.with(|conn| {
             Ok(conn
@@ -4495,7 +4505,12 @@ impl Supervisor {
         fast: Option<bool>,
         collab: Option<String>,
         sandbox: Option<String>,
+        approval: Option<String>,
     ) -> Result<ThreadDto> {
+        let permission = auto_approval::permission(approval.as_deref(), sandbox.as_deref())?;
+        let (approval, sandbox) = permission.map_or((None, None), |(approval, sandbox)| {
+            (Some(approval.to_string()), Some(sandbox))
+        });
         let initial = self.get_thread(id)?;
         let recovery = if model.as_deref().is_some_and(|name| !name.trim().is_empty())
             && Self::dsh_needs_recovery(&initial)
@@ -4527,13 +4542,6 @@ impl Supervisor {
         self.ensure_thread_profile(&thread)?;
         let recover = recovery.is_some() && Self::dsh_needs_recovery(&thread);
         let permission_changed = sandbox.is_some();
-        let approval = sandbox.as_deref().map(|mode| {
-            if mode == "danger-full-access" {
-                "yolo".to_string()
-            } else {
-                "guarded".to_string()
-            }
-        });
         if recover && thread.status == "recovering" {
             let session = thread
                 .provider_session_id
@@ -4577,6 +4585,9 @@ impl Supervisor {
                 ),
             )
             .await?;
+        }
+        if approval.as_deref() == Some(crate::auto_review::MODE) {
+            self.choose_auto_approval(&thread).await?;
         }
         self.db.with(|connection| {
             let conn = connection.unchecked_transaction()?;
@@ -4646,6 +4657,10 @@ impl Supervisor {
             self.settle_reconnected_execution(id).await?;
             ensure!(self.get_thread(id)?.status != "recovering",
                 "conflict: Model saved, but DSH has not confirmed an idle session. Reconnect or fork from saved history.");
+        }
+        if !permission_changed {
+            // The new model may not review approvals.
+            self.settle_auto_approval(id).await?;
         }
         drop((recovery, harness));
         if recover {
@@ -5308,15 +5323,20 @@ impl Supervisor {
     }
 
     pub async fn respond_request(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         request_id: &str,
         allow: bool,
         answer: Option<&str>,
         sender: Option<&pockymoe_protocol::MessageSenderDto>,
     ) -> Result<ThreadDetailDto> {
-        self.settle_request(id, request_id, allow, answer, None, sender)
-            .await?;
+        if allow && crate::auto_review::parse_request_id(request_id).is_some() {
+            self.allow_refused_action(id, request_id, answer, sender)
+                .await?;
+        } else {
+            self.settle_request(id, request_id, allow, answer, None, sender)
+                .await?;
+        }
         self.get_thread_detail_view(id, Some(3), true).await
     }
 
@@ -5563,7 +5583,10 @@ impl Supervisor {
                 .resume_thread_session(&thread, session, cwd.as_deref(), HarnessLoadReason::View)
                 .await
             {
-                Ok(resumed) => session_id = Some(resumed),
+                Ok(resumed) => {
+                    session_id = Some(resumed);
+                    self.settle_auto_approval(id).await?;
+                }
                 Err(error) if portable && !error.to_string().starts_with("conflict:") => {
                     self.ensure_thread_profile(&thread)?;
                     tracing::info!(
@@ -6109,7 +6132,12 @@ pub fn bootstrap_runtimes(config: &RuntimeConfig) -> Vec<SharedRuntime> {
             Provider::Acp,
         ] {
             if config.enabled_providers.contains(&provider) {
-                out.push(Arc::new(FakeRuntime::new(provider)));
+                let runtime = FakeRuntime::new(provider);
+                if provider == Provider::Codex {
+                    // One of its two models, so that both cases can be shown.
+                    runtime.set_auto_approval(&["gpt-5.4"]);
+                }
+                out.push(Arc::new(runtime));
             }
         }
         return out;

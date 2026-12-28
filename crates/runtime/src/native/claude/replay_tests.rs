@@ -864,3 +864,96 @@ async fn an_owner_chosen_session_mode_survives_turns_until_the_policy_changes() 
     assert!(s.owner_mode.lock().unwrap().is_none());
     assert_eq!(*s.mode.lock().unwrap(), "bypassPermissions");
 }
+
+fn review(turn: &Turn, id: &str) -> Value {
+    let row = turn.items().iter().find(|i| i.id == id).unwrap();
+    row.extra.get("autoReview").cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn replay_auto_reviews_mark_rows_and_a_refusal_can_be_overruled() {
+    let r = replay("auto-review", "auto").await;
+    let modes = || {
+        r.controls("set_permission_mode")
+            .into_iter()
+            .map(|c| c["mode"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let caps = |r: &Replay| r.runtime.session_negotiated_caps(None, &r.session);
+    assert!(caps(&r).controls.auto_approval);
+    let silent = |_: Arc<ClaudeRuntime>, _: String, event: ThreadEventEnvelope| async move {
+        assert_ne!(event.event_type, "thread.request.created");
+    };
+    let first = run(&r, "first", "go", silent).await;
+    assert_eq!(review(&first, "t1")["status"], "approved");
+    let refused = review(&first, "t2");
+    assert_eq!(refused["status"], "denied");
+    assert_eq!(refused["reason"], "Data Exfiltration");
+    assert_eq!(refused["requestId"], "review:first:t2");
+    // A judgement does not end automatic approval.
+    assert_eq!(modes(), ["auto"]);
+    r.runtime.allow_refused(&r.session, &refused).await.unwrap();
+    assert_eq!(modes(), ["auto", "default"]);
+    // The same command runs without a card, though the agent words it anew.
+    let second = run(&r, "second", "go", silent).await;
+    assert!(second.result.is_ok());
+    assert_eq!(r.answers()[0]["behavior"], "allow");
+    assert_eq!(modes(), ["auto", "default", "auto"]);
+}
+
+#[tokio::test]
+async fn replay_a_check_without_a_verdict_holds_the_turn_for_the_owner() {
+    let r = replay("auto-unchecked", "auto").await;
+    let turn = run(
+        &r,
+        "turn",
+        "go",
+        |runtime: Arc<ClaudeRuntime>, session: String, event: ThreadEventEnvelope| async move {
+            if event.event_type != "thread.request.created" {
+                return;
+            }
+            let request = event.payload["request"].clone();
+            assert_eq!(request["title"], "make");
+            tokio::spawn(async move {
+                // Long after Claude has finished: the turn still waits.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                assert_eq!(runtime.pending_requests("thread").await.len(), 1);
+                let action = permissions::action("Bash", &json!({"command":"make"}));
+                let review = json!({"allow":{"action":action}});
+                runtime.allow_refused(&session, &review).await.unwrap();
+                runtime.send_input(&session, "turn", "go").await.unwrap();
+                let id = request["id"].as_str().unwrap();
+                runtime.respond_permission(id, true, None).await.unwrap();
+            });
+        },
+    )
+    .await;
+    assert_eq!(review(&turn, "t1")["status"], "unchecked");
+    assert!(turn.text().contains("Done."));
+    assert_eq!(turn.events("thread.request.created").len(), 1);
+    assert_eq!(r.answers().len(), 1);
+}
+
+#[tokio::test]
+async fn a_model_without_auto_asks_the_owner_and_says_so() {
+    let r = replay("auto-review", "auto").await;
+    r.runtime
+        .apply_session_settings(
+            &r.session,
+            SessionSettings {
+                model: Some("old".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let caps = r.runtime.session_negotiated_caps(None, &r.session);
+    assert!(!caps.controls.auto_approval);
+    let session = r.runtime.session(&r.session).await.unwrap();
+    assert_eq!(*session.mode.lock().unwrap(), "default");
+    let turn = run(&r, "turn", "go", |_, _, _| async {}).await;
+    assert!(turn
+        .of("generic")
+        .iter()
+        .any(|i| i.text == "Automatic approval is not available"));
+}

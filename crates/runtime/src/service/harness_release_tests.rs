@@ -524,6 +524,7 @@ async fn dsh_model_switch_verifies_idle_and_delivers_waiting_input_once() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -572,7 +573,7 @@ async fn dsh_model_switch_unblocks_preflight_without_retargeting_other_queued_ro
             .unwrap();
     }
     supervisor
-        .update_settings(&id, Some("available".into()), None, None, None, None)
+        .update_settings(&id, Some("available".into()), None, None, None, None, None)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -620,7 +621,7 @@ async fn dsh_unloadable_session_keeps_its_queue_and_offers_a_portable_fork() {
         .unwrap();
     prompt(&supervisor, &id, "wait for me").await;
     assert!(supervisor
-        .update_settings(&id, Some("available".into()), None, None, None, None)
+        .update_settings(&id, Some("available".into()), None, None, None, None, None)
         .await
         .is_err());
     let caps = supervisor
@@ -1216,6 +1217,7 @@ async fn release_forgets_an_unsaved_first_session_and_the_first_prompt_starts_on
         None,
         Some("plan".into()),
         Some("workspace-write".into()),
+        None,
     )
     .await
     .unwrap();
@@ -1329,7 +1331,7 @@ async fn an_effort_changed_mid_turn_is_the_running_turns_effort() {
         Ok(())
     })
     .unwrap();
-    s.update_settings(&id, None, Some("max".into()), None, None, None)
+    s.update_settings(&id, None, Some("max".into()), None, None, None, None)
         .await
         .unwrap();
     let effort = |turn: &str| {

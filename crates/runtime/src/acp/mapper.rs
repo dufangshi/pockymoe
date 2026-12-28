@@ -37,6 +37,8 @@ pub struct TurnMapper {
     thought_message_id: Option<String>,
     tools: Vec<ThreadHistoryItemDto>,
     tool_payloads: HashMap<String, Value>,
+    /// What the automatic review said, by tool call.
+    reviews: HashMap<String, Value>,
     plans: Vec<ThreadHistoryItemDto>,
     compactions: Vec<ThreadHistoryItemDto>,
     native_notices: Vec<ThreadHistoryItemDto>,
@@ -78,6 +80,7 @@ impl TurnMapper {
             thought_message_id: None,
             tools: Vec::new(),
             tool_payloads: HashMap::new(),
+            reviews: HashMap::new(),
             plans: Vec::new(),
             compactions: Vec::new(),
             native_notices: Vec::new(),
@@ -594,6 +597,9 @@ impl TurnMapper {
                     self.tool_payloads
                         .insert(tool_id.to_string(), payload.clone());
                     let mut item = tool_item(&self.turn_id, &payload);
+                    if let Some(review) = self.reviews.get(tool_id) {
+                        item.extra.insert("autoReview".into(), review.clone());
+                    }
                     let (existing_created_at, existing_sequence) =
                         existing_metadata.unwrap_or((None, None));
                     if let Some(created_at) = existing_created_at.clone().or(created_at.clone()) {
@@ -743,6 +749,49 @@ impl TurnMapper {
                 mapped.usage = Some(body.clone());
             }
             _ => {}
+        }
+        mapped
+    }
+
+    /// A tool call as its updates have made it so far.
+    pub(super) fn tool_payload(&self, id: &str) -> Option<Value> {
+        self.tool_payloads.get(id).cloned()
+    }
+
+    /// What the harness's automatic review said about a tool call. It stays with
+    /// the call's row through every later update; a review that names no call
+    /// gets a row of its own, called `title`.
+    pub fn auto_review(
+        &mut self,
+        item_id: &str,
+        review: Value,
+        title: Option<&str>,
+    ) -> MappedUpdate {
+        let mut mapped = MappedUpdate::default();
+        self.reviews.insert(item_id.to_owned(), review.clone());
+        if let Some(row) = self.tools.iter_mut().find(|row| row.id == item_id) {
+            row.extra.insert("autoReview".into(), review);
+            mapped.items.push(row.clone());
+        } else if let Some(title) = title {
+            let known = self.native_notices.iter().position(|row| row.id == item_id);
+            let index = known.unwrap_or_else(|| {
+                self.close_text_segments();
+                let mut row = item(
+                    item_id.to_owned(),
+                    ThreadItemKind::ToolCall,
+                    title.to_owned(),
+                    "completed",
+                    &self.turn_id,
+                );
+                row.sequence = Some(self.next_sequence());
+                row.extra
+                    .insert("origin".into(), serde_json::json!("autoReview"));
+                self.native_notices.push(row);
+                self.native_notices.len() - 1
+            });
+            let row = &mut self.native_notices[index];
+            row.extra.insert("autoReview".into(), review);
+            mapped.items.push(row.clone());
         }
         mapped
     }

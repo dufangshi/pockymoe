@@ -860,6 +860,11 @@ pub struct ControlCaps {
     /// one-shot route.
     #[serde(default)]
     pub quick_ask_conversations: bool,
+    /// Automatic approval (`approvalMode: "auto"`) works in this session with
+    /// its current model: the harness's own reviewer answers approvals. False
+    /// where it does not or is not known (docs/auto-approval.md).
+    #[serde(default)]
+    pub auto_approval: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -928,6 +933,7 @@ impl AgentProviderCapabilitiesDto {
                 live_model_switch: false,
                 quick_ask: false,
                 quick_ask_conversations: false,
+                auto_approval: false,
             },
             management: ManagementCaps {
                 models: true,
@@ -1107,6 +1113,10 @@ pub struct ModelOptionDto {
     /// Absent or empty means unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input: Vec<String>,
+    /// Whether the harness's own reviewer can answer approvals with this model.
+    /// Absent means the harness did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approval: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

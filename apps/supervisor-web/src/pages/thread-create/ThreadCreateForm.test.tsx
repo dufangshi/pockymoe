@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ThreadCreateForm } from './ThreadCreateForm';
+import { takeAutoApprovalNote } from '../../lib/autoApproval';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 const api = vi.hoisted(() => ({ createInWorktree: vi.fn(), create: vi.fn(), agents: vi.fn(), models: vi.fn(), install: vi.fn(), backends: vi.fn(), workspaces: vi.fn(), catalog: vi.fn(), harness: vi.fn() }));
 vi.mock('../../lib/api', async original => ({
@@ -95,6 +96,27 @@ it('starts with full access, says so, and asks first only when chosen for this t
   fireEvent.click(create);
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
   expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ approvalMode: 'guarded' }));
+});
+it('offers automatic approval where the model has it, and asks first when the thread cannot have it after all', async () => {
+  installed = true; mount();
+  const model = { id: 'model-a', model: 'model-a', displayName: 'Model A', isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: null };
+  api.models.mockResolvedValue([{ ...model, autoApproval: true }, { ...model, id: 'model-b', model: 'model-b', displayName: 'Model B', isDefault: false, autoApproval: false }]);
+  api.create.mockResolvedValue({ id: 'created-thread', approvalMode: 'guarded' });
+  const create = await screen.findByRole('button', { name: /New thread/i });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: 'Permissions: Full access' }));
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: /Auto-approve/ }));
+  expect(screen.getByRole('button', { name: 'Permissions: Auto-approve' })).toBeInTheDocument();
+  fireEvent.click(create);
+  await waitFor(() => expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ approvalMode: 'auto' })));
+  await waitFor(() => expect(takeAutoApprovalNote('created-thread')).toBe(true));
+});
+it('a device that reports nothing about automatic approval is not offered it', async () => {
+  installed = true; mount();
+  const create = await screen.findByRole('button', { name: /New thread/i });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: 'Permissions: Full access' }));
+  expect(screen.getAllByRole('menuitemradio')).toHaveLength(2);
 });
 it('a ready adapter creates directly without prompting or reinstalling', async () => {
   installed = true; const created = mount();

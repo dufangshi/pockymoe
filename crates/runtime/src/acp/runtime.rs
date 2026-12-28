@@ -59,6 +59,10 @@ mod release_tests;
 mod permission_tests;
 
 #[cfg(all(test, unix))]
+#[path = "review_tests.rs"]
+mod review_tests;
+
+#[cfg(all(test, unix))]
 #[path = "completion_tests.rs"]
 mod completion_tests;
 
@@ -158,6 +162,13 @@ struct LiveSession {
     session_id: String,
     cwd: PathBuf,
     yolo: bool,
+    /// The thread's approvals are automatic (docs/auto-approval.md).
+    auto: bool,
+    /// The harness will not review with the current model, so it asks.
+    auto_unavailable: bool,
+    /// Ask for the rest of the turn: a review ended without a verdict.
+    asking: bool,
+    grants: Arc<crate::auto_review::Grants>,
     sandbox_mode: Option<String>,
     collaboration_mode: Option<String>,
     negotiated: NegotiatedCaps,
@@ -178,6 +189,23 @@ struct LiveSession {
     claude_lifecycle: super::claude_lifecycle::ClaudeLifecycle,
     upstream_revision: Option<Vec<u8>>,
     load: LoadRecord,
+}
+
+impl LiveSession {
+    /// The approval mode in force; never wider than the thread's own.
+    fn approval_mode(&self) -> &'static str {
+        if self.yolo {
+            "yolo"
+        } else if self.auto && !self.auto_unavailable && !self.asking && self.grants.is_empty() {
+            crate::auto_review::MODE
+        } else {
+            "guarded"
+        }
+    }
+    fn reviews_approvals(&self) -> bool {
+        !self.auto_unavailable
+            && super::reviews::mode(&self.adapter_id, &self.available_modes).is_some()
+    }
 }
 
 struct PendingPermission {
@@ -204,6 +232,8 @@ struct Inner {
     pending_inputs: Mutex<HashMap<String, PendingInput>>,
     pending_dtos: Mutex<HashMap<String, Vec<ThreadActionRequestDto>>>,
     caps_by_agent: Mutex<HashMap<String, AgentProviderCapabilitiesDto>>,
+    /// Automatic reviews that ended without a verdict, by the harness's session.
+    unchecked: crate::auto_review::Cards,
     toolbox_by_agent: Mutex<HashMap<String, Vec<ToolboxItemDto>>>,
     updates: broadcast::Sender<Value>,
     terminals: AgentTerminals,
@@ -316,6 +346,7 @@ impl AcpRuntime {
                 pending_inputs: Mutex::new(HashMap::new()),
                 pending_dtos: Mutex::new(HashMap::new()),
                 caps_by_agent: Mutex::new(HashMap::new()),
+                unchecked: Default::default(),
                 toolbox_by_agent: Mutex::new(HashMap::new()),
                 updates,
                 terminals: AgentTerminals::default(),
@@ -789,6 +820,8 @@ impl AcpRuntime {
             .get_mut(&agent_cache_key(&def.id))
         {
             apply_config_option_caps(caps, &config_options);
+            caps.controls.auto_approval =
+                super::reviews::mode(&def.id, &parse_available_modes(&raw_session).1).is_some();
         }
         self.learn_efforts(&def.id, &config_options);
         let projection = adapter.project_session(&raw_session);
@@ -878,6 +911,10 @@ impl AcpRuntime {
             session_id,
             cwd: PathBuf::from(cwd),
             yolo,
+            auto: policy.approval_mode.as_deref() == Some(crate::auto_review::MODE),
+            auto_unavailable: false,
+            asking: false,
+            grants: Default::default(),
             sandbox_mode: policy.sandbox_mode.clone(),
             collaboration_mode: policy.collaboration_mode.clone(),
             negotiated,
@@ -1513,18 +1550,123 @@ impl AcpRuntime {
         ProductSessionPolicy {
             collaboration_mode: live.collaboration_mode.clone(),
             sandbox_mode: live.sandbox_mode.clone(),
-            approval_mode: Some(if live.yolo {
-                "yolo".into()
-            } else {
-                "guarded".into()
-            }),
+            approval_mode: Some(live.approval_mode().into()),
+        }
+    }
+
+    async fn agent_models(
+        &self,
+        agent_id: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<Vec<ModelOptionDto>> {
+        let def = match self.agent_def(agent_id) {
+            Ok(def) => def,
+            Err(_) => return Ok(default_model_stub(agent_id.or(self.bound_agent.as_deref()))),
+        };
+        // DSH's own ACP options name its models (`["provider","model"]`) and
+        // already reflect an applied upstream; plain catalog ids are not values.
+        let upstreams = self.upstreams.as_ref().filter(|_| def.id != "deepseek");
+        if let Some(upstreams) = upstreams {
+            if let Some((profile, models)) = upstreams.catalog(&def.id).await? {
+                let known = if def.id == "grok" {
+                    if models.iter().any(|m| m.reasoning.is_none()) {
+                        let _lifecycle = self.inner.lifecycle.lock().await;
+                        let revision =
+                            super::upstream_models::UpstreamModels::revision(&profile, &models)?;
+                        if let Some(known) = upstreams.native_models(&revision).await {
+                            Some(known)
+                        } else {
+                            let known = self.probe_models(&def, cwd.unwrap_or(".")).await?;
+                            upstreams.cache_native(revision, known.clone()).await;
+                            Some(known)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    self.models_from_live(&def.id).await
+                };
+                return Ok(models
+                    .iter()
+                    .map(|model| {
+                        let fallback = known
+                            .as_ref()
+                            .and_then(|known| known.iter().find(|m| m.model == model.id));
+                        model.option(&profile, fallback)
+                    })
+                    .collect());
+            }
+        }
+        if classify_availability(&def) != "ready" {
+            return Ok(default_model_stub(Some(&def.id)));
+        }
+        if let Some((models, probe_cwd)) = self.live_models(&def.id).await {
+            if !models.is_empty() {
+                if let Some(probe_cwd) =
+                    probe_cwd.filter(|_| adapter_for(&def.id).effort_options_follow_model())
+                {
+                    self.probe_efforts_in_background(&def, &probe_cwd.to_string_lossy(), &models);
+                }
+                return Ok(models);
+            }
+        }
+        if let Some(cwd) = cwd.filter(|value| !value.trim().is_empty()) {
+            let models = self
+                .probe_models(&def, cwd)
+                .await
+                .map_err(|error| anyhow!("Probe {} models: {error:#}", def.display_name))?;
+            if !models.is_empty() {
+                return Ok(models);
+            }
+        }
+        let command_models = list_command_models(&def, &self.launch_environment(&def));
+        if !command_models.is_empty() {
+            return Ok(command_models);
+        }
+        Ok(default_model_stub(Some(&def.id)))
+    }
+
+    /// Ask the owner from now on instead of the harness's reviewer.
+    async fn ask_instead(&self, session_key: &str, turn: Option<&str>) {
+        let mut sessions = self.inner.sessions.lock().await;
+        let Some(live) = sessions.get_mut(session_key) else {
+            return;
+        };
+        live.asking = true;
+        let process = live.process.clone();
+        let applied = tokio::time::timeout(
+            Duration::from_secs(10),
+            Self::apply_product_mode(&process, live),
+        )
+        .await;
+        if !matches!(applied, Ok(Ok(()))) {
+            tracing::warn!(
+                session_key,
+                "the harness did not leave its automatic review"
+            );
+        }
+        if let (Some(bridge), Some(turn)) = (live.codex_bridge.clone(), turn) {
+            if let Err(error) = bridge.ask_in_turn(&live.session_id, turn).await {
+                tracing::info!(%error, "Codex kept the running turn's approval reviewer");
+            }
         }
     }
 
     async fn apply_product_mode(process: &AcpProcess, live: &mut LiveSession) -> Result<()> {
-        let policy = Self::policy_from_live(live);
-        if let Some(bridge) = &live.codex_bridge {
-            bridge.set_policy(&live.session_id, &policy).await?;
+        if Self::policy_from_live(live).auto_review() {
+            live.auto_unavailable = !Self::apply_review_mode(process, live).await?;
+        }
+        let mut policy = Self::policy_from_live(live);
+        if let Some(bridge) = live.codex_bridge.clone() {
+            let set = bridge.set_policy(&live.session_id, &policy).await;
+            if set.is_err() && policy.auto_review() {
+                // Codex refuses a reviewer its requirements do not allow.
+                live.auto_unavailable = true;
+                policy = Self::policy_from_live(live);
+                bridge.set_policy(&live.session_id, &policy).await?;
+            } else {
+                set?;
+            }
         }
         if let Some(bridge) = live.dsh.clone() {
             let state = Self::dsh_mode(
@@ -1551,7 +1693,11 @@ impl AcpRuntime {
         } else {
             policy.clone()
         };
-        if let Some(mode_id) = resolve_mode(&live.available_modes, &mode_policy) {
+        let mode = match policy.auto_review() {
+            true => super::reviews::mode(&live.adapter_id, &live.available_modes),
+            false => resolve_mode(&live.available_modes, &mode_policy),
+        };
+        if let Some(mode_id) = mode {
             if live.current_mode_id.as_deref() != Some(mode_id.as_str()) {
                 Self::apply_setting_op(process, live, SessionSettingOp::SetMode { mode_id })
                     .await?;
@@ -1585,6 +1731,36 @@ impl AcpRuntime {
             .await?;
         }
         Ok(())
+    }
+
+    /// Put the session in its harness's automatic review. False when there is no
+    /// such mode, or the adapter answers with another one: claude-agent-acp runs
+    /// `auto` as `acceptEdits` for a model without it, which allows more than
+    /// asking does.
+    async fn apply_review_mode(process: &AcpProcess, live: &mut LiveSession) -> Result<bool> {
+        let Some(mode) = super::reviews::mode(&live.adapter_id, &live.available_modes) else {
+            return Ok(false);
+        };
+        if live.adapter_id != "claude" {
+            return Ok(true);
+        }
+        if live.current_mode_id.as_deref() == Some(mode.as_str()) {
+            return Ok(true);
+        }
+        let set = Self::apply_setting_op(
+            process,
+            live,
+            SessionSettingOp::SetConfig {
+                config_id: "mode".into(),
+                value: mode.clone(),
+            },
+        )
+        .await;
+        live.current_mode_id = config_value(&live.config_options, "mode");
+        if let Err(error) = &set {
+            tracing::info!(%error, "Claude's ACP adapter did not take its auto mode");
+        }
+        Ok(set.is_ok() && live.current_mode_id.as_deref() == Some(mode.as_str()))
     }
 
     /// DSH has no ACP modes. Its own commands switch the session's permission
@@ -1717,12 +1893,14 @@ impl AcpRuntime {
             live.collaboration_mode = collab.map(str::to_string);
         }
         if let Some(approval) = approval {
+            live.auto = approval == crate::auto_review::MODE;
             live.yolo =
                 approval == "yolo" || live.sandbox_mode.as_deref() == Some("danger-full-access");
         } else {
             live.yolo = live.yolo || live.sandbox_mode.as_deref() == Some("danger-full-access");
         }
         let adapter = adapter_for(&live.adapter_id);
+        let previous_model = live.model.clone();
         if let Some(model) = model.filter(|value| !value.is_empty() && *value != "default") {
             if live.model.as_deref() != Some(model)
                 || (live.adapter_id == "grok"
@@ -1774,7 +1952,14 @@ impl AcpRuntime {
         if let Some(enabled) = performance {
             Self::apply_fast_mode(&live.process.clone(), live, enabled).await?;
         }
-        if !(sandbox.is_some() || collab.is_some() || approval.is_some()) {
+        let model_changed = live.adapter_id == "claude" && live.model != previous_model;
+        if model_changed {
+            // Another model may lack Claude's auto mode, or have it again; the
+            // adapter has then changed the mode itself.
+            live.auto_unavailable = false;
+            live.current_mode_id = config_value(&live.config_options, "mode");
+        }
+        if !(model_changed || sandbox.is_some() || collab.is_some() || approval.is_some()) {
             return Ok(());
         }
         let Some(bridge) = live.dsh.clone() else {
@@ -1841,7 +2026,7 @@ impl AcpRuntime {
                 &def,
                 &live.cwd.to_string_lossy(),
                 ProductSessionPolicy {
-                    approval_mode: Some(if live.yolo { "yolo" } else { "guarded" }.into()),
+                    approval_mode: Some(live.approval_mode().into()),
                     sandbox_mode: live.sandbox_mode.clone(),
                     collaboration_mode: live.collaboration_mode.clone(),
                 },
@@ -2218,6 +2403,7 @@ impl AgentRuntime for AcpRuntime {
                     super::deepseek::patch_capabilities(&mut caps, info, &live.dsh_session);
                 }
                 apply_config_option_caps(&mut caps, &live.config_options);
+                caps.controls.auto_approval = live.reviews_approvals();
                 return caps;
             }
         }
@@ -2322,71 +2508,16 @@ impl AgentRuntime for AcpRuntime {
         agent_id: Option<&str>,
         cwd: Option<&str>,
     ) -> Result<Vec<ModelOptionDto>> {
-        let def = match self.agent_def(agent_id) {
-            Ok(def) => def,
-            Err(_) => return Ok(default_model_stub(agent_id.or(self.bound_agent.as_deref()))),
-        };
-        // DSH's own ACP options name its models (`["provider","model"]`) and
-        // already reflect an applied upstream; plain catalog ids are not values.
-        let upstreams = self.upstreams.as_ref().filter(|_| def.id != "deepseek");
-        if let Some(upstreams) = upstreams {
-            if let Some((profile, models)) = upstreams.catalog(&def.id).await? {
-                let known = if def.id == "grok" {
-                    if models.iter().any(|m| m.reasoning.is_none()) {
-                        let _lifecycle = self.inner.lifecycle.lock().await;
-                        let revision =
-                            super::upstream_models::UpstreamModels::revision(&profile, &models)?;
-                        if let Some(known) = upstreams.native_models(&revision).await {
-                            Some(known)
-                        } else {
-                            let known = self.probe_models(&def, cwd.unwrap_or(".")).await?;
-                            upstreams.cache_native(revision, known.clone()).await;
-                            Some(known)
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    self.models_from_live(&def.id).await
-                };
-                return Ok(models
-                    .iter()
-                    .map(|model| {
-                        let fallback = known
-                            .as_ref()
-                            .and_then(|known| known.iter().find(|m| m.model == model.id));
-                        model.option(&profile, fallback)
-                    })
-                    .collect());
+        let mut models = self.agent_models(agent_id, cwd).await?;
+        // Codex reviews with every model. Claude's adapter names none of the
+        // models it reviews with, so only a session can tell there.
+        let agent = agent_id.or(self.bound_agent.as_deref());
+        if agent == Some("codex") && self.negotiated_caps(agent).controls.auto_approval {
+            for model in &mut models {
+                model.auto_approval.get_or_insert(true);
             }
         }
-        if classify_availability(&def) != "ready" {
-            return Ok(default_model_stub(Some(&def.id)));
-        }
-        if let Some((models, probe_cwd)) = self.live_models(&def.id).await {
-            if !models.is_empty() {
-                if let Some(probe_cwd) =
-                    probe_cwd.filter(|_| adapter_for(&def.id).effort_options_follow_model())
-                {
-                    self.probe_efforts_in_background(&def, &probe_cwd.to_string_lossy(), &models);
-                }
-                return Ok(models);
-            }
-        }
-        if let Some(cwd) = cwd.filter(|value| !value.trim().is_empty()) {
-            let models = self
-                .probe_models(&def, cwd)
-                .await
-                .map_err(|error| anyhow!("Probe {} models: {error:#}", def.display_name))?;
-            if !models.is_empty() {
-                return Ok(models);
-            }
-        }
-        let command_models = list_command_models(&def, &self.launch_environment(&def));
-        if !command_models.is_empty() {
-            return Ok(command_models);
-        }
-        Ok(default_model_stub(Some(&def.id)))
+        Ok(models)
     }
 
     async fn list_agents(&self) -> Result<Vec<ModelOptionDto>> {
@@ -2414,6 +2545,7 @@ impl AgentRuntime for AcpRuntime {
                     default_reasoning_effort: None,
                     input: vec![],
                     context_window: None,
+                    auto_approval: None,
                     selection_kind: Some("agent".into()),
                     acp_agent: Some(json!({
                         "id": entry.id,
@@ -2767,13 +2899,14 @@ impl AgentRuntime for AcpRuntime {
             .try_lock()
             .map_err(|_| anyhow!("conflict: The session is busy."))?;
         let dsh_process = {
-            let sessions = self.inner.sessions.lock().await;
+            let mut sessions = self.inner.sessions.lock().await;
             let live = sessions
-                .get(&input.provider_session_id)
+                .get_mut(&input.provider_session_id)
                 .ok_or_else(|| anyhow!("ACP session is not running"))?;
             if live.active.is_some() {
                 bail!("ACP session already has an active turn");
             }
+            live.asking = false;
             live.dsh.as_ref().map(|_| live.process.clone())
         };
         if let Err(error) = self
@@ -2816,9 +2949,7 @@ impl AgentRuntime for AcpRuntime {
                             live.session_id.clone(),
                             live.cwd.clone(),
                             ProductSessionPolicy {
-                                approval_mode: Some(
-                                    if live.yolo { "yolo" } else { "guarded" }.into(),
-                                ),
+                                approval_mode: Some(live.approval_mode().into()),
                                 sandbox_mode: live.sandbox_mode.clone(),
                                 collaboration_mode: live.collaboration_mode.clone(),
                             },
@@ -3196,7 +3327,21 @@ impl AgentRuntime for AcpRuntime {
         let mut pending_claude_error = None;
         let mut coalesced_ready_since = None;
         let mut draining_coalesced = false;
+        let unreviewed = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(&input.provider_session_id)
+            .is_some_and(|live| live.auto && !live.yolo && live.auto_unavailable);
+        if unreviewed {
+            let notice = mapper.apply(&json!({"sessionUpdate":"notice","severity":"warning","title":"Automatic approval is not available","description":"The agent cannot review approvals itself with this model, so it asks you."}));
+            emit_mapped(&bus, &input.thread_id, &input.turn_id, notice, input.hidden);
+        }
         let mut outcome = loop {
+            // The agent may be done while a review without a verdict still waits
+            // for the owner: the turn ends once they have decided.
+            let undecided = self.inner.unchecked.waiting(&session_id);
             let (sdk_pending, sdk_waiting, pending_prompts) = if accepts_continuations {
                 let mut sessions = self.inner.sessions.lock().await;
                 sessions
@@ -3261,6 +3406,7 @@ impl AgentRuntime for AcpRuntime {
                     discard_session = true;
                     break TurnOutcome::Interrupted;
                 }
+                _ = self.inner.unchecked.answered(&session_id), if undecided => {}
                 continuation = continuation_rx.recv(), if accepts_continuations => {
                     if let Some(response) = continuation {
                         next_prompt_seq += 1;
@@ -3570,7 +3716,22 @@ impl AgentRuntime for AcpRuntime {
                             if let Some(context) = adapter.context_usage(&update, &harness_state) {
                                 emit_usage(&bus, &input.thread_id, &input.turn_id, context, input.hidden);
                             }
-                            let mut mapped = mapper.apply(&update);
+                            let review = super::reviews::read(&adapter_id, &input.turn_id, &update, |id| mapper.tool_payload(id));
+                            let mut mapped = if super::reviews::is_review(&adapter_id, &update) {
+                                MappedUpdate::default()
+                            } else {
+                                mapper.apply(&update)
+                            };
+                            if let Some(review) = review {
+                                let row = mapper.auto_review(&review.item, review.record.clone(), review.title.as_deref());
+                                mapped.items.extend(row.items);
+                                if let Some((subject, operation, action)) = review.ask.filter(|_| !input.hidden) {
+                                    self.ask_instead(&input.provider_session_id, review.turn.as_deref()).await;
+                                    self.inner.unchecked.replaced(&session_id, &action);
+                                    self.inner.unchecked.open(&session_id, &input.thread_id, action,
+                                        crate::auto_review::request(&input.turn_id, &review.item, &subject, operation, review.record["reason"].as_str()), &bus);
+                                }
+                            }
                             // DSH ACP's meter.totalTokens uses a different basis.
                             // While detailed inspection is available, keep both the
                             // strip and panel on the native next-prompt projection.
@@ -3630,7 +3791,7 @@ impl AgentRuntime for AcpRuntime {
                 // not discard that output. An active DSH goal gets time for
                 // its driver to admit the next round.
                 _ = tokio::time::sleep(Duration::from_millis(if dsh_goal_active { 3000 } else { 250 })),
-                    if prompt_done && pending_prompts == 0 && ((!dsh_running && !claude_background_pending) || cancel.is_cancelled()) => {
+                    if prompt_done && pending_prompts == 0 && ((!dsh_running && !claude_background_pending && !undecided) || cancel.is_cancelled()) => {
                     // A waiting steer may have been admitted while this timer
                     // was armed. Check under the delivery lock before retiring
                     // the output owner, then prevent further handoffs.
@@ -3665,6 +3826,16 @@ impl AgentRuntime for AcpRuntime {
             }
         };
         continuation_rx.close();
+        self.inner.unchecked.close_session(&session_id);
+        if let Some(live) = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(&input.provider_session_id)
+        {
+            live.grants.expire(&input.turn_id);
+        }
         if dsh.as_ref().is_some_and(|bridge| {
             bridge.is_closed()
                 || discard_session
@@ -3856,6 +4027,10 @@ impl AgentRuntime for AcpRuntime {
         allow: bool,
         answer: Option<&str>,
     ) -> Result<()> {
+        // Allowing it is `allow_refused`; either answer takes the card away.
+        if self.inner.unchecked.close(request_id) {
+            return Ok(());
+        }
         {
             let mut inputs = self.inner.pending_inputs.lock().await;
             if let Some(pending) = inputs.get(request_id) {
@@ -3897,13 +4072,32 @@ impl AgentRuntime for AcpRuntime {
     }
 
     async fn pending_requests(&self, thread_id: &str) -> Vec<ThreadActionRequestDto> {
-        self.inner
+        let mut list = self
+            .inner
             .pending_dtos
             .lock()
             .await
             .get(thread_id)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        list.extend(self.inner.unchecked.of_thread(thread_id));
+        list
+    }
+
+    async fn allow_refused(&self, session_id: &str, review: &Value) -> Result<()> {
+        let action = review["allow"]["action"]
+            .as_str()
+            .ok_or_else(|| anyhow!("This refusal cannot be overruled"))?;
+        let mut sessions = self.inner.sessions.lock().await;
+        let live = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| anyhow!("ACP session is not running"))?;
+        let turn = live.active.as_ref().map(|active| active.turn_id.clone());
+        live.grants.add(action.into(), turn);
+        // The reviewer would refuse it again: until the agent has run it, actions
+        // ask the owner, and this one is answered by their permission.
+        let process = live.process.clone();
+        Self::apply_product_mode(&process, live).await
     }
 
     async fn compact_session(
@@ -4041,7 +4235,7 @@ impl AgentRuntime for AcpRuntime {
             dsh,
             raw_session,
             cwd,
-            yolo,
+            (yolo, auto),
             sandbox_mode,
             collaboration_mode,
             negotiated,
@@ -4078,7 +4272,7 @@ impl AgentRuntime for AcpRuntime {
                 live.dsh.clone(),
                 live.session_id.clone(),
                 live.cwd.clone(),
-                live.yolo,
+                (live.yolo, live.auto),
                 live.sandbox_mode.clone(),
                 live.collaboration_mode.clone(),
                 live.negotiated.clone(),
@@ -4102,7 +4296,14 @@ impl AgentRuntime for AcpRuntime {
                     &ProductSessionPolicy {
                         collaboration_mode,
                         sandbox_mode,
-                        approval_mode: Some(if yolo { "yolo" } else { "guarded" }.into()),
+                        approval_mode: Some(
+                            match (yolo, auto) {
+                                (true, _) => "yolo",
+                                (_, true) => crate::auto_review::MODE,
+                                _ => "guarded",
+                            }
+                            .into(),
+                        ),
                     },
                 )
                 .await?;
@@ -4228,6 +4429,10 @@ impl AgentRuntime for AcpRuntime {
                 session_id: new_id,
                 cwd,
                 yolo,
+                auto,
+                auto_unavailable: false,
+                asking: false,
+                grants: Default::default(),
                 sandbox_mode,
                 collaboration_mode,
                 negotiated,
@@ -5347,7 +5552,7 @@ async fn handle_agent_request_unscoped(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let (cwd, policy, active) = {
+    let (cwd, policy, active, grants, adapter) = {
         let sessions = inner.sessions.lock().await;
         let live = sessions
             .values()
@@ -5359,6 +5564,8 @@ async fn handle_agent_request_unscoped(
                 live.active
                     .as_ref()
                     .map(|a| (a.thread_id.clone(), a.turn_id.clone(), a.bus.clone())),
+                live.grants.clone(),
+                live.adapter_id.clone(),
             ),
             None => {
                 process
@@ -5415,6 +5622,18 @@ async fn handle_agent_request_unscoped(
                         .await?;
                 }
                 return Ok(());
+            }
+            let action = super::reviews::identity(&adapter, &params["toolCall"]);
+            inner.unchecked.replaced(&raw_session, &action);
+            if grants.take(&action) {
+                // The owner allowed exactly this after an automatic refusal.
+                let choices = parse_permission_choices(&params);
+                let option = select_permission_option(&choices, true, None);
+                let outcome = match option {
+                    Some(option) => json!({ "outcome": "selected", "optionId": option }),
+                    None => json!({ "outcome": "cancelled" }),
+                };
+                return process.respond(req_id, json!({ "outcome": outcome })).await;
             }
             let selected =
                 ask_permission(inner, &active, &format!("perm-{}", Uuid::new_v4()), &params).await;
@@ -5747,6 +5966,7 @@ fn default_model_stub(agent_id: Option<&str>) -> Vec<ModelOptionDto> {
         default_reasoning_effort: Some("medium".into()),
         input: vec![],
         context_window: None,
+        auto_approval: None,
         selection_kind: Some("model".into()),
         acp_agent: None,
     }]
@@ -5814,6 +6034,7 @@ fn list_command_models(
             default_reasoning_effort: None,
             input: vec![],
             context_window: None,
+            auto_approval: None,
             selection_kind: Some("model".into()),
             acp_agent: None,
         })
@@ -5899,6 +6120,7 @@ pub(super) fn models_from_config_options(options: &Value) -> Vec<ModelOptionDto>
                 default_reasoning_effort: default_effort(&efforts),
                 input: vec![],
                 context_window: None,
+                auto_approval: None,
                 selection_kind: Some("model".into()),
                 acp_agent: None,
             })

@@ -408,6 +408,16 @@ impl AgentRuntime for ProtocolRouter {
         allow: bool,
         answer: Option<&str>,
     ) -> Result<()> {
+        // A review without a verdict: only the runtime that opened it knows it.
+        if crate::auto_review::parse_request_id(request_id).is_some() {
+            for backend in self.backends.values().chain([&self.acp]) {
+                match backend.respond_permission(request_id, allow, answer).await {
+                    Err(error) if error.to_string() == crate::actor::REQUEST_GONE => {}
+                    settled => return settled,
+                }
+            }
+            anyhow::bail!(crate::actor::REQUEST_GONE);
+        }
         // Native requests carry a backend prefix; ACP does not know their ids.
         let agent = if request_id.starts_with("native-codex:") {
             Some("codex")
@@ -542,6 +552,11 @@ impl AgentRuntime for ProtocolRouter {
             .apply_session_settings(session_id, settings)
             .await
     }
+    async fn allow_refused(&self, session_id: &str, review: &serde_json::Value) -> Result<()> {
+        self.session(session_id)
+            .allow_refused(session_id, review)
+            .await
+    }
     async fn install(&self, agent_id: Option<&str>) -> Result<AgentBackendDto> {
         // Installing is for the ACP adapter, whichever key named it.
         self.acp.install(plain(agent_id)).await
@@ -621,6 +636,7 @@ mod tests {
                     default_reasoning_effort: None,
                     input: vec![],
                     context_window: None,
+                    auto_approval: None,
                     selection_kind: Some("agent".into()),
                     acp_agent: Some(serde_json::json!({"availability": if id == "claude" { "adapter_missing" } else { "ready" }, "baseCommand": id})),
                 })

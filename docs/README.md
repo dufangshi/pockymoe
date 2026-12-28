@@ -76,6 +76,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Native harness protocols](native-harnesses.md): ACP and direct harness connections
 - [Harness lifecycle](harness-lifecycle.md): when harness processes load and are released, limits, memory
 - [Context inspection](context-inspection.md): optional Codex and Claude context categories, precision and APIs
+- [Automatic approval](auto-approval.md): the four permission modes, which agents review approvals themselves, refusals and missing verdicts
 - [Model and reasoning effort](model-settings.md): effort levels per model, changes during a turn, the models a turn shows
 - [Prompt attachments](prompt-attachments.md): the 1 GiB limit, chunked uploads, where the bytes are and when they are cleaned up
 - [Storage](storage.md): disk use of the Supervisor database, history cleanup (command output, command text, diffs) and reclaiming space

@@ -77,6 +77,20 @@ impl CodexBridge {
         }).await.context("Codex permission synchronization timed out")?
     }
 
+    /// Have the turn that is running ask the owner. The session's own setting
+    /// only holds from the next turn on.
+    pub async fn ask_in_turn(&self, session: &str, turn: &str) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut guard = self.stream.lock().await;
+            let stream = guard.as_mut().context("Codex bridge not connected")?;
+            let params = json!({"threadId":session,"turnId":turn,"approvalsReviewer":"user"});
+            request(stream, "turn/settings/update", params).await?;
+            Ok(())
+        })
+        .await
+        .context("Codex turn settings timed out")?
+    }
+
     pub async fn rewind(&self, session: &str, count: u32) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(30),async {
             let mut guard=self.stream.lock().await;
@@ -295,6 +309,7 @@ fn allowed_control(message: &Value) -> bool {
                 Some(&["threadId", "cursor", "limit", "sortDirection", "itemsView"][..])
             }
             Some("thread/revert") => Some(&["threadId", "beforeTurnId"][..]),
+            Some("turn/settings/update") => Some(&["threadId", "turnId", "approvalsReviewer"][..]),
             _ => None,
         };
         if let Some(keys) = keys {

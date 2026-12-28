@@ -277,7 +277,7 @@ async fn a_disabled_profile_refuses_prompts_children_and_automations() {
     // another harness touch it.
     assert_eq!(
         refusal(
-            f.s.update_settings(&held.id, None, Some("high".into()), None, None, None)
+            f.s.update_settings(&held.id, None, Some("high".into()), None, None, None, None)
                 .await
                 .unwrap_err()
         ),

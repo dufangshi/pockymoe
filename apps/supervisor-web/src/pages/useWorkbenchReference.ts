@@ -12,6 +12,7 @@ import {
   steerSubmittedPrompt, updateThreadSettings, type SendThreadPromptRequestInput,
 } from '../lib/api';
 import { translate as t } from '@pockymoe/thread-ui/i18n';
+import { settingsError } from '../lib/autoApproval';
 import { useAttachmentUploads } from '../lib/threadUploads';
 import { useThreadView } from '../lib/threadView';
 import { createClientRequestId, prependTurns, requestIsGone } from './threadDetailModel';
@@ -153,7 +154,7 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
       }
       return true;
     } catch (caught) {
-      if (isCurrent()) setError(caught instanceof Error ? caught.message : String(caught));
+      if (isCurrent()) setError(settingsError(caught, String(caught)));
       return false;
     } finally {
       owner.mutation = false;
