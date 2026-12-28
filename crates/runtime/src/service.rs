@@ -2106,18 +2106,31 @@ impl Supervisor {
             self.stage_thread_cli_identity(&id, env);
         }
         let started = match self
-            .with_load(
-                &id,
-                HarnessLoadReason::Create,
-                runtime.start_session(StartSessionInput {
-                    cwd,
-                    agent_id: runtime_agent.clone(),
-                    model: input.model.clone(),
-                    reasoning_effort: input.reasoning_effort.clone(),
-                    approval_mode: approval_mode.into(),
-                    sandbox_mode: Some(sandbox_mode.into()),
-                }),
-            )
+            .with_load(&id, HarnessLoadReason::Create, async {
+                let started = runtime
+                    .start_session(StartSessionInput {
+                        cwd,
+                        agent_id: runtime_agent.clone(),
+                        model: input.model.clone(),
+                        reasoning_effort: input.reasoning_effort.clone(),
+                        approval_mode: approval_mode.into(),
+                        sandbox_mode: Some(sandbox_mode.into()),
+                    })
+                    .await?;
+                if let Some(mode) = &options.run_mode {
+                    let session = &started.provider_session_id;
+                    if let Err(error) = runtime
+                        .harness_action(session, json!({"kind":"selectRunMode","id":mode}))
+                        .await
+                    {
+                        let _ = runtime
+                            .release_loaded(session, crate::actor::ReleaseScope::Session, None)
+                            .await;
+                        bail!("Could not select run mode {mode}: {error:#}");
+                    }
+                }
+                Ok::<_, anyhow::Error>(started)
+            })
             .await
         {
             Ok(started) => started,
@@ -5148,10 +5161,19 @@ impl Supervisor {
         cwd: Option<&str>,
     ) -> Result<Vec<ModelOptionDto>> {
         let runtime = self.runtime(provider)?;
-        let mut models = match session_id {
+        let models = match session_id {
             Some(session_id) => runtime.session_models(agent_id, session_id, cwd).await?,
             None => runtime.list_models(agent_id, cwd).await?,
         };
+        self.prepare_models(provider, agent_id, models)
+    }
+
+    fn prepare_models(
+        &self,
+        provider: Provider,
+        agent_id: Option<&str>,
+        mut models: Vec<ModelOptionDto>,
+    ) -> Result<Vec<ModelOptionDto>> {
         // Relay-owned LiteLLM metadata supplies stable names and per-model
         // effort choices when a harness only exposes opaque model ids.
         self.enrich_model_options(&mut models);
@@ -5288,7 +5310,15 @@ impl Supervisor {
         agent_id: Option<&str>,
         cwd: Option<&str>,
     ) -> Result<serde_json::Value> {
-        self.runtime(provider)?.harness_catalog(agent_id, cwd).await
+        let mut catalog = self
+            .runtime(provider)?
+            .harness_catalog(agent_id, cwd)
+            .await?;
+        if catalog["models"].is_array() {
+            let models = serde_json::from_value(catalog["models"].take())?;
+            catalog["models"] = json!(self.prepare_models(provider, agent_id, models)?);
+        }
+        Ok(catalog)
     }
 
     /// Typed harness-panel action for the thread's live session.

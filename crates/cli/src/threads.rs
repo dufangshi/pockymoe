@@ -140,6 +140,55 @@ More: pockymoe guide preview"#)]
     Stop { target: String },
 }
 
+#[derive(Args)]
+pub struct Discovery {
+    #[arg(long)]
+    device: Option<String>,
+    #[arg(long)]
+    workspace: Option<String>,
+    #[arg(long, default_value = "acp")]
+    provider: String,
+    #[arg(long)]
+    agent: Option<String>,
+}
+
+#[derive(Args)]
+pub struct TemplateFields {
+    #[arg(long)]
+    name: String,
+    #[arg(long, default_value = "")]
+    description: String,
+    #[arg(long, default_value = "acp")]
+    provider: String,
+    #[arg(long)]
+    agent: String,
+    #[arg(long, default_value = "default")]
+    model: String,
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    #[arg(long)]
+    run_mode: Option<String>,
+}
+
+impl TemplateFields {
+    fn value(&self) -> Value {
+        json!({"name":self.name, "description":self.description, "provider":self.provider,
+            "agentId":self.agent, "model":self.model, "reasoningEffort":self.reasoning_effort, "runMode":self.run_mode})
+    }
+}
+
+#[derive(Subcommand)]
+pub enum TemplateCommand {
+    List,
+    Create(TemplateFields),
+    #[command(about = "Replace this device's named template; supply all settings again")]
+    Update(TemplateFields),
+    Delete {
+        #[arg(long)]
+        name: String,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum ThreadCommand {
     /// Remove this user turn and later turns from an idle thread. Files and external effects remain.
@@ -209,23 +258,34 @@ pub enum ThreadCommand {
         #[arg(long)]
         device: Option<String>,
     },
-    Models {
-        #[arg(long)]
+    Models(Discovery),
+    #[command(
+        about = "List the harness's live run modes, including installed plugins (--agent deepseek)"
+    )]
+    Modes(Discovery),
+    #[command(
+        about = "Discover models, reasoning efforts, input modalities, run modes and harness controls"
+    )]
+    Capabilities(Discovery),
+    #[command(
+        visible_alias = "templates",
+        about = "List device templates or manage them locally for thread create --template"
+    )]
+    Template {
+        #[arg(long, global = true)]
         device: Option<String>,
-        /// Workspace used for model discovery on the target device.
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long, default_value = "acp")]
-        provider: String,
-        #[arg(long)]
-        agent: Option<String>,
+        #[command(subcommand)]
+        command: Option<TemplateCommand>,
     },
     #[command(after_long_help = r#"Rules:
   - Label the initial prompt with --kind and --subject. It defaults to queue delivery, so
     the new thread starts working; --delivery inbox makes it passive.
   - Give delegates a --name, wait with `thread wait NAME`, and `thread close NAME` once
     collected. Limits: depth 3 and 20 open threads per root; do not retry a refusal.
-  - The model defaults to `default`, not yours. Pass explicitly requested models as given.
+  - Look up named templates first with `thread templates`. Use --template NAME for each
+    matching delegate, with a separate --name. New CLI threads use full access.
+  - Otherwise the model defaults to `default`, not yours. Discover modes and models with
+    `thread capabilities --agent ID`. A failed --run-mode never sends the prompt.
   - --worktree branches from COMMITTED HEAD; commit what the delegate builds on first.
   - If sending fails after creation, reuse the returned thread ID instead of creating again.
   - --detach starts an independent thread: no parent, outside your tree and limits, and
@@ -250,8 +310,10 @@ More: pockymoe guide delegate"#)]
         model: String,
         #[arg(long)]
         reasoning_effort: Option<String>,
-        #[arg(long,value_parser=["guarded","yolo"])]
-        approval_mode: Option<String>,
+        #[arg(long, help = "DSH run mode ID from thread modes --agent deepseek")]
+        run_mode: Option<String>,
+        #[arg(long, conflicts_with_all = ["agent", "model", "provider", "reasoning_effort", "run_mode", "role"], help = "Named template on the target device (not the thread name)")]
+        template: Option<String>,
         /// Address for this delegate, unique among open threads in your lineage
         /// (`reviewer`). Every command that takes a thread id accepts it.
         #[arg(long)]
@@ -269,7 +331,7 @@ More: pockymoe guide delegate"#)]
         worktree_branch: Option<String>,
         /// Start an independent thread instead of a delegate: it has no parent,
         /// is not in your tree or limits, and you have no control over it. It
-        /// records you as its creator; it starts guarded unless --approval-mode.
+        /// records you as its creator.
         #[arg(long, conflicts_with_all = ["name", "device"])]
         detach: bool,
         #[command(flatten)]
@@ -359,7 +421,9 @@ More: pockymoe guide messaging"#)]
         clear_queue: bool,
     },
     /// List the messages waiting in a delegate's queue, oldest first, with ids.
-    Queue { id: String },
+    Queue {
+        id: String,
+    },
     /// Withdraw messages you sent that still wait in a delegate's queue, by id
     /// (from `thread queue`) or all of yours with --all. A message that has
     /// started, or that someone else sent, is not removed.
@@ -895,10 +959,18 @@ impl Client {
                 if let Some(device) = device { input["deviceId"] = json!(device); }
                 self.request(input).await
             }
-            ThreadCommand::Models { device, workspace, provider, agent } => {
-                let mut input = json!({"operation":"models","provider":provider,"agentId":agent,"fromThreadId":self.from});
+            ThreadCommand::Models(query) => self.discovery("models", query).await,
+            ThreadCommand::Modes(query) => self.discovery("modes", query).await,
+            ThreadCommand::Capabilities(query) => self.discovery("capabilities", query).await,
+            ThreadCommand::Template { device, command } => {
+                let mut input = match command.unwrap_or(TemplateCommand::List) {
+                    TemplateCommand::List => json!({"operation":"templates"}),
+                    TemplateCommand::Create(fields) => json!({"operation":"templateCreate","template":fields.value()}),
+                    TemplateCommand::Update(fields) => json!({"operation":"templateUpdate","name":fields.name,"template":fields.value()}),
+                    TemplateCommand::Delete { name } => json!({"operation":"templateDelete","name":name}),
+                };
+                ensure!(device.is_none() || input["operation"] == "templates", "template changes must run on the device itself");
                 if let Some(device) = device { input["deviceId"] = json!(device); }
-                if let Some(workspace) = workspace { input["workspaceId"] = json!(workspace); }
                 self.request(input).await
             }
             ThreadCommand::Send { id, device, attach, body } => {
@@ -946,15 +1018,15 @@ impl Client {
                 let text = read_text(text, text_file, 262145)?.context("thread ask requires --text or --text-file")?;
                 self.ask(&id, &subject, text, timeout, request_id).await
             }
-            ThreadCommand::Create { device, workspace, title, provider, agent, model, reasoning_effort, approval_mode, name, role, worktree, worktree_branch, detach, body } => {
+            ThreadCommand::Create { device, workspace, title, provider, agent, model, reasoning_effort, run_mode, template, name, role, worktree, worktree_branch, detach, body } => {
                 ensure!(device.is_none() || workspace.is_some(), "cross-device create requires --workspace");
                 ensure!(!body.notify_on_complete || body.text.is_some() || body.text_file.is_some(), "notification requires an initial prompt");
                 ensure!(!body.notify_on_complete || self.from.is_some(), "notification requires --from ID or managed thread context");
-                let mut input = json!({"operation":"create","title":title.clone().or_else(||name.clone()),"provider":provider,"agentId":agent,"model":model,"reasoningEffort":reasoning_effort,"fromThreadId":self.from,"name":name,"role":role,"worktree":worktree,"worktreeBranch":worktree_branch});
+                let operation = if run_mode.is_some() || template.is_some() || role.is_some() { "createConfigured" } else { "create" };
+                let mut input = json!({"operation":operation,"title":title.clone().or_else(||name.clone()),"provider":provider,"agentId":agent,"model":model,"reasoningEffort":reasoning_effort,"runMode":run_mode,"template":template,"fromThreadId":self.from,"name":name,"role":role,"worktree":worktree,"worktreeBranch":worktree_branch});
                 if let Some(device) = &device { input["deviceId"] = json!(device); }
                 if detach { input["detach"] = json!(true); }
                 if let Some(ws) = workspace { input["workspaceId"] = json!(ws); }
-                if let Some(mode) = approval_mode { input["approvalMode"] = json!(mode); }
                 let mut result = self.request(input).await?;
                 if body.text.is_some() || body.text_file.is_some() {
                     let id = result["threadId"].as_str().context("create returned no thread ID")?.to_string();
@@ -967,6 +1039,16 @@ impl Client {
                 Ok(result)
             }
         }
+    }
+    async fn discovery(&self, operation: &str, query: Discovery) -> Result<Value> {
+        let mut input = json!({"operation":operation,"provider":query.provider,"agentId":query.agent,"fromThreadId":self.from});
+        if let Some(device) = query.device {
+            input["deviceId"] = json!(device);
+        }
+        if let Some(workspace) = query.workspace {
+            input["workspaceId"] = json!(workspace);
+        }
+        self.request(input).await
     }
     pub async fn transcript(&self, q: Transcript) -> Result<Value> {
         let mut input = json!({"operation":"transcript","limit":q.limit,"beforeTurnId":q.before_turn,"turnId":q.turn,"itemId":q.item,"view":q.view,"offset":q.offset,"textOffset":q.text_offset,"raw":q.raw});
@@ -1834,7 +1916,8 @@ mod tests {
                 agent: None,
                 model: "default".into(),
                 reasoning_effort: None,
-                approval_mode: None,
+                run_mode: None,
+                template: None,
                 name: None,
                 role: None,
                 worktree: false,
@@ -1891,7 +1974,8 @@ mod tests {
                 agent: None,
                 model: "default".into(),
                 reasoning_effort: None,
-                approval_mode: None,
+                run_mode: None,
+                template: None,
                 name: None,
                 role: None,
                 worktree: false,

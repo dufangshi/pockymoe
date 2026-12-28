@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub struct AgentOptions {
     pub name: Option<String>,
     pub role: Option<RoleTemplate>,
+    pub run_mode: Option<String>,
     /// `Some(branch)` asks for an isolated git worktree; `Some(None)` names the
     /// branch after the agent.
     pub worktree: Option<Option<String>>,
@@ -39,6 +40,7 @@ pub struct RoleTemplate {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub agent: Option<String>,
+    pub run_mode: Option<String>,
     pub instructions: String,
 }
 
@@ -103,6 +105,7 @@ fn parse_role(name: &str, text: &str) -> RoleTemplate {
         model: None,
         reasoning_effort: None,
         agent: None,
+        run_mode: None,
         instructions: text.trim().into(),
     };
     let Some(rest) = text.strip_prefix("---\n") else {
@@ -121,6 +124,7 @@ fn parse_role(name: &str, text: &str) -> RoleTemplate {
             "model" => role.model = value,
             "effort" | "reasoning_effort" | "reasoningEffort" => role.reasoning_effort = value,
             "agent" => role.agent = value,
+            "runMode" | "run_mode" => role.run_mode = value,
             _ => {}
         }
     }
@@ -149,7 +153,7 @@ pub fn list_roles(workspace: &Path) -> Value {
             let role = parse_role(name, &std::fs::read_to_string(&path).unwrap_or_default());
             seen.insert(
                 name.to_string(),
-                json!({"name":name,"description":role.description,"model":role.model,"reasoningEffort":role.reasoning_effort,"agent":role.agent,"path":path}),
+                json!({"name":name,"description":role.description,"model":role.model,"reasoningEffort":role.reasoning_effort,"agent":role.agent,"runMode":role.run_mode,"path":path}),
             );
         }
     }

@@ -25,7 +25,7 @@ vi.mock('../lib/api', async original => ({
   fetchRelayPortal: vi.fn(),
 }));
 
-const DEVICE_TABS = ['harnesses', 'upstreams', 'resources', 'environments', 'device', 'workspace'];
+const DEVICE_TABS = ['harnesses', 'upstreams', 'templates', 'resources', 'environments', 'device', 'workspace'];
 const devices = [
   { id: 'device-0', name: 'MacBook Pro', connected: true },
   { id: 'device-1', name: 'Windows Studio', connected: false },

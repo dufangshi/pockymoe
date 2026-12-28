@@ -17,11 +17,19 @@ emit({'token':config['token'], 'hello':{'protocol':1}})
 turn = None
 def serve():
     global turn
+    preset = 'standard'
     for raw in bridge.makefile():
         request = json.loads(raw)
         if request['method'] == 'watchTurn':
             turn = request['params']['turnId']
-        result = {'running':request['params']['sessionId'] == 'busy'} if request['method'] == 'session' else {}
+        result = {}
+        if request['method'] == 'session':
+            result = {'running':request['params']['sessionId'] == 'busy', 'projections':{'agentPreset':preset}}
+        if request['method'] == 'selectPreset':
+            proposed = request['params']['preset']
+            if proposed != 'ignored':
+                preset = proposed
+            result = {'agentPreset':proposed}
         emit({'id':request['id'], 'result':result})
 threading.Thread(target=serve, daemon=True).start()
 def options():
@@ -123,6 +131,30 @@ async fn prompt(
     )
     .await
     .expect("DSH turn never settled")
+}
+
+#[tokio::test]
+async fn run_mode_requires_the_session_projection_not_just_a_successful_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AcpRuntime::bound(Provider::Acp, "deepseek", 5000);
+    let _process = load(&runtime, dir.path(), GOOD, None).await;
+    let select = |mode: &str| {
+        runtime.harness_action(
+            "deepseek::source",
+            json!({"kind":"selectRunMode","id":mode}),
+        )
+    };
+    assert!(select("ignored")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("did not confirm"));
+    assert!(!dir.path().join("submitted").exists());
+    let reply = select("plugin:notes").await.unwrap();
+    assert_eq!(
+        reply["harness"]["session"]["projections"]["agentPreset"],
+        "plugin:notes"
+    );
 }
 
 #[tokio::test]

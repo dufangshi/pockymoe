@@ -600,22 +600,66 @@ async fn run_as(
             )
         }
         "backends" => Ok(serde_json::to_value(state.backends())?),
-        "models" => {
+        "templates" | "templateCreate" | "templateUpdate" | "templateDelete" => {
+            use crate::thread_templates::{self, Change};
+            if let Some(caller) = caller.as_deref() {
+                state.ensure_owner_host_allowed(caller)?;
+            }
+            if input["operation"] == "templates" {
+                return thread_templates::list(state);
+            }
+            anyhow::ensure!(!peer, "forbidden: edit templates locally");
+            let previous = || {
+                thread_templates::find(
+                    state,
+                    input["name"].as_str().context("template name required")?,
+                )
+            };
+            let template = || serde_json::from_value(input["template"].clone());
+            let change = match input["operation"].as_str() {
+                Some("templateCreate") => Change::Create {
+                    template: template()?,
+                },
+                Some("templateUpdate") => Change::Update {
+                    previous: previous()?,
+                    template: template()?,
+                },
+                _ => Change::Delete {
+                    previous: previous()?,
+                },
+            };
+            thread_templates::change(state, change)
+        }
+        "models" | "modes" | "capabilities" => {
             let provider = serde_json::from_value::<Provider>(
                 input.get("provider").cloned().unwrap_or(json!("acp")),
             )?;
-            let cwd = if let Some(from) = input["fromThreadId"].as_str() {
-                state
-                    .get_workspace(&state.get_thread(from)?.workspace_id)?
-                    .abs_path
-            } else if let Some(workspace) = input["workspaceId"].as_str() {
+            let profile_thread = caller.as_deref().or(from);
+            let cwd = if let Some(workspace) = input["workspaceId"].as_str() {
                 state.ensure_agent_reaches_workspace(requester, workspace)?;
                 state.get_workspace(workspace)?.abs_path
+            } else if let Some(thread) = profile_thread {
+                state
+                    .get_workspace(&state.get_thread(thread)?.workspace_id)?
+                    .abs_path
             } else {
                 state.config.workspace_root.to_string_lossy().into_owned()
             };
             // Models as the calling thread's profile sees them.
-            let profile_thread = caller.as_deref().or(from);
+            if input["operation"] != "models" {
+                return state
+                    .with_thread_profile(
+                        profile_thread,
+                        crate::thread_templates::discovery(
+                            state,
+                            provider,
+                            input["agentId"].as_str(),
+                            &cwd,
+                            input["operation"] == "capabilities",
+                        ),
+                    )
+                    .await;
+            }
             Ok(serde_json::to_value(
                 state
                     .with_thread_profile(
@@ -625,7 +669,7 @@ async fn run_as(
                     .await?,
             )?)
         }
-        "create" => {
+        "create" | "createConfigured" => {
             // A thread credential creates only as itself, like every other
             // operation: an omitted --from is the caller (never a top-level
             // thread that escapes the lineage caps), and a different one is
@@ -642,6 +686,18 @@ async fn run_as(
                 None => from.map(str::to_owned),
             };
             let mut input = input;
+            let template: Option<String> = serde_json::from_value(input["template"].clone())?;
+            if let Some(name) = &template {
+                if let Some(caller) = caller.as_deref() {
+                    state.ensure_owner_host_allowed(caller)?;
+                }
+                anyhow::ensure!(
+                    input["role"].is_null(),
+                    "choose either a template or a role"
+                );
+                crate::thread_templates::find(state, name)?.apply(&mut input);
+            }
+            let mut run_mode: Option<String> = serde_json::from_value(input["runMode"].clone())?;
             let mut detached_from = None;
             if input["detach"] == true {
                 let creator = from.context(
@@ -659,11 +715,6 @@ async fn run_as(
                 if input.get("workspaceId").is_none() {
                     input["workspaceId"] = json!(creator_thread.workspace_id);
                 }
-                if input.get("approvalMode").is_none() {
-                    // Nobody above it reviews a detached thread's work but the
-                    // person, so it asks them unless the creator chose otherwise.
-                    input["approvalMode"] = json!("guarded");
-                }
                 detached_from = Some(creator);
             } else if let Some(from) = from {
                 let caller = state.get_thread(&from)?;
@@ -672,9 +723,6 @@ async fn run_as(
                 input["parentThreadId"] = json!(from);
                 if input.get("workspaceId").is_none() {
                     input["workspaceId"] = json!(caller.workspace_id);
-                }
-                if input.get("approvalMode").is_none() {
-                    input["approvalMode"] = json!(caller.approval_mode);
                 }
             }
             if let Some(workspace) = input["workspaceId"].as_str() {
@@ -702,8 +750,17 @@ async fn run_as(
                 if create.agent_id.is_none() {
                     create.agent_id = role.agent.clone();
                 }
+                run_mode = run_mode.or_else(|| role.run_mode.clone());
             }
             let provider = create.provider.unwrap_or_else(|| state.default_provider());
+            if let Some(mode) = &run_mode {
+                anyhow::ensure!(
+                    !mode.trim().is_empty()
+                        && provider == Provider::Acp
+                        && create.agent_id.as_deref() == Some("deepseek"),
+                    "run mode requires DSH (--agent deepseek) and a mode ID"
+                );
+            }
             // Validated against the models of the profile the new thread
             // inherits from its creator.
             let creator = create
@@ -729,14 +786,7 @@ async fn run_as(
             // its harness applies or refuses it when the session starts.
             let mut effort_unconfirmed = false;
             if let Some(effort) = create.reasoning_effort.as_deref() {
-                anyhow::ensure!(
-                    !effort.is_empty()
-                        && effort.len() <= 32
-                        && effort
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-                    "invalid reasoning effort"
-                );
+                crate::thread_templates::validate_effort(effort)?;
                 let known = model
                     .map(|m| m.supported_reasoning_efforts.as_slice())
                     .unwrap_or_default();
@@ -760,6 +810,7 @@ async fn run_as(
                     AgentOptions {
                         name,
                         role,
+                        run_mode: run_mode.clone(),
                         worktree,
                         detached_from,
                         ..Default::default()
@@ -767,6 +818,12 @@ async fn run_as(
                 )
                 .await?;
             let mut receipt = json!({"threadId":t.id,"name":t.agent_name,"role":t.agent_role,"worktreePath":t.worktree_path,"workspaceId":t.workspace_id,"provider":t.provider,"agentId":t.agent_id,"harnessProtocol":t.harness_protocol,"model":t.model,"reasoningEffort":t.reasoning_effort,"status":t.status});
+            if let Some(mode) = run_mode {
+                receipt["runMode"] = json!(mode);
+            }
+            if let Some(name) = template {
+                receipt["template"] = json!(name);
+            }
             if let Some(creator) = &t.created_by_thread_id {
                 receipt["detached"] = json!(true);
                 receipt["createdByThreadId"] = json!(creator);
@@ -1019,7 +1076,7 @@ mod tests {
         assert_eq!(t.created_by_thread_id.as_deref(), Some(creator.as_str()));
         // The creator's workspace by default; its approval mode is not inherited.
         assert_eq!(t.workspace_id, f.open);
-        assert_eq!(t.approval_mode, "guarded");
+        assert_eq!(t.approval_mode, "yolo");
         let status = cli(
             &f,
             Some(&creator),

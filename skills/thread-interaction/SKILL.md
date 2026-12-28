@@ -18,6 +18,8 @@ delivery state.
 | --- | --- | --- |
 | Create and manage a persistent sandbox (a separate Linux computer) | `sandbox connections`, then `sandbox create [--size S] [--mount P] [--sign-in H] [--start]`, `sandbox list`, `sandbox status` | `guide sandboxes` |
 | Show the user a local web app | `preview create --port P --embed` **before** starting a site intended for the dock; `preview show P --path /` once ready; give the user `openUrl` | `guide preview` |
+| Create named specialists, e.g. “创建 5 个研究者” | First `thread templates`, then `thread create --template 研究者 --name research-1 …` once per assignment, with distinct names | `guide delegate` |
+| Discover a harness or save a template | `thread capabilities --agent ID`, `thread modes --agent deepseek`, `thread template create --help` | `guide delegate` |
 | Delegate work and collect it | `thread create --name N --kind task --subject S --text-file F`, then `thread wait N`, then `thread close N` | `guide delegate` |
 | Send a peer a result, question, task or correction | `thread send ID --kind K --subject S` | `guide messaging` |
 | Read or wait for your mail | `inbox`, `inbox wait --kind result --kind question`, `inbox ack` | `guide inbox` |
@@ -38,6 +40,14 @@ delivery state.
 | Fix connection or credential problems | | `guide connection` |
 
 ## Rules
+
+For a requested team, match names and one-line descriptions from `pockymoe thread
+templates` on the target device. Use `--template` directly for each matching
+delegate, not a guessed model, mode or role. A description is metadata, not a task.
+Give each delegate its own brief, or omit the prompt for idle threads. CLI
+creation uses full access; stay within the
+user's authorization. If a requested template is missing or ambiguous, ask rather
+than silently using another setup.
 
 When the user wants a visual result, publish the main finished HTML, Markdown,
 image, PDF or diagram once when ready, and again after meaningful revisions to

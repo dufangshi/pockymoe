@@ -29,6 +29,7 @@ mod plane_cli;
 mod preview_cli;
 mod source_control;
 mod source_control_review;
+mod thread_templates;
 mod worktrees;
 // Device-to-device messaging and files (docs/cross-device-peer.zh.md).
 mod peer_api;

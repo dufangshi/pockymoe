@@ -202,8 +202,6 @@ struct Inner {
     toolbox_by_agent: Mutex<HashMap<String, Vec<ToolboxItemDto>>>,
     updates: broadcast::Sender<Value>,
     terminals: AgentTerminals,
-    /// Latest DSH run modes and features, for thread creation forms.
-    dsh_catalog: Mutex<Option<Value>>,
     load_events: broadcast::Sender<crate::actor::SessionLifecycle>,
     /// The reasoning efforts each model offers, per agent. A session's effort
     /// option lists only its current model's levels, so they are learned from
@@ -316,7 +314,6 @@ impl AcpRuntime {
                 toolbox_by_agent: Mutex::new(HashMap::new()),
                 updates,
                 terminals: AgentTerminals::default(),
-                dsh_catalog: Mutex::new(None),
                 load_events: broadcast::channel(256).0,
                 model_efforts: Default::default(),
                 effort_probes: Default::default(),
@@ -623,7 +620,6 @@ impl AcpRuntime {
             let (process, updates, requests, bridge, hello) = self
                 .spawn_dsh(def, &server_command, cwd, &extra_env, boot_model)
                 .await?;
-            *self.inner.dsh_catalog.lock().await = Some(super::deepseek::catalog_view(&hello));
             (process, updates, requests, Some(bridge), Some(hello))
         } else {
             let (process, updates, requests) = tokio::time::timeout(
@@ -1262,6 +1258,15 @@ impl AcpRuntime {
     }
 
     async fn probe_models(&self, def: &AcpAgentDef, cwd: &str) -> Result<Vec<ModelOptionDto>> {
+        Ok(self.probe_inventory(def, cwd, false).await?.0)
+    }
+
+    async fn probe_inventory(
+        &self,
+        def: &AcpAgentDef,
+        cwd: &str,
+        include_catalog: bool,
+    ) -> Result<(Vec<ModelOptionDto>, Option<Value>)> {
         let (_scoped, live) = self
             .spawn_session(
                 def,
@@ -1292,10 +1297,22 @@ impl AcpRuntime {
                     .unwrap_or_default()
             }
         };
+        let catalog = if include_catalog {
+            let bridge = live.dsh.as_ref().context("DSH bridge unavailable")?;
+            let info = live
+                .harness_info
+                .as_ref()
+                .context("DSH catalog unavailable")?;
+            let mut catalog = super::deepseek::catalog_view(info);
+            catalog["runModes"] = bridge.call("runModes", json!({})).await?;
+            Some(catalog)
+        } else {
+            None
+        };
         // The notification mux also owns an Arc. Dropping this probe alone
         // would leave its process running every time a creation form loads.
         live.process.shutdown().await?;
-        Ok(models)
+        Ok((models, catalog))
     }
 
     async fn apply_setting_op(
@@ -4537,20 +4554,13 @@ impl AgentRuntime for AcpRuntime {
         if def.id != "deepseek" {
             return Ok(Value::Null);
         }
-        if let Some(catalog) = self.inner.dsh_catalog.lock().await.clone() {
-            return Ok(catalog);
-        }
-        // A model probe boots DSH once and caches its run modes.
-        if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
-            self.probe_models(&def, cwd).await?;
-        }
-        Ok(self
-            .inner
-            .dsh_catalog
-            .lock()
-            .await
-            .clone()
-            .unwrap_or(Value::Null))
+        let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) else {
+            return Ok(Value::Null);
+        };
+        let (models, catalog) = self.probe_inventory(&def, cwd, true).await?;
+        let mut catalog = catalog.context("DSH did not report its harness catalog")?;
+        catalog["models"] = json!(models);
+        Ok(catalog)
     }
 
     async fn harness_action(&self, session_id: &str, action: Value) -> Result<Value> {
@@ -4638,6 +4648,10 @@ impl AgentRuntime for AcpRuntime {
                 // A mode without plan mode or goals would silently drop the
                 // thread's active plan restrictions or goal: switch back.
                 let after = read().await?;
+                ensure!(
+                    after["projections"]["agentPreset"] == id,
+                    "DSH did not confirm run mode {id}"
+                );
                 let has = |name: &str| {
                     after["commands"].as_array().map_or(true, |commands| {
                         commands.iter().any(|command| command["name"] == name)
