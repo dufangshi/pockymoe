@@ -358,7 +358,8 @@ function threadRoutes(id: string, rest: string[], url: URL, init: RequestInit, m
       const turns = data().turns[id] ?? [];
       return json({
         totalTurnCount: turns.length,
-        turns: turns.map((turn, index) => ({ turnId: turn.id, turnNumber: index + 1, startedAt: turn.startedAt, status: turn.status, userPromptPreview: turn.items.find((item) => item.kind === 'userMessage')?.text.slice(0, 80) ?? '' })),
+        turns: turns.map((turn, index) => ({ turnId: turn.id, turnNumber: index + 1, startedAt: turn.startedAt, status: turn.status, userPromptPreview: turn.items.find((item) => item.kind === 'userMessage')?.text.slice(0, 80) ?? '',
+          prompts: turn.items.filter((item) => item.kind === 'userMessage').map((item) => ({ itemId: item.id, text: item.text, createdAt: item.createdAt ?? null, origin: item.origin ?? null })) })),
       });
     }
     case 'search': {

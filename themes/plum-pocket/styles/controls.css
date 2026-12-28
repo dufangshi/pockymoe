@@ -313,9 +313,10 @@
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='range'] { accent-color: var(--theme-accent-solid); }
 
 /* ── Inputs, selects and text areas ───────────────────────────────────────── */
+/* An input whose frame is drawn around it (a chip, the model search) has no frame of its own. */
 
 :theme :is(.relay-input, .host-form-control, .host-input),
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))) {
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))):not(.option-chip-value, .model-picker-search) {
   min-height: var(--pc-control-h);
   border: 1px solid var(--pc-edge) !important;
   border-radius: 10px !important;
@@ -325,7 +326,7 @@
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 :theme :is(.relay-input, .host-form-control, .host-input):focus-visible,
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))):focus-visible {
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))):not(.option-chip-value, .model-picker-search):focus-visible {
   border-color: var(--pc-edge-focus) !important;
   outline: none;
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--theme-accent-solid) 20%, transparent) !important;
@@ -341,6 +342,7 @@
 }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea { padding: 8px 10px; }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea.pr-long-textarea { min-height: 112px; }
+:theme .host-dialog .thread-create-form textarea.new-thread-prompt { min-height: 138px; }
 :theme :is(.relay-input, .host-form-control, .host-input, .settings-panel :is(input, textarea))::placeholder { color: var(--theme-fg-muted); }
 
 /* ── Buttons: small felt keys, sized to their label ───────────────────────── */
@@ -431,6 +433,9 @@
      key on the title. Lower, it hung over the 「设备设置」 row below and took its taps. */
   :theme .thread-graph-dialog.thread-graph-settings-dialog > [data-slot='dialog-close'] { top: 4px; margin-top: 0; }
   :theme .settings-navigation { gap: 0; padding: 4px 8px; overflow-x: hidden; }
+  /* Grouped tabs leave no room for every icon at once: the row scrolls, and says +N. */
+  :theme .settings-navigation:has(.settings-group-label) { overflow-x: auto; }
+  :theme .settings-navigation:has(.settings-group-label) [role='tab'] { flex-basis: 44px; min-width: 44px; }
   :theme .settings-navigation [role='tab'] {
     position: relative;
     flex: 1 1 0;
@@ -439,7 +444,7 @@
     min-height: 44px;
     padding: 0;
   }
-  :theme .settings-navigation [role='tab'] > span:not(.settings-account-mark) {
+  :theme .settings-navigation [role='tab'] > span {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -447,8 +452,6 @@
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  :theme .settings-navigation [role='tab'] > .settings-account-mark { position: absolute; top: 3px; right: 1px; width: 12px; height: 12px; margin: 0; }
-  :theme .settings-account-mark svg { width: 11px; height: 11px; }
   :theme .settings-navigation [role='tab']::before { width: 18px; height: 18px; }
   :theme .settings-navigation [role='tab'][aria-selected='true'] { background: transparent; }
   :theme .settings-navigation [role='tab'][aria-selected='true']::after {

@@ -1,6 +1,6 @@
 import { useHandoffModelNames } from '../pages/useHandoffModelNames';
 import { TurnNotification } from './TurnNotification';
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, permissionModeOf, promptHistoryFromTurns, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
 import { composerAgentLabel } from '../pages/threadAgentLabel';
 import { translate as t, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -13,7 +13,7 @@ import {
   fetchThreadTurnDetail,
   fetchWorkspaceFileTree,
   fetchLinkedFile,
-  fetchThreadContext, fetchThreadContextSteps,
+  fetchThreadContext, fetchThreadContextSteps, fetchThreadTurnOutline,
   relayModeActive,
 } from '../lib/api';
 import { filesConfinedToWorkspace } from '../lib/shareRules';
@@ -49,6 +49,7 @@ export function WorkbenchReferencePane({
     load: options => fetchThreadContext(threadId, options, controller.deviceId),
     loadSteps: () => fetchThreadContextSteps(threadId, controller.deviceId),
   } : null, [threadId, controller.canControl, controller.deviceId]);
+  const loadTurnOutline = useCallback(() => fetchThreadTurnOutline(threadId!, controller.deviceId), [threadId, controller.deviceId]);
   const relayReference = controller.deviceId !== 'local' && relayModeActive();
   const referenceWorkspaceAccess = !relayReference || controller.access?.kind === 'owner'
     ? 'write'
@@ -118,6 +119,8 @@ export function WorkbenchReferencePane({
             adapter={{
               ...(onQuoteScope ? { onQuoteScope } : {}),
               openThread: onOpenThread,
+              loadTurnOutline,
+              loadTurnPage: controller.loadTurnPage,
               sendPrompt: controller.send,
               ...(controller.canControl ? {
                 cancelPendingSteer: async (_threadId, queueId) => { await controller.cancelQueued(queueId); },

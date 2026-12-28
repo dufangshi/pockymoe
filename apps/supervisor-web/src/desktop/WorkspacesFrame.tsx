@@ -12,6 +12,7 @@ import { useWorkbenchNavigation } from '../pages/useWorkbenchNavigation';
 import { appUrl } from '../lib/webBase';
 import { devicesHref } from '../lib/devicesRoute';
 import { AccountHubTabs } from './devices/DevicesNavigation';
+import { usePageSearch } from '../components/usePageSearch';
 import { workbenchUrls } from '../lib/workbenchUrls';
 import { currentRelayScopedPath, relayDeviceIdFromPath, threadIdFromPath, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
@@ -39,7 +40,7 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
   const desktop = useDesktopWorkbench(navigation);
   const surface = useDesktopSurface();
   const shell = useAppShellNav(); const navigate = useNavigate(); const location = useLocation();
-  const { openNewWorkspace } = useCreateWindows();
+  const { openNewThread, openNewWorkspace } = useCreateWindows();
   const showAccountHub = relayModeActive() && location.pathname.replace(/\/+$/, '') === '/desktop/orgs';
   const navigateThread = (href: string) => {
     const targetKey = threadKeyFromHref(href);
@@ -51,13 +52,14 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
     }
     navigate(href);
   };
+  const search = usePageSearch({ deviceId, deviceLabel: index.devices.find(device => device.id === deviceId)?.name ?? '', allowGlobal: Boolean(deviceId) && !sharedOnly, onNavigate: navigateThread });
   const actions = <div className="desktop-workspace-actions">
     {!sharedOnly && <button type="button" aria-haspopup="dialog" onClick={() => openNewWorkspace({ deviceId })}><Plus size={16} aria-hidden />{translate('files.addWorkspace')}</button>}
     {!sharedOnly && <Link to={currentRelayScopedPath('/threads/import')}><FileInput size={16} aria-hidden />{translate('files.importSession')}</Link>}
     <button onClick={surface?.openMap}><LayoutDashboard size={16} aria-hidden />{translate('workbench.threadMap')}</button>
   </div>;
   return <div className="thread-ui-shell thread-ui-viewport-constrained desktop-workspaces-shell" data-theme-effective={shell?.effectiveTheme} data-theme-mode={shell?.themeMode}>
-    <MatterWorkbench homeHref={appUrl(relayModeActive() ? devicesHref() : '/workspaces')} title={translate('files.workspaces')} options={workbenchUrls({ ...navigation, ...desktop, workspaceControlsEnabled: false, emptyWorkspace: true, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
+    <MatterWorkbench homeHref={appUrl(relayModeActive() ? devicesHref() : '/workspaces')} title={translate('files.workspaces')} options={workbenchUrls({ ...navigation, ...desktop, workspaceControlsEnabled: false, emptyWorkspace: true, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, ...search, onOpenSettings: shell?.openSettings, ...(deviceId && !sharedOnly ? { onNewThread: () => openNewThread({ deviceId }) } : {}), onNavigate: navigateThread,
       ...(relayModeActive() ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}),
       // The one device switcher (issue #115): the account's devices and those shared with it.
       sidebarHeader: <div className="desktop-workspace-device"><IndexedDeviceSwitcher currentId={deviceId} hrefFor={workspacesHref} /></div>,

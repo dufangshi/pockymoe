@@ -272,7 +272,7 @@ test('connections save without applying, apply apart from sync, and template pre
   await expect(
     grokRow.getByRole('button', { name: 'Apply Personal API to Grok Build' }),
   ).toBeEnabled();
-  await page.getByRole('tab', { name: 'Device', exact: true }).click();
+  await page.getByRole('tab', { name: 'Supervisor', exact: true }).click();
   await page
     .getByRole('button', { name: 'Import template', exact: true })
     .click();

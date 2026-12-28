@@ -36,6 +36,13 @@ export function pathInsideWorkspace(path: string) {
   return !normalized.split('/').some(part => part === '..');
 }
 
+/** Mirrors the relay's rule for `api/search` and a workspace's search: the owner,
+    or a whole-device share that may read threads. */
+export function searchesDevice(access: Access, relayRoute: boolean) {
+  if (!relayRoute || access?.kind === 'owner') return true;
+  return access?.kind === 'shared' && access.scope === 'device' && (access.threadAccess === 'read' || access.threadAccess === 'control');
+}
+
 /** May this recipient start threads, and where (`null`: anywhere on the device). */
 export function newThreadScope(access: Access, relayRoute: boolean): { allowed: boolean; workspaceId: string | null } {
   if (!relayRoute || access?.kind === 'owner') return { allowed: true, workspaceId: null };

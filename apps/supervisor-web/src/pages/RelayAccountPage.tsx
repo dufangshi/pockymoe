@@ -7,8 +7,8 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { ProductHeader } from '../components/ProductHeader';
 import { RefreshCw, Save } from 'lucide-react';
-import { FormEvent, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { FormEvent, useEffect, useRef, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 
 import type { RelaySessionDto } from '@pockymoe/shared';
 import {
@@ -60,6 +60,11 @@ export function RelayAccountSettingsPanel({
   // Why the avatar or the save failed: a mark after that control.
   const [profileError, setProfileError] = useState<{ at: 'avatar' | 'save'; message: string } | null>(null);
   const [profileMessage, setProfileMessage] = useState<string | null>(null);
+  const pricingLinked = useLocation().hash === '#model-pricing';
+  const pricing = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (!loading && pricingLinked) pricing.current?.scrollIntoView({ block: 'start' });
+  }, [loading, pricingLinked]);
 
   async function load() {
     setLoading(true);
@@ -240,7 +245,8 @@ export function RelayAccountSettingsPanel({
         </div>
       </section>
 
-      <details className="settings-detail">
+      {/* A usage view without prices links here (`#model-pricing`): unfolded and in view. */}
+      <details className="settings-detail" id="model-pricing" open={pricingLinked} ref={pricing}>
         <summary>{translate('settings.modelPricing')}</summary>
         <div><ModelPricingSettings scope="account" /></div>
       </details>

@@ -1,5 +1,6 @@
 import { useHostScope } from '../lib/hostCapabilities';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { insertThreadTurns } from '@pockymoe/shared';
 import type {
   AgentProviderCapabilitiesDto, ModelOptionDto, RelayEffectiveAccessDto,
   RespondThreadActionRequestInput, ThreadDetailDto, ThreadEventEnvelope, UpdateThreadSettingsInput,
@@ -207,7 +208,13 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
       if (isCurrent()) setLoadingEarlier(false);
     }
   }, [threadId, owner, setDetail, setError, setLoadingEarlier, device]);
+  /** A page from anywhere in the history: where the outline jumps to, or a gap. */
+  const loadTurnPage = useCallback(async (page: { beforeTurnId?: string; limit: number }) => {
+    const next = await fetchThreadDetail(threadId!, page, device);
+    if (isCurrent()) setDetail(value => value ? { ...value, turns: insertThreadTurns(value.turns, next.turns) } : value);
+  }, [threadId, owner, setDetail, device]);
   return {
+    loadTurnPage,
     unavailable,
     deviceId: device, detail, error, busy, canControl, access, accessReady, disabledReason, capabilities, negotiatedImageCapable, models,
     onEvent, loadEarlier, loadingEarlier, respondingRequestId, send,

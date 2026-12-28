@@ -1973,6 +1973,38 @@ export function prependEarlierThreadTurns(
   return [...earlier.filter((turn) => !existingIds.has(turn.id)), ...existing];
 }
 
+/**
+ * Puts turns loaded from anywhere in a conversation (a jump, a search hit, a
+ * gap) where they belong among the loaded ones. `added` is in order; a turn
+ * goes before the one that follows it there, else by its start time. Loaded
+ * turns are kept as they are.
+ */
+export function insertThreadTurns(
+  existing: ThreadDetailDto['turns'],
+  added: ThreadDetailDto['turns'],
+) {
+  const known = new Set(existing.map((turn) => turn.id));
+  if (added.every((turn) => known.has(turn.id))) return existing;
+  const result = [...existing];
+  let following: string | null = null;
+  for (const turn of [...added].reverse()) {
+    if (!known.has(turn.id)) {
+      known.add(turn.id);
+      const at = Date.parse(turn.startedAt ?? '');
+      const next = following;
+      const index = next !== null
+        ? result.findIndex((candidate) => candidate.id === next)
+        : Number.isFinite(at)
+          ? result.findIndex((candidate) => Date.parse(candidate.startedAt ?? '') > at)
+          : 0;
+      if (index < 0) result.push(turn);
+      else result.splice(index, 0, turn);
+    }
+    following = turn.id;
+  }
+  return result;
+}
+
 export function mergeLatestThreadTurns(
   existing: ThreadDetailDto['turns'],
   latest: ThreadDetailDto['turns'],
@@ -2065,6 +2097,41 @@ export interface ThreadExportTurnOptionDto {
 
 export interface ThreadExportTurnOptionsDto {
   turns: ThreadExportTurnOptionDto[];
+  totalTurnCount: number;
+}
+
+/** `GET /api/threads/{id}/summary?view=glance`: what a thread list says beyond the row. */
+export interface ThreadGlanceDto {
+  model: string | null;
+  reasoningEffort: string | null;
+  /** The branch checked out where the thread works. */
+  branch?: string;
+  /** The end of the newest answer. */
+  answer?: string;
+  /** The file changes of the newest turn that has any. */
+  changes?: { changedFiles: number; addedLines: number; removedLines: number };
+}
+
+/** One user message of a turn, by its first words (`export-turns?view=outline`). */
+export interface ThreadOutlinePromptDto {
+  /** Null from a device that names only the turn. */
+  itemId: string | null;
+  text: string;
+  createdAt: string | null;
+  origin?: string | null;
+}
+
+/** A turn of a conversation's outline: what was asked in it, loaded or not. */
+export interface ThreadOutlineTurnDto {
+  turnId: string;
+  turnNumber: number;
+  startedAt: string | null;
+  status: ThreadTurnDto['status'];
+  prompts: ThreadOutlinePromptDto[];
+}
+
+export interface ThreadTurnOutlineDto {
+  turns: ThreadOutlineTurnDto[];
   totalTurnCount: number;
 }
 

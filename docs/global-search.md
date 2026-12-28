@@ -1,6 +1,8 @@
 # Device-local conversation search
 
-The workbench search switches between **Current conversation**, **This workspace**, and **This device**. Workspace/device scopes search persisted thread titles and `userMessage` / `agentMessage` text across threads on the selected device. Results contain bounded excerpts (shown as plain words: Markdown marks and link targets are dropped), thread/workspace names and IDs, timestamps, and original turn/item IDs. The UI identifies the device using the current device route and opens message results with `searchTurn` / `searchItem` URL parameters, loading only that turn. Title results open the thread. Existing current-conversation search and live-message matching remain available.
+The search field has two uses ([shortcuts](ui-principles.md#19-快捷键)): **find** (Mod+F) looks through the open thread and steps through its hits, and the **palette** (Mod+K, the search button, the phone's More menu) starts from recent threads and actions, filters both as you type and lists matching messages below them.
+
+The scope menu switches between **This thread**, **This workspace**, and **This device**. Workspace/device scopes search persisted thread titles and `userMessage` / `agentMessage` text across threads on the selected device. Results contain bounded excerpts (shown as plain words: Markdown marks and link targets are dropped), thread/workspace names and IDs, timestamps, and original turn/item IDs. The UI identifies the device using the current device route and opens message results with `searchTurn` / `searchItem` URL parameters, loading only that turn. Title results open the thread. Existing current-conversation search and live-message matching remain available.
 
 This is a control-plane capability over the device journal, independent of harness-native search. It does not search tool output, reasoning, attachments, files, unsaved native harness sessions, or every offline device. Native history becomes searchable when imported/persisted. Account-wide or multiple-device aggregation is not implemented; each device is explicitly selected.
 
@@ -31,6 +33,10 @@ for each request. Excerpts keep at most 100 characters before and 240
 after a match without building a character array for the entire reply.
 
 ## UI integration
+
+`apps/supervisor-web/src/components/ConversationSearch.tsx` is the one field. Its `mode` is `find` or `palette`; the page owns whether it is open and in which mode. The palette's threads and actions come from the workbench around it through `WorkbenchPaletteContext` (`components/workbench/commandPalette.tsx` in the shared UI), which lists only the controls that page already offers this reader. `usePageSearch` gives the field to workbench pages without an open thread; `PageSearch` floats it over pages without a workbench. The palette searches the whole device where the reader may; a thread or workspace share searches the open thread only, or nothing on a page without one.
+
+Find numbers hits newest first, the last message of a turn before its prompt, and asks for at most 100. Stepping to a hit in a turn that is not on the page loads that turn.
 
 Shared UI exports `ConversationSearchScopePicker` and `ConversationSearchExcerpt`. Search copy lives in paired `src/i18n/search.en.ts` / `search.zh-CN.ts` resources, consumed through the unified `useI18n` store. Rebuild the shared UI source repository and refresh the Web file dependency before checking or publishing a combined version. The public Web is deployed to GitHub Pages from `main` with the shared UI commit pinned in `thread-ui.sha`.
 

@@ -25,7 +25,7 @@ const pricingFields = () => [
 const inputClass =
   'min-w-0 w-full rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-strong)] px-2 py-1.5 text-sm text-[var(--theme-fg)]';
 
-/** `embedded`: inside the Preferences fold, whose summary already names it. */
+/** `embedded`: inside the Upstreams fold, whose summary already names it. */
 export function ModelPricingSettings({ scope = 'local', embedded = false }: { scope?: PricingScope; embedded?: boolean }) {
   useI18n();
   const [models, setModels] = useState<Record<string, ModelPriceRates>>({});

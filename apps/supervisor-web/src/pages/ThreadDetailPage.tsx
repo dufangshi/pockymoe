@@ -1,6 +1,7 @@
 import { useHandoffModelNames } from './useHandoffModelNames';
 import { getLocale } from '@pockymoe/thread-ui/i18n';
-import { changePath, FileChangesContext, type PromptQuote, type QuoteScope } from '@pockymoe/thread-ui';
+import { insertThreadTurns } from '@pockymoe/shared';
+import { changePath, FileChangesContext, type PromptQuote, type QuoteScope, type SearchMode } from '@pockymoe/thread-ui';
 import { useSendQuotes } from './useSendQuotes';
 import { useThreadChangesStore } from '../lib/threadChanges';
 import type { RespondThreadActionRequestInput } from '@pockymoe/shared';
@@ -37,6 +38,7 @@ import { TourLauncherButton } from '../components/onboarding/TourProvider';
 import { HarnessSettingsDialog, HarnessSettingsFields } from '../components/HarnessSettingsDialog';
 import { DshPluginPanel, type DshConsoleTarget, type DshPanelAction, type DshPanelResult } from '../components/DshHarnessPanel';
 import { ConversationSearch } from '../components/ConversationSearch';
+import { searchHitHref } from '../components/usePageSearch';
 import { useSearchMessages } from '../components/searchMessages';
 import { detailActivity, useWorkbenchNavigation, workbenchThreadStatus } from './useWorkbenchNavigation';
 import {
@@ -156,6 +158,7 @@ import {
   fetchRelaySession,
   fetchThreadHistoryItemDetail,
   fetchThreadTurnDetail,
+  fetchThreadTurnOutline,
   fetchThreadShellState,
   fetchSupervisorHealth,
   fetchThreads,
@@ -186,7 +189,7 @@ import {
   threadPluginAdapter,
   isConnectionError,
 } from '../lib/api';
-import { canUseTerminal, filesConfinedToWorkspace, newThreadScope, TERMINAL_PLUGIN_ID, workspaceShare } from '../lib/shareRules';
+import { canUseTerminal, filesConfinedToWorkspace, newThreadScope, searchesDevice, TERMINAL_PLUGIN_ID, workspaceShare } from '../lib/shareRules';
 import {
   appendLiveAgentDeltaToItems,
   appendLatestTurns,
@@ -747,7 +750,8 @@ export function ThreadDetailPage() {
   const busy = mutationBusy || autoConnectingRoute === routeKey;
   const [activeView, setActiveView] = useState<'chat' | 'shell'>('chat');
   const searchLabels = useSearchMessages();
-  const [searchOpen, setSearchOpen] = useState(false);
+  // What the search field is open for: this thread (Mod+F) or the palette (Mod+K).
+  const [searchMode, setSearchMode] = useState<SearchMode | null>(null);
   const [searchTarget, setSearchTarget] = useState<{ turnId: string; itemId: string; key: number; query?: string }>();
   // Global search opens a message through a shareable, device-scoped deep link.
   // Load only the destination turn, including turns outside the summary page.
@@ -761,7 +765,7 @@ export function ThreadDetailPage() {
       if (cancelled) return;
       setDetail(current => current?.thread.id === id ? {
         ...current,
-        turns: prependTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
+        turns: insertThreadTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
       } : current);
       setSearchTarget({ turnId, itemId, key: Date.now(), ...(query ? { query } : {}) });
     }).catch(caught => { if (!cancelled) setError(caught instanceof Error ? caught.message : searchLabels.openFailed); });
@@ -971,7 +975,7 @@ export function ThreadDetailPage() {
   const contextInspector = useMemo<ThreadContextInspector | null>(() => relayThreadCanControl && !hostScope ? {
     load: options => fetchThreadContext(id, options, relayRouteDeviceId),
     loadSteps: () => fetchThreadContextSteps(id, relayRouteDeviceId),
-    ...(relayThreadIsOwner ? { openSettings: () => openSettingsSection.current?.('resources') } : {}),
+    ...(relayThreadIsOwner ? { openSettings: () => openSettingsSection.current?.('resources'), openUpdate: () => openSettingsSection.current?.('device') } : {}),
   } : null, [hostScope, id, relayRouteDeviceId, relayThreadCanControl, relayThreadIsOwner]);
   // Terminals are the owner's only; no share or grant gets one (docs/account-key-trust.md#sharing).
   const terminalAvailable = terminalPluginEnabled && canUseTerminal(relayAccess, relayDeviceRouteActive);
@@ -4740,7 +4744,7 @@ export function ThreadDetailPage() {
     const turn = await fetchThreadTurnDetail(id, turnId, relayRouteDeviceId);
     setDetail(current => current?.thread.id === id ? {
       ...current,
-      turns: prependTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
+      turns: insertThreadTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
     } : current);
   }, [id, relayRouteDeviceId]);
   // A finished turn's files that are still uncommitted open in this thread's Git panel.
@@ -4763,6 +4767,19 @@ export function ThreadDetailPage() {
     handleOpenWorkspaceFile({ path: changePath(quote.path, changes?.root ?? detail.workspace.absPath), line: quote.startLine ?? line });
     return true;
   };
+  const loadTurnOutline = useCallback(() => fetchThreadTurnOutline(id, relayRouteDeviceId), [id, relayRouteDeviceId]);
+  // A page from anywhere in the history: where the outline jumps to, or a gap.
+  const loadTurnPage = useCallback(async (page: { beforeTurnId?: string; limit: number }) => {
+    const requestRouteKey = routeKey;
+    const loaded = await fetchThreadDetail(id, page, relayRouteDeviceId);
+    if (!caches.isCurrent() || activeRouteRef.current !== requestRouteKey) return;
+    const withPage = (base: ThreadDetailDto) => ({ ...base, turns: insertThreadTurns(base.turns, loaded.turns) });
+    if (detailRef.current?.thread.id === id) {
+      detailRef.current = withPage(detailRef.current);
+      rememberThreadDetail(caches, requestRouteKey, detailRef.current);
+    }
+    setDetail(current => current?.thread.id === id ? withPage(current) : current);
+  }, [caches, id, relayRouteDeviceId, routeKey]);
   const surfaceAdapter = useMemo(
     () => ({
       openThread,
@@ -4773,6 +4790,7 @@ export function ThreadDetailPage() {
       // The selection's second segment is the quick ask; side chats stay in the thread tools.
       ...(quickAskOffered ? { quickAsk: quickAsk.begin } : {}),
       revealTurn: revealQuoteTurn,
+      loadTurnOutline, loadTurnPage,
       ...(relayThreadIsOwner && !['running', 'recovering'].includes(detail?.thread.status ?? '') ? { editTurn: setRewindTurnId } : {}),
       getThreadHref,
       describeThread,
@@ -4801,7 +4819,7 @@ export function ThreadDetailPage() {
     }),
     [
       fileChanges,
-      sendQuotes.menu, revealQuoteTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
+      sendQuotes.menu, revealQuoteTurn, loadTurnOutline, loadTurnPage, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
       canForkAtTurn,
       onForkTurn,
       getCurrentThreadImageAssetUrl,
@@ -4982,7 +5000,7 @@ export function ThreadDetailPage() {
           const source = routeKey;
           void fetchThreadTurnDetail(id, target.turnId, relayRouteDeviceId).then(async turn => {
             if (activeRouteRef.current !== source) return;
-            setDetail(current => current ? { ...current, turns: prependTurns(current.turns.map(existing => existing.id === turn.id ? turn : existing), [turn]) } : current);
+            setDetail(current => current ? { ...current, turns: insertThreadTurns(current.turns.map(existing => existing.id === turn.id ? turn : existing), [turn]) } : current);
             const item = turn.items.find(item => item.id === target.itemId);
             // Compact turn details defer tool output to the item-detail endpoint.
             const text = item?.hasDeferredDetail ? (await fetchThreadHistoryItemDetail(id, item.id)).text : item?.detailText;
@@ -5012,17 +5030,13 @@ export function ThreadDetailPage() {
         inspector: threadInspector.inspector,
         storageFailed: workbenchPresentation.storageFailed,
       }, subscriptionUsage, subscriptionUsageModel, statusActions: detail ? <><ThreadSubagentsControl key={`subagents-${detail.thread.id}`} detail={detail} directory={subagentDirectory} /><UnscopedOnly><ThreadWatchesControl key={`watches-${detail.thread.id}`} thread={detail.thread} />{relayThreadIsOwner && <ThreadSourceLinksControl key={`source-links-${relayRouteDeviceId}:${detail.thread.id}`} threadId={detail.thread.id} deviceId={relayRouteDeviceId} refreshKey={detail.thread.updatedAt} />}</UnscopedOnly><ThreadPluginsControl key={`plugins-${detail.thread.id}`} readOnly={!relayThreadCanControl} {...(relayThreadIsOwner ? {} : { hiddenPluginIds: [TERMINAL_PLUGIN_ID] })} />{relayThreadIsOwner && !hostScope && !detail.thread.sideOfThreadId && <SideChatsControl key={`side-chats-${relayRouteDeviceId ?? 'local'}:${detail.thread.id}`} count={detail.thread.sideChatCount ?? 0} activeId={referenceShown && referenceIsSide ? referenceId : null} load={sideChat.load} onAsk={() => sideChat.ask()} onOpen={thread => { selectSplitThread({ deviceId: null, workspaceId: thread.workspaceId, threadId: thread.id, title: thread.title }); sideChat.bringForward(); }} onDelete={async thread => { await sideChat.remove(thread); setDetail(current => current && current.thread.id === id ? { ...current, thread: { ...current.thread, sideChatCount: Math.max(0, (current.thread.sideChatCount ?? 1) - 1) } } : current); }} />}<WorkbenchThreadPicker deviceId={relayRouteDeviceId} workspaceId={detail.workspace.id} threadId={detail.thread.id} threads={threads} navigationThreads={[...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads]} reference={referenceId ? {deviceId: referenceDevice === 'local' ? null : referenceDevice, threadId:referenceId} : null} splitActive={referenceShown} onSelect={selectSplitThread} onRestore={() => changePresentation({mode:'thread'})} onClose={() => changePresentation({mode:'focus'})} onCollaboration={() => changePresentation({mode:'collaboration'})} /></> : null, renderThreadMenu: (thread, context, row) => <RecentThreadMenu thread={thread} context={context} row={row} currentKey={workbenchNavigation.currentKey} onFavorite={workbenchNavigation.onToggleThreadFavorite} onRenamed={workbenchNavigation.onThreadRenamed} onRemoved={workbenchNavigation.onThreadRemoved} hrefAfterRemoving={workbenchNavigation.hrefAfterRemoving} onNavigate={navigate} />, harnessSessionId: detail?.thread.providerSessionId ?? null, harnessSessionUrl: detail?.thread.providerSessionId && (detail.thread.provider === 'codex' || detail.thread.agentId === 'codex') ? `codex://threads/${encodeURIComponent(detail.thread.providerSessionId)}` : null, activeView: toolsTerminalOpen ? 'shell' : 'chat', terminalEnabled: toolsTerminalAvailable, onViewChange: view => { if (view === 'shell') toggleTerminal(); },
-        ...(fileChanges ? { changes: fileChanges } : {}), toolPanels: [...threadInspector.toolPanels, ...(quickAskOffered && phoneWidth ? [{ id: 'quick-ask', label: translate('workbench.quickAsk'), tooltip: quickAskMark?.label ?? translate('workbench.quickAskOpen'), icon: <MessageCircleQuestion data-icon="quick-ask" />, active: quickAsk.open, onToggle: () => { if (quickAsk.open) quickAsk.close(); else quickAsk.begin(); }, ...(quickAskMark ? { attention: quickAskMark.status } : {}) }] : []), ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigateFromWorkbench, onPrefetchThread: prefetchThread, onSearch: () => setSearchOpen(true), searchOpen, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
-        deviceLabel={relayRouteDeviceId ?? searchLabels.localDevice}
-        allowGlobal={!hostScope && (relayThreadIsOwner || (relayAccess?.scope === 'device' && (relayAccess.threadAccess === 'read' || relayAccess.threadAccess === 'control')))}
-        onNavigate={(match, query) => {
-          const params = new URLSearchParams();
-          if (match.turnId && match.itemId) { params.set('searchTurn', match.turnId); params.set('searchItem', match.itemId); if (query) params.set('searchQuery', query); }
-          navigateFromWorkbench(`${currentThreadHref(match.threadId)}${params.size ? `?${params}` : ''}`);
-        }} turns={detail.turns} open={searchOpen}
-        onOpen={() => setSearchOpen(true)} onClose={() => setSearchOpen(false)}
+        ...(fileChanges ? { changes: fileChanges } : {}), toolPanels: [...threadInspector.toolPanels, ...(quickAskOffered && phoneWidth ? [{ id: 'quick-ask', label: translate('workbench.quickAsk'), tooltip: quickAskMark?.label ?? translate('workbench.quickAskOpen'), icon: <MessageCircleQuestion data-icon="quick-ask" />, active: quickAsk.open, onToggle: () => { if (quickAsk.open) quickAsk.close(); else quickAsk.begin(); }, ...(quickAskMark ? { attention: quickAskMark.status } : {}) }] : []), ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigateFromWorkbench, onPrefetchThread: prefetchThread, ...(newThreadsAllowed ? { onNewThread: () => openNewThread({ workspaceId: detail?.thread.workspaceId ?? null }) } : {}), ...(hostScope ? {} : { onOpenSettings: shellNav?.openSettings }), onSearch: (mode = 'palette') => setSearchMode(mode), searchOpen: searchMode !== null, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
+        deviceLabel={deviceLabel}
+        allowGlobal={!hostScope && (relayThreadIsOwner || searchesDevice(relayAccess, relayDeviceRouteActive))}
+        onNavigate={(match, query) => navigateFromWorkbench(searchHitHref(match, query, relayRouteDeviceId))} turns={detail.turns} open={searchMode !== null} mode={searchMode ?? 'palette'}
+        onOpen={setSearchMode} onClose={() => setSearchMode(null)}
         onSelect={(turns, turnId, itemId, query) => {
-          setDetail(current => current ? { ...current, turns: prependTurns(current.turns.map(turn => {
+          setDetail(current => current ? { ...current, turns: insertThreadTurns(current.turns.map(turn => {
             const full = turns.find(t => t.id === turn.id);
             return full && turn.status !== 'inProgress' ? full : turn;
           }), turns) } : current);

@@ -595,7 +595,11 @@ relying on colour.
   M returned`). Devices appear incrementally as they answer; cached copies stay visible
   dimmed with an `"Updating"` badge until replaced, so values never flash to zero.
   Failed or offline devices appear in the missing-statistics footer count rather than
-  as zeros, and a settled empty range renders a distinct worded empty state.
+  as zeros. When no device has a turn to count, or none can be read, the figures,
+  breakdown and charts give way to one sentence with its next step (`UsageEmpty.tsx`):
+  show all time, clear the origin filter, start a thread, or update the device. With
+  turns but no model price, the cost views link to Model pricing on the account page
+  (`/relay-account#model-pricing`).
 - **Key figures row**: six summary cards (Tokens, Equivalent cost with `≥` when
   unpriced/partial, Turns with success rate, Cache hit rate with savings estimate when
   computable, Average & median turn duration, Parent-agent combined output speed)

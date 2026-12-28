@@ -2268,8 +2268,13 @@ async fn thread_summary(
     Query(query): Query<pockymoe_protocol::ThreadSummaryQuery>,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiErr> {
-    let summary = state.thread_summary(&id, &query).map_err(map_err)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(summary)))
+    let answer = if query.view.as_deref() == Some("glance") {
+        serde_json::to_value(state.thread_glance(&id).map_err(map_err)?)
+    } else {
+        serde_json::to_value(state.thread_summary(&id, &query).map_err(map_err)?)
+    };
+    let answer = answer.map_err(|error| map_err(error.into()))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(answer)))
 }
 
 #[derive(Deserialize)]
@@ -3302,10 +3307,24 @@ async fn revoke_publication(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct ExportTurnsQuery {
+    view: Option<String>,
+}
+
+/// The thread's turns by their prompts: the export picker, or with
+/// `view=outline` the conversation's outline (bounded text, every prompt of a
+/// turn). One path, so whoever may read the thread may read either.
 async fn export_turns(
     Path(id): Path<String>,
+    Query(query): Query<ExportTurnsQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    if query.view.as_deref() == Some("outline") {
+        let turns = state.turn_outline(&id).await.map_err(map_err)?;
+        let total = turns.len();
+        return Ok(Json(json!({ "turns": turns, "totalTurnCount": total })));
+    }
     let options = state.export_turn_options(&id).map_err(map_err)?;
     let total = options.len();
     let turns: Vec<Value> = options

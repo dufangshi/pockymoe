@@ -74,6 +74,8 @@ import type {
   ThreadDetailDto,
   ThreadTurnDto,
   ThreadExportTurnOptionsDto,
+  ThreadOutlineTurnDto,
+  ThreadTurnOutlineDto,
   ThreadHistoryItemDetailDto,
   ThreadWorkspaceFilePreviewDto,
   ThreadWorkspaceTreeNodeDto,
@@ -1695,7 +1697,7 @@ export function searchConversations(query: string, workspaceId: string | undefin
 }
 export function searchThreadMessages(id: string, query: string, signal?: AbortSignal, deviceId?: string | null) {
   return deviceRequest<ConversationSearchResult>(deviceId,
-    `api/threads/${encodeURIComponent(id)}/search?${new URLSearchParams({ q: query, limit: '50' })}`,
+    `api/threads/${encodeURIComponent(id)}/search?${new URLSearchParams({ q: query, limit: '100' })}`,
     { signal: signal ?? null },
   );
 }
@@ -1824,6 +1826,21 @@ export function fetchThreadExportTurns(id: string) {
       cache: 'no-store',
     },
   );
+}
+
+/** Every turn of a thread by its prompts. An older device names each turn by its first prompt only. */
+export async function fetchThreadTurnOutline(id: string, deviceId?: string | null): Promise<ThreadTurnOutlineDto> {
+  const outline = await deviceRequest<{
+    totalTurnCount: number;
+    turns: Array<Omit<ThreadOutlineTurnDto, 'prompts'> & { prompts?: ThreadOutlineTurnDto['prompts']; userPromptPreview?: string }>;
+  }>(deviceId, `api/threads/${id}/export-turns?view=outline`, { cache: 'no-store' });
+  return {
+    totalTurnCount: outline.totalTurnCount,
+    turns: outline.turns.map(({ userPromptPreview, prompts, ...turn }) => ({
+      ...turn,
+      prompts: prompts ?? (userPromptPreview ? [{ itemId: null, text: userPromptPreview, createdAt: turn.startedAt }] : []),
+    })),
+  };
 }
 
 export function fetchThreadShellState(id: string,
