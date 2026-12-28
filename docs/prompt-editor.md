@@ -38,6 +38,29 @@ place: the rough text stays and the tidied text is added again.
 - A host that controls the draft gets it 180 ms after the last change; its echo
   is an acknowledgement and never rolls newer text back (`useComposerDraft`).
 
+## Lists and history while typing
+
+- **`@` lists files.** An `@` that starts a word, with the caret behind it,
+  opens a list from the composer's top edge (`fileMentions.ts`,
+  `useComposerMentions.ts`). The editor keeps the focus and every character; the
+  list only reads the draft and takes ↑, ↓, Enter, Tab and Esc while it has rows.
+  Picking replaces the `@word` by the path relative to the thread's working
+  directory and a space, as plain text: agents read it and the transcript links
+  it. Keys that belong to a composition never reach the list.
+- The names come from `GET /api/threads/{id}/files/search?q=&limit=` on the
+  device (`crates/runtime/src/file_search.rs`), 100 ms after the last letter;
+  an answer to an older query is dropped, and the rows on screen are narrowed
+  locally until the next one comes. The walk follows ignore files, skips
+  `.git` and `node_modules`, does not follow symbolic links, and stops after 1.5 seconds,
+  100,000 files or 300,000 entries (`truncated: true`). A listing is reused for 3
+  to 30 seconds. A recipient of a share needs file access to the thread's
+  workspace and only gets names inside it. A device without the route answers 404
+  and the list never opens there.
+- **↑ in an empty prompt brings back a sent one** (`promptHistory.ts`,
+  `usePromptHistory.ts`): the reader's own prompts of the loaded turns, without
+  their quotes and files. Until its first edit the text is held, not a draft: it is
+  not stored and marks no tab.
+
 ## Recording what a keyboard does
 
 Input problems often happen on one phone with one keyboard and cannot be

@@ -15,6 +15,7 @@ pub mod environment;
 pub mod execution;
 pub mod fake;
 pub mod file_documents;
+pub mod file_search;
 pub mod files;
 pub mod history;
 pub mod host_hooks;

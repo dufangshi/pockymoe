@@ -7,6 +7,7 @@ mod dsh_console;
 mod environments;
 mod export;
 mod file_documents;
+mod file_search;
 mod git_state;
 mod grants;
 mod host_policy;

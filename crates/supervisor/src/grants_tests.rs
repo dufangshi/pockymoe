@@ -1916,6 +1916,95 @@ async fn a_workspace_grant_lists_starts_and_opens_threads_only_in_its_workspace(
         403
     );
 }
+/// The composer's `@` list: names come only from what the caller may read.
+#[tokio::test]
+async fn file_names_stay_inside_the_workspace_a_grant_covers() {
+    let (dir, state, owner, mut g, _r, key, p) = fixture().await;
+    let shared_dir = state.config.workspace_root.join("shared");
+    let elsewhere = dir.path().join("elsewhere");
+    let nested = shared_dir.join("worktrees/feature");
+    for (dir, name) in [
+        (&shared_dir, "shared-cart.js"),
+        (&elsewhere, "hidden-cart.js"),
+        (&nested, "nested-cart.js"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    let ws = state
+        .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
+            abs_path: Some(shared_dir.to_string_lossy().into()),
+            git_url: None,
+            label: Some("Shared".into()),
+        })
+        .unwrap();
+    for (id, worktree) in [
+        ("plain", None),
+        ("worktree", Some(&elsewhere)),
+        ("nested", Some(&nested)),
+    ] {
+        let worktree = worktree.map(|path| path.to_string_lossy().into_owned());
+        state.db.with(|c| { c.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at,worktree_path) VALUES(?1,?2,'codex','ACL','web','idle','now','now',?3)",params![id,ws.id,worktree])?;Ok(())}).unwrap();
+    }
+    let search = |principal: BrowserPrincipal, thread: &'static str| {
+        let state = state.clone();
+        // Each session key belongs to one principal.
+        let key = if principal.is_owner() {
+            crate::owner_trust::tests::session_key()
+        } else {
+            key.clone()
+        };
+        async move {
+            let path = format!("/api/threads/{thread}/files/search?q=cart&limit=5");
+            let (status, body) =
+                request(&state, Some(&principal), &key, "GET", &path, Value::Null).await;
+            let names: Vec<String> = body["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| f["path"].as_str().unwrap().to_owned())
+                .collect();
+            (status, names)
+        }
+    };
+    g.relay_ref.kind = "grant".into();
+    g.scope = "workspace".into();
+    g.thread_id = None;
+    g.workspace_id = Some(ws.id.clone());
+    g.workspace_scope = "all".into();
+    g.thread_access = "control".into();
+    g.workspace_access = "none".into();
+    put(&state.db, &g.grant_id, &g, &owner, owner_trust::now()).unwrap();
+    assert_eq!(search(p.clone(), "plain").await, (403, vec![]));
+    g.workspace_access = "read".into();
+    put(&state.db, &g.grant_id, &g, &owner, owner_trust::now()).unwrap();
+    assert_eq!(
+        search(p.clone(), "plain").await,
+        (
+            200,
+            vec![
+                "shared-cart.js".to_owned(),
+                "worktrees/feature/nested-cart.js".to_owned()
+            ]
+        )
+    );
+    assert_eq!(
+        search(p.clone(), "nested").await,
+        (200, vec!["nested-cart.js".to_owned()])
+    );
+    // A worktree outside the shared workspace gives this caller no names ...
+    assert_eq!(search(p.clone(), "worktree").await, (403, vec![]));
+    // ... but the owner, and a whole-device grant with write, reads there.
+    let hidden = (200, vec!["hidden-cart.js".to_owned()]);
+    assert_eq!(search(owner.clone(), "worktree").await, hidden);
+    g.scope = "device".into();
+    g.workspace_id = None;
+    put(&state.db, &g.grant_id, &g, &owner, owner_trust::now()).unwrap();
+    assert_eq!(search(p.clone(), "worktree").await, (403, vec![]));
+    g.workspace_access = "write".into();
+    put(&state.db, &g.grant_id, &g, &owner, owner_trust::now()).unwrap();
+    assert_eq!(search(p, "worktree").await, hidden);
+}
 #[tokio::test]
 async fn own_profile_grants_are_version_two_with_the_profile_shape() {
     let (_dir, state, owner, g, _r, _key, p) = fixture().await;

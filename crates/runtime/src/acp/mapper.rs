@@ -1379,13 +1379,21 @@ fn plan_item(turn_id: &str, body: &Value) -> Option<ThreadHistoryItemDto> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Some(item(
+    let mut plan = item(
         format!("{turn_id}:plan"),
         ThreadItemKind::Plan,
         text,
         "inProgress",
         turn_id,
-    ))
+    );
+    // The ticked list cannot say which step is being worked on.
+    let steps: Vec<Value> = plan_steps(body)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(step, status)| serde_json::json!({ "step": step, "status": status }))
+        .collect();
+    plan.extra.insert("steps".into(), serde_json::json!(steps));
+    Some(plan)
 }
 
 fn compaction_item(turn_id: &str, body: &Value) -> Option<ThreadHistoryItemDto> {
@@ -1856,6 +1864,11 @@ mod background_wait_tests {
         assert_eq!(
             checklist.plan.as_ref().unwrap()[0],
             ("Write".into(), "in_progress".into())
+        );
+        // The row keeps each step's state: its ticked list has no step in progress.
+        assert_eq!(
+            checklist.items[0].extra["steps"],
+            json!([{"step":"Write","status":"in_progress"},{"step":"Test","status":"pending"}])
         );
         // A subagent's checklist does not replace the conversation's.
         let mut child = items.clone();

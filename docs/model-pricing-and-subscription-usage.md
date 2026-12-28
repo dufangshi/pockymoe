@@ -128,6 +128,16 @@ Switching between parent/child threads, turn completion and WebSocket reconnects
 do not bypass this cache. The Supervisor also shares a five-minute provider cache
 across viewers and serializes refreshes to avoid concurrent upstream requests.
 
+When the pace since a window began would use it up before it resets, the meter
+turns amber with a warning mark and the panel says when it runs out and when it
+comes back. The estimate is linear: usage so far over the time the window has
+been open, at the moment of the reading. Nothing is said before 15% of the window
+(at least 20 minutes) has passed, below 25% used, on a last-known reading, or
+without a window length or reset time. A warning starts when the window would run out at
+least 5% of its length early and stays until the pace lasts to the reset, so it
+does not blink. Times are rounded to five minutes, or to an hour in windows
+longer than a day (`composer/subscriptionPace.ts`).
+
 Temporary failures preserve the last successful observation for at most thirty
 minutes, dimmed and marked `~` / `last known`, without changing its timestamp.
 Retries back off from five to ten, twenty and thirty minutes; a longer upstream

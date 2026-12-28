@@ -542,7 +542,7 @@
 }
 :theme .thread-ui-shell .thread-graph-plan-header p { font-family: var(--plum-display); font-weight: 600; }
 :theme .thread-ui-shell .thread-graph-plan-badge { border-radius: 999px; background: var(--tx-badge); color: var(--tx-badge-fg); border-color: transparent; }
-:theme .thread-ui-shell .thread-graph-plan-step { border-color: var(--theme-border); border-radius: 12px; background: var(--theme-panel); }
+:theme .thread-ui-shell .thread-graph-plan-step:not(.composer-plan-chip *) { border-color: var(--theme-border); border-radius: 12px; background: var(--theme-panel); }
 :theme .thread-ui-shell .thread-graph-plan-status { border-radius: 999px; }
 :theme .thread-ui-shell .thread-graph-plan-status.is-completed { background: color-mix(in srgb, var(--tx-ok) 16%, transparent); color: var(--tx-ok); border-color: transparent; }
 :theme .thread-ui-shell .thread-graph-plan-status.is-running { background: var(--tx-badge); color: var(--tx-badge-fg); border-color: transparent; }

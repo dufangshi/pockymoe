@@ -50,6 +50,8 @@ import { useOptimisticAttachmentPreviews } from './useOptimisticAttachmentPrevie
 import { getInitialThreadFollowTail, ImageFallbackProvider, ImageRecoveryProvider, ImageDiagnosisProvider } from '@pockymoe/thread-ui';
 import { diagnoseChatImage } from '../lib/chatImageDiagnosis';
 import { refreshSubscriptionUsage, useSubscriptionUsage } from './useSubscriptionUsage';
+import { useComposerBranch } from './useComposerBranch';
+import { useThreadFileSearch } from './useThreadFileSearch';
 import { useThreadTabStatus } from '../lib/useThreadTabStatus';
 import { DeviceEncryptionStatus, useConnectionDownShown } from '../components/DeviceEncryptionStatus';
 import { ThreadPublicLinks } from '../components/ThreadPublicLinks';
@@ -78,6 +80,7 @@ import {
   RelayEffectiveAccessDto,
   SupervisorSocketServerEnvelope,
   ThreadDetailDto,
+  ThreadLivePlanDto,
   ThreadHistoryItemDto,
   ThreadDto,
   ThreadEventEnvelope,
@@ -127,7 +130,7 @@ import {
   threadThemeAgentKey,
   type ThreadOpeningMeta,
 } from '@pockymoe/thread-ui';
-import { closeFilesPatch, openFilesPatch, permissionModeOf, usePlugins } from '@pockymoe/thread-ui';
+import { closeFilesPatch, openFilesPatch, permissionModeOf, promptHistoryFromTurns, usePlugins } from '@pockymoe/thread-ui';
 import {
   isInvisibleThreadError,
   sendWasNotAnswered,
@@ -196,6 +199,7 @@ import {
   mergeMonotonicThreadDetail,
   mergePendingRequestIntoDetail,
   mergePendingRequests,
+  latestLivePlan,
   mergeThreadIntoList,
   mergeTurnTokenUsage,
   normalizeGoalHistory,
@@ -704,11 +708,7 @@ export function ThreadDetailPage() {
     useState<AgentBackendManagementSchemaDto | null>(null);
   const [liveOutput, setLiveOutput] = useState('');
   const [backendProgress, setBackendProgress] = useState<{ threadId: string; turnId: string; receivedAt: string } | null>(null);
-  const [livePlan, setLivePlan] = useState<{
-    turnId: string;
-    explanation: string | null;
-    plan: Array<{ step: string; status: string }>;
-  } | null>(null);
+  const [livePlan, setLivePlan] = useState<ThreadLivePlanDto | null>(null);
   const [liveItems, setLiveItems] = useState<
     NonNullable<ThreadDetailDto['liveItems']> | null
   >(null);
@@ -1274,6 +1274,20 @@ export function ThreadDetailPage() {
     webPreview: previews && !hostScope && relayDeviceRouteActive ? { managerOpen: portsOpen, manage: () => setPortsOpen(true), delivery: siteRequest, threadId: id ?? '', clearDelivery: () => setSiteRequest(null) } : undefined,
     closeFiles: () => changePresentation(closeFilesPatch(workbenchPresentation.value)),
   });
+  const composerBranch = useComposerBranch({
+    threadId: detail?.thread.id,
+    deviceId: relayRouteDeviceId,
+    enabled: !hostScope && relayThreadReadsLinkedFiles && !phoneWidth && !gitDeviceOffline,
+    paused: Boolean(detail?.thread.activeTurnId),
+    // The dock may have switched the branch while it was open.
+    refreshKey: `${detail?.thread.updatedAt ?? ''}|${threadInspector.inspector?.id ?? ''}`,
+    onOpen: () => threadInspector.openDock('git'),
+  });
+  const searchFiles = useThreadFileSearch({
+    threadId: detail?.thread.id,
+    deviceId: relayRouteDeviceId,
+    enabled: !hostScope && effectiveWorkspaceAccess !== 'none',
+  });
   const openDshConsoleRef = useRef(threadInspector.openDshConsole);
   openDshConsoleRef.current = threadInspector.openDshConsole;
   const selectSplitThread = useCallback((selection: {deviceId: string | null; workspaceId: string; threadId: string; title: string}) => {
@@ -1631,7 +1645,9 @@ export function ThreadDetailPage() {
         totalTurnCount: nextDetail.totalTurnCount ?? detailRef.current?.totalTurnCount ?? nextDetail.turns.length,
         turns: applyLiveItemTimestampsToTurns(nextDetail.turns, liveItemsRef.current),
       };
-      setLivePlan(nextDetailWithLiveTimestamps.livePlan ?? null);
+      setLivePlan((current) => latestLivePlan(
+        current, nextDetailWithLiveTimestamps.livePlan ?? null, nextDetailWithLiveTimestamps.thread.activeTurnId ?? null,
+      ));
       const mergedTurns = appendLatestTurns(
         previousDetail?.turns ?? [],
         nextDetailWithLiveTimestamps.turns,
@@ -2888,6 +2904,7 @@ export function ThreadDetailPage() {
               ? event.payload.explanation
               : null,
           plan: event.payload.plan as Array<{ step: string; status: string }>,
+          updatedAt: event.timestamp,
         });
       }
     };
@@ -4434,10 +4451,14 @@ export function ThreadDetailPage() {
   const detailRefreshing = Boolean(
     detail && detail.thread.id === id && (!detailFresh || returningToCachedRoute) && !detailRefreshFailed,
   );
+  // The composer's chip follows the running plan; the transcript does not repeat it.
+  const runningPlan = livePlan && livePlan.turnId === detail?.thread.activeTurnId ? livePlan : null;
+  const planInComposer = runningPlan !== null;
   const timelineProps = useMemo<Partial<ThreadTimelineProps>>(
     () => ({
       stateKey: routeKey,
       livePlan,
+      planInComposer,
       liveItems,
       detailRefreshing,
       renderTurnNotification,
@@ -4475,6 +4496,7 @@ export function ThreadDetailPage() {
       liveItems,
       detailRefreshing,
       livePlan,
+      planInComposer,
       backendProgress,
       id,
       relayRouteDeviceId,
@@ -4528,6 +4550,13 @@ export function ThreadDetailPage() {
         draftPrompt: chatDraft.prompt,
         draftAttachments: chatDraft.attachments,
         onDraftChange: setChatDraft,
+        onSearchFiles: searchFiles,
+        // A guest's own prompts carry their account; until it is known, none are offered.
+        promptHistory: () => relayThreadIsOwner || hostScope ? promptHistoryFromTurns(detail.turns)
+          : presentationAccount ? promptHistoryFromTurns(detail.turns, presentationAccount) : [],
+        branch: composerBranch,
+        ...(relayThreadIsOwner && !hostScope && !detail.thread.sideOfThreadId ? { onOpenSideChat: () => sideChat.ask() } : {}),
+        livePlan: runningPlan,
         canInterrupt: Boolean(
           detail.thread.activeTurnId && relayThreadCanControl,
         ),

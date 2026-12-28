@@ -6,6 +6,7 @@ import {
   type ThreadDetailDto,
   type ThreadDto,
   type ThreadHistoryItemDto,
+  type ThreadLivePlanDto,
   type ThreadTurnPriceEstimateDto,
   type ThreadTurnTokenUsageDto,
 } from '@pockymoe/shared';
@@ -759,4 +760,13 @@ export function resolveThreadContextUsage(detail: Pick<ThreadDetailDto, 'thread'
       updatedAt:turn.completedAt ?? turn.startedAt ?? detail.thread.updatedAt };
   }
   return detail.thread.contextUsage;
+}
+
+/** The running turn's plan after a detail answer. A device that does not send the
+    plan in it (older ones, DSH) keeps what its events said, as long as that turn
+    still runs; an answer read before the newest event does not step back. */
+export function latestLivePlan(current: ThreadLivePlanDto | null, answered: ThreadLivePlanDto | null, activeTurnId: string | null) {
+  const running = current && current.turnId === activeTurnId ? current : null;
+  if (!running || !answered || answered.turnId !== running.turnId) return answered ?? running;
+  return Date.parse(answered.updatedAt) >= Date.parse(running.updatedAt) ? answered : running;
 }

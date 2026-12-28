@@ -7,6 +7,7 @@ import {
   mergePendingRequests,
   mergeThreadContextUsage,
   requestIsGone,
+  latestLivePlan,
 } from './threadDetailModel';
 
 const base = { availability: 'available' as const, remainingPercent: 90, tokensInContextWindow: 10, modelContextWindow: 100, updatedAt: '2026-11-01T00:00:00Z' };
@@ -200,5 +201,23 @@ describe('compareThreadDetailFreshness and mergeMonotonicThreadDetail', () => {
 
     const sameTimestampAuth = makeDetail({ updatedAt: '2026-11-01T00:20:00.000Z', totalTurnCount: 2 });
     expect(mergeMonotonicThreadDetail(before, sameTimestampAuth, { authoritative: true }).accepted).toBe(true);
+  });
+});
+
+describe('latestLivePlan', () => {
+  const plan = (turnId: string, updatedAt: string) => ({ turnId, explanation: null, plan: [{ step: 'a', status: 'pending' }], updatedAt });
+  const shown = plan('t1', '2026-12-28T10:00:05.000Z');
+
+  it('keeps the events\' plan of the running turn when the answer has none', () => {
+    expect(latestLivePlan(shown, null, 't1')).toBe(shown);
+    expect(latestLivePlan(shown, null, 't2')).toBeNull();
+    expect(latestLivePlan(shown, null, null)).toBeNull();
+  });
+
+  it('takes the answer unless a newer event was already shown', () => {
+    const older = plan('t1', '2026-12-28T10:00:01.000Z'), newer = plan('t1', '2026-12-28T10:00:09.000Z');
+    expect(latestLivePlan(null, older, 't1')).toBe(older);
+    expect(latestLivePlan(shown, older, 't1')).toBe(shown);
+    expect(latestLivePlan(shown, newer, 't1')).toBe(newer);
   });
 });
