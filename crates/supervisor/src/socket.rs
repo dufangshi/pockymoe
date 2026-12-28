@@ -308,6 +308,8 @@ struct SocketClientState {
     replayed_seq: u64,
     /// Per-shell output receiver, populated only while attached to a terminal.
     shell_rx: Option<tokio::sync::broadcast::Receiver<crate::shells::ShellOutput>>,
+    /// The terminal's folder as last sent; output names it only when it changed.
+    shell_dir: Option<String>,
 }
 
 impl SocketClientState {
@@ -338,6 +340,11 @@ impl SocketClientState {
         });
         if let Some(running) = crate::shells::hub().command_running(&shell.shell_id) {
             payload["isCommandRunning"] = json!(running);
+        }
+        let dir = crate::shells::hub().current_dir(&shell.shell_id);
+        if dir.is_some() && dir != self.shell_dir {
+            payload["cwd"] = json!(dir);
+            self.shell_dir = dir;
         }
         Some(json!({
             "type": "shell.output",
@@ -381,6 +388,7 @@ fn handle_client_message(message: &Value, state: &mut SocketClientState) -> Vec<
             state.viewer_id = Some(viewer_id.clone());
             state.replayed_seq = attachment.seq;
             state.shell_rx = Some(attachment.receiver);
+            state.shell_dir = crate::shells::hub().current_dir(id);
             let mut messages = vec![
                 json!({
                     "type": "shell.connected",
@@ -388,6 +396,7 @@ fn handle_client_message(message: &Value, state: &mut SocketClientState) -> Vec<
                     "timestamp": now_rfc3339(),
                     "payload": {
                         "viewerId": viewer_id,
+                        "cwd": state.shell_dir,
                         "diagnostics": attachment.diagnostics.to_json()
                     }
                 }),
@@ -729,6 +738,20 @@ mod tests {
                 .unwrap_or(0)
                 >= replay["payload"]["ptyBytesRead"].as_u64().unwrap()
         );
+
+        // The terminal's folder comes with the attach, then only when it changes.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                connected["payload"]["cwd"].as_str(),
+                Some(cwd.path().to_str().unwrap())
+            );
+            assert!(live
+                .iter()
+                .all(|message| message["payload"]["cwd"].is_null()));
+            hub.write(&id, "cd /; printf 'moved\\n'\n").unwrap();
+            next_message(&mut state, |message| message["payload"]["cwd"] == "/");
+        }
 
         hub.write(&id, "exit\n").unwrap();
         let exited = next_message(&mut state, |message| message["type"] == "shell.exited");

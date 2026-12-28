@@ -83,8 +83,8 @@ export function FormDialog({
         onFocusOutside={(event) => { if (fromTour(event.target)) event.preventDefault(); }}
         onEscapeKeyDown={(event) => {
           // A terminal in the window owns its keys (ui-principles §19): Esc
-          // goes to the program running there, not to the window.
-          if (busy || (event.target instanceof Element && event.target.closest('.xterm'))) event.preventDefault();
+          // goes to the program running there, or closes its find bar, not the window.
+          if (busy || (event.target instanceof Element && event.target.closest('.xterm, .terminal-find'))) event.preventDefault();
         }}
       >
         <DialogHeader className={meta ? 'text-left' : undefined}>

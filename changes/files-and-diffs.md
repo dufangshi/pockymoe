@@ -15,6 +15,10 @@ New: **Uncommitted changes at a glance.** The tab bar (on a phone, More) shows h
   many lines a thread has uncommitted and opens them in Git.
 New: A finished turn's changed files are a button, and a file that is still
   uncommitted opens in the Git panel from its row.
+New: **Find in the terminal.** Ctrl+F (⌘F on a Mac) or Find in its menu searches the
+  terminal's output.
+New: **File paths and web addresses in the terminal are links.** A click opens the
+  file in the viewer at its line; only files that exist in the workspace are links.
 Changed: In a narrow files panel, opening a file folds the tree away; the button
   in the file's header brings it back beside the file.
 Changed: The file tree no longer lists `.git`, and the pane beside it is called
