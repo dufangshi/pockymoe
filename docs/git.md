@@ -206,7 +206,11 @@ highlighter and theme palette (`syntaxThemeFor`, honoring CSS syntax tokens for
 theme packs), inferred from each file's extension and tokenized per hunk across
 old and new sides separately so multi-line constructs keep accurate grammar
 state while added/removed backgrounds stay intact; visible files highlight first
-and oversized file diffs (>800 lines or >80 KB) are skipped with a note. Diff
+and oversized file diffs (>800 lines or >80 KB) are skipped with a note. In a
+removed line paired with an added one the changed words carry a deeper
+background, the same marks the transcript's edits and the request card show
+(`components/diff/wordMarks.ts` in the shared UI); lines that share less than half
+of their text, very long lines and very large diffs stay without them. Diff
 preferences stay in `pockymoe.git.diff`. Multi-file diffs
 use a sticky per-file header (collapse chevron labelled for that file's diff,
 status letter, path, `+a −d` or Binary, copy path, open file), and renamed files
@@ -219,12 +223,15 @@ turn off `Ignore whitespace`) and hunk headers show the short reason. With wrap
 off, unified diffs scroll horizontally inside the diff box and split columns
 contain their own horizontal scrolling without left/right overlap or page
 scroll. Hover or focus a line gutter's `+` button (click for one line, drag or
-Shift+click for a range, long-press on phones, or drag-select code text) to open
-the **Quote in thread** dialog (`file:N` or `file:N–M`) and **Add to message**
-into the normal composer (`<pockymoe-quotes>`, the dialog's note as the quote's
-comment), confirming arrival in both the diff panel (with a **View message** jump
-on phones) and the composer's highlighted annotations chip, whose list shows the
-quote as `file:line`.
+Shift+click for a range, a tap on the line number on a phone, or drag-select code
+text) to comment on it right under the line. **Add** puts it in the normal
+composer as an annotation (`<pockymoe-quotes>`, a removed line with
+`side="old"`), and it stays under its line, with the same number and actions as
+in the composer's list, until the prompt is sent (**View message** leads to the
+composer on phones). What is being written survives choosing another line and a
+refreshed diff; if its line is gone it moves above the diff. Pressing the
+annotation in the composer comes back to the line. Review comments on a pull
+request are written in the same place.
 
 **History** renders the multi-branch commit graph (`GitGraph`): a collapsible
 worktree overview (**Working directories (worktrees) · N**, persisted in
@@ -264,7 +271,16 @@ branches refreshes the graph.
 
 A turn's file changes are shown in the conversation, on the turn's work line,
 from the harness's file-change items; the line opens the list of files and their
-diffs in place. There is no per-turn view in the Git panel.
+diffs in place. A listed file that still has uncommitted changes in the thread's
+own checkout also offers **View in the Git panel**, which opens the panel at that
+file with everything uncommitted in it, not only that turn's part. There is no
+per-turn view in the Git panel.
+
+While the thread's checkout has uncommitted changes, the end of the desktop tab
+bar shows their size (`+11 −1`; files when no lines can be counted). Pressing it
+opens the Git panel on them. A phone has the same figure as a tile in **More**.
+Both come from `GET /api/threads/:id/git/status`, whose `path`, `additions` and
+`deletions` need a current device.
 
 ### Edit from here
 

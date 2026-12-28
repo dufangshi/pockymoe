@@ -1,5 +1,7 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { ComponentProps } from 'react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
+import { QuoteNotes, QuoteScopeContext, type PromptQuote, type QuoteNote, type QuoteScope } from '@pockymoe/thread-ui';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { formatLineRange, hunkPatches, ReviewPatch } from './ReviewPatch';
 import { parsePatch } from './patch';
@@ -174,94 +176,133 @@ it('addresses Git-quoted UTF-8 paths without changing patch bytes', () => {
   expect(hunkPatches(quoted).get('é.rs')).toEqual([quoted]);
 });
 
-it('quotes a line via the gutter + button, formats single line cleanly, labels destination "Add to message", and confirms arrival', () => {
+/** A conversation's quoting as the page gives it, its composer reduced to a list. */
+function conversation() {
+  const notes = new QuoteNotes();
+  notes.connect(true);
+  let waiting: QuoteNote[] = [];
+  const show = () => notes.publish(waiting = waiting.map((note, index) => ({ ...note, n: String(index + 1) })));
+  const insert = vi.fn((quote: PromptQuote) => {
+    const id = `q${insert.mock.calls.length}`;
+    waiting = [...waiting, {
+      id, n: '', quote,
+      save: comment => { waiting = waiting.map(note => note.id === id ? { ...note, quote: { ...note.quote, comment } } : note); show(); },
+      remove: () => { waiting = waiting.filter(note => note.id !== id); show(); },
+    }];
+    show();
+    return true;
+  });
+  const scope: QuoteScope = { connect: () => () => {}, insert, reveal: vi.fn(), notes };
+  return { scope, insert };
+}
+const inConversation = (scope: QuoteScope, props: Partial<ComponentProps<typeof ReviewPatch>> = {}, text = patch) => (
+  <QuoteScopeContext.Provider value={scope}>
+    <ReviewPatch patch={text} parsed={parsePatch(text)} single={false} onSelect={() => {}} split={false} collapsed={false} area="worktree" write={undefined} busy={false} onReviewQuote={scope.insert} {...props} />
+  </QuoteScopeContext.Provider>
+);
+
+it('writes a comment under its line, where it stays until the prompt is sent', () => {
   setLocale('en');
-  const insert = vi.fn().mockReturnValue(true);
+  const { scope, insert } = conversation();
   const onViewThread = vi.fn();
-  render(
-    <ReviewPatch
-      patch={patch}
-      parsed={parsePatch(patch)}
-      single={false}
-      onSelect={() => {}}
-      split={false}
-      collapsed={false}
-      area="turn"
-      write={undefined}
-      busy={false}
-      onReviewQuote={insert}
-      onViewThread={onViewThread}
-    />,
-  );
+  const { container } = render(inConversation(scope, { onViewThread }));
+  const add = screen.getAllByRole('button', { name: 'Quote line 1 of a.rs in thread' })[1]!;
+  fireEvent.click(add);
+  // No window: the field is under the line, which is marked while it is written.
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const field = screen.getByRole('textbox', { name: 'Quote in thread a.rs:1' });
+  expect(field).toHaveFocus();
+  const row = container.querySelector('[data-text="new"]')!.closest('.thread-git-row')!;
+  expect(row).toHaveAttribute('data-comment-range');
+  expect(row.nextElementSibling).toContainElement(field);
+  fireEvent.change(field, { target: { value: 'Handle malformed input.' } });
+  fireEvent.keyDown(field, { key: 'Enter' });
 
-  // Gutter + affordance opens the Quote in thread dialog for a single line
-  const addLineBtn = screen.getAllByRole('button', { name: 'Quote line 1 of a.rs in thread' })[1]!;
-  fireEvent.click(addLineBtn);
-  const dialog = screen.getByRole('dialog', { name: 'Quote in thread' });
-  expect(dialog).toBeVisible();
-  expect(dialog).toHaveTextContent('a.rs:1');
-  expect(dialog).not.toHaveTextContent('a.rs:1–1');
-  expect(dialog).toHaveTextContent('Adds this code snippet and note to the thread message composer.');
-
-  const textarea = screen.getByPlaceholderText('Write what you want the agent to inspect or change…');
-  expect(textarea).toHaveClass('thread-git-comment-input');
-  fireEvent.change(textarea, { target: { value: 'Handle malformed input.' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Add to message' }));
-
-  expect(insert).toHaveBeenCalledWith(expect.objectContaining({ path: 'a.rs', startLine: 1, endLine: 1, text: 'new', comment: 'Handle malformed input.' }));
-  const notice = screen.getByTestId('git-quote-notice');
-  expect(notice).toHaveTextContent('Added to message (a.rs:1)');
+  expect(insert).toHaveBeenCalledWith(expect.objectContaining({ path: 'a.rs', startLine: 1, endLine: 1, text: 'new', comment: 'Handle malformed input.' }), { keepFocus: true });
+  expect(insert.mock.calls[0]![0]).not.toHaveProperty('side');
+  // Back at the line, ready for the next one.
+  expect(add).toHaveFocus();
+  const note = screen.getByRole('group', { name: 'Quote 1' });
+  expect(row.nextElementSibling).toContainElement(note);
+  expect(note).toHaveTextContent('Handle malformed input.');
   fireEvent.click(screen.getByRole('button', { name: 'View message' }));
-  expect(onViewThread).toHaveBeenCalledTimes(1);
+  expect(onViewThread).toHaveBeenCalledOnce();
+
+  fireEvent.click(within(note).getByRole('button', { name: /comment/i }));
+  const edit = within(note).getByRole('textbox');
+  fireEvent.change(edit, { target: { value: 'Reject it.' } });
+  fireEvent.keyDown(edit, { key: 'Enter' });
+  expect(screen.getByRole('group', { name: 'Quote 1' })).toHaveTextContent('Reject it.');
+  fireEvent.click(within(screen.getByRole('group', { name: 'Quote 1' })).getByRole('button', { name: 'Remove quote 1' }));
+  expect(screen.queryByRole('group', { name: 'Quote 1' })).toBeNull();
 });
 
-it('supports gutter drag multi-line range selection and touch long-press on phones', () => {
+it('says when a comment is about a removed line, on its side of a split diff', () => {
+  setLocale('en');
+  const { scope, insert } = conversation();
+  const { container } = render(inConversation(scope, { split: true }));
+  fireEvent.click(screen.getAllByRole('button', { name: 'Quote line 1 of a.rs in thread' })[0]!);
+  fireEvent.keyDown(screen.getByRole('textbox', { name: 'Quote in thread a.rs:1' }), { key: 'Enter' });
+  // The comment is optional: a line can simply be pointed at.
+  expect(insert.mock.calls[0]![0]).toMatchObject({ side: 'old', text: 'old' });
+  const under = container.querySelectorAll<HTMLElement>('.thread-git-under');
+  expect(under).toHaveLength(1);
+  expect(under[0]!.dataset.side).toBe('old');
+  expect(Number(under[0]!.style.gridRow)).toBe(Number(container.querySelector<HTMLElement>('[data-row-kind="del"]')!.style.gridRow) + 1);
+});
+
+it('keeps what is typed when another line is chosen and when the diff changes under it', () => {
+  setLocale('en');
+  const { scope, insert } = conversation();
+  const { rerender } = render(inConversation(scope));
+  const buttons = screen.getAllByRole('button', { name: 'Quote line 1 of a.rs in thread' });
+  fireEvent.click(buttons[1]!);
+  fireEvent.change(screen.getByRole('textbox', { name: /a\.rs:1/ }), { target: { value: 'half a thought' } });
+  fireEvent.click(buttons[0]!);
+  expect(screen.getByRole('textbox', { name: /a\.rs:1/ })).toHaveValue('half a thought');
+  // The agent rewrote the file: the line is gone, the words are not.
+  const other = patch.replaceAll('a.rs', 'b.rs');
+  rerender(inConversation(scope, {}, other));
+  const field = screen.getByRole('textbox', { name: /a\.rs:1/ });
+  expect(field).toHaveValue('half a thought');
+  expect(field.closest('.thread-git-note-adrift')).toHaveTextContent('a.rs:1');
+  fireEvent.keyDown(field, { key: 'Enter' });
+  expect(insert.mock.calls[0]![0]).toMatchObject({ path: 'a.rs', text: 'old', comment: 'half a thought' });
+});
+
+it('takes a range by dragging the +, and one line by a tap on its number or a long press', () => {
   vi.useFakeTimers();
   try {
     setLocale('en');
     const multiPatch = 'diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n+line one\n+line two\n+line three\n';
-    const insert = vi.fn().mockReturnValue(true);
-    const { container } = render(
-      <ReviewPatch
-        patch={multiPatch}
-        parsed={parsePatch(multiPatch)}
-        single={false}
-        onSelect={() => {}}
-        split={false}
-        collapsed={false}
-        area="worktree"
-        write={undefined}
-        busy={false}
-        onReviewQuote={insert}
-      />,
-    );
+    const { scope } = conversation();
+    const { container } = render(inConversation(scope, {}, multiPatch));
 
-    // Mouse drag from line 1 to line 3 across gutter + button
     const rows = Array.from(container.querySelectorAll('.thread-git-row'));
     const add1 = screen.getByRole('button', { name: 'Quote line 1 of a.rs in thread' });
     fireEvent.pointerDown(add1, { button: 0, pointerType: 'mouse' });
     fireEvent.pointerEnter(rows[2]!);
     fireEvent.pointerUp(window);
-    const dialog = screen.getByRole('dialog', { name: 'Quote in thread' });
-    expect(dialog).toHaveTextContent('a.rs:1–3');
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    const field = screen.getByRole('textbox', { name: 'Quote in thread a.rs:1–3' });
+    expect(rows[2]!.nextElementSibling).toContainElement(field);
+    fireEvent.keyDown(field, { key: 'Escape' });
+    expect(screen.queryByRole('textbox')).toBeNull();
 
-    // Touch long-press on row 2 opens quote dialog after 450ms
+    fireEvent.click(rows[1]!.querySelector('.thread-git-line-num[data-col="new"]')!);
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Quote in thread a.rs:2' }), { key: 'Escape' });
+
     fireEvent.touchStart(rows[1]!, { touches: [{ clientX: 20, clientY: 20 }] });
     act(() => { vi.advanceTimersByTime(500); });
-    const phoneDialog = screen.getByRole('dialog', { name: 'Quote in thread' });
-    expect(phoneDialog).toHaveTextContent('a.rs:2');
+    expect(screen.getByRole('textbox', { name: 'Quote in thread a.rs:2' })).toBeVisible();
   } finally {
     vi.useRealTimers();
   }
 });
 
-it('keeps selected lines when pointer events bubble from the comment dialog', () => {
+it('keeps selected lines when pointer events bubble from the comment being written', () => {
   setLocale('en');
-  const insert = vi.fn().mockReturnValue(true);
-  const { container } = render(
-    <ReviewPatch patch={patch} parsed={parsePatch(patch)} single={false} onSelect={() => {}} split={false} collapsed={false} area="turn" write={undefined} busy={false} onReviewQuote={insert} />,
-  );
+  const { scope, insert } = conversation();
+  const { container } = render(inConversation(scope));
   const line = container.querySelector('[data-kind="add"][data-text="new"]')!;
   const selection = window.getSelection()!;
   const range = document.createRange();
@@ -270,14 +311,62 @@ it('keeps selected lines when pointer events bubble from the comment dialog', ()
   selection.addRange(range);
   fireEvent.mouseUp(line);
   fireEvent.click(screen.getByRole('button', { name: 'Quote in thread' }));
-  selection.removeAllRanges();
-  const comment = screen.getByRole('textbox', { name: 'Comment' });
+  const comment = screen.getByRole('textbox', { name: 'Quote in thread a.rs:1' });
   fireEvent.mouseUp(comment);
   fireEvent.change(comment, { target: { value: 'Handle malformed input.' } });
-  const add = screen.getByRole('button', { name: 'Add to message' });
+  const add = screen.getByRole('button', { name: 'Add' });
   fireEvent.mouseUp(add);
   fireEvent.click(add);
-  expect(insert).toHaveBeenCalledWith(expect.objectContaining({ path: 'a.rs', startLine: 1, endLine: 1, text: 'new', comment: 'Handle malformed input.' }));
+  expect(insert).toHaveBeenCalledWith(expect.objectContaining({ path: 'a.rs', startLine: 1, endLine: 1, text: 'new', comment: 'Handle malformed input.' }), { keepFocus: true });
+});
+
+it('offers nothing to comment with where the conversation has no composer', () => {
+  setLocale('en');
+  const scope: QuoteScope = { connect: () => () => {}, insert: () => false, reveal: vi.fn(), notes: new QuoteNotes() };
+  render(inConversation(scope));
+  expect(screen.queryByRole('button', { name: /Quote line/ })).toBeNull();
+});
+
+it('writes a review comment as prose: Enter is a new line and it cannot be empty', () => {
+  setLocale('en');
+  const onLineComment = vi.fn().mockReturnValue(true);
+  const run = vi.fn();
+  render(<ReviewPatch patch={patch} parsed={parsePatch(patch)} single={false} onSelect={() => {}} split={false} collapsed={false} area="pr" write={undefined} busy={false}
+    onLineComment={onLineComment} commentLabel="Add to review" secondaryComment={{ label: 'Ask agent', run }} />);
+  const open = () => fireEvent.click(screen.getAllByRole('button', { name: 'Comment on line 1 of a.rs' })[1]!);
+  open();
+  const submit = screen.getByRole('button', { name: 'Add to review' });
+  expect(submit).toBeDisabled();
+  const field = screen.getByRole('textbox');
+  fireEvent.change(field, { target: { value: 'Why?' } });
+  fireEvent.keyDown(field, { key: 'Enter' });
+  expect(onLineComment).not.toHaveBeenCalled();
+  fireEvent.keyDown(field, { key: 'Enter', ctrlKey: true });
+  expect(onLineComment).toHaveBeenCalledExactlyOnceWith({ path: 'a.rs', side: 'new', startLine: 1, endLine: 1, text: 'new', comment: 'Why?' });
+  open();
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Explain' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Ask agent' }));
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ comment: 'Explain' }));
+  expect(screen.queryByRole('textbox')).toBeNull();
+});
+
+it('goes to a line once, when it is asked for', () => {
+  setLocale('en');
+  const scrolled: Element[] = [];
+  const original = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function () { scrolled.push(this); };
+  try {
+    const { scope } = conversation();
+    const reveal = { path: 'a.rs', line: 1, side: 'new' as const, key: 7 };
+    const { container, rerender } = render(inConversation(scope, { reveal }));
+    const row = container.querySelector('[data-text="new"]')!.closest('.thread-git-row')!;
+    expect(scrolled).toEqual([row]);
+    expect(row).toHaveAttribute('data-quote-flash');
+    rerender(inConversation(scope, { reveal }));
+    expect(scrolled).toHaveLength(1);
+  } finally {
+    Element.prototype.scrollIntoView = original;
+  }
 });
 
 it('highlights visible code files with syntax tokens and skips oversized diffs with a note', async () => {
@@ -367,5 +456,21 @@ it('sizes line-number columns to the largest line number in each file across 4, 
       'huge.ts': ['6', '6'],
     });
     view.unmount();
+  }
+});
+
+it('deepens only the changed words of paired lines, in unified and split views', () => {
+  setLocale('en');
+  const words = [
+    'diff --git a/src/pay.ts b/src/pay.ts', '--- a/src/pay.ts', '+++ b/src/pay.ts', '@@ -1,3 +1,3 @@',
+    '-const total = price * 0.8;', '+const total = price * 0.9;', '-first', '+completely different', ' keep', '',
+  ].join('\n');
+  for (const split of [false, true]) {
+    const { container, unmount } = render(
+      <ReviewPatch patch={words} parsed={parsePatch(words)} single={false} onSelect={() => {}} split={split} collapsed={false} area="worktree" write={undefined} busy={false} />,
+    );
+    const marks = Array.from(container.querySelectorAll('.diff-word')).map(node => [node.getAttribute('data-side'), node.textContent]);
+    expect(marks).toEqual([['remove', '8'], ['add', '9']]);
+    unmount();
   }
 });

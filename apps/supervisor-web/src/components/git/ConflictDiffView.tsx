@@ -1,5 +1,5 @@
 import { Check, ExternalLink } from 'lucide-react';
-import { PathChip } from '@pockymoe/thread-ui';
+import { ChangeLetter, PathChip } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import { gitText as gt } from '../../lib/gitI18n';
 import type { ConflictBlock, PatchFile } from './patch';
@@ -115,7 +115,7 @@ export function ConflictDiffView({
           <article key={path} className="git-conflict-file" data-path={path}>
             <header className="git-conflict-file-head">
               <div className="git-conflict-file-id">
-                <span className="thread-git-letter" data-change="conflicted" aria-hidden="true">!</span>
+                <ChangeLetter change="conflicted" />
                 {!single && onSelectFile ? (
                   <button
                     type="button"

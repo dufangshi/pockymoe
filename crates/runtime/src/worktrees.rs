@@ -997,6 +997,7 @@ impl Supervisor {
         )?;
         let mut records = out.bytes.split(|b| *b == 0);
         let mut files = Vec::new();
+        let mut untracked = Vec::new();
         while let Some(record) = records.next() {
             if record.len() < 4 {
                 continue;
@@ -1004,6 +1005,9 @@ impl Supervisor {
             let x = record[0] as char;
             let y = record[1] as char;
             let path = String::from_utf8_lossy(&record[3..]);
+            if x == '?' {
+                untracked.push(path.clone().into_owned());
+            }
             let old = if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
                 records
                     .next()
@@ -1013,7 +1017,12 @@ impl Supervisor {
             };
             files.push(json!({"path":path,"indexStatus":x.to_string(),"worktreeStatus":y.to_string(),"originalPath":old}));
         }
-        let mut status = json!({"workingCopyId":copy.id,"branch":copy.branch,"head":copy.head,"files":files,"truncated":out.truncated});
+        let (additions, deletions) = if files.is_empty() {
+            (0, 0)
+        } else {
+            graph::change_totals(Path::new(&copy.path), copy.head.is_some(), &untracked)
+        };
+        let mut status = json!({"workingCopyId":copy.id,"path":copy.path,"branch":copy.branch,"head":copy.head,"files":files,"additions":additions,"deletions":deletions,"truncated":out.truncated});
         self.extend_git_status(&copy, &mut status)?;
         Ok(status)
     }

@@ -768,10 +768,22 @@ A quote still in the prompt offers its comment there (**Add an optional
 comment…**, 🗑, **Cancel** / **Save**; Enter saves, Esc cancels); a sent quote
 shows its comment, if any. On a phone that card sits on top of the composer and
 rides above the keyboard. The mark goes with Esc, a press elsewhere, or when the
-passage scrolls out of view. A quote whose message cannot be shown (a code quote
-from the Git panel, or history that could not be loaded) opens its card instead:
-who said it and in which turn (or the file and lines), the passage, and the
-comment editor while it is still in the prompt.
+passage scrolls out of view. A quote whose message cannot be shown (history that
+could not be loaded) opens its card instead: who said it and in which turn, the
+passage, and the comment editor while it is still in the prompt.
+
+A line of a diff takes a comment the same way, in the Git panel and in the
+finished edits of the conversation: the **+** on the line under the mouse or in
+focus, or its number on a phone, opens the comment right under the line, and it
+waits in the prompt as one more annotation. Shift+click takes several lines. The
+comment stays under its line until the prompt is sent, and pressing it in the
+prompt goes there: to the note in a diff that is open, else to the line in the
+Git panel, else to its card with the file and lines.
+
+**⋯** on an annotation, in the list or under its line, sends it to another
+thread, or all of them at once. The chosen thread opens beside this one and the
+annotations wait in its composer, to be read over and sent there; they leave this
+prompt once they have arrived. They stay here if that thread cannot be opened.
 
 Sent, the passages go first and the prompt keeps a reference where it quotes
 them, so order and position survive and the model cannot take a quote for the
@@ -789,7 +801,8 @@ About [QUOTE 1]: …
 
 A quote's comment is the optional `comment` attribute (`&`, `"`, `<`, `>`
 escaped as entities, a new line as `&#10;`); a code quote adds `path`, `start`
-and `end`. Quotes are numbered in the order the prompt refers to them; one removed
+and `end`, and `side="old"` when the lines are removed ones, numbered as before
+the change. Quotes are numbered in the order the prompt refers to them; one removed
 from the text is not sent. The text is all there is, so history read back from a
 harness, forks, exports and another agent reading the thread see the same quotes
 and comments. The conversation shows the prompt's own words with a numbered mark

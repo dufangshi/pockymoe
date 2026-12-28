@@ -199,8 +199,9 @@
   letter-spacing: 0.01em;
   color: var(--tx-name);
 }
-/* The work summary is a quiet inline text toggle: no pill, no shadow, in any state. */
-:theme .thread-ui-shell .thread-graph-worked-summary > button {
+/* The work summary is a quiet inline text toggle: no pill, no shadow, in any state.
+   Its changed files are a small button of their own (.tlog-files-toggle). */
+:theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle {
   gap: 3px;
   min-height: 28px;
   margin: 0;
@@ -208,24 +209,24 @@
   border-radius: 4px;
   color: var(--theme-fg-muted);
 }
-:theme .thread-ui-shell .thread-graph-worked-summary > button,
-:theme .thread-ui-shell .thread-graph-worked-summary > button:is(:active, :focus-visible, [aria-expanded='true']) {
+:theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle,
+:theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle:is(:active, :focus-visible, [aria-expanded='true']) {
   border: 0;
   background: none;
   box-shadow: none;
 }
 @media (hover: hover) {
-  :theme .thread-ui-shell .thread-graph-worked-summary > button:is(:hover, :active, :focus-visible, [aria-expanded='true']) {
+  :theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle:is(:hover, :active, :focus-visible, [aria-expanded='true']) {
     border: 0;
     background: none;
     box-shadow: none;
   }
 }
 @media (hover: hover) {
-  :theme .thread-ui-shell .thread-graph-worked-summary > button:hover:not(:disabled) { color: var(--theme-fg); }
+  :theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle:hover:not(:disabled) { color: var(--theme-fg); }
 }
-:theme .thread-ui-shell .thread-graph-worked-summary > button:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 2px; }
-:theme .thread-ui-shell .thread-graph-worked-summary > button svg { width: 13px; height: 13px; }
+:theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 2px; }
+:theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle svg { width: 13px; height: 13px; }
 :theme .thread-ui-shell .thread-graph-worked-label { font-size: 12.5px; font-weight: 500; }
 :theme .thread-ui-shell .thread-graph-worked-summary .thread-execution-step-count { color: var(--theme-fg-muted); font-size: 12.5px; font-weight: 400; }
 /* While the agent works, its avatar wears a steady mustard ring. */
@@ -783,7 +784,7 @@
   :theme .thread-ui-shell .thread-graph-worked-summary:has(> .thread-worked-toggle[aria-expanded='true']) .thread-transcript-agent .matter-thread-avatar { width: 22px; height: 22px; }
   :theme .thread-ui-shell .thread-execution-timeline { padding: 4px 6px; border-radius: 14px; }
   /* 44px touch targets for everything a thumb opens. */
-  :theme .thread-ui-shell .thread-graph-worked-summary > button,
+  :theme .thread-ui-shell .thread-graph-worked-summary > .thread-worked-toggle,
   :theme .thread-ui-shell .is-compact-group > .thread-graph-history-group-card > .thread-graph-history-group-toggle,
   :theme .thread-ui-shell .is-compact-group:not(.is-plain-group) > .thread-graph-history-group-card > .thread-graph-history-group-toggle,
   :theme .thread-ui-shell .thread-history-direct-action,

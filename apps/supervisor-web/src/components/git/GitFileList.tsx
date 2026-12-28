@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, Folder, FolderOpen, FolderTree, List, Minus, Plus, Undo2 } from 'lucide-react';
-import { MiddleName } from '@pockymoe/thread-ui';
+import { ChangeLetter, MiddleName } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ManagedObjectMenu, useManagedObjectMenu, type ManagedAction } from '../managed/ManagedObjectMenu';
 import { gitText as gt } from '../../lib/gitI18n';
@@ -50,18 +50,6 @@ export function FileViewToggle({
     </button>
   );
 }
-
-export const CHANGE_LETTER: Record<FileChange, string> = {
-  untracked: 'U',
-  added: 'A',
-  modified: 'M',
-  deleted: 'D',
-  renamed: 'R',
-  copied: 'C',
-  conflicted: '!',
-  typeChanged: 'T',
-  changed: '•',
-};
 
 const baseName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 const dirName = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
@@ -221,7 +209,7 @@ function FileRow({
         onClick={onSelect}
         onKeyDown={onKeyNavigate}
       >
-        <span className="thread-git-letter" data-change={entry.change} aria-hidden="true">{CHANGE_LETTER[entry.change]}</span>
+        <ChangeLetter change={entry.change} />
         <MiddleName name={baseName(entry.path)} className="thread-git-file-name" />
         {entry.originalPath ? (
           <span className="thread-git-file-rename" title={`${entry.originalPath} → ${entry.path}`}>

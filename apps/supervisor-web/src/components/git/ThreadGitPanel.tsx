@@ -23,7 +23,7 @@ import {
   WrapText,
   X,
 } from 'lucide-react';
-import { CopyButton, ErrorMark, MiddleName, PathChip, confirmAsync, formatShortTimestamp, matchesModKey, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { ChangeLetter, CopyButton, ErrorMark, MiddleName, PathChip, confirmAsync, formatShortTimestamp, matchesModKey, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { threadFileLabel } from '../../lib/threadFilesI18n';
 import { ApiError, request } from '../../lib/api';
@@ -84,6 +84,7 @@ import {
 import { parsePatch, patchFileHasConflictMarkers, type PatchFile } from './patch';
 import { ReviewPatch } from './ReviewPatch';
 import { WorkingCopySelectors } from './WorkingCopySelectors';
+import { threadChangesStore } from '../../lib/threadChanges';
 import './thread-git.css';
 import './git-notices.css';
 import './git-diff.css';
@@ -93,7 +94,7 @@ export interface ThreadGitPanelProps {
   onAskAgent?: ((prompt: string) => void) | undefined;
   running?: boolean;
   canWrite?: boolean;
-  onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
+  onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote, options?: import('@pockymoe/thread-ui').InsertQuoteOptions) => boolean) | undefined;
   onViewThread?: (() => void) | undefined;
   onOpenFile?: ((path: string) => void) | undefined;
   onOpenThread?: ((threadId: string) => void) | undefined;
@@ -109,7 +110,8 @@ export interface ThreadGitPanelProps {
   }) => ReactNode) | undefined;
   /** Open the PR view on this pull request (a thread link with `?pr=`). */
   initialPullRequest?: string | undefined;
-  deliveryTarget?: {path:string} | null;
+  /** A file to show among the uncommitted changes, and a line in it. */
+  deliveryTarget?: {path:string; key?: number; at?: { line: number; side: 'old' | 'new' } | undefined} | null;
   deviceId?: string | null | undefined;
   /** True when Relay reports this device offline or realtime connection is down. */
   deviceOffline?: boolean | undefined;
@@ -583,6 +585,15 @@ export function ThreadGitPanel({
       setRevision(value => value + 1);
     }
   }, []);
+
+  // The file tree and the tab bar show the same changes: while this panel follows
+  // the thread's own checkout, its answers are theirs and they ask for nothing.
+  const primaryCopyId = context?.primaryWorkingCopyId ?? null;
+  const changesStore = useMemo(() => threadChangesStore(threadId, deviceId), [threadId, deviceId]);
+  useEffect(() => { if (status) changesStore.publish(status, primaryCopyId); }, [changesStore, status, primaryCopyId]);
+  useEffect(() => (
+    visible && topView !== 'pr' && primaryCopyId && selected === primaryCopyId ? changesStore.hold() : undefined
+  ), [changesStore, visible, topView, selected, primaryCopyId]);
 
   const selectedCopyForWrite = allContextWorkingCopies(context).find(item => item.id === selected);
   const gitWriteState = useGitWrite(threadId, selected, deviceId, running, refresh, {
@@ -1151,6 +1162,8 @@ export function ThreadGitPanel({
   useEffect(() => {
     if (!deliveryTarget) return;
     revealed.current = null;
+    // Links are to the thread's own checkout, whichever one was looked at last.
+    if (primaryExistingCopy) selectCopy(primaryExistingCopy.id);
     setTopView('changes'); setScope({kind:'uncommitted'}); setCommit(null);
     setSelectedFile(null); setOpened(false);
   }, [deliveryTarget]);
@@ -1161,6 +1174,7 @@ export function ThreadGitPanel({
     revealed.current = deliveryTarget;
     setSelectedFile({area:entry.area, path:entry.path}); setOpened(true);
   }, [flatNavigationList, isUncommitted, topView, deliveryTarget]);
+  const revealLine = useMemo(() => deliveryTarget?.at ? { path: deliveryTarget.path, ...deliveryTarget.at, key: deliveryTarget.key ?? 1 } : undefined, [deliveryTarget]);
   const activeFileStat = activeFileEntry?.stat
     ?? (selectedFile && parsed?.files.length === 1 ? parsed.files[0] : undefined);
   const activeOldPath = activeFileEntry?.originalPath
@@ -2370,7 +2384,7 @@ export function ThreadGitPanel({
                                   aria-pressed={selectedRow}
                                   onClick={() => chooseConflicted(entry)}
                                 >
-                                  <span className="thread-git-letter" data-change="conflicted" aria-hidden="true">!</span>
+                                  <ChangeLetter change="conflicted" />
                                   <MiddleName name={baseName(entry.path)} className="thread-git-file-name" />
                                   {dirName(entry.path) ? <MiddleName name={dirName(entry.path)} className="thread-git-file-dir" /> : null}
                                   <span className="thread-git-sr">{gt('conflicted')}</span>
@@ -2737,6 +2751,7 @@ export function ThreadGitPanel({
                             onSelect={path => chooseFromPatch(path, 'index')}
                             onReviewQuote={onReviewQuote}
                             onViewThread={onViewThread}
+                            reveal={revealLine}
                             onOpenFile={onOpenFile}
                             split={Boolean(preferences.split)}
                             collapsed={Boolean(preferences.collapsed)}
@@ -2780,6 +2795,7 @@ export function ThreadGitPanel({
                             onSelect={path => chooseFromPatch(path, 'worktree')}
                             onReviewQuote={onReviewQuote}
                             onViewThread={onViewThread}
+                            reveal={revealLine}
                             onOpenFile={onOpenFile}
                             split={Boolean(preferences.split)}
                             collapsed={Boolean(preferences.collapsed)}
@@ -2824,6 +2840,7 @@ export function ThreadGitPanel({
                     onSelect={chooseFromPatch}
                     onReviewQuote={onReviewQuote}
                     onViewThread={onViewThread}
+                            reveal={revealLine}
                     onOpenFile={onOpenFile}
                     split={Boolean(preferences.split)}
                     collapsed={Boolean(preferences.collapsed)}

@@ -34,6 +34,10 @@ export interface ThreadWorkingContext {
 }
 export interface GitStatus {
   workingCopyId: string;
+  /** Where the checkout is, and its changed lines, staged or not (newer devices). */
+  path?: string | undefined;
+  additions?: number | undefined;
+  deletions?: number | undefined;
   branch: string | null;
   head: string | null;
   headSubject?: string | null | undefined;
