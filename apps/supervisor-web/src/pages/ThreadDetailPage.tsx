@@ -966,7 +966,7 @@ export function ThreadDetailPage() {
   const contextInspector = useMemo<ThreadContextInspector | null>(() => relayThreadCanControl && !hostScope ? {
     load: options => fetchThreadContext(id, options, relayRouteDeviceId),
     loadSteps: () => fetchThreadContextSteps(id, relayRouteDeviceId),
-    ...(relayThreadIsOwner ? { openSettings: () => openSettingsSection.current?.('resources') } : {}),
+    ...(relayThreadIsOwner ? { openSettings: () => openSettingsSection.current?.('resources'), openUpdate: () => openSettingsSection.current?.('device') } : {}),
   } : null, [hostScope, id, relayRouteDeviceId, relayThreadCanControl, relayThreadIsOwner]);
   // Terminals are the owner's only; no share or grant gets one (docs/account-key-trust.md#sharing).
   const terminalAvailable = terminalPluginEnabled && canUseTerminal(relayAccess, relayDeviceRouteActive);

@@ -23,3 +23,6 @@ Fixed: Opening a search result far back in a thread put it above newer parts out
 Changed: **Settings say where they are kept.** The tabs stand under "This browser",
   "Account" and "Device: name". Without a relay, model prices moved to Upstreams and
   the Device tab is now called Supervisor.
+Changed: Usage views with nothing to show say why (no turns in this time, device
+  offline or too old, no model prices) and offer the next step, instead of empty
+  charts and zeros.

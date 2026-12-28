@@ -50,8 +50,8 @@ it('lists only devices with usage, highest first, one page at a time', () => {
 it('explains devices without statistics instead of showing an empty table', () => {
   const onShowAll = vi.fn();
   render(panel([{ deviceId: 'old', name: 'Old' }, { deviceId: 'older', name: 'Older' }], { onShowAll }));
-  expect(document.querySelector('.pd-table-empty')).toHaveTextContent('too old to count usage by time');
-  expect(document.querySelector('.pd-usage-missing')).toHaveTextContent('2 devices have no statistics');
+  expect(screen.getByTestId('usage-empty')).toHaveTextContent('too old to count usage by time');
+  expect(document.querySelector('.pd-breakdown')).toBeNull();
   expect(document.querySelectorAll('.pd-usage-device')).toHaveLength(0);
   fireEvent.click(screen.getByRole('button', { name: 'Show all time' }));
   expect(onShowAll).toHaveBeenCalled();
@@ -71,7 +71,8 @@ it('expands device models before workspaces and explains missing activity model 
   const activity = { since: '2026-11-01', hours: 24, threads: [{ threadId: 't', turns: 1, activeMs: 0, totalMs: 0, tokenUsage: { totalTokens: 1000, inputTokens: 1000, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0 } }] };
   render(panel([{ deviceId: 'old', name: 'Old', activity }], { range: 'all' }));
   fireEvent.click(screen.getByRole('button', { name: 'Old · 1,000 Tokens' }));
-  expect(screen.getByText('This device has no model breakdown')).toBeVisible();
+  expect(screen.getByText(/no model breakdown/)).toBeVisible();
+  expect(screen.getByRole('link', { name: 'Update' })).toHaveAttribute('href', expect.stringContaining('/desktop/devices/old'));
   expect(document.querySelector('.pd-device-models')).toBeNull();
 });
 it('makes a full long model name readable from its Info mark', () => {
@@ -105,13 +106,49 @@ it('shows answered and cached devices immediately with Updating dim state while 
   expect(screen.getAllByText('Updating').length).toBeGreaterThanOrEqual(1);
   expect(document.querySelector('.pd-usage-missing')).toBeNull();
 });
-it('shows a distinct worded empty state when settled devices have zero usage in the range', () => {
-  const empty = usageSource('a', 0);
-  render(panel([empty], {
-    loading: { total: 1, done: 1, pendingIds: new Set(), pendingNames: [], refreshingIds: new Set() },
-  }));
-  expect(screen.getByTestId('usage-empty')).toBeVisible();
-  expect(screen.getByTestId('usage-empty')).toHaveTextContent('No recorded usage in this range');
+it('says why nothing is counted, offers the next step and leaves the charts out', () => {
+  const zero = usageSource('a', 0);
+  const next = { onShowAll: vi.fn(), onAllOrigins: vi.fn(), onNewThread: vi.fn(), onOpenUpdateAll: vi.fn() };
+  const view = render(panel([zero], { ...next, children: <p>charts</p> }));
+  const note = () => screen.getByTestId('usage-empty');
+  expect(note()).toHaveTextContent('No turns ran in this time.');
+  expect(screen.queryByText('charts')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Show all time' }));
+  expect(next.onShowAll).toHaveBeenCalledTimes(1);
+
+  view.rerender(panel([zero], { ...next, range: 'all' }));
+  expect(note()).toHaveTextContent('No turns yet.');
+  fireEvent.click(screen.getByRole('button', { name: 'New thread' }));
+  expect(next.onNewThread).toHaveBeenCalledTimes(1);
+
+  view.rerender(panel([{ ...zero, summary: { ...zero.summary, origin: 'guest' as const } }], { ...next, origin: 'guest' }));
+  expect(note()).toHaveTextContent('No turns started by “Guest”');
+  fireEvent.click(screen.getByRole('button', { name: 'All origins' }));
+  expect(next.onAllOrigins).toHaveBeenCalledTimes(1);
+
+  view.rerender(panel([{ deviceId: 'a', name: 'A', connected: false }], next));
+  expect(note()).toHaveTextContent('The device is offline');
+  expect(screen.queryByRole('button', { name: 'Update all' })).toBeNull();
+
+  view.rerender(panel([{ deviceId: 'a', name: 'A', connected: true }], next));
+  expect(screen.getByRole('link', { name: 'Update' })).toHaveAttribute('href', expect.stringContaining('/desktop/devices/a'));
+
+  view.rerender(panel([{ deviceId: 'a', name: 'A', connected: true }, { deviceId: 'b', name: 'B', connected: false }], next));
+  fireEvent.click(screen.getByRole('button', { name: 'Update all' }));
+  expect(next.onOpenUpdateAll).toHaveBeenCalledTimes(1);
+
+  view.rerender(panel([usageSource('a', 100)], { children: <p>charts</p> }));
+  expect(screen.queryByTestId('usage-empty')).toBeNull();
+  expect(screen.getByText('charts')).toBeVisible();
+});
+it('names the missing breakdown, and links to prices when none of the models has one', () => {
+  const source = usageSource('a', 1000);
+  source.summary.totals.costUsd = null; source.summary.byAgent = [];
+  source.summary.byModel = [{ model: 'local-model', turns: 1, tokens: 1000, costUsd: null }];
+  render(panel([source], { metric: 'cost' }));
+  expect(screen.getByRole('link', { name: 'Set model prices' })).toHaveAttribute('href', '/relay-account#model-pricing');
+  fireEvent.click(screen.getByRole('button', { name: 'Agent' }));
+  expect(document.querySelector('.pd-table-empty')).toHaveTextContent('1 turn has no recorded Agent.');
 });
 it('switches breakdown dimensions, expands rolled-up thread delegates with model chips, sorts, searches and opens detail card', () => {
   const updated = usageSource('u', 15000);
