@@ -308,6 +308,7 @@ async fn filters_intersect_then_keep_newest_unicode_suffix() {
         recent_seconds: Some(2),
         turns: Some(2),
         max_chars: Some(5),
+        view: None,
     };
     let summary = s.thread_summary_at(&id, &q, now).unwrap();
     assert_eq!(texts(&summary), ["🙂e\u{301}", "尾🦀"]);
@@ -1307,4 +1308,51 @@ async fn summary_view_rejects_turn_reads_offsets_and_large_limits() {
         summary_view(&s, &id, Some(50), None)["turns"][0]["messages"][0]["text"],
         "hello"
     );
+}
+
+#[tokio::test]
+async fn a_glance_reads_the_newest_answer_changes_and_branch() {
+    let (dir, s, id) = fixture().await;
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let empty = s.thread_glance(&id).unwrap();
+    assert_eq!(empty.model.as_deref(), Some("default"));
+    assert_eq!(empty.branch.as_deref(), Some("main"));
+    assert_eq!((empty.answer, empty.changes), (None, None));
+
+    turn(&s, &id, "t1", 1, None, Some("fix it"));
+    let edit = |turn_id: &str, item_id: &str, status: &str, file: &str, added: u64| {
+        item(
+            &s,
+            &id,
+            turn_id,
+            item_id,
+            "fileChange",
+            file,
+            None,
+            json!({"status": status, "changedFiles": 1, "addedLines": added, "removedLines": 2}),
+        )
+    };
+    edit("t1", "e1", "completed", "a.rs", 5);
+    edit("t1", "e2", "completed", "a.rs", 1);
+    edit("t1", "e3", "failed", "b.rs", 90);
+    let long = format!("{}The end.", "x".repeat(2000));
+    item(&s, &id, "t1", "a1", "agentMessage", &long, None, json!({}));
+    // A later turn that only asks, or whose edit still waits, hides neither.
+    turn(&s, &id, "t2", 2, None, Some("and now?"));
+    edit("t2", "e4", "pending", "c.rs", 7);
+    let glance = s.thread_glance(&id).unwrap();
+    let changes = glance.changes.unwrap();
+    assert_eq!(
+        (
+            changes.changed_files,
+            changes.added_lines,
+            changes.removed_lines
+        ),
+        (1, 6, 4)
+    );
+    let answer = glance.answer.unwrap();
+    assert_eq!(answer.chars().count(), 1200);
+    assert!(answer.ends_with("The end."));
+    assert!(s.thread_glance("missing").is_err());
 }

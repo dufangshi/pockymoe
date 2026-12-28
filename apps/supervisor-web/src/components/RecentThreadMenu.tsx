@@ -4,13 +4,29 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, ExternalLink, MoreHorizontal, Pencil, Share2, Star, Trash2, TriangleAlert, X } from 'lucide-react';
-import type { ThreadDetailDto } from '@pockymoe/shared';
-import { copyText, useMenuKeyboard, type ThreadMenuContext, type ThreadRowActions, type WorkbenchThread } from '@pockymoe/thread-ui';
+import type { ThreadDetailDto, ThreadGlanceDto } from '@pockymoe/shared';
+import { copyText, StatusMark, ThreadGlanceDetails, navigationStatusLabel, useMenuKeyboard, type ThreadMenuContext, type ThreadRowActions, type WorkbenchThread } from '@pockymoe/thread-ui';
 import { fetchRelayAccess, isInvisibleThreadError, relayModeActive, request } from '../lib/api';
 import { RenameDialog } from './RenameDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ThreadShareDialog } from './ThreadShareDialog';
 import { threadsHref } from '../lib/relayRoutes';
+import { loadThreadGlance } from '../lib/threadGlance';
+
+/** What the desktop shows in a row's hover card (`ThreadGlanceCards`), where nothing
+    hovers. Its room is held from the start: the items below stay under the finger. */
+function MenuGlance({ thread }: { thread: WorkbenchThread }) {
+  const [glance, setGlance] = useState<ThreadGlanceDto | null>(null);
+  useEffect(() => {
+    let current = true;
+    void loadThreadGlance(thread.key, thread.status).then(value => { if (current) setGlance(value); }, () => undefined);
+    return () => { current = false; };
+  }, [thread.key, thread.status]);
+  return <div className="recent-thread-menu-glance" role="presentation">
+    <div className="thread-glance-line"><StatusMark status={thread.status} label="" /><span>{[navigationStatusLabel(thread.status), thread.subtitle].filter(Boolean).join(' · ')}</span></div>
+    {glance ? <ThreadGlanceDetails glance={glance} /> : null}
+  </div>;
+}
 
 /** A thread's menu. With `context` it opens where the thread was right-clicked
     (a tab or a row), has no ⋯ button of its own, and reports when it is done.
@@ -133,6 +149,7 @@ export function RecentThreadMenu({ thread, onFavorite, onRenamed, onRemoved, onN
     {/* A menu (ui-principles §3): menu items, arrow keys, Esc returns focus. */}
     {position && createPortal(<div ref={menu} role="menu" aria-label={translate("workbench.threadActions", { value1: thread.title })} className="recent-thread-menu" style={{ left: position.left, top: position.top - lift }}>
       <p className="recent-thread-menu-title" role="presentation">{thread.title}</p>
+      {!context && window.matchMedia?.('(max-width: 639px), (hover: none)').matches ? <MenuGlance thread={thread} /> : null}
       <button role="menuitem" disabled={busy} onClick={async () => { setBusy(true); try { await onFavorite(thread.key); setPosition(null); } finally { setBusy(false); } }}><Star data-icon="shortcut" size={15} fill={thread.favorite ? 'currentColor' : 'none'} />{thread.favorite ? translate("workbench.unstarThread") : translate("workbench.starThread")}</button>
       <button role="menuitem" onClick={() => { setPosition(null); onNavigate(thread.href); }}><ExternalLink data-icon="open" size={15} />{translate("workbench.openThread")}</button>
       {/* Labelled, so an agent it is pasted to knows what it is (the Pockymoe

@@ -182,6 +182,10 @@
 .recent-thread-menu > p { padding: 8px; font-size: 11px; line-height: 1.5; color: var(--theme-fg-muted); }
 /* Up to two lines of the title, so threads with one prefix stay apart. */
 .recent-thread-menu > .recent-thread-menu-title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; font-weight: 600; color: var(--theme-fg); border-bottom: 1px solid var(--theme-border); margin-bottom: 4px; }
+.recent-thread-menu > .recent-thread-menu-title:has(+ .recent-thread-menu-glance) { padding-bottom: 4px; border-bottom: 0; margin-bottom: 0; }
+.recent-thread-menu-glance { display: flex; flex-direction: column; gap: 4px; min-height: 106px; padding: 0 8px 8px; border-bottom: 1px solid var(--theme-border); margin-bottom: 4px; }
+.recent-thread-menu-glance > .thread-glance-line:not(:first-child) { font-size: 11.5px; }
+.recent-thread-menu-glance > .thread-glance-answer { border-top: 0; padding-top: 0; font-size: 11.5px; line-height: 17px; -webkit-line-clamp: 2; }
 @media (max-width: 639px) {
   .product-page-header.product-page-header { padding-block: 20px 16px; }
   .product-page .product-row { padding: 14px 12px; }

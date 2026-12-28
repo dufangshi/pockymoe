@@ -196,6 +196,12 @@ async fn thread_summary_http_returns_public_chronology_and_rejects_bad_queries()
             "{query}"
         );
     }
+    let glance = json(&client, client.get(format!("{endpoint}?view=glance"))).await;
+    assert!(
+        glance["answer"].as_str().unwrap().ends_with("中🙂final"),
+        "{glance}"
+    );
+    assert_eq!(glance["model"], "ios-e2e-stream");
     assert_eq!(
         client
             .get(format!("{base}/api/threads/not-found/summary"))

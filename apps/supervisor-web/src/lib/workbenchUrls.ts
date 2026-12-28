@@ -1,10 +1,12 @@
 import type { MatterWorkbenchOptions } from '@pockymoe/thread-ui';
+import { loadThreadGlance } from './threadGlance';
 import { appPathname, appUrl } from './webBase';
 
 // Shared components render plain anchors. Supply browser hrefs at the host
 // boundary, then turn callbacks back into logical React Router destinations.
 export function workbenchUrls(options: MatterWorkbenchOptions): MatterWorkbenchOptions {
   return {
+    loadThreadGlance,
     ...options,
     threads: options.threads.map(thread => ({ ...thread, href: appUrl(thread.href) })),
     ...(options.workspaceThreads ? {

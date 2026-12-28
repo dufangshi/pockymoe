@@ -2258,8 +2258,13 @@ async fn thread_summary(
     Query(query): Query<pockymoe_protocol::ThreadSummaryQuery>,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiErr> {
-    let summary = state.thread_summary(&id, &query).map_err(map_err)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(summary)))
+    let answer = if query.view.as_deref() == Some("glance") {
+        serde_json::to_value(state.thread_glance(&id).map_err(map_err)?)
+    } else {
+        serde_json::to_value(state.thread_summary(&id, &query).map_err(map_err)?)
+    };
+    let answer = answer.map_err(|error| map_err(error.into()))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(answer)))
 }
 
 #[derive(Deserialize)]

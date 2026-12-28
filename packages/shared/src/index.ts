@@ -2051,6 +2051,18 @@ export interface ThreadExportTurnOptionsDto {
   totalTurnCount: number;
 }
 
+/** `GET /api/threads/{id}/summary?view=glance`: what a thread list says beyond the row. */
+export interface ThreadGlanceDto {
+  model: string | null;
+  reasoningEffort: string | null;
+  /** The branch checked out where the thread works. */
+  branch?: string;
+  /** The end of the newest answer. */
+  answer?: string;
+  /** The file changes of the newest turn that has any. */
+  changes?: { changedFiles: number; addedLines: number; removedLines: number };
+}
+
 /** One user message of a turn, by its first words (`export-turns?view=outline`). */
 export interface ThreadOutlinePromptDto {
   /** Null from a device that names only the turn. */

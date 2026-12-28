@@ -16,16 +16,16 @@ it('opens the conversation from the row and keeps its agents folded', () => {
   const { onOpen } = setup();
   fireEvent.click(screen.getByRole('link', { name: /app/ }));
   expect(onOpen).toHaveBeenCalledWith('mac:root');
-  expect(screen.queryByTitle('terminal')).toBeNull();
+  expect(screen.queryByRole('link', { name: /terminal/ })).toBeNull();
 });
 it('folds agent threads from the chevron without navigating', () => {
   const { onOpen } = setup();
   const toggle = screen.getByRole('button', { expanded: false });
   fireEvent.click(toggle);
-  expect(screen.getByTitle('terminal')).toBeTruthy();
+  expect(screen.getByRole('link', { name: /terminal/ })).toBeTruthy();
   expect(toggle.getAttribute('aria-expanded')).toBe('true');
   expect(onOpen).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByTitle('terminal'));
+  fireEvent.click(screen.getByRole('link', { name: /terminal/ }));
   expect(onOpen).toHaveBeenCalledWith('mac:child');
 });
 it('leaves a modified click to the browser and gives the conversation its menu', () => {

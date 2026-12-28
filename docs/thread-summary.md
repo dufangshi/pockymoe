@@ -133,3 +133,15 @@ read only its authorized thread group, using the same lineage rules as other
 thread reads. Workspace/device grants keep their existing scope. It grants no
 additional access to workspaces, harness sessions, other threads, or control
 operations; the relay and Supervisor use the same route authorization rules.
+
+## Glance
+
+`GET /api/threads/{id}/summary?view=glance` answers what a thread list shows about
+one row: `model`, `reasoningEffort`, `branch` (the branch checked out where the
+thread works, read from its `HEAD` file), `answer` (the end of the newest answer,
+at most 1,200 characters) and `changes` (`changedFiles`, `addedLines` and
+`removedLines` of the newest of the last five turns that changed files; failed and
+unfinished edits do not count). Fields that are not known are absent. It reads the
+journal and one small file: no harness starts and no git process runs. The other
+parameters are ignored. Older Supervisors answer 400; the Web then reads the end
+of the last answer from the plain summary.
