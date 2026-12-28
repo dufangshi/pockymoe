@@ -559,8 +559,9 @@ test('background wake replaces its waiting anchor and continues within the same 
   const usageBox = (await usage.boundingBox())!;
   const inputBox = (await input.boundingBox())!;
   expect(usageBox.y).toBeGreaterThanOrEqual(inputBox.y + inputBox.height);
-  const navigationBox = (await page.locator('.thread-jump-nav').boundingBox())!;
-  expect(inputBox.y - navigationBox.y - navigationBox.height).toBeLessThan(18);
+  // No arrows while the whole conversation is in view.
+  const navigationBox = await page.locator('.thread-jump-nav').boundingBox();
+  if (navigationBox) expect(inputBox.y - navigationBox.y - navigationBox.height).toBeLessThan(18);
   expect(usageBox.height).toBeLessThanOrEqual(16);
   if (testInfo.project.name === 'mobile-chromium') await usage.tap();
   else await usage.click();

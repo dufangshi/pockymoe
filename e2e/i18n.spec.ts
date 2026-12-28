@@ -61,7 +61,7 @@ test('language switch synchronizes host and shared workbench, preserves draft, f
   await page.getByRole('combobox', { name: '搜索消息', exact: true }).fill('English user title');
   const localizedResults = page.getByRole('listbox', { name: '匹配消息', exact: true });
   await expect(localizedResults.getByRole('option')).toHaveCount(1);
-  await expect(localizedResults).toContainText('标题');
+  await expect(localizedResults).toContainText('线程');
   await page.getByRole('button', { name: '关闭搜索', exact: true }).click();
   await page.getByRole('button', { name: '打开设置', exact: true }).click();
   await page.getByRole('tab', { name: '偏好设置', exact: true }).click();
@@ -70,8 +70,8 @@ test('language switch synchronizes host and shared workbench, preserves draft, f
   await expect(page.getByRole('tab', { name: 'Preferences', exact: true })).toBeVisible();
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Search thread', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Search scope: This workspace', exact: true })).toBeVisible();
-  await expect(page.getByRole('listbox', { name: 'Matching messages', exact: true })).toContainText('Title');
+  await expect(page.getByRole('button', { name: 'Search scope: This device', exact: true })).toBeVisible();
+  await expect(page.getByRole('listbox', { name: 'Matching messages', exact: true })).toContainText('Actions');
   await page.getByRole('button', { name: 'Close search', exact: true }).click();
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');

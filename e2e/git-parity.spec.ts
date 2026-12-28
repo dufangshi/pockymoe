@@ -1710,7 +1710,8 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   // 1. G2-04 & G2-11 & G2-13: Single repo & single dir healthy dirty state (560px dock)
   await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
   const singleDesktopH = await measureHeaderStack();
-  expect(singleDesktopH).toBeLessThanOrEqual(230);
+  // The commit box sits above the files.
+  expect(singleDesktopH).toBeLessThanOrEqual(345);
 
   // Merged dock header: one row, no CSS order backwards jump on Tab (G2-13)
   const dockHeader = inspector.locator('> header');
@@ -1722,10 +1723,10 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   const closeBox = (await closeBtn.boundingBox())!;
   expect(Math.abs(gitSwitchBox.y - closeBox.y)).toBeLessThanOrEqual(8);
   expect(closeBox.x).toBeGreaterThan(gitSwitchBox.x);
-  // Tab through dock header controls: Git -> Environments -> Schedules -> Close stays on one row (no 44px jump)
+  // The views are one Tab stop, then the dock's own buttons: all on one row (no 44px jump)
   await gitSwitchBtn.focus();
   let prevBox = gitSwitchBox;
-  for (let step = 0; step < 3; step += 1) {
+  for (let step = 0; step < 4 && !await closeBtn.evaluate(node => node === document.activeElement); step += 1) {
     await page.keyboard.press('Tab');
     const focusedBox = await page.evaluate(() => {
       const el = document.activeElement as HTMLElement | null;
@@ -1783,7 +1784,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   await page.reload();
   await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
   const multiDesktopH = await measureHeaderStack();
-  expect(multiDesktopH).toBeLessThanOrEqual(230);
+  expect(multiDesktopH).toBeLessThanOrEqual(345);
 
   // Switch to 390px phone: <= 270px AND two triggers have DISTINCT visible text ("仓库 acme-app" vs "目录 acme-app")
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1806,7 +1807,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   await expect(conflictNotice).toBeVisible();
   await expect(dock.locator('.thread-git-action-line')).toHaveCount(0);
   const conflictDesktopH = await measureHeaderStack();
-  expect(conflictDesktopH).toBeLessThanOrEqual(285);
+  expect(conflictDesktopH).toBeLessThanOrEqual(410);
   await expect(dock.locator('[data-action-tone="primary"]')).toHaveCount(1);
   // Click Mark as resolved while markers remain -> refusal dialog opens, Cancel does not stage, Mark anyway stages
   await dock.getByTestId('git-conflict-diff').getByRole('button', { name: '将 docs/guide.md 标记为已解决' }).click();
@@ -1842,7 +1843,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
       effective: document.documentElement.getAttribute('data-theme-effective'),
     }))).toEqual({ preset: theme, effective: mode });
     await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
-    expect(await measureHeaderStack()).toBeLessThanOrEqual(230);
+    expect(await measureHeaderStack()).toBeLessThanOrEqual(345);
     await page.screenshot({ path: `${shots}/r3-dirty-${theme}-${mode}-560.png` });
 
     await page.setViewportSize({ width: 390, height: 844 });

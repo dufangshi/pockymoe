@@ -119,19 +119,20 @@ test('a growing draft does not keep scrolling the conversation after typing stop
   await expect(scroll).toContainText('Paragraph 8');
   await editor.fill('First line');
   await expect(page.getByTestId('chat-composer')).toHaveAttribute('data-composer-layout', 'expanded');
-  await expect(navigation).toBeVisible();
+  // All of it is in view: there is nowhere to jump to.
+  await expect(navigation).toBeHidden();
   const extraLines = 4;
   const height = await editor.evaluate(async (node, lines) => {
     await document.fonts.ready;
     const end = document.querySelector('[data-timeline-turn]')!.getBoundingClientRect().bottom;
-    const strip = document.querySelector('.thread-jump-latest-cluster')!.getBoundingClientRect().top;
+    // Where the turn arrows appear, just above the composer.
+    const strip = document.querySelector('[data-testid="chat-composer"] [data-slot="input-group"]')!.getBoundingClientRect().top - 34;
     return Math.round(innerHeight + end - strip + lines * parseFloat(getComputedStyle(node).lineHeight));
   }, extraLines);
   await page.setViewportSize({ width: 1280, height });
   await expect.poll(() => scroll.evaluate(node => node.scrollTop)).toBe(0);
   await editor.press('End');
   await page.keyboard.insertText('\nMore text'.repeat(extraLines));
-  await expect(navigation).toBeHidden();
   const samples = await scroll.evaluate(async node => {
     const offsets = [];
     for (let frame = 0; frame < 24; frame++) {

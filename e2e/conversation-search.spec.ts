@@ -47,7 +47,9 @@ for (const preset of ['classic', 'plum-pocket'] as const) test(`topbar search qu
   if (await later.isVisible({ timeout: 3000 }).catch(() => false)) await later.click();
   await expect(page.locator(`[data-turn-id="${id}-search-0"]`)).toHaveCount(0);
   if (testInfo.project.name === 'mobile-chromium') await page.setViewportSize({ width: 320, height: 720 });
-  await page.getByRole('button', { name: 'Search thread', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toBeVisible();
+  // Mod+F finds in the open thread; the button opens the search over the device.
+  await page.keyboard.press('ControlOrMeta+f');
   const input = page.getByRole('combobox', { name: 'Search messages' });
   await expect(input).toBeFocused();
   expect(searches).toHaveLength(0);
@@ -76,7 +78,7 @@ for (const preset of ['classic', 'plum-pocket'] as const) test(`topbar search qu
   await page.screenshot({ path: testInfo.outputPath(`topbar-search-${preset}.png`) });
   await input.press('Escape');
   await expect(page.getByRole('button', { name: 'Search thread', exact: true })).toBeFocused();
-  await page.getByRole('button', { name: 'Search thread', exact: true }).click();
+  await page.keyboard.press('ControlOrMeta+f');
   await expect(result).toBeVisible();
   expect(searches).toHaveLength(1);
   await input.press('Enter');
@@ -84,7 +86,9 @@ for (const preset of ['classic', 'plum-pocket'] as const) test(`topbar search qu
   await expect(message).toBeVisible();
   expect(hydrations).toHaveLength(1);
   expect(hydrations[0]).toContain(`/${id}-search-0/detail`);
-  await expect(input).toHaveCount(0);
+  // At a hit the bar stays, to step to the next one; its list folds away.
+  await expect(page.locator('.workbench-search-dropdown')).toHaveCount(0);
+  await expect(input).toBeVisible();
   await expect.poll(async () => message.evaluate(element => {
     const box = element.getBoundingClientRect();
     const viewport = document.querySelector('.thread-graph-scroll-container')!.getBoundingClientRect();

@@ -241,7 +241,10 @@ test('live transcript retains the latest narration and command without advancing
     await page.goto(`/threads/${id}`);
     await page.getByRole('textbox', { name: 'Prompt' }).fill(`${prompt} (live)`);
     await page.getByRole('button', { name: 'Send Prompt', exact: true }).click();
-    const plan = page.locator('.tlog-plan');
+    // The running plan is a chip over the composer; it opens on request.
+    const plan = page.locator('.composer-plan-chip');
+    await expect(plan).toContainText('1/3');
+    await plan.locator('.composer-plan-chip-head').click();
     await expect(plan.locator('.tlog-plan-step')).toHaveCount(3);
     expect(plans.at(-1)?.map(step => step.status)).toEqual(['completed', 'inProgress', 'pending']);
     await expect(page.getByText("One durable-queue test still fails because of the fixture path; I'll fix that next.", { exact: true })).toBeVisible();

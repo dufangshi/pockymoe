@@ -42,6 +42,8 @@ test.describe('Phase 2 acceptance', () => {
 
     await page.locator('.matter-workspace-intro').getByRole('button', { name: 'New thread', exact: true }).click();
     const threadWindow = page.getByTestId('create-thread-dialog');
+    // The prompt comes first; the title is under "More".
+    await threadWindow.locator('.new-thread-more').click();
     await threadWindow.getByLabel('Title').fill(`${workspaceName} thread`);
     await threadWindow.getByRole('button', { name: 'New thread' }).click();
 
@@ -56,7 +58,7 @@ test.describe('Phase 2 acceptance', () => {
     await expect(page.getByText('hello', { exact: true })).toBeVisible({
       timeout: 30_000,
     });
-    await expect(page.getByText('Showing 1 of 1 turns')).toBeVisible({
+    await expect(page.locator('[data-timeline-turn]')).toHaveCount(1, {
       timeout: 30_000,
     });
     await page.getByRole('textbox', { name: 'Prompt' }).fill('A follow-up draft');
