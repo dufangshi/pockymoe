@@ -1,0 +1,50 @@
+.port-manager {
+  container-type: inline-size;
+  min-width: 0;
+  width: 100%;
+  font-size: 13px;
+  color: var(--theme-fg);
+}
+.port-create { display: grid; grid-template-columns: minmax(6rem, 1fr) 2fr auto; gap: 8px; margin-bottom: 12px; }
+.port-create button { white-space: nowrap; }
+.port-create input { background: var(--theme-surface-strong); }
+.port-manager > ul { margin-bottom: 12px; }
+.port-entry { padding-block: 12px; border-bottom: 1px solid var(--theme-border); }
+.port-row { display: grid; grid-template-columns: minmax(0, 1fr) 7rem 8rem auto; align-items: center; gap: 6px; }
+.port-title { display: grid; gap: 3px; min-width: 0; }
+.port-actions, .port-status { display: flex; align-items: center; }
+.port-actions { grid-column: 4; justify-self: end; }
+.port-tool, .port-manager .copy-button {
+  display: inline-flex;
+  min-width: 36px;
+  min-height: 36px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--theme-fg-muted);
+}
+.port-manager .copy-button svg { width: 16px; height: 16px; }
+.port-tool:disabled { opacity: 0.6; }
+.port-stop, .port-manager .copy-button[data-state='failed'] { color: var(--status-danger-fg); }
+.port-access { justify-self: start; padding-inline: 8px; color: var(--theme-fg-soft); }
+.port-access[data-mode='public'] { color: var(--status-warning-fg); }
+.port-access[aria-expanded='true'] { background: var(--theme-hover); }
+.port-access[aria-expanded='true'] svg:last-child { transform: rotate(180deg); }
+.port-editor { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); padding: 14px; margin-top: 10px; border-radius: 12px; background: var(--theme-surface); }
+@media (hover: hover) {
+  .port-tool:hover:not(:disabled), .port-manager .copy-button:hover { background: var(--theme-hover); }
+}
+@container (max-width: 540px) {
+  .port-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+  .port-status { justify-self: end; }
+  .port-actions { grid-column: 2; grid-row: 2; }
+  .port-access { grid-row: 2; grid-column: 1; }
+  .port-tool, .port-manager .copy-button { min-width: 42px; min-height: 42px; }
+  .port-editor { padding: 10px; }
+}
+@container (max-width: 320px) {
+  .port-create { grid-template-columns: 1fr auto; }
+  .port-create input:nth-child(2) { grid-row: 2; grid-column: span 2; }
+}

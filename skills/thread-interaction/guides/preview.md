@@ -36,7 +36,10 @@ pockymoe preview check 4013 --websocket-path /ws
 pockymoe preview stop 4013
 ```
 
-- Creation reserves a mapping, **not a running server**. Repeating it for an
+- Creation reserves a mapping, **not a running server**. Start it within five
+  minutes. The device checks about every ten seconds and closes the mapping
+  after three failures once started, or on a detected change of listener.
+  Repeating creation for an
   enabled port keeps the same address. Stop then recreate gets a new address;
   update exact-host configuration accordingly. A port has one mapping on the
   device, held by the thread that created it last: `list`, `check` and `stop`
@@ -46,8 +49,7 @@ pockymoe preview stop 4013
   take over or stop another task's mapping without a reason.
 - **Start the service from the thread that hands the link to the user and stays
   open.** A service runs in the process tree of the thread whose agent started
-  it and ends when that thread is closed, deleted or released, while the mapping
-  and its link stay. A delegate that started the service must not be closed
+  it and ends when that thread is closed, deleted or released. A delegate that started the service must not be closed
   before the service is restarted elsewhere: `thread close` refuses and names
   the port, and `--stop-preview-servers` ends the service on purpose. Before you
   give the user a link, and after closing any delegate, run `preview check PORT`.
@@ -74,7 +76,7 @@ pockymoe preview stop 4013
   framable elsewhere; `--no-embed` turns it off.
 - When the service is down, the user's browser shows the gateway's own page
   ("Nothing is running on this port", header `x-pockymoe-gateway`), not the
-  application. That is a stopped service, not a Relay fault: start it again.
+  application. Check `preview list` and reserve again if needed before restarting.
 - Diagnose before changing configuration: `serviceNotRunning` means check the
   process/port/bind address; `hostRejected` means inspect the precise rejection;
   `httpError` alone does not prove an allowlist problem. A successful HTTP check
@@ -95,3 +97,21 @@ pockymoe preview stop 4013
 - A disconnected Supervisor, disabled preview gateway or old runtime/Relay must
   be fixed explicitly. Do not invent a domain or bypass authentication. See
   `pockymoe preview --help`; an older installation may need updating.
+
+## Guest access (explicit request only)
+
+Keep ordinary previews private. Only if the user explicitly asks for access
+without a Pockymoe account, check that this thread holds the mapping and run
+`pockymoe preview check PORT`. Guest access covers the whole service including
+writes, APIs and WebSockets. Never expose a workspace root, credentials, shell,
+admin panel or an unrelated service. A hard-to-guess URL alone is not security.
+
+- Prefer `pockymoe preview share PORT --mode password --password-stdin` with a
+  passphrase supplied through a secure input stream (8+ characters, up to 256
+  bytes). Never put it in prompts, argv, logs or output. If no secure input is
+  available, have the owner set it in Device settings → Port mappings instead.
+- For an explicitly public service use `pockymoe preview share PORT --mode public`.
+- Give the intended recipient `sharing.url`, not `openUrl` or a lease. Access
+  lasts up to eight hours. Replacing the link or restarting Supervisor ends it.
+  Use `pockymoe preview share PORT --mode private` to revoke just the guest link.
+  Do not silently fall back to public when another mode fails.

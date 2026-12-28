@@ -34,7 +34,12 @@ pub(crate) fn require_command(state: &Supervisor, input: &Value) -> anyhow::Resu
     }
     if matches!(
         operation,
-        "previewCreate" | "previewList" | "previewCheck" | "previewShow" | "previewStop"
+        "previewCreate"
+            | "previewList"
+            | "previewCheck"
+            | "previewShow"
+            | "previewStop"
+            | "previewShare"
     ) {
         require_feature(caps.previews, "previews")?;
     }
@@ -147,6 +152,8 @@ mod tests {
             ("POST", "/api/port-mappings"),
             ("DELETE", "/api/port-mappings/id"),
             ("POST", "/api/port-mappings/id/lease"),
+            ("POST", "/api/port-mappings/id/check"),
+            ("POST", "/api/port-mappings/id/share"),
         ] {
             let (status, body) = request(&state, method, path, json!({}), true).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
@@ -164,6 +171,7 @@ mod tests {
             "previewCheck",
             "previewShow",
             "previewStop",
+            "previewShare",
             "deviceProjects",
             "projectList",
             "projectShow",

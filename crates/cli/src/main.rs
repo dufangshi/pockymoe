@@ -429,6 +429,16 @@ mod tests {
             vec!["preview", "list"],
             vec!["preview", "check", "4013", "--websocket-path", "/ws"],
             vec!["preview", "show", "4013", "--path", "/dashboard"],
+            vec!["preview", "share", "4013", "--mode", "public"],
+            vec![
+                "preview",
+                "share",
+                "4013",
+                "--mode",
+                "password",
+                "--password-stdin",
+            ],
+            vec!["preview", "share", "4013", "--mode", "private"],
             vec!["preview", "stop", "4013"],
         ] {
             assert!(Cli::try_parse_from(std::iter::once("pockymoe").chain(args)).is_ok());
@@ -748,7 +758,7 @@ enum Commands {
 
     /// Bind one Treer Agent to a hub thread and keep its interface registered.
     Attach(attach::Options),
-    /// Reserve, inspect and diagnose private device web previews.
+    /// Reserve, check and explicitly share device web previews.
     #[command(after_long_help = r#"More: pockymoe guide preview"#)]
     Preview {
         #[command(subcommand)]

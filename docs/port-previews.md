@@ -10,11 +10,13 @@ fragment) identify the app in the owner’s delivery history, never a launch URL
 lease. The browser checks the current mapping and obtains its own launch. An
 ordinary mapping, a check and a list operation never request automatic display.
 
-The thread toolbar’s **Port mappings** button is next to sharing. Enter an HTTP
+Open **Devices → device → Settings → Port mappings**, or use **Port mappings**
+in Thread tools or the Web preview dock. Enter an HTTP
 port and optional label, then enable and open it in a new tab. Clicking a chat
 link to `http://localhost:4013/...` or `http://127.0.0.1:4013/...` offers a
 confirmation before enabling and opening that port. Cancelling makes no change.
-Mappings belong to the device and persist across Supervisor restarts. Only the
+Private mappings belong to the device and persist across Supervisor restarts
+while the same service remains available. Only the
 device's account owner can manage them from the Web. A mapping that a thread's
 agent creates with `pockymoe preview create` also opens for the people that
 thread is shared with ([who can open a mapping](#who-can-open-a-mapping)).
@@ -23,7 +25,7 @@ have the thread's agent run `pockymoe preview create` or `preview stop`, and the
 agent CLI uses the device's local API, which creates local mappings and preview
 leases ([bound devices](#bound-devices)).
 
-**Open** signs the current browser in to that preview. **Copy address** copies
+**Open** signs the current browser in to that preview. **Copy private address** copies
 the stable private address, without a login ticket. Browser navigation to that
 address enters the Relay login/open flow automatically; API and WebSocket
 requests without a preview session still receive 401. **Stop** revokes the mapping and
@@ -69,6 +71,45 @@ does the Web's Port mappings button. After `leaseExpiresAt`, running
 `preview create` for the port again (by the thread's agent or the owner) renews
 the lease and prints a fresh `openUrl`.
 
+## Guest links
+
+The access rules above are for the private address. A new mapping is private.
+To grant additional access without Pockymoe accounts, expand **Private** on a
+running service and explicitly create a **Passphrase** or **Public** link. Use
+**Copy guest link**, not the private copy button. Choose **Private → Revoke guest
+link** to end guest access without closing the private mapping. Replacing a link
+also changes its hostname and disconnects existing guests.
+
+Everyone with a public link, or the protected link and its passphrase, can use
+the **entire** service, including writes, files, APIs and WebSockets. A random
+hostname can leak through logs or forwarding; it is not a substitute for a
+password. Never expose a shell, admin console, secrets or a workspace root.
+Use a dedicated preview domain, HTTPS at the ingress and a service built for
+untrusted clients. The Relay terminates TLS and enforces the passphrase.
+
+```sh
+pockymoe preview share 4013 --mode password --password-stdin < "$SECRET_FILE"
+pockymoe preview share 4013 --mode public
+pockymoe preview share 4013 --mode private
+```
+
+These are alternatives. Only `sharing.url` is the guest URL. `openUrl` stays
+private. Share links last up to eight hours and are not restored after a
+Supervisor restart. They require an updated HTTPS preview Relay, a verifiable
+listener and a responding HTTP service. Web changes require a registered owner
+browser on a protected device. DSH and plugin panels are excluded.
+Thread credentials can share only their own mappings; changing the holding
+thread revokes the guest link. A peer request cannot enable guest access.
+
+`POST /api/port-mappings/{id}/share` takes `mode` and, in password mode, a
+`password` of at least eight characters and at most 256 UTF-8 bytes. The device
+keeps an in-memory grant backed by its lease. Its catalog sends the Relay a
+fresh random alias, expiry and optional salted scrypt verifier, not the password
+or owner lease. The guest host never accepts a private login ticket. Password
+unlock is a same-origin form POST, limited to eight attempts per minute per
+link; a successful unlock issues a host-only Secure HttpOnly cookie. The
+gateway strips that cookie before proxying application requests.
+
 ## Deployment: DNS, proxy and TLS
 
 Example configuration for the existing site:
@@ -79,7 +120,7 @@ POCKYMOE_PORT_PREVIEW_BASE_URL=https://example.com
 
 This produces `https://p-<32-hex-mapping-id>.example.com`. Each mapping has its
 own origin, so root-relative assets, client routing, application cookies and
-WebSocket paths do not need a device/path prefix. The random ID is a route,
+WebSocket paths do not need a device/path prefix. The private ID is a route,
 not an access credential; the Relay authenticates the account separately.
 
 Before setting that environment variable on the Relay:
@@ -354,9 +395,20 @@ data channel at `/supervisor/port-stream/{ticket}`, so previews work there too.
 
 ## The service behind a mapping
 
-A mapping is an address for a loopback port. It does not start, own or watch
-the web service, and the two have different lifetimes: the mapping persists,
-while a service an agent started is a process in that thread's harness tree
+A mapping watches a loopback port without starting or owning the web service.
+The device probes `HEAD /` about every ten seconds, without a proxy or following
+redirects. Any HTTP status counts as reachable. Click the status to check now
+(`POST /api/port-mappings/{id}/check`). The list includes `health`, `checkedAt`
+and `sharing`. An unused reservation has five minutes to start; after startup
+three consecutive failed probes close the mapping. A changed listener closes it
+without waiting for three failures. The device checks identity again on new TCP
+connections before forwarding application data. Linux compares listening socket
+inodes; macOS and Windows compare process IDs. These are best-effort indicators,
+not proof of application identity: a proxy can change its backend in place.
+If identity is unavailable, guest sharing is refused. Restarted listeners can
+require a new mapping and exact-host configuration.
+
+A service an agent started is a process in that thread's harness tree
 and ends when the thread is closed, deleted or released
 ([harness lifecycle](harness-lifecycle.md)). Re-creating the port from another
 thread moves the mapping, not the process.
@@ -541,7 +593,7 @@ own: the ordinary 303 from the launch address works in a frame.
 ## Agent CLI workflow
 
 `pockymoe preview create --port 4013 --label "App preview"` reserves a
-persistent address without requiring a listening service. Its JSON includes
+private address without requiring a listening service yet. Its JSON includes
 `id`, `port`, exact `hostname`, `origin`, stable `url`, `openUrl`, and the local
 preview lease (`leaseId`, `expiresAt`, see [bound devices](#bound-devices)), and
 `access` with `threadId` ([who can open a mapping](#who-can-open-a-mapping)).

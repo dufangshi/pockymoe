@@ -179,7 +179,12 @@ async fn run_as(
         | "sandboxShow" | "sandboxStart" | "sandboxStop" | "sandboxRebuild" | "sandboxDelete" => {
             crate::environments::cli(state, &input, caller.as_deref(), peer).await
         }
-        "previewCreate" | "previewList" | "previewCheck" | "previewShow" | "previewStop" => {
+        "previewCreate" | "previewList" | "previewCheck" | "previewShow" | "previewStop"
+        | "previewShare" => {
+            anyhow::ensure!(
+                !peer || input["operation"] != "previewShare",
+                "Sharing requires a local credential"
+            );
             // Only the authenticated credential names the thread, never `fromThreadId`.
             crate::preview_cli::run(state, &input, caller.as_deref()).await
         }
