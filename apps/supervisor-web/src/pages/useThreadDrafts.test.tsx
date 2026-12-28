@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react';
 import { beforeEach, expect, it } from 'vitest';
-import { getThreadDraftPreview, resetKeptDrafts, seedThreadDraft, takeThreadAutoSend, useThreadDrafts } from './useThreadDrafts';
+import { getThreadDraftPreview, resetKeptDrafts, seedThreadDraft, useThreadDrafts } from './useThreadDrafts';
 beforeEach(() => resetKeptDrafts());
 it('keeps drafts by device and thread and ignores a departed composer callback', () => {
   const { result, rerender } = renderHook(
@@ -86,9 +86,7 @@ it('keeps draft text for a reload of this tab and names it for tabs and rows', (
   expect(getThreadDraftPreview('dev:t')).toBeUndefined();
 });
 
-it('sends a seeded first prompt once', () => {
-  seedThreadDraft('dev:new', 'hello', true);
-  expect(takeThreadAutoSend('dev:new')).toBe(true);
-  expect(takeThreadAutoSend('dev:new')).toBe(false);
+it('keeps words written elsewhere as the draft of the thread they are for', () => {
+  seedThreadDraft('dev:new', 'hello');
   expect(getThreadDraftPreview('dev:new')).toBe('hello');
 });

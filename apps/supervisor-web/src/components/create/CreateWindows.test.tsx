@@ -5,6 +5,7 @@ import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { clearDeviceResourceCache } from '../../lib/useDeviceResource';
 import { CreateWindowsProvider, useCreateWindows } from './CreateWindows';
 import { NewThreadRoute, NewWorkspaceRoute } from './CreateRoutes';
+import { getThreadDraftPreview } from '../../pages/useThreadDrafts';
 
 const api = vi.hoisted(() => ({
   portal: vi.fn(), workspaces: vi.fn(), backends: vi.fn(), agents: vi.fn(), models: vi.fn(), create: vi.fn(),
@@ -74,8 +75,6 @@ it('opens on the page device and workspace, switches device keeping the words, a
   mount('/devices/dev-a/threads');
   fireEvent.click(screen.getByRole('button', { name: 'open new thread' }));
   const dialog = await windowNamed('New thread');
-  const prompt = await within(dialog).findByLabelText(/First prompt/);
-  fireEvent.change(prompt, { target: { value: 'Fix the build' } });
   fireEvent.change(within(dialog).getByLabelText('Title'), { target: { value: 'Build' } });
   expect(within(dialog).getByRole('combobox', { name: 'Workspace' })).toHaveTextContent('Alpha');
   expect(api.workspaces).toHaveBeenCalledWith('dev-a');
@@ -92,10 +91,9 @@ it('opens on the page device and workspace, switches device keeping the words, a
 
   await waitFor(() => expect(api.workspaces).toHaveBeenCalledWith('dev-b'));
   expect(await within(dialog).findByRole('combobox', { name: 'Workspace' })).toHaveTextContent('Beta');
-  expect(within(dialog).getByLabelText(/First prompt/)).toHaveValue('Fix the build');
   expect(within(dialog).getByLabelText('Title')).toHaveValue('Build');
 
-  const create = within(dialog).getByRole('button', { name: 'Create and send' });
+  const create = within(dialog).getByRole('button', { name: 'New thread' });
   await waitFor(() => expect(create).toBeEnabled());
   fireEvent.click(create);
   await waitFor(() => expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: 'wb', title: 'Build' }), 'dev-b'));
@@ -103,31 +101,19 @@ it('opens on the page device and workspace, switches device keeping the words, a
   expect(screen.getByTestId('where')).toHaveTextContent('/devices/dev-b/threads/new-thread');
 });
 
-it('asks before closing over a prompt that was written', async () => {
-  mount('/devices/dev-a/threads');
-  fireEvent.click(screen.getByRole('button', { name: 'open new thread' }));
-  const dialog = await windowNamed('New thread');
-  fireEvent.change(await within(dialog).findByLabelText(/First prompt/), { target: { value: 'Half a thought' } });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  const ask = await windowNamed('Close the new thread\\?');
-  expect(ask).toHaveTextContent('The prompt you wrote will be lost.');
-  fireEvent.click(within(ask).getByRole('button', { name: 'Cancel' }));
-  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Close the new thread?' })).toBeNull());
-  expect(screen.getByLabelText(/First prompt/)).toHaveValue('Half a thought');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  fireEvent.click(within(await windowNamed('Close the new thread\\?')).getByRole('button', { name: 'Close' }));
-  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-});
-
 it('a /threads/new link opens the window over the workspace page with its prompt, and leaves no history entry', async () => {
   mount('/devices/dev-a/threads/new?workspaceId=wa&title=PR%20%237&prompt=Why%3F');
   const dialog = await windowNamed('New thread');
   expect(screen.getByTestId('where')).toHaveTextContent('/devices/dev-a/threads?workspaceId=wa');
-  expect(await within(dialog).findByLabelText(/First prompt/)).toHaveValue('Why?');
-  expect(within(dialog).getByLabelText('Title')).toHaveValue('PR #7');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  expect(await within(dialog).findByLabelText('Title')).toHaveValue('PR #7');
+  // The prompt is not in the window, so creating never sends it: it waits in the thread's composer.
+  expect(within(dialog).queryByDisplayValue('Why?')).toBeNull();
+  const create = within(dialog).getByRole('button', { name: 'New thread' });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-  expect(screen.getByTestId('where')).toHaveTextContent('/devices/dev-a/threads?workspaceId=wa');
+  expect(screen.getByTestId('where')).toHaveTextContent('/devices/dev-a/threads/new-thread');
+  expect(getThreadDraftPreview('dev-a:new-thread')).toBe('Why?');
 });
 
 it('adds a workspace from the new-thread window, stacked, and selects it there', async () => {
@@ -192,14 +178,14 @@ it('steps aside for Settings and comes back as it was', async () => {
   const view = render(page(false));
   fireEvent.click(screen.getByRole('button', { name: 'open new thread' }));
   const dialog = await windowNamed('New thread');
-  fireEvent.change(within(dialog).getByLabelText(/First prompt/), { target: { value: 'Half a thought' } });
+  fireEvent.change(within(dialog).getByLabelText('Title'), { target: { value: 'Half a thought' } });
   fireEvent.click(await within(dialog).findByRole('button', { name: 'Permissions: Full access' }));
   fireEvent.click(within(dialog).getByRole('menuitemradio', { name: /Ask first/ }));
   view.rerender(page(true));
   expect(screen.queryByRole('dialog')).toBeNull();
   view.rerender(page(false));
   const back = await windowNamed('New thread');
-  expect(within(back).getByLabelText(/First prompt/)).toHaveValue('Half a thought');
+  expect(within(back).getByLabelText('Title')).toHaveValue('Half a thought');
   expect(await within(back).findByRole('button', { name: 'Permissions: Ask first' })).toBeInTheDocument();
   expect(within(back).getByRole('combobox', { name: 'Workspace' })).toHaveTextContent('Alpha');
 });

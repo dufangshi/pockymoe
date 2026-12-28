@@ -362,15 +362,16 @@ it('picks a model and its effort in the composer\'s picker', async () => {
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
   expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ model: 'model-b', reasoningEffort: 'high' }));
 });
-it('puts the prompt first, five lines high and focused, and the title under More', async () => {
-  installed = true; render(<MemoryRouter><ThreadCreateForm onCreated={vi.fn()} /></MemoryRouter>);
-  const prompt = screen.getByLabelText(/First prompt/);
-  expect(prompt).toHaveFocus();
-  expect(prompt).toHaveAttribute('rows', '5');
+it('puts the title first and focused, and has no prompt box', async () => {
+  installed = true; const onCreated = vi.fn(); render(<MemoryRouter><ThreadCreateForm onCreated={onCreated} /></MemoryRouter>);
+  const title = screen.getByLabelText('Title');
+  expect(title).toHaveFocus();
+  expect(screen.getAllByRole('textbox')).toEqual([title]);
   // Writing starts while the device still answers.
-  fireEvent.change(prompt, { target: { value: 'Fix it' } });
-  expect(await screen.findByRole('button', { name: 'Create and send' })).toBeInTheDocument();
-  expect(screen.getByLabelText('Title')).not.toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'More' }));
-  expect(screen.getByLabelText('Title')).toBeVisible();
+  fireEvent.change(title, { target: { value: 'Fix it' } });
+  const create = await screen.findByRole('button', { name: 'New thread' });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
+  await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ title: 'Fix it' }));
 });

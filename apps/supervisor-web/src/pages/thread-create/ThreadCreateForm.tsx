@@ -1,12 +1,12 @@
 import { useHostScope } from '../../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { AgentChip, ComposerSheetWindow, ErrorMark, ModelChip, PathChip, PermissionChip, Select, agentDisplayName, matchesSendModKey, themeAgentKey, useAgentArt, useTouchKeyboard } from '@pockymoe/thread-ui';
+import { AgentChip, ComposerSheetWindow, ErrorMark, ModelChip, PathChip, PermissionChip, Select, agentDisplayName, themeAgentKey, useAgentArt, useTouchKeyboard } from '@pockymoe/thread-ui';
 import type { FormEvent, ReactNode } from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { mySetupHref } from '../../lib/devicesRoute';
 import { seedThreadDraft } from '../useThreadDrafts';
 import { Link } from 'react-router-dom';
-import { ChevronDown, Folder, GitBranch, Plus, TriangleAlert } from 'lucide-react';
+import { Folder, GitBranch, Plus, TriangleAlert } from 'lucide-react';
 
 import {
   AgentBackendDto,
@@ -242,11 +242,9 @@ export function ThreadCreateForm({
   const worktreeRequests = useRef(new Map<string, string>());
   const [setupFailed, setSetupFailed] = useState(false);
   const [title, setTitle] = useState(() => initialTitle ?? '');
-  // The title is under "More"; one that came with the link or the last device is in view.
-  const [moreOpen, setMoreOpen] = useState(() => Boolean(initialTitle));
-  // The first prompt, optional: written here, the thread is created and sent in
-  // one step (quick start); left empty, the thread opens with an empty composer.
-  const [firstPrompt, setFirstPrompt] = useState(() => (initialPrompt ?? '').slice(0, 20_000));
+  // Words that came with the window (a PR review's question, a link). The form does
+  // not show them, so they wait in the new thread's composer and are never sent from here.
+  const carriedPrompt = (initialPrompt ?? '').slice(0, 20_000);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [runtimeBusyProvider, setRuntimeBusyProvider] = useState<AgentBackendIdDto | null>(null);
@@ -287,14 +285,14 @@ export function ThreadCreateForm({
       /* The list keeps its last state; reopening the form reloads it. */
     }
   }
-  // The prompt takes focus; on a touch keyboard the window does, or the keyboard would open at once.
+  // The title takes focus; on a touch keyboard the window does, or the keyboard would open at once.
   const form = useRef<HTMLFormElement>(null);
   const sheetWindow = useRef<HTMLElement | null>(null);
-  const prompt = useRef<HTMLTextAreaElement>(null);
+  const titleField = useRef<HTMLInputElement>(null);
   const touchKeyboard = useTouchKeyboard();
   useEffect(() => {
     sheetWindow.current = form.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
-    const field = prompt.current;
+    const field = titleField.current;
     if (touchKeyboard) { sheetWindow.current?.focus({ preventScroll: true }); return; }
     if (!field) return;
     field.focus({ preventScroll: true });
@@ -310,8 +308,8 @@ export function ThreadCreateForm({
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => {
-    onDraftChange?.({ title, prompt: firstPrompt, agentId }, { workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase });
-  }, [title, firstPrompt, agentId, workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase, onDraftChange]);
+    onDraftChange?.({ title, prompt: carriedPrompt, agentId }, { workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase });
+  }, [title, carriedPrompt, agentId, workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase, onDraftChange]);
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
   // A workspace added from the window: listed (the list may not have it yet) and chosen.
   useEffect(() => {
@@ -347,7 +345,6 @@ export function ThreadCreateForm({
 
   useEffect(() => {
     setTitle(initialTitle ?? '');
-    if (initialTitle) setMoreOpen(true);
   }, [initialTitle]);
 
   useEffect(() => {
@@ -574,9 +571,7 @@ export function ThreadCreateForm({
     }
     if (!alive.current) return;
     setCreated(null);
-    if (firstPrompt.trim()) {
-      seedThreadDraft(`${routeDeviceId ?? 'local'}:${thread.id}`, firstPrompt, true);
-    }
+    seedThreadDraft(`${routeDeviceId ?? 'local'}:${thread.id}`, carriedPrompt);
     onCreated(thread);
   }
   async function createInWorktree(thread: Parameters<typeof createThread>[0]) {
@@ -769,23 +764,15 @@ export function ThreadCreateForm({
     <ComposerSheetWindow.Provider value={sheetWindow}>
     <form ref={form} onSubmit={handleSubmit} className="thread-create-form text-sm">
       <div className="space-y-3">
-      <textarea
-        ref={prompt}
-        id={`${formId}-thread-first-prompt`}
-        aria-label={translate("workbench.firstPrompt")}
+      <input
+        ref={titleField}
+        id={`${formId}-thread-title`}
+        aria-label={translate("workbench.title")}
         disabled={fieldsLocked}
-        value={firstPrompt}
-        rows={5}
-        onChange={(event) => setFirstPrompt(event.target.value)}
-        onKeyDown={(event) => {
-          // The composer's own send keys: Ctrl or Command with Enter creates and sends.
-          if (event.key === 'Enter' && matchesSendModKey(event) && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            event.currentTarget.form?.requestSubmit();
-          }
-        }}
-        placeholder={translate("workbench.firstPromptPlaceholder")}
-        className="host-form-control new-thread-prompt w-full rounded-lg border px-3 py-2 outline-none transition"
+        value={title}
+        onChange={(event) => setTitle(event.target.value)}
+        placeholder={translate("workbench.titleOptional")}
+        className="host-form-control new-thread-title h-10 w-full rounded-lg border px-3 text-sm outline-none transition"
       />
 
       {/* Everything else is one row of small buttons with their values. */}
@@ -935,11 +922,6 @@ export function ThreadCreateForm({
             </label>
           </>
         ) : null}
-        <button type="button" className="option-chip new-thread-more" aria-expanded={moreOpen} aria-controls={`${formId}-more`}
-          onClick={() => setMoreOpen((open) => !open)}>
-          <span className="option-chip-text">{!moreOpen && title.trim() ? title.trim() : translate('workbench.moreOptions')}</span>
-          <ChevronDown data-icon="chevron-down" aria-hidden="true" />
-        </button>
       </div>
 
       {agentNotice()}
@@ -991,17 +973,6 @@ export function ThreadCreateForm({
           {translate("workbench.to")} <code className="font-mono">POCKYMOE_ENABLED_AGENT_PROVIDERS</code>.
         </p>
       ) : null}
-      <div id={`${formId}-more`} hidden={!moreOpen}>
-        <label className="host-form-label text-xs font-medium" htmlFor={`${formId}-thread-title`}>{translate("workbench.title")}</label>
-        <input
-          id={`${formId}-thread-title`}
-          disabled={fieldsLocked}
-          value={title}
-          onChange={(event) => setTitle(event.target.value)}
-          placeholder={translate("workbench.optionalFallsBackToFirstPrompt")}
-          className="host-form-control mt-1.5 h-10 w-full rounded-lg border px-3 text-sm outline-none transition"
-        />
-      </div>
 
       {signInEntry && (
         <HarnessSignInDialog
@@ -1063,7 +1034,7 @@ export function ThreadCreateForm({
         >
           {busy ? translate("workbench.creating")
             : created ? setupFailed ? worktreeText('openThread') : translate("workbench.retryRunMode")
-            : firstPrompt.trim() ? translate("workbench.createAndSend") : translate("workbench.createThread_ea3fa3")}
+            : translate("workbench.createThread_ea3fa3")}
         </button>
         {error && error.at !== 'runtime' && error.at !== 'models' ? (
           <ErrorMark

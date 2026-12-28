@@ -19,7 +19,6 @@ test('missing ACP adapter asks for confirmation before installation and continue
   await page.route('**/api/agent-runtimes/acp/install*', route => { installs++; installed = true; return route.fulfill({ json: {} }); });
   await page.route('**/api/threads/start', route => { created = route.request().postDataJSON(); return route.fulfill({ json: thread }); });
   await page.goto(`/threads/new?workspaceId=${workspace.id}`);
-  await page.locator('.new-thread-more').click();
   await page.getByLabel('Title', { exact: true }).fill('Keep my title');
   const create = page.getByRole('button', { name: /^New thread$/i });
   await expect(create).toBeEnabled();

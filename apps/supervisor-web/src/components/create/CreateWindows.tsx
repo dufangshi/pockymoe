@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { ErrorMark, Select, confirmAsync } from '@pockymoe/thread-ui';
+import { ErrorMark, Select } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import { FormDialog } from '../FormDialog';
@@ -18,7 +18,7 @@ import { canStartOn, firstNewThreadDevice, newThreadDevices, type NewThreadDevic
 /**
  * What a new thread starts with. `deviceId` left out: the page's device
  * (`/devices/:id/...`), or none in local mode. A PR review stop passes its
- * question as the first prompt.
+ * question, which then waits in the new thread's composer.
  */
 export interface NewThreadRequest {
   deviceId?: string | null | undefined;
@@ -185,25 +185,12 @@ function NewThreadWindow({ request, kept, addedWorkspace, onAddWorkspace, onClos
     setWorkspaceFor(null);
     setDeviceId(next);
   }
-  // Closing drops what was written: ask first (docs/ui-principles.md §4).
-  const asking = useRef(false);
-  async function close() {
-    const { prompt } = draft.current;
-    if (!prompt.trim() || prompt === (request.prompt ?? '')) { onClose(); return; }
-    if (asking.current) return;
-    asking.current = true;
-    const leave = await confirmAsync({
-      title: translate('workbench.closeNewThreadTitle'), description: translate('workbench.closeNewThreadBody'), confirmLabel: translate('workbench.closeNewThreadConfirm'),
-    });
-    asking.current = false;
-    if (leave) onClose();
-  }
   const deviceField = picking ? (
     <NewThreadDevicePicker devices={devices} current={deviceId} error={portal.error} onRetry={() => void portal.reload()} disabled={busy} onChange={chooseDevice} />
   ) : null;
   const ready = !picking || deviceId;
   return (
-    <FormDialog secondary testId="create-thread-dialog" className="new-thread-window sm:!max-w-[40rem]" title={translate('workbench.newThread')} busy={busy} onClose={() => void close()} onRestoreFocus={onRestoreFocus}>
+    <FormDialog secondary testId="create-thread-dialog" className="new-thread-window sm:!max-w-[40rem]" title={translate('workbench.newThread')} busy={busy} onClose={onClose} onRestoreFocus={onRestoreFocus}>
       {ready ? (
         <HostCapabilitiesProvider scope={deviceId ?? 'local'}>
           <ThreadCreateForm
@@ -220,7 +207,7 @@ function NewThreadWindow({ request, kept, addedWorkspace, onAddWorkspace, onClos
             onAddWorkspace={() => onAddWorkspace(deviceId)}
             onDraftChange={onDraftChange}
             onBusyChange={setBusy}
-            onCancel={() => void close()}
+            onCancel={onClose}
             onCreated={(thread) => onCreated(thread, deviceId)}
           />
         </HostCapabilitiesProvider>
