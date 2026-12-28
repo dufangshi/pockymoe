@@ -38,6 +38,22 @@ place: the rough text stays and the tidied text is added again.
 - A host that controls the draft gets it 180 ms after the last change; its echo
   is an acknowledgement and never rolls newer text back (`useComposerDraft`).
 
+## Overlapping dictation edits
+
+A keyboard can announce a candidate, delete backwards, then insert that stale
+candidate just before the complete replacement. `guardPromptRewrites` tracks
+the actual deleted span separately from the boundary that protects earlier
+text and tiles. A rewrite may stop in the middle of a sentence.
+
+The final key must restore the deleted text and account for the candidate.
+Allow inserted line breaks and a final sentence mark. For a clause of at least
+four characters, allow a leading comma or Chinese full stop to change, spaces
+between Han and Latin letters, and removal of one `那个`, `嗯` or `呃` with
+at least two matching characters on either side. These comparisons never
+modify the final text. Wait for all its input events, then verify the exact
+prefix, candidate, replacement, suffix and caret before removing just the
+candidate. Ordinary repeated text and paste do not start this sequence.
+
 ## Lists and history while typing
 
 - **`@` lists files.** An `@` that starts a word, with the caret behind it,
@@ -68,7 +84,7 @@ reproduced elsewhere. Opening a thread with `?inputtrace=1` (kept for the
 browser session; `?inputtrace=0` turns it off) shows a strip above the prompt
 with a count, **Copy** and **Clear**. It records the editor's `beforeinput`,
 `input`, paste, scroll (offset and maximum), composition, focus, selection and
-editing-key events and every rebuild or skipped rebuild of the prompt, each
+editing-key events, overlapping rewrite decisions and every rebuild or skipped rebuild of the prompt, each
 with the time, the text length, the caret
 position and the number of child nodes. It never records text: only lengths and
 positions (`composer/inputTrace.ts`). The copied report is one event per line.
