@@ -369,3 +369,19 @@ it('sizes line-number columns to the largest line number in each file across 4, 
     view.unmount();
   }
 });
+
+it('deepens only the changed words of paired lines, in unified and split views', () => {
+  setLocale('en');
+  const words = [
+    'diff --git a/src/pay.ts b/src/pay.ts', '--- a/src/pay.ts', '+++ b/src/pay.ts', '@@ -1,3 +1,3 @@',
+    '-const total = price * 0.8;', '+const total = price * 0.9;', '-first', '+completely different', ' keep', '',
+  ].join('\n');
+  for (const split of [false, true]) {
+    const { container, unmount } = render(
+      <ReviewPatch patch={words} parsed={parsePatch(words)} single={false} onSelect={() => {}} split={split} collapsed={false} area="worktree" write={undefined} busy={false} />,
+    );
+    const marks = Array.from(container.querySelectorAll('.diff-word')).map(node => [node.getAttribute('data-side'), node.textContent]);
+    expect(marks).toEqual([['remove', '8'], ['add', '9']]);
+    unmount();
+  }
+});

@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Check, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Minus, Plus, Search, Undo2, X } from 'lucide-react';
-import { CopyButton, MiddleName, PathChip, type PromptQuote, matchesModKey, useAppShellNav, useThemeFeature } from '@pockymoe/thread-ui';
+import { CopyButton, diffTokenColor, diffWordMarks, markTokens, MiddleName, PathChip, type PromptQuote, type WordRange, matchesModKey, useAppShellNav, useThemeFeature } from '@pockymoe/thread-ui';
 import { formatNumber, translate } from '@pockymoe/thread-ui/i18n';
 import { FormDialog } from '../FormDialog';
 import { gitText as gt } from '../../lib/gitI18n';
@@ -43,15 +43,28 @@ function useDiffSyntaxTheme(): string {
   return syntaxThemeFor(effective === 'dark', cssPalette);
 }
 
-function renderTokenSpan(token: DiffTokenSpan, key: number) {
+const NO_MARKS: Map<number, WordRange[]> = new Map();
+const marksByFile = new WeakMap<PatchFile, Map<number, WordRange[]>>();
+/** Changed words of a file's paired lines, compared once per parsed file. */
+function wordMarksOf(file: PatchFile) {
+  if (file.combined) return NO_MARKS;
+  let marks = marksByFile.get(file);
+  if (!marks) {
+    marks = diffWordMarks(file.lines, line => line.kind === 'del' ? 'remove' : line.kind === 'add' || line.kind === 'note' ? line.kind : null, line => line.text.slice(1));
+    marksByFile.set(file, marks);
+  }
+  return marks;
+}
+
+function renderTokenSpan(content: string, token: DiffTokenSpan, key: number, marked: boolean, kind: PatchLine['kind']) {
   const style: CSSProperties = {};
-  if (token.color) style.color = token.color;
+  if (token.color) style.color = kind === 'ctx' ? token.color : diffTokenColor(token.color, marked);
   if (token.fontStyle) {
     if (token.fontStyle & 1) style.fontStyle = 'italic';
     if (token.fontStyle & 2) style.fontWeight = 600;
     if (token.fontStyle & 4) style.textDecoration = 'underline';
   }
-  return <span key={key} className="thread-git-tok" style={style}>{token.content}</span>;
+  return <span key={key} className={marked ? 'thread-git-tok diff-word' : 'thread-git-tok'} data-side={marked ? kind === 'del' ? 'remove' : 'add' : undefined} style={style}>{content}</span>;
 }
 
 /** Format a file + line range concisely: `file:N` for one line, `file:N–M` for a range. */
@@ -664,6 +677,7 @@ export function ReviewPatch({
         const change = effectiveOldPath ? 'renamed' : patchFileChange(file);
         const eligibility = eligibilityByPath.get(file.path);
         const fileTokens = tokensByKey[`${tokenKeyPrefix}${file.path}`];
+        const wordMarks = open && (single || visiblePaths.has(file.path)) ? wordMarksOf(file) : NO_MARKS;
         const numberedLines = numbered(file.lines);
         const hasOldLines = numberedLines.some(item => item.oldNumber !== null);
         const maxLineNumber = numberedLines.reduce(
@@ -954,7 +968,9 @@ export function ReviewPatch({
                           className="thread-git-line-code"
                           onScroll={split && !wrap ? handleSplitCodeScroll : undefined}
                         >
-                          {spans ? spans.map(renderTokenSpan) : code}
+                          {spans || wordMarks.has(index)
+                            ? markTokens<DiffTokenSpan>(spans ?? [{ content: code }], wordMarks.get(index)).map((piece, at) => renderTokenSpan(piece.content, piece.token, at, piece.marked, line.kind))
+                            : code}
                         </span>
                       </span>
                       {'\n'}

@@ -206,7 +206,11 @@ highlighter and theme palette (`syntaxThemeFor`, honoring CSS syntax tokens for
 theme packs), inferred from each file's extension and tokenized per hunk across
 old and new sides separately so multi-line constructs keep accurate grammar
 state while added/removed backgrounds stay intact; visible files highlight first
-and oversized file diffs (>800 lines or >80 KB) are skipped with a note. Diff
+and oversized file diffs (>800 lines or >80 KB) are skipped with a note. In a
+removed line paired with an added one the changed words carry a deeper
+background, the same marks the transcript's edits and the request card show
+(`components/diff/wordMarks.ts` in the shared UI); lines that share less than half
+of their text, very long lines and very large diffs stay without them. Diff
 preferences stay in `pockymoe.git.diff`. Multi-file diffs
 use a sticky per-file header (collapse chevron labelled for that file's diff,
 status letter, path, `+a −d` or Binary, copy path, open file), and renamed files

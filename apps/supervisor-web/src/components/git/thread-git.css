@@ -2214,6 +2214,28 @@
   .thread-git-hunk-btn { min-width: 34px; min-height: 34px; }
 }
 
+/* Touch: every file and hunk action is shown (nothing waits for a pointer to hover) with a
+   40px target; discarding keeps 8px to its neighbours. */
+@media (max-width: 639px), (pointer: coarse) {
+  .thread-git-file-item .thread-git-row-icon,
+  .thread-git-hunk-btn {
+    position: relative;
+  }
+  .thread-git-file-item .thread-git-row-icon::after,
+  .thread-git-hunk-btn::after {
+    content: '';
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 40px;
+    height: 40px;
+    transform: translate(-50%, -50%);
+  }
+  .thread-git-row-icons { gap: 4px; }
+  .thread-git-row-icons .thread-git-row-icon.is-danger { margin-inline: 4px; }
+  .thread-git-hunk-actions { gap: 8px; }
+  .thread-git-line[data-kind='hunk'] { min-height: 40px; }
+}
+
 /* Terminal theme: square corners throughout */
 :root[data-theme-preset='terminal'] .thread-git-panel :is(
   .thread-git-icon,
