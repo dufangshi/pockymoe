@@ -1,5 +1,6 @@
 import { useHandoffModelNames } from './useHandoffModelNames';
 import { getLocale } from '@pockymoe/thread-ui/i18n';
+import { insertThreadTurns } from '@pockymoe/shared';
 import type { QuoteScope } from '@pockymoe/thread-ui';
 import type { RespondThreadActionRequestInput } from '@pockymoe/shared';
 import { RewindDialog } from '../components/git/RewindDialog';
@@ -148,6 +149,7 @@ import {
   fetchRelaySession,
   fetchThreadHistoryItemDetail,
   fetchThreadTurnDetail,
+  fetchThreadTurnOutline,
   fetchThreadShellState,
   fetchSupervisorHealth,
   fetchThreads,
@@ -756,7 +758,7 @@ export function ThreadDetailPage() {
       if (cancelled) return;
       setDetail(current => current?.thread.id === id ? {
         ...current,
-        turns: prependTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
+        turns: insertThreadTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
       } : current);
       setSearchTarget({ turnId, itemId, key: Date.now(), ...(query ? { query } : {}) });
     }).catch(caught => { if (!cancelled) setError(caught instanceof Error ? caught.message : searchLabels.openFailed); });
@@ -4637,9 +4639,22 @@ export function ThreadDetailPage() {
     const turn = await fetchThreadTurnDetail(id, turnId, relayRouteDeviceId);
     setDetail(current => current?.thread.id === id ? {
       ...current,
-      turns: prependTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
+      turns: insertThreadTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
     } : current);
   }, [id, relayRouteDeviceId]);
+  const loadTurnOutline = useCallback(() => fetchThreadTurnOutline(id, relayRouteDeviceId), [id, relayRouteDeviceId]);
+  // A page from anywhere in the history: where the outline jumps to, or a gap.
+  const loadTurnPage = useCallback(async (page: { beforeTurnId?: string; limit: number }) => {
+    const requestRouteKey = routeKey;
+    const loaded = await fetchThreadDetail(id, page, relayRouteDeviceId);
+    if (!caches.isCurrent() || activeRouteRef.current !== requestRouteKey) return;
+    const withPage = (base: ThreadDetailDto) => ({ ...base, turns: insertThreadTurns(base.turns, loaded.turns) });
+    if (detailRef.current?.thread.id === id) {
+      detailRef.current = withPage(detailRef.current);
+      rememberThreadDetail(caches, requestRouteKey, detailRef.current);
+    }
+    setDetail(current => current?.thread.id === id ? withPage(current) : current);
+  }, [caches, id, relayRouteDeviceId, routeKey]);
   const surfaceAdapter = useMemo(
     () => ({
       openThread,
@@ -4647,6 +4662,7 @@ export function ThreadDetailPage() {
       // The selection's second segment is the quick ask; side chats stay in the thread tools.
       ...(quickAskOffered ? { quickAsk: quickAsk.begin } : {}),
       revealTurn: revealQuoteTurn,
+      loadTurnOutline, loadTurnPage,
       ...(relayThreadIsOwner && !['running', 'recovering'].includes(detail?.thread.status ?? '') ? { editTurn: setRewindTurnId } : {}),
       getThreadHref,
       describeThread,
@@ -4674,7 +4690,7 @@ export function ThreadDetailPage() {
       ...(terminalAvailable ? { shell: localShellAdapter } : {}),
     }),
     [
-      registerGitQuoteScope, revealQuoteTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
+      registerGitQuoteScope, revealQuoteTurn, loadTurnOutline, loadTurnPage, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
       canForkAtTurn,
       onForkTurn,
       getCurrentThreadImageAssetUrl,
@@ -4852,7 +4868,7 @@ export function ThreadDetailPage() {
           const source = routeKey;
           void fetchThreadTurnDetail(id, target.turnId, relayRouteDeviceId).then(async turn => {
             if (activeRouteRef.current !== source) return;
-            setDetail(current => current ? { ...current, turns: prependTurns(current.turns.map(existing => existing.id === turn.id ? turn : existing), [turn]) } : current);
+            setDetail(current => current ? { ...current, turns: insertThreadTurns(current.turns.map(existing => existing.id === turn.id ? turn : existing), [turn]) } : current);
             const item = turn.items.find(item => item.id === target.itemId);
             // Compact turn details defer tool output to the item-detail endpoint.
             const text = item?.hasDeferredDetail ? (await fetchThreadHistoryItemDetail(id, item.id)).text : item?.detailText;
@@ -4892,7 +4908,7 @@ export function ThreadDetailPage() {
         }} turns={detail.turns} open={searchOpen}
         onOpen={() => setSearchOpen(true)} onClose={() => setSearchOpen(false)}
         onSelect={(turns, turnId, itemId, query) => {
-          setDetail(current => current ? { ...current, turns: prependTurns(current.turns.map(turn => {
+          setDetail(current => current ? { ...current, turns: insertThreadTurns(current.turns.map(turn => {
             const full = turns.find(t => t.id === turn.id);
             return full && turn.status !== 'inProgress' ? full : turn;
           }), turns) } : current);

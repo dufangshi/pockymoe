@@ -1,6 +1,14 @@
 //! Exports and publications read only the turns they include: SQL picks the
-//! turns from metadata, then one query loads just those turns' items.
+//! turns from metadata, then one query loads just those turns' items. The
+//! conversation outline reads every turn, but only its prompts' first words.
 use super::*;
+use serde::Serialize;
+
+/// How much of each prompt the outline carries.
+const OUTLINE_PROMPT_CHARS: usize = 280;
+/// Passages a prompt quotes go before its own words (Web `promptQuotes.ts`).
+const QUOTES_OPEN: &str = "<pockymoe-quotes>";
+const QUOTES_CLOSE: &str = "</pockymoe-quotes>";
 
 /// The turns an export or publication includes.
 pub enum TurnSelection<'a> {
@@ -24,6 +32,39 @@ pub struct ExportTurnOption {
     pub started_at: Option<String>,
     pub status: String,
     pub user_prompt_preview: String,
+}
+
+/// A turn of the conversation outline, with what was asked in it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineTurn {
+    pub turn_id: String,
+    pub turn_number: u32,
+    pub started_at: Option<String>,
+    pub status: String,
+    pub prompts: Vec<OutlinePrompt>,
+}
+
+/// One user message: the turn's prompt, or one added while it worked. Prompts
+/// the Supervisor writes (wakes, reminders) keep their header for the reader's
+/// client to tell apart.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlinePrompt {
+    pub item_id: String,
+    pub text: String,
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+fn outline_text(text: &str) -> String {
+    let own = text
+        .strip_prefix(QUOTES_OPEN)
+        .and_then(|rest| rest.split_once(QUOTES_CLOSE))
+        .map_or(text, |(_, body)| body)
+        .trim_start();
+    own.chars().take(OUTLINE_PROMPT_CHARS).collect()
 }
 
 pub struct SelectedTurns {
@@ -175,5 +216,66 @@ impl Supervisor {
             }
             Ok(options)
         })
+    }
+
+    /// Every turn of the thread with the start of each prompt in it, so a long
+    /// conversation can be listed without loading its history.
+    pub async fn turn_outline(&self, thread_id: &str) -> Result<Vec<OutlineTurn>> {
+        let imported = self.get_thread(thread_id)?.source == "local_codex_import";
+        let thread_id = thread_id.to_owned();
+        self.db
+            .read_snapshot(HistoryRead::Summary, move |conn| {
+                // The kind list lets SQLite use thread_history_conversation_idx.
+                let mut stmt = conn.prepare_cached(
+                    "SELECT t.id, t.started_at, t.status, i.item_id,
+                       json_extract(i.item_json, '$.text'),
+                       COALESCE(json_extract(i.item_json, '$.createdAt'), i.created_at),
+                       json_extract(i.item_json, '$.origin')
+                     FROM thread_turns t LEFT JOIN thread_history_items i
+                       ON i.thread_id=t.thread_id AND i.turn_id=t.id
+                      AND json_extract(i.item_json, '$.kind') IN ('userMessage', 'agentMessage')
+                      AND json_extract(i.item_json, '$.kind')='userMessage'
+                     WHERE t.thread_id=?1
+                     ORDER BY t.ordinal ASC, t.rowid ASC, i.created_at ASC, i.rowid ASC",
+                )?;
+                let mut rows = stmt.query(params![thread_id])?;
+                let mut turns: Vec<OutlineTurn> = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let turn_id: String = row.get(0)?;
+                    if turns.last().is_none_or(|last| last.turn_id != turn_id) {
+                        turns.push(OutlineTurn {
+                            turn_id,
+                            turn_number: u32::try_from(turns.len() + 1).unwrap_or(u32::MAX),
+                            started_at: row.get(1)?,
+                            status: row.get(2)?,
+                            prompts: Vec::new(),
+                        });
+                    }
+                    let (Some(item_id), Some(text)) = (
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ) else {
+                        continue;
+                    };
+                    // Imported Codex turns hide injected context, like the transcript.
+                    let text = if imported {
+                        let Some(text) = crate::local_sessions::sanitize_codex_user_text(&text)
+                        else {
+                            continue;
+                        };
+                        text
+                    } else {
+                        text
+                    };
+                    turns.last_mut().unwrap().prompts.push(OutlinePrompt {
+                        item_id,
+                        text: outline_text(&text),
+                        created_at: row.get(5)?,
+                        origin: row.get(6)?,
+                    });
+                }
+                Ok(turns)
+            })
+            .await
     }
 }

@@ -1457,6 +1457,20 @@ async fn http_files_prompt_interrupt_export_and_capabilities() {
             picker["turns"][0]["userPromptPreview"],
             "hello, reply me with hello"
         );
+        let outline = json(
+            &client,
+            client.get(format!(
+                "{base}/api/threads/{thread_id}/export-turns?view=outline"
+            )),
+        )
+        .await;
+        assert_eq!(outline["totalTurnCount"], 1);
+        assert_eq!(outline["turns"][0]["turnId"], picker["turns"][0]["turnId"]);
+        assert_eq!(
+            outline["turns"][0]["prompts"][0]["text"],
+            "hello, reply me with hello"
+        );
+        assert!(outline["turns"][0]["prompts"][0]["itemId"].is_string());
         let turn_id = picker["turns"][0]["turnId"].as_str().unwrap();
         let selected = client
             .get(format!(

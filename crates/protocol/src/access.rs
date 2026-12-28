@@ -1048,6 +1048,11 @@ mod tests {
         assert_eq!(access.workspace_id.as_deref(), Some("ws"));
         assert!(access_allows(&access, "GET", "/api/threads/t"));
         assert!(access_allows(&access, "GET", "/api/threads/t/summary"));
+        assert!(access_allows(
+            &access,
+            "GET",
+            "/api/threads/t/export-turns?view=outline"
+        ));
         assert!(!access_allows(&access, "POST", "/api/threads/t/prompt"));
         assert!(!access_allows(&access, "GET", "/api/threads/other"));
         let control = effective_access_from_rows_in(
