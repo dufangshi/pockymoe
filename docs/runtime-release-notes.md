@@ -1,16 +1,19 @@
-Device thread templates, DSH plugin mode discovery and safer voice editing in prompts
+Manage and share live device previews, and fix repeated text in multiline dictation
 
 **New**
 
-- **Device templates.** Save a harness, model, reasoning effort and DSH run mode in Settings → Templates or from the CLI. Copy individual templates from another device and reuse them with `thread create --template`.
-- `thread capabilities` and `thread modes` discover the target harness and its plugin modes. A requested run mode must be confirmed before the first task is sent.
+- **Port mappings** in device settings lets you check a service and create or revoke an eight-hour guest link. Agents can also use `pockymoe preview share`. New mappings stay private by default.
 
 **Changed**
 
-- CLI-created threads, including detached threads, now start with full access. The `--approval-mode` flag was removed.
+- A mapping closes automatically after repeated failed health checks or when a different listener takes its port. New reservations allow five minutes for startup.
 
 **Fixed**
 
-- Voice keyboards could delete quotes, photos, files and earlier text or insert a phrase twice while revising a prompt. Returning from an attachment picker now preserves newer draft edits.
+- The prompt no longer keeps a duplicate fragment when dictation rewrites a sentence and delivers the final text in multiple paragraphs.
+
+**Known limits**
+
+- Guest links require an updated HTTPS preview Relay and a verifiable local HTTP service. They expire when Supervisor restarts.
 
 Update a device from Settings → Check/Update.
