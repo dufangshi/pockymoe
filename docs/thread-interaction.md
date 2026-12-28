@@ -901,7 +901,11 @@ browser (local mode) drop a deleted thread the same way. A tab held and pulled d
 conversation opens split: while it is held, both halves say what a drop there
 does (the half under the pointer deepens); on the right it opens as the split, on
 the left it becomes the conversation and the open one moves to the right. Esc
-cancels the drag. Switching tabs, to another device's conversation too, keeps
+cancels the drag. A file opened with **Open in tab** (its ⋯ menu in the file
+tree) gets a tab right after its conversation's and covers the conversation's
+width; it moves, closes and is remembered with that conversation, and the address
+names it (`?file=`), so a reload or Back returns to it. Unsaved edits are asked
+about before its ✕ closes it. Phones have no tab strip and do not offer it. Switching tabs, to another device's conversation too, keeps
 the page in place (the app is never remounted for another device: its plugins
 and capabilities swap in, from what it answered last) and shows the conversation at once: a conversation read in this visit is
 shown as last read and refreshed quietly, and once a conversation shows, the
@@ -1128,6 +1132,26 @@ holes. The terminal's **Details** dialog (in its `⋯` / tab menu) shows per-ter
 bytes read from the PTY versus bytes delivered to the browser, replay buffer size,
 lagged chunk count and a one-click Reconnect action.
 
+## Finding text and opening files in the terminal
+
+Ctrl+F (⌘F on a Mac) in the terminal, Find in its right-click menu or in the
+terminal's `⋯` menu opens a small find bar in the pane's corner. It searches the
+whole scrollback, ignoring letter case, starts from the newest match on screen and
+steps with ↑/↓ (Enter and Shift+Enter); a selected word becomes the search, and Esc
+returns to the terminal. It keeps its place while output arrives and counts up to
+1000 matches. On Windows and Linux Ctrl+F stays with full-screen programs such as
+less and vim; the menus still open find there.
+
+URLs in the output open after a confirmation. Paths open the file in the side
+viewer, at the line when one follows (`src/a.ts:12:5`, `(12,5)`, `#L12`,
+`", line 12`); a folder opens in the tree. Only files that exist in the workspace
+become links, checked for the line under the pointer. The Supervisor sends the
+terminal's current folder with its output (`cwd`, on Linux), so a relative path is
+read from the folder it was printed in, then from the workspace root; without it,
+from the folder the terminal started in. Output replayed after a reconnect is read
+from the current folder. Names with spaces and bare words without an extension are
+not recognised.
+
 ## Terminal clipboard
 
 The terminal follows the usual desktop terminal conventions, adjustable in
@@ -1149,7 +1173,7 @@ enabled, stored in this browser):
   replay/snapshots are ignored. A denied write keeps only the latest text for
   the next pointer/key gesture in that terminal; a failed retry shows Copy
   failed. Disabling the preference or detaching drops pending text.
-- Right-click opens Copy, Paste, Select all, Copy last output and Clear, or can be
+- Right-click opens Copy, Paste, Select all, Find, Copy last output and Clear, or can be
   set to copy a selection and otherwise paste.
 - A paste of several lines into a shell without bracketed paste asks first, since
   the shell would run the lines one by one.

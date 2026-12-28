@@ -19,7 +19,10 @@ export function workbenchUrls(options: MatterWorkbenchOptions): MatterWorkbenchO
     onNavigate: href => options.onNavigate(appPathname(href)),
     ...(options.onPrefetchThread ? { onPrefetchThread: (href: string) => options.onPrefetchThread!(appPathname(href)) } : {}),
     ...(options.openTabs ? {
-      openTabs: options.openTabs.map(thread => ({ ...thread, href: appUrl(thread.href) })),
+      openTabs: options.openTabs.map(thread => ({
+        ...thread, href: appUrl(thread.href),
+        ...(thread.files ? { files: thread.files.map(file => ({ ...file, href: appUrl(file.href) })) } : {}),
+      })),
     } : {}),
     ...(options.renderThreadMenu ? {
       // The context (a right-click's place) passes through untouched.

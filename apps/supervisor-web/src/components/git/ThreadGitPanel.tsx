@@ -51,6 +51,7 @@ import { BranchPicker } from './BranchPicker';
 import { CompareBasePicker, resolveDefaultCompareBase } from './CompareBasePicker';
 import { ConflictDiffView } from './ConflictDiffView';
 import { CommitBox, GitSplitAction, useGitWrite } from './GitActions';
+import { useMediaQuery } from '../../lib/useMediaQuery';
 import type { CommitBoxMode } from './gitActionsModel';
 import {
   FileViewToggle,
@@ -280,6 +281,8 @@ export function ThreadGitPanel({
   const diffMenuRef = useRef<HTMLDivElement>(null);
 
   const [isWide, setIsWide] = useState(false);
+  // The commit box stands over the files it commits; on a phone it stays at the thumb.
+  const phone = useMediaQuery('(max-width: 639px)');
   const [prDetailOpen, setPrDetailOpen] = useState(false);
   const [preferences, setPreferences] = useState<DiffPreferences>(readPreferences);
   const [fileViewMode, setFileViewMode] = useState<FileViewMode>(readFileViewMode);
@@ -2292,7 +2295,7 @@ export function ThreadGitPanel({
                   }
                 }}
               >
-              {showCommitBox && isWide ? (
+              {showCommitBox && !phone ? (
                 <div className="thread-git-commit-slot">
                   <CommitBox
                     stagedCount={grouped.staged.length}
@@ -2868,7 +2871,7 @@ export function ThreadGitPanel({
                 ))}
               </section>
 
-              {showCommitBox && !isWide ? (
+              {showCommitBox && phone ? (
                 <div className="thread-git-commit-slot">
                   <CommitBox
                     stagedCount={grouped.staged.length}

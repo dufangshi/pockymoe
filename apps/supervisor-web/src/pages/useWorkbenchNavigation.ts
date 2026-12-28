@@ -11,6 +11,7 @@ import type { ThreadActionRequestDto, ThreadDetailDto, ThreadDto, ThreadPendingR
 import type {
   WorkbenchNotification,
   WorkbenchThread,
+  WorkbenchFileTab,
 } from '@pockymoe/thread-ui';
 import { ApiError, isInvisibleThreadError, relayModeActive, request, respondToThreadRequest } from '../lib/api';
 import { threadHref, threadsHref } from '../lib/relayRoutes';
@@ -86,11 +87,22 @@ const WORKSPACE_ORDER_KEY = 'pockymoe.workspace-order.v1';
 const OPEN_TABS_KEY = 'pockymoe.open-tabs.v1';
 const OPEN_TABS_LIMIT = 40;
 /** A conversation open as a desktop tab, as last seen (it may be on another device). */
-interface OpenTab { key: string; title: string; subtitle: string; href: string; agent?: string }
+interface OpenTab { key: string; title: string; subtitle: string; href: string; agent?: string;
+  /** Files opened from it as tabs of their own, in order. */
+  files?: OpenFileTab[] }
+/** A file open as a tab: `thread` is the conversation it was opened from (the tab's own or one of its agents'). */
+export interface OpenFileTab { thread: string; path: string }
+/** A file's tab is its conversation's page with the file named: a reload, Back and a bookmark all find it. */
+export function fileTabHref(file: OpenFileTab) {
+  return `${file.thread}?${new URLSearchParams({ file: file.path })}`;
+}
+const OPEN_FILES_LIMIT = 20;
+const isOpenFile = (file: unknown): file is OpenFileTab => !!file && typeof (file as OpenFileTab).thread === 'string' && typeof (file as OpenFileTab).path === 'string';
 function loadOpenTabs(key: string): OpenTab[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
-    return Array.isArray(value) ? value.filter((tab): tab is OpenTab => !!tab && typeof tab.key === 'string' && typeof tab.href === 'string' && typeof tab.title === 'string').slice(0, OPEN_TABS_LIMIT) : [];
+    return Array.isArray(value) ? value.filter((tab): tab is OpenTab => !!tab && typeof tab.key === 'string' && typeof tab.href === 'string' && typeof tab.title === 'string').slice(0, OPEN_TABS_LIMIT)
+      .map(tab => Array.isArray(tab.files) ? { ...tab, files: tab.files.filter(isOpenFile).slice(0, OPEN_FILES_LIMIT) } : tab) : [];
   } catch { return []; }
 }
 /**
@@ -911,7 +923,7 @@ export function useWorkbenchNavigation(
       let next: OpenTab[];
       if (at >= 0) {
         const stored = tabs[at]!;
-        const merged = entry.agent || !stored.agent ? entry : { ...entry, agent: stored.agent };
+        const merged: OpenTab = { ...entry, ...(entry.agent || !stored.agent ? {} : { agent: stored.agent }), ...(stored.files ? { files: stored.files } : {}) };
         if (stored.title === merged.title && stored.subtitle === merged.subtitle && stored.href === merged.href && stored.agent === merged.agent) return tabs;
         next = tabs.map((tab, index) => index === at ? merged : tab);
       } else {
@@ -924,6 +936,13 @@ export function useWorkbenchNavigation(
     lastActiveTab.current = entry.key;
   }, [currentRoot?.key, currentRoot?.title, currentRoot?.subtitle, currentRoot?.href, currentRoot?.agent, routeThreadId, openTabsKey]);
   const storeOpenTabs = (update: (tabs: OpenTab[]) => OpenTab[]) => setOpenTabList(openTabsKey, update);
+  /** Changes a conversation's own file tabs: the open one's, unless named. */
+  const updateOpenFiles = (update: (files: OpenFileTab[]) => OpenFileTab[], key = currentRootKey) => storeOpenTabs(tabs => {
+    const tab = tabs.find(entry => entry.key === key);
+    const before = tab?.files ?? [];
+    const files = tab ? update(before) : before;
+    return files === before ? tabs : tabs.map(entry => entry === tab ? { ...entry, files: files.slice(-OPEN_FILES_LIMIT) } : entry);
+  });
   // Include a newly opened thread's tab on its very first render (before the
   // persistence effect runs) so an early-committed loading thread page never
   // jumps its tab strip when detail arrives.
@@ -940,9 +959,16 @@ export function useWorkbenchNavigation(
   // Each tab shows the conversation as known now, with its agent threads.
   const openTabThreads: WorkbenchThread[] = effectiveOpenTabs.flatMap(tab => {
     const live = known.get(tab.key);
-    const root: WorkbenchThread = live
-      ? (live.agent || !tab.agent ? live : { ...live, agent: tab.agent })
-      : { ...tab, favorite: false, status: 'idle' };
+    const { files, ...stored } = tab;
+    const root: WorkbenchThread = {
+      ...(live
+        ? (live.agent || !tab.agent ? live : { ...live, agent: tab.agent })
+        : { ...stored, favorite: false, status: 'idle' }),
+      ...(files?.length ? { files: files.map(file => {
+        const href = fileTabHref(file);
+        return { key: href, href, path: file.path, name: file.path.split(/[\\/]/).filter(Boolean).at(-1) ?? file.path };
+      }) } : {}),
+    };
     return [root, ...[...known.values()].filter(thread => thread.rootKey === tab.key && thread.key !== tab.key && !removedThreadKeys.has(thread.key))];
   });
   // A conversation deleted elsewhere (another browser, the CLI, an agent) leaves the
@@ -1036,6 +1062,12 @@ export function useWorkbenchNavigation(
     workspaceThreads: withDraft(workspaceThreads),
     openTabs: withDraft(openTabThreads),
     onCloseTab: (key: string) => storeOpenTabs(tabs => tabs.filter(tab => tab.key !== key)),
+    updateOpenFiles,
+    /** Closes a file's tab from a page that shows none of them; the thread page asks about edits first. */
+    onCloseFile: (file: WorkbenchFileTab) => {
+      const owner = openTabs.find(tab => tab.files?.some(entry => fileTabHref(entry) === file.key));
+      if (owner) updateOpenFiles(files => files.filter(entry => fileTabHref(entry) !== file.key), owner.key);
+    },
     onReorderOpenTabs: (keys: string[]) => storeOpenTabs(tabs => [...keys.flatMap(key => tabs.filter(tab => tab.key === key)), ...tabs.filter(tab => !keys.includes(tab.key))]),
     currentKey,
     favorite,

@@ -1061,7 +1061,7 @@
 
 .thread-git-commit-slot {
   flex: none;
-  border-top: 1px solid var(--theme-border);
+  border-bottom: 1px solid var(--theme-border);
   background: var(--theme-surface);
 }
 
@@ -1070,7 +1070,7 @@
   display: none;
 }
 
-/* Narrow: opening a file replaces list, resizer and commit box with the file's diff */
+/* Narrow: opening a file replaces commit box, list and resizer with the file's diff */
 .thread-git-panel[data-opened] .thread-git-files,
 .thread-git-panel[data-opened] .thread-git-resizer,
 .thread-git-panel[data-opened] .thread-git-commit-slot {
@@ -2061,9 +2061,7 @@
 
   .thread-git-commit-slot {
     grid-area: commit;
-    border-top: 0;
     border-right: 1px solid var(--theme-border);
-    border-bottom: 1px solid var(--theme-border);
   }
 
   .thread-git-changes[data-empty] .thread-git-commit-slot,
@@ -2153,6 +2151,8 @@
   }
 
   .thread-git-commit-slot {
+    border-top: 1px solid var(--theme-border);
+    border-bottom: 0;
     padding-bottom: max(4px, env(safe-area-inset-bottom));
   }
 

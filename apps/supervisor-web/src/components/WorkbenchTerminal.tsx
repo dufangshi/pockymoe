@@ -1,6 +1,8 @@
 import { useMemo, useRef } from 'react';
 import {
   ThreadShellPanel,
+  createWorkspacePathResolver,
+  type TerminalPaths,
   type ThreadShellAdapter,
   type WorkbenchToolPanelControls,
 } from '@pockymoe/thread-ui';
@@ -10,6 +12,7 @@ import {
   connectShellSocket,
   createThreadShell,
   fetchThreadShellState,
+  fetchWorkspaceFileTree,
   terminateShell,
   updateShell,
 } from '../lib/api';
@@ -43,6 +46,7 @@ function TerminalTarget({
   controls,
   effectiveTheme,
   openRequest,
+  onOpenFile,
   onLastTerminalClosed,
 }: {
   target: CachedTarget;
@@ -52,6 +56,7 @@ function TerminalTarget({
   controls: WorkbenchToolPanelControls | undefined;
   effectiveTheme: 'light' | 'dark';
   openRequest: number;
+  onOpenFile: TerminalPaths['open'] | undefined;
   onLastTerminalClosed: () => void;
 }) {
   const { deviceId } = target;
@@ -71,6 +76,22 @@ function TerminalTarget({
     }),
     [deviceId, threadId],
   );
+  const workspaceId = target.detail.workspace.id;
+  const root = target.detail.workspace.absPath;
+  const openFile = useRef(onOpenFile);
+  openFile.current = onOpenFile;
+  const opensFiles = Boolean(onOpenFile);
+  // The files named in the output: this workspace's only, on the terminal's device.
+  const paths = useMemo<TerminalPaths | undefined>(
+    () => opensFiles ? {
+      root,
+      resolve: createWorkspacePathResolver(
+        { listTree: input => fetchWorkspaceFileTree(workspaceId, { path: input.path ?? null }, deviceId) },
+        { threadId, workspaceId }, root),
+      open: input => openFile.current?.(input),
+    } : undefined,
+    [deviceId, opensFiles, root, threadId, workspaceId],
+  );
   return (
     <div
       className="flex min-h-0 flex-1 flex-col"
@@ -89,6 +110,7 @@ function TerminalTarget({
           layoutStorageKey={`pockymoe:terminal-layout:${deviceId}:${threadId}`}
           {...(current && controls ? { panelControls: controls } : {})}
           openRequest={openRequest}
+          {...(paths ? { paths } : {})}
           {...(current ? { onLastTerminalClosed } : {})}
         />
       ) : (
@@ -111,6 +133,7 @@ export function WorkbenchTerminal({
   effectiveTheme,
   targetLabel,
   openRequest,
+  onOpenFile,
 }: {
   deviceId: string;
   detail: ThreadDetailDto | null;
@@ -122,6 +145,8 @@ export function WorkbenchTerminal({
   effectiveTheme: 'light' | 'dark';
   targetLabel: string;
   openRequest: TerminalOpenRequest | null;
+  /** Opens a file of the focused conversation's workspace; missing without file access. */
+  onOpenFile?: TerminalPaths['open'] | undefined;
 }) {
   useI18n();
   const key = detail ? terminalTargetKey(deviceId, detail.thread.id) : null;
@@ -157,6 +182,7 @@ export function WorkbenchTerminal({
           controls={controls}
           effectiveTheme={effectiveTheme}
           openRequest={openRequest?.target === target.key ? openRequest.token : 0}
+          onOpenFile={onOpenFile}
           onLastTerminalClosed={onClose}
         />
       ))}

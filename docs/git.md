@@ -152,8 +152,8 @@ stage/unstage, plus `ManagedObjectMenu` `⋯` / context menu) revealed on hover 
 keyboard focus on a computer and always visible on touch. Arrow keys move
 through rows, Enter opens the diff and Space stages or unstages. The commit box
 is the sole commit control and sits with the list outside its scroll, mounted in
-visual DOM order (before the file list at dock widths of 720px or more, and
-after the diff on narrow docks and phones, without CSS `order` reordering). When
+visual DOM order (directly above the file list on a computer, at any dock width,
+and at the bottom of the panel on phones, without CSS `order` reordering). When
 the working tree is clean, it collapses to a single compact bar with a quick
 **Amend** toggle. When open, it shows a self-explanatory message textarea
 ("Commit message — describe these changes; leave blank to generate with ✨")
@@ -182,7 +182,7 @@ untracked files; working-tree writes during a running turn ask per action kind,
 naming both the working directory and the action (skipping remote-only `Fetch`
 and never caching destructive `Discard`). Shares retain read-only inspection.
 
-In a narrow desktop dock (under 720px), the file list caps at 40% height (with
+In a narrow desktop dock (under 720px), the commit box comes first and the file list caps at 40% height (with
 a collapse toggle and drag-resize handle) above the combined diff, and picking
 a file opens it full-pane with Back; on a phone (under 640px), the list and
 bottom commit box appear first and choosing a file opens its diff with Back;

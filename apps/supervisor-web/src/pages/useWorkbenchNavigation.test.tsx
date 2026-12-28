@@ -627,6 +627,26 @@ describe('open tabs of deleted threads', () => {
     next.unmount();
   });
 
+  it('keeps the files opened from a conversation with its tab, through a rename, and drops them with it', async () => {
+    const files = [{ thread: '/devices/wsl/threads/f1', path: 'src/cart.js' }, { broken: true }];
+    localStorage.setItem(OPEN_TABS, JSON.stringify([{ ...tab('wsl', 'fa'), files }, tab('wsl', 'fb')]));
+    answer(() => { throw new Error('no device reads'); });
+    const list = [thread('fa', { title: 'Renamed' }), thread('fb')];
+    const page = renderHook(() => useWorkbenchNavigation(null, list, 'wsl', 'fa'));
+    const saved = () => (JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; title: string; files?: unknown }[]);
+    await waitFor(() => expect(saved()[0]).toMatchObject({ title: 'Renamed', files: [files[0]] }));
+    act(() => page.result.current.updateOpenFiles(open => [...open, { thread: '/devices/wsl/threads/fa', path: 'docs/a b.md' }]));
+    expect(page.result.current.openTabs[0]!.files).toEqual([
+      expect.objectContaining({ path: 'src/cart.js', name: 'cart.js', href: '/devices/wsl/threads/f1?file=src%2Fcart.js' }),
+      expect.objectContaining({ path: 'docs/a b.md', name: 'a b.md', href: '/devices/wsl/threads/fa?file=docs%2Fa+b.md' }),
+    ]);
+    act(() => page.result.current.onCloseFile(page.result.current.openTabs[0]!.files![0]!));
+    expect(page.result.current.openTabs[0]!.files!.map(file => file.path)).toEqual(['docs/a b.md']);
+    act(() => page.result.current.onCloseTab('wsl:fa'));
+    page.unmount();
+    expect(saved().filter(entry => entry.files)).toEqual([]);
+  });
+
   it('removes the tab in every navigation on the page and never adds it back while a stale list names it', async () => {
     localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'a2'), tab('wsl', 'b2')]));
     answer(() => { throw new Error('no device reads'); });

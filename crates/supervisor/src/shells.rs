@@ -231,6 +231,9 @@ struct LiveShell {
     host_receipt: Option<std::path::PathBuf>,
     workspace_id: String,
     cwd: String,
+    /// `cwd` with symbolic links resolved.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    real_cwd: std::path::PathBuf,
     tmux_session_name: String,
     created_at: String,
     metadata: Arc<Mutex<ShellMetadata>>,
@@ -572,6 +575,7 @@ impl ShellHub {
                 skip_on_exit,
                 workspace_id: workspace_id.into(),
                 cwd: cwd.into(),
+                real_cwd: std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.into()),
                 tmux_session_name: format!("pockymoe-pty-{id}"),
                 created_at: now,
                 metadata,
@@ -809,6 +813,12 @@ impl ShellHub {
         hub.shells.get(id).and_then(LiveShell::command_running)
     }
 
+    /// The folder the terminal is in now; `None` where this cannot be told.
+    pub fn current_dir(&self, id: &str) -> Option<String> {
+        let hub = self.inner.lock().unwrap();
+        hub.shells.get(id).and_then(LiveShell::current_dir)
+    }
+
     fn shell_value(shell: &LiveShell, id: &str) -> Value {
         let command_running = shell.command_running();
         let metadata = shell.metadata.lock().unwrap();
@@ -867,6 +877,31 @@ impl LiveShell {
             return Some(parent_pid(foreground)? != child);
         }
         Some(true)
+    }
+
+    /// The folder of the process that owns the terminal: the shell at its
+    /// prompt, else the command it runs. Read from `/proc`, so only on Linux.
+    #[cfg(not(target_os = "linux"))]
+    fn current_dir(&self) -> Option<String> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_dir(&self) -> Option<String> {
+        let foreground = self.master.lock().unwrap().process_group_leader()?;
+        let current = std::fs::read_link(format!("/proc/{foreground}/cwd")).ok()?;
+        // A removed folder reads as `/path (deleted)`.
+        if !current.is_dir() {
+            return None;
+        }
+        // The kernel names the real folder; a workspace reached through a
+        // symbolic link keeps the name it was opened under.
+        let current = match current.strip_prefix(&self.real_cwd) {
+            Ok(rest) if rest.as_os_str().is_empty() => std::path::PathBuf::from(&self.cwd),
+            Ok(rest) => std::path::Path::new(&self.cwd).join(rest),
+            Err(_) => current,
+        };
+        current.to_str().map(str::to_owned)
     }
 }
 
@@ -991,6 +1026,37 @@ mod command_running_tests {
         assert_eq!(hub.get(&id).unwrap()["commandRunning"], true);
         hub.write(&id, "\u{3}").unwrap();
         assert_eq!(wait_for(&hub, &id, false), Some(false));
+        hub.terminate(&id).unwrap();
+    }
+
+    #[test]
+    fn the_current_folder_follows_cd_under_the_name_the_workspace_was_opened_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("src/inner")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link = link.to_str().unwrap().to_owned();
+        let hub = ShellHub::default();
+        let (id, _) = hub
+            .create("thread", "workspace", &link, 80, 24, None)
+            .unwrap();
+        let wait = |expected: String| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let current = hub.current_dir(&id);
+                if current.as_deref() == Some(&expected) || Instant::now() > deadline {
+                    assert_eq!(current, Some(expected));
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait(link.clone());
+        hub.write(&id, "cd src/inner\n").unwrap();
+        wait(format!("{link}/src/inner"));
+        hub.write(&id, "cd /\n").unwrap();
+        wait("/".into());
         hub.terminate(&id).unwrap();
     }
 }
