@@ -9,6 +9,6 @@ const query = new URLSearchParams(location.search);
 const mode = query.get('mode') ?? 'light';
 document.documentElement.dataset.themeEffective = mode;
 document.documentElement.style.colorScheme = mode;
-void applyTheme(query.get('theme') ?? 'classic').then(() => createRoot(document.getElementById('root')!).render(
+void applyTheme(query.get('theme') ?? 'studio').then(() => createRoot(document.getElementById('root')!).render(
   <div className="thread-ui-shell" data-theme-effective={mode} data-theme-mode={mode}><DeviceMonitor /></div>,
 ));

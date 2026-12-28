@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { seed } from './fixtures';
 import { join } from 'node:path';
 const evidence = join(process.cwd(), '.scratch/settings-cut');
-async function setup(page: Page, pack = 'classic', dark = false, width = 1440) {
+async function setup(page: Page, pack = 'studio', dark = false, width = 1440) {
   await page.setViewportSize({ width, height: 1000 });
   await page.addInitScript(() => { localStorage.setItem('pockymoe.onboarding.v1:' + JSON.stringify([location.origin, 'relay:devices-test']), JSON.stringify({welcomeDismissed:true,completed:[],resume:{}})); const url = new URL(location.href); url.searchParams.set('desktopMockUpdates', '1'); history.replaceState(null, '', url); });
   await seed(page, pack, dark);
@@ -46,7 +46,7 @@ async function avatar(page: Page, width: number) {
   await page.getByRole('button', { name: /Alex.*Relay|Relay.*Alex|Alex.*账号|账号.*Alex/ }).click();
   return page.getByRole('menu');
 }
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
   test(`settings trim ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     const removedRequests = await setup(page, pack, dark, width);
     const tag = `${pack}-${dark ? 'dark' : 'light'}-${width}`;
@@ -54,7 +54,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
     const menu = await avatar(page, width);
     await expect(menu.locator('.client-version')).toHaveText('Pockymoe development · 可更新到 0.3.0');
     await page.screenshot({ animations: 'disabled', path: join(evidence, `${tag}-avatar.png`) });
-    if (pack === 'classic' && !dark && width === 1440) {
+    if (pack === 'studio' && !dark && width === 1440) {
       await page.evaluate(() => { (window as any).avatarInstalls = 0; window.addEventListener('desktopMock:updateInstall', () => { (window as any).avatarInstalls++; }); });
       await menu.getByRole('menuitem', { name: '可更新到 0.3.0', exact: true }).click();
       expect(await page.evaluate(() => (window as any).avatarInstalls)).toBe(1);
@@ -106,7 +106,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
 }
 
 for (const width of [390, 1440]) test(`secondary overlays are exclusive ${width}`, async ({ page }) => {
-  await setup(page, 'classic', false, width);
+  await setup(page, 'studio', false, width);
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('desktopMock:update', { detail: { status: 'ready', version: '0.3.0' } })));
   if (width < 640) {
     await page.getByRole('button', { name: '更多操作', exact: true }).click();
@@ -116,7 +116,7 @@ for (const width of [390, 1440]) test(`secondary overlays are exclusive ${width}
   await expect(page.getByRole('menu')).toBeVisible();
   await expect(page.locator('.matter-phone-sheet[data-open]')).toHaveCount(0);
   await page.screenshot({ animations: 'disabled', path: join(evidence, `exclusive-${width}-avatar.png`) });
-  await page.screenshot({ animations: 'disabled', path: join(evidence, `classic-light-${width}-avatar.png`) });
+  await page.screenshot({ animations: 'disabled', path: join(evidence, `studio-light-${width}-avatar.png`) });
   await page.keyboard.press('Escape');
   await expect(page.getByRole('menu')).toHaveCount(0);
   if (width < 640) {

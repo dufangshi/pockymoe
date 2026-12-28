@@ -30,7 +30,7 @@ async function openThread(page: Page, request: APIRequestContext, preset: string
   return { id, text };
 }
 
-for (const preset of ['classic', 'plum-pocket']) {
+for (const preset of ['studio', 'terminal']) {
   test(`${preset}: final reply and copy control clear the floating composer and navigation`, async ({ page, request }, info) => {
     const { id, text } = await openThread(page, request, preset);
     await page.routeWebSocket(/\/ws(?:\?.*)?$/, socket => {

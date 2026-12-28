@@ -106,7 +106,7 @@ test('normal and one-handed composers sit against their intended bottom anchor',
 test('classic phone top bar fits, with tools in the thread tools menu', async ({ page, request }) => {
   const id = await threadFixture(request);
   await setPhone(page, false);
-  for (const pack of ['classic', 'plum-pocket', 'terminal']) {
+  for (const pack of ['studio', 'terminal']) {
     await page.addInitScript((pack) => localStorage.setItem('pockymoe-theme-preset', pack), pack);
     for (const width of [360, 390, 402, 430]) {
       await page.setViewportSize({ width, height: 844 });
@@ -131,7 +131,7 @@ test('classic phone top bar fits, with tools in the thread tools menu', async ({
 
 test('phone shell theme matrix keeps composer and dock visible', async ({ page, request }) => {
   const id = await threadFixture(request);
-  for (const pack of ['classic', 'plum-pocket', 'terminal']) {
+  for (const pack of ['studio', 'terminal']) {
     for (const mode of ['light', 'dark']) {
       for (const dock of [false, true]) {
         await page.addInitScript(({ dock, mode, pack }) => {

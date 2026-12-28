@@ -237,7 +237,7 @@ function makeFixtures() {
   return { device0, device1, device2Cached };
 }
 
-async function prepareSchedules(page: Page, pack = 'classic', dark = false, host = true) {
+async function prepareSchedules(page: Page, pack = 'studio', dark = false, host = true) {
   const { device0, device1, device2Cached } = makeFixtures();
   let pins = [
     { deviceId: 'device-0', automationId: 'mac-daily' },
@@ -407,7 +407,7 @@ async function assertRowLine2SingleLineAndNoOverflow(page: Page) {
 
 test('renders Relay DesktopSchedulesPage inside WorkspacesFrame with pinned rows, offline cache, single-line meta, and container fallback', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
-  await prepareSchedules(page, 'classic', true, true);
+  await prepareSchedules(page, 'studio', true, true);
 
   // Mounted inside WorkspacesFrame (desktop rail + sidebar present).
   await expect(page.locator('.matter-rail').and(page.locator(':visible')).first()).toBeVisible();
@@ -516,7 +516,7 @@ test('keeps New-schedule window header and actions fixed at 1280x720 for every r
 
 test('keeps New-schedule phone sheet header and actions fixed on 390x844 and keyboard-shrunk 390x480', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await prepareSchedules(page, 'classic', false, false);
+  await prepareSchedules(page, 'studio', false, false);
   await page.getByRole('button', { name: '新建定时任务', exact: true }).click();
   const phoneDialog = page.getByRole('dialog', { name: '新建定时任务' });
   await expect(phoneDialog).toBeVisible();
@@ -650,7 +650,7 @@ test('supports orphaned deleted-thread rows, bulk cancel across two devices, and
     );
   }, { cached: device2Cached, at: cachedAt });
 
-  await seed(page, 'classic', true, false, false, true);
+  await seed(page, 'studio', true, false, false, true);
   await page.route('**/relay/account/preferences', async route => {
     await route.fulfill({ json: { pinnedSchedules: [] } });
   });
@@ -717,15 +717,15 @@ if (CAPTURE) {
   test('captures Relay DesktopSchedulesPage across all 3 themes, light and dark, at 1440x1000 and 1024x768', async ({ page }) => {
     test.setTimeout(240_000);
     mkdirSync(SHOTS_DIR, { recursive: true });
-    for (const pack of ['classic', 'plum-pocket', 'terminal'] as const) {
+    for (const pack of ['studio', 'terminal'] as const) {
       for (const dark of [false, true]) {
         await page.setViewportSize({ width: 1440, height: 1000 });
         await prepareSchedules(page, pack, dark, true);
         await assertRowLine2SingleLineAndNoOverflow(page);
         await page.screenshot({ path: `${SHOTS_DIR}/relay-${pack}-${dark ? 'dark' : 'light'}-1440x1000.png` });
 
-        // Also capture scrolled bottom (offline Linux Server + cached rows) in classic dark & light + terminal dark.
-        if ((pack === 'classic') || (pack === 'terminal' && dark) || (pack === 'plum-pocket' && !dark)) {
+        // Also capture scrolled bottom (offline Linux Server + cached rows) in Studio dark & light + Terminal dark.
+        if (pack === 'studio' || dark) {
           await page.locator('[data-device="device-2"]').scrollIntoViewIfNeeded();
           await page.screenshot({ path: `${SHOTS_DIR}/relay-${pack}-${dark ? 'dark' : 'light'}-1440x1000-offline.png` });
           await page.locator('[data-page="schedules"] h1').scrollIntoViewIfNeeded();
@@ -756,13 +756,13 @@ const DOCK_GIT_PATCH = [
 async function prepareThreadDock(
   page: Page,
   {
-    pack = 'classic',
+    pack = 'studio',
     dark = false,
     host = true,
     dockWidth = 560,
     phoneDock = false,
   }: {
-    pack?: 'classic' | 'plum-pocket' | 'terminal';
+    pack?: 'studio' | 'terminal';
     dark?: boolean;
     host?: boolean;
     dockWidth?: number;
@@ -964,7 +964,7 @@ async function prepareThreadDock(
 
 test('unifies Git, environments and schedules behind one rail entry and scopes docked Schedules to the current thread', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await prepareThreadDock(page, { pack: 'classic', dark: true, host: true, dockWidth: 560 });
+  await prepareThreadDock(page, { pack: 'studio', dark: true, host: true, dockWidth: 560 });
 
   const rail = page.locator('.desktop-route:not([hidden]) .matter-rail').first();
   await expect(rail).toBeVisible();
@@ -1044,7 +1044,7 @@ if (CAPTURE_DOCK) {
   test('captures thread dock (420 / 560 / 900 px), single rail badge, and phone across all 3 themes, light and dark', async ({ browser }) => {
     test.setTimeout(360_000);
     mkdirSync(DOCK_SHOTS_DIR, { recursive: true });
-    for (const pack of ['classic', 'plum-pocket', 'terminal'] as const) {
+    for (const pack of ['studio', 'terminal'] as const) {
       for (const dark of [false, true]) {
         const mode = dark ? 'dark' : 'light';
         for (const width of [420, 560, 900] as const) {
@@ -1096,7 +1096,7 @@ if (CAPTURE_DOCK) {
             await page.screenshot({ path: `${DOCK_SHOTS_DIR}/dock-${width}-schedules-${pack}-${mode}.png` });
 
             // Sticky bulk selection bar inside 420px dock.
-            if (width === 420 && dark && (pack === 'classic' || pack === 'terminal')) {
+            if (width === 420 && dark && (pack === 'studio' || pack === 'terminal')) {
               await dock.getByTestId('schedules-scope').locator('[data-scope-option="all"]').click();
               await dock.getByTestId('schedules-select-toggle').click();
               await expect(dock.getByTestId('schedules-bulk-bar')).toBeVisible();

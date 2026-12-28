@@ -1,5 +1,5 @@
 /* Guided sign-in card inside HarnessSignInDialog (UI §4, §6, §10).
-   Uses theme tokens only so Classic, Plum Pocket and Terminal match in both
+   Uses theme tokens only so every theme matches in both
    light and dark modes without per-theme behavior overrides. */
 
 .harness-sign-in-dialog [data-slot='dialog-description'] {

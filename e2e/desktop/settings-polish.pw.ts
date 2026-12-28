@@ -143,7 +143,7 @@ async function openSettings(page: Page) {
   return dialog;
 }
 
-for (const pack of ['classic', 'plum-pocket', 'terminal'] as const) {
+for (const pack of ['studio', 'terminal'] as const) {
   test(`${pack}: settings checkbox states, contrast, and panel polish across light/dark and desktop/phone`, async ({ browser }) => {
     test.setTimeout(180_000);
     if (shotsDir) mkdirSync(shotsDir, { recursive: true });
@@ -190,7 +190,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal'] as const) {
         const reviewCheck = deviceDialog.getByRole('checkbox', { name: /合并时默认去掉智能体署名/ });
         await expect(reviewCheck).toBeVisible();
         if (!captureOnly) {
-          // Two-line intro stays visible in every theme (including Plum Pocket).
+          // Two-line intro stays visible in every theme.
           await expect(deviceDialog.getByText(/Git 面板中的 PR 浏览与创建/)).toBeVisible();
           await expect(deviceDialog.getByText(/Git 的 push \/ pull 仍使用你本机 Git 自身的凭据/)).toBeVisible();
           await expect(deviceDialog.getByText('gh 登录', { exact: true })).toBeVisible();

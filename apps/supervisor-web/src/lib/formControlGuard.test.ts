@@ -360,24 +360,11 @@ describe('bare input CSS rules never clobber shared checkbox/radio appearance', 
 
 describe('checkbox, radio and switch contrast across every theme and color mode (>= 3:1 WCAG UI)', () => {
   const matterCss = readFileSync(join(REPO_ROOT, 'apps/supervisor-web/src/matter-theme.css'), 'utf8');
-  const plumTokensCss = readFileSync(join(REPO_ROOT, 'themes/plum-pocket/styles/tokens.css'), 'utf8');
-  const plumControlsCss = readFileSync(join(REPO_ROOT, 'themes/plum-pocket/styles/controls.css'), 'utf8');
   const studioCss = readFileSync(join(REPO_ROOT, 'themes/studio/styles/tokens.css'), 'utf8');
   const terminalCss = readFileSync(join(REPO_ROOT, 'themes/terminal/styles/tokens.css'), 'utf8');
 
-  const classicDark = readBlockTokens(matterCss, /^:root:root:root$/);
-  const classicLight = { ...classicDark, ...readBlockTokens(matterCss, /^:root:root:root\[data-theme-effective='light'\]$/) };
-
-  const plumDark = {
-    ...readBlockTokens(plumTokensCss, /^:root:root:theme$/),
-    ...readBlockTokens(plumControlsCss, /^:theme$/),
-    ...readBlockTokens(plumControlsCss, /^:theme\[data-theme-effective='dark'\]$/),
-  };
-  const plumLight = {
-    ...readBlockTokens(plumTokensCss, /^:root:root:theme$/),
-    ...readBlockTokens(plumTokensCss, /^:root:root:theme\[data-theme-effective='light'\]$/),
-    ...readBlockTokens(plumControlsCss, /^:theme$/),
-  };
+  const baseDark = readBlockTokens(matterCss, /^:root:root:root$/);
+  const baseLight = { ...baseDark, ...readBlockTokens(matterCss, /^:root:root:root\[data-theme-effective='light'\]$/) };
 
   const studioDark = readBlockTokens(studioCss, /^:root:root:theme$/);
   const studioLight = { ...studioDark, ...readBlockTokens(studioCss, /^:root:root:theme\[data-theme-effective='light'\]$/) };
@@ -385,10 +372,8 @@ describe('checkbox, radio and switch contrast across every theme and color mode 
   const terminalLight = { ...terminalDark, ...readBlockTokens(terminalCss, /^:root:root:theme\[data-theme-effective='light'\]$/) };
 
   const palettes = [
-    { name: 'Classic light', tokens: classicLight, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
-    { name: 'Classic dark', tokens: classicDark, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
-    { name: 'Plum Pocket light', tokens: plumLight, checkedToken: '--plum-control-checked', fgToken: '--plum-control-checked-fg' },
-    { name: 'Plum Pocket dark', tokens: plumDark, checkedToken: '--plum-control-checked', fgToken: '--plum-control-checked-fg' },
+    { name: 'Base light', tokens: baseLight, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
+    { name: 'Base dark', tokens: baseDark, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
     { name: 'Studio light', tokens: studioLight, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
     { name: 'Studio dark', tokens: studioDark, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },
     { name: 'Terminal light', tokens: terminalLight, checkedToken: '--theme-accent-solid', fgToken: '--theme-accent-solid-fg' },

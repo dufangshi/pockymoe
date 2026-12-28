@@ -163,7 +163,7 @@ test('phone terminal text overlay copies the actual selected text', async ({ pag
 test('terminal feedback and link dialog visual check across themes and widths', async ({ page }) => {
   const evidence = path.resolve('.scratch/terminal-visual');
   await mkdir(evidence, { recursive: true });
-  for (const width of [390, 1280]) for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const width of [390, 1280]) for (const pack of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.setViewportSize({ width, height: 800 });
     await page.goto(`${web}/e2e/terminal-host.html?settings&pack=${pack}&mode=${mode}`);
     await expect(page.getByRole('checkbox', { name: /^Allow terminal programs to write to the clipboard/ })).toBeChecked();

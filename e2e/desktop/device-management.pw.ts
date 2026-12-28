@@ -12,7 +12,7 @@ test('workspace visual evidence and route frames', async ({ page }) => {
   await page.getByRole('menuitem', { name: '新建线程', exact: true }).click();
   await page.evaluate(() => { history.pushState({}, '', '/devices/device-0/workspaces'); dispatchEvent(new PopStateEvent('popstate')); });
   await expect(page.locator('[data-page="workspaces"]')).toBeVisible();
-  for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 1000, 390]) {
+  for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 1000, 390]) {
     await page.setViewportSize({ width, height: 1000 });
     await page.addInitScript(({ pack, dark }) => { localStorage.setItem('pockymoe-theme-preset', pack); localStorage.setItem('remote-codex-theme-mode', dark ? 'dark' : 'light'); }, { pack, dark });
     await page.reload();
@@ -62,7 +62,7 @@ test('workspace states keep their gaps below 900px and a phone browser keeps its
   // A signed-in computer browser shares the workbench navigation (ui-principles
   // §9); a phone browser keeps the page's own header.
   const ordinary = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  await seed(ordinary, 'classic', false, false, false, false);
+  await seed(ordinary, 'studio', false, false, false, false);
   await ordinary.route('**/api/workspaces', route => route.fulfill({ json: [] }));
   await ordinary.route('**/api/storage*', route => route.fulfill({ json: { deviceName: 'Fixture' } }));
   await ordinary.routeWebSocket(/\/ws/, socket => socket.onMessage(() => undefined));

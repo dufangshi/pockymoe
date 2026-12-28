@@ -29,7 +29,7 @@ test('ordinary browsers keep their page layout without desktop chrome', async ({
 
 test('narrow desktop main content uses the viewport rather than an implicit third grid column', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await seed(page, 'classic', false, false, true);
+  await seed(page, 'studio', false, false, true);
   const main = page.locator('.desktop-map-scene:not([hidden]) .matter-content');
   await expect(main).toBeVisible();
   const rect = await main.boundingBox();
@@ -49,7 +49,7 @@ test('map and device pages disable inspector/explorer outside a workspace', asyn
   await expect(explorer).toBeDisabled();
 });
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
   test(`signed-out chrome ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.addInitScript(({ pack, dark }) => {

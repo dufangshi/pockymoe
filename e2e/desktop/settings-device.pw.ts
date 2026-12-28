@@ -18,7 +18,7 @@ const MOCK_HARNESSES = [
   { id: 'opencode', name: 'OpenCode', transport: 'acp', baseCommand: 'opencode', base: { installed: true, path: '/usr/local/bin/opencode', resolvedPath: '/usr/local/bin/opencode', version: '1.0.5', manager: 'npm', canUpdate: false }, adapter: null },
 ];
 
-async function prepare(page: Page, pack = 'classic', dark = false, host = true, options: { harnessDelayMs?: number } = {}) {
+async function prepare(page: Page, pack = 'studio', dark = false, host = true, options: { harnessDelayMs?: number } = {}) {
   await page.addInitScript(() => {
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'relay:devices-test'])}`, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }));
     // The device this browser opened last, as "Open" leaves it.
@@ -118,7 +118,7 @@ for (const width of [1440, 390]) test(`the device bar in every theme, light and 
   mkdirSync(evidence, { recursive: true });
   const phone = width < 640;
   await page.setViewportSize({ width, height: 900 });
-  for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) {
+  for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) {
     await prepare(page, pack, dark, !phone);
     const name = `${pack}-${dark ? 'dark' : 'light'}-${width}`;
     await go(page, phone ? '/devices/device-0/workspaces' : '/desktop/devices/device-0');
@@ -240,7 +240,7 @@ test('a device-level openSettingsSection opens the device settings window direct
 });
 
 test('delayed management/harnesses shows a skeleton with no hard-coded chips, then cached list immediately on reopening', async ({ page }) => {
-  await prepare(page, 'classic', false, true, { harnessDelayMs: 2000 });
+  await prepare(page, 'studio', false, true, { harnessDelayMs: 2000 });
   await go(page, '/devices/device-0/threads/t-0');
   await expect(page.getByTestId('thread-scroll-container')).toBeVisible();
 
@@ -384,7 +384,7 @@ test('with 800ms device latency, prefetch warms Harness with no skeleton, switch
 
 test('phone width shows device settings as a bottom sheet without horizontal overflow', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await prepare(page, 'classic', false, false);
+  await prepare(page, 'studio', false, false);
   await go(page, '/devices/device-0/workspaces');
   const dialog = await openSettings(page);
   await dialog.getByTestId('settings-device-link').click();
@@ -404,7 +404,7 @@ test('phone width shows device settings as a bottom sheet without horizontal ove
 test('device settings window and harness loading screenshots across all themes, light and dark', async ({ browser }) => {
   test.setTimeout(360_000);
   mkdirSync(shots, { recursive: true });
-  for (const pack of ['classic', 'plum-pocket', 'terminal']) {
+  for (const pack of ['studio', 'terminal']) {
     for (const dark of [false, true]) {
       const tag = `${pack}-${dark ? 'dark' : 'light'}`;
 

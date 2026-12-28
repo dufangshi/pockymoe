@@ -752,7 +752,7 @@ test('live narration replaces its outside preview during tools and wake, with co
   await page.addInitScript(() => {
     localStorage.setItem('remote-codex.locale', 'zh-CN');
     localStorage.setItem('remote-codex-theme-mode', 'light');
-    localStorage.setItem('pockymoe-theme-preset', 'plum-pocket');
+    localStorage.setItem('pockymoe-theme-preset', 'studio');
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [] }));
   });
   const id = await createThread(request);
@@ -843,7 +843,7 @@ test('a homogeneous command batch opens once with half-sized whitespace', async 
   await page.addInitScript(() => {
     localStorage.setItem('remote-codex.locale', 'zh-CN');
     localStorage.setItem('remote-codex-theme-mode', 'light');
-    localStorage.setItem('pockymoe-theme-preset', 'plum-pocket');
+    localStorage.setItem('pockymoe-theme-preset', 'studio');
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [] }));
   });
   const id = await createThread(request);
@@ -902,7 +902,7 @@ test('delivered wakes fold into steps while pending waits stay separate across s
   await page.addInitScript(() => {
     localStorage.setItem('remote-codex.locale', 'zh-CN');
     localStorage.setItem('remote-codex-theme-mode', 'dark');
-    localStorage.setItem('pockymoe-theme-preset', 'plum-pocket');
+    localStorage.setItem('pockymoe-theme-preset', 'studio');
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [] }));
   });
   const id = await createThread(request);
@@ -1047,7 +1047,7 @@ test('peer questions fold under task steps and hydrate only the opened work roun
 test('long human prompts show a compact preview while expansion and copying retain the full text', async ({page,request},testInfo) => {
   await page.addInitScript(() => {
     localStorage.setItem('remote-codex.locale','zh-CN');
-    localStorage.setItem('pockymoe-theme-preset','plum-pocket');
+    localStorage.setItem('pockymoe-theme-preset','studio');
     localStorage.setItem('remote-codex-theme-mode','dark');
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin,'local:owner'])}`,JSON.stringify({welcomeDismissed:true,completed:[]}));
     Object.defineProperty(navigator,'clipboard',{value:{writeText:async(text:string)=>{(window as unknown as {copiedPrompt:string}).copiedPrompt=text;}}});

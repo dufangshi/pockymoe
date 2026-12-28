@@ -3,7 +3,7 @@ import { Download, Moon, Sun, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 
 import {
-  CLASSIC_THEME_ID,
+  DEFAULT_THEME_ID,
   ThemePackError,
   exportThemePack,
   importThemePack,
@@ -36,7 +36,7 @@ function errorText(error: unknown) {
 }
 
 function themeName(entry: ThemeEntry, locale: string) {
-  return entry.source === 'classic' ? translate('files.themePresetClassic') : localizedText(entry.manifest.name, locale);
+  return localizedText(entry.manifest.name, locale);
 }
 
 function ThemeSwatches({ entry }: { entry: ThemeEntry }) {
@@ -67,7 +67,7 @@ function ThemeModeMarker({ entry }: { entry: ThemeEntry }) {
   );
 }
 
-/** Theme packs for this browser: Classic, the built-in packs and imported ones. The
+/** Theme packs for this browser: the built-in packs and imported ones. The
  *  color mode applies to each, except that a pack with one mode always shows in it. */
 export function ThemePresetSettings() {
   const { locale } = useI18n();
@@ -82,7 +82,7 @@ export function ThemePresetSettings() {
   }, [removed]);
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLInputElement>(null);
-  const checked = entries.some((entry) => entry.id === selected) ? selected : CLASSIC_THEME_ID;
+  const checked = entries.some((entry) => entry.id === selected) ? selected : DEFAULT_THEME_ID;
 
   const onImport = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -163,8 +163,8 @@ export function ThemePresetSettings() {
       <div role="radiogroup" aria-label={translate('files.themePreset')} className="mt-3 grid grid-cols-2 gap-2 sm:max-w-lg">
         {entries.map((entry) => {
           const name = themeName(entry, locale);
-          const description = entry.source === 'classic' ? translate('files.themePresetClassicDescription') : localizedText(entry.manifest.description, locale);
-          const meta = entry.source === 'classic' ? translate('files.themeBuiltIn') : [entry.manifest.author, entry.manifest.version].filter(Boolean).join(' · ');
+          const description = localizedText(entry.manifest.description, locale);
+          const meta = [entry.manifest.author, entry.manifest.version].filter(Boolean).join(' · ');
           const title = [description, entry.manifest.engine ? `Pockymoe ${entry.manifest.engine}` : ''].filter(Boolean).join('\n');
           return (
             <div key={entry.id} className="theme-preset-card" data-source={entry.source}>
@@ -181,18 +181,16 @@ export function ThemePresetSettings() {
                 <span className="theme-preset-name">{name}</span>
                 <span className="theme-preset-meta"><ThemeModeMarker entry={entry} />{meta}</span>
               </label>
-              {entry.source !== 'classic' ? (
-                <div className="theme-preset-actions">
-                  <button type="button" aria-label={translate('files.themeExport', { value1: name })} title={translate('files.themeExport', { value1: name })} onClick={() => void onExport(entry)}>
-                    <Download aria-hidden="true" />
+              <div className="theme-preset-actions">
+                <button type="button" aria-label={translate('files.themeExport', { value1: name })} title={translate('files.themeExport', { value1: name })} onClick={() => void onExport(entry)}>
+                  <Download aria-hidden="true" />
+                </button>
+                {entry.source === 'imported' ? (
+                  <button type="button" className="is-danger" aria-label={translate('files.themeRemove', { value1: name })} title={translate('files.themeRemove', { value1: name })} onClick={() => void onRemove(entry)}>
+                    <Trash2 aria-hidden="true" />
                   </button>
-                  {entry.source === 'imported' ? (
-                    <button type="button" className="is-danger" aria-label={translate('files.themeRemove', { value1: name })} title={translate('files.themeRemove', { value1: name })} onClick={() => void onRemove(entry)}>
-                      <Trash2 aria-hidden="true" />
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
+                ) : null}
+              </div>
             </div>
           );
         })}

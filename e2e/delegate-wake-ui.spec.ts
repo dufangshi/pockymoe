@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}`;
 
-for (const preset of ['classic', 'plum-pocket']) test(`registered delegate wakes identify sources and separate reports from handling (${preset})`, async ({ page, request }, info) => {
+for (const preset of ['studio', 'terminal']) test(`registered delegate wakes identify sources and separate reports from handling (${preset})`, async ({ page, request }, info) => {
   const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, randomUUID());
   await mkdir(absPath, { recursive: true });
   const workspace = await (await request.post(`${base}/api/workspaces`, { data: { absPath, label: 'Delegate wake UI' } })).json();
@@ -88,7 +88,7 @@ for (const preset of ['classic', 'plum-pocket']) test(`registered delegate wakes
   await expect(page.getByText('报告已核实；合并请求等待用户确认。', { exact: true })).toBeVisible();
 });
 
-for (const preset of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) test(`a registered wake and a queued wake report say where they come from (${preset}, ${mode})`, async ({ page, request }, info) => {
+for (const preset of ['studio', 'terminal']) for (const mode of ['light', 'dark']) test(`a registered wake and a queued wake report say where they come from (${preset}, ${mode})`, async ({ page, request }, info) => {
   const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, randomUUID());
   await mkdir(absPath, { recursive: true });
   const workspace = await (await request.post(`${base}/api/workspaces`, { data: { absPath, label: 'Pending wake UI' } })).json();

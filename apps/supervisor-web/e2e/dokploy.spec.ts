@@ -450,7 +450,7 @@ test('unsupported environment download surfaces the server reason in the actual 
   await expect(page.locator('.error-mark-bubble')).toContainText('Archive downloads are unsupported in this isolated environment.');
 });
 
-for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
   test(`new thread theme ${theme} ${mode}`, async ({ page }, testInfo) => {
     await page.addInitScript(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
     await mockApi(page);
@@ -486,7 +486,7 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
   });
 }
 
-for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
   test(`theme inspection ${theme} ${mode}`, async ({ page }, testInfo) => {
     await page.addInitScript(({ theme, mode }) => {
       localStorage.setItem('pockymoe-theme-preset', theme);
@@ -551,7 +551,7 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
     }
 
     // Capture the one-step Connect dialog when Dokploy is running locally but not connected.
-    if (theme === 'classic' && mode === 'light') {
+    if (theme === 'studio' && mode === 'light') {
       mock.setDokployStatus({ connected: false, connectedConnectionId: null });
       mock.snapshot.connections = [];
       await settings.getByTestId('dokploy-status-card').getByRole('button', { name: '刷新', exact: true }).click();
@@ -575,7 +575,7 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
   });
 }
 
-for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
   test(`agent proposal review ${theme} ${mode}`, async ({ page }, testInfo) => {
     await page.addInitScript(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
     const proposal = requestFixture();

@@ -161,7 +161,7 @@ export interface DesktopSettings {
 
 export interface Appearance {
   effective: 'light' | 'dark';
-  /** Theme pack id: 'classic' | 'plum-pocket' | 'terminal' | … */
+  /** Theme pack id: 'studio' | 'terminal' | … ('classic': the base styles) */
   pack: string;
   /** Resolved accent color (any CSS color) so local windows can match the page. */
   accent: string;

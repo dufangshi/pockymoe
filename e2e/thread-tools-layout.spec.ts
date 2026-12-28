@@ -20,7 +20,7 @@ async function expectUncovered(control: Locator) {
   })).toBe(true);
 }
 
-for (const preset of ['classic', 'plum-pocket'] as const) test(`thread tools open as a dropdown and leave the file panel controls reachable (${preset})`, async ({ page, request }, testInfo) => {
+for (const preset of ['studio', 'terminal'] as const) test(`thread tools open as a dropdown and leave the file panel controls reachable (${preset})`, async ({ page, request }, testInfo) => {
   await page.addInitScript(value => localStorage.setItem('pockymoe-theme-preset', value), preset);
   const mobile = testInfo.project.name === 'mobile-chromium';
   const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}`;
@@ -56,9 +56,7 @@ for (const preset of ['classic', 'plum-pocket'] as const) test(`thread tools ope
   await page.getByRole('button', { name: 'Thread tools', exact: true }).click();
   await expect(tools).toBeVisible();
 
-  if (mobile && preset === 'plum-pocket') {
-    await page.locator('header.matter-topbar').getByRole('button', { name: 'Toggle Explorer', exact: true }).click();
-  } else if (mobile) {
+  if (mobile) {
     await page.getByRole('button', { name: 'Toggle shortcuts sidebar', exact: true }).click();
     await page.getByRole('button', { name: 'Open Explorer', exact: true }).click();
   } else {

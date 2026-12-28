@@ -33,7 +33,7 @@ async function everyTheme(page: Page, name: string, ready: () => Promise<unknown
     await page.setViewportSize({ width, height });
     await page.waitForTimeout(500);
     if (prepare) await prepare();
-    for (const id of ['classic', 'plum-pocket', 'terminal']) {
+    for (const id of ['studio', 'terminal']) {
       await theme(id);
       for (const scheme of ['light', 'dark'] as const) {
         await page.emulateMedia({ colorScheme: scheme });
@@ -43,7 +43,7 @@ async function everyTheme(page: Page, name: string, ready: () => Promise<unknown
       }
     }
   }
-  await theme('classic');
+  await theme('studio');
   await page.emulateMedia({ colorScheme: 'light' });
   await page.setViewportSize(size);
   await page.waitForTimeout(500);
@@ -87,14 +87,14 @@ test('a person\'s own sign-ins: share, My setup, the thread chip and the owner\'
     await expect(review.getByTestId('grant-review-own-profile')).toHaveText(/Yes\. Not a security boundary\./);
     await expect(review.getByTestId('grant-review-boundary')).toContainText('It is not a security boundary.');
     // Desktop width only: the review waits on the share in flight, which a remount would end.
-    if (SCREENS) for (const id of ['classic', 'plum-pocket', 'terminal']) {
+    if (SCREENS) for (const id of ['studio', 'terminal']) {
       await owner.page.evaluate(value => { localStorage.setItem('pockymoe-theme-preset', value); dispatchEvent(new StorageEvent('storage', { key: 'pockymoe-theme-preset' })); }, id);
       for (const scheme of ['light', 'dark'] as const) {
         await owner.page.emulateMedia({ colorScheme: scheme }); await owner.page.waitForTimeout(400);
         await owner.page.screenshot({ path: join(SCREENS, `grant-review-${id}-${scheme}-1280.png`) });
       }
     }
-    await owner.page.evaluate(() => { localStorage.setItem('pockymoe-theme-preset', 'classic'); dispatchEvent(new StorageEvent('storage', { key: 'pockymoe-theme-preset' })); });
+    await owner.page.evaluate(() => { localStorage.setItem('pockymoe-theme-preset', 'studio'); dispatchEvent(new StorageEvent('storage', { key: 'pockymoe-theme-preset' })); });
     await owner.page.emulateMedia({ colorScheme: 'light' });
     await finishShare(owner.page, owner.password);
     const grant = ok(await browserRequest(owner.page, d1.api + '/transport/grants'), 'Owner grants').grants.find((g: any) => g.grantee.userId === bob.userId);

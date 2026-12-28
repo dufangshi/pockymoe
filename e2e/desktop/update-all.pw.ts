@@ -33,7 +33,7 @@ async function setupFleet(
   page: Page,
   options: {
     locale?: 'en' | 'zh-CN';
-    pack?: 'classic' | 'plum-pocket' | 'terminal';
+    pack?: 'studio' | 'terminal';
     dark?: boolean;
     mobile?: boolean;
     selfDeviceId?: string | null;
@@ -45,7 +45,7 @@ async function setupFleet(
   },
 ): Promise<{ harness: FleetHarness; advance: (deviceId: string) => void; completeAll: () => void }> {
   const locale = options.locale ?? 'en';
-  const pack = options.pack ?? 'classic';
+  const pack = options.pack ?? 'studio';
   const dark = options.dark ?? false;
   const host = !options.mobile;
 
@@ -487,7 +487,7 @@ test('shows disabled Update all with unavailable reason when all online devices 
 
 if (process.env.CAPTURE_SHOTS === '1') {
   const shotDir = process.env.DESKTOP_EVIDENCE_DIR ?? '.scratch/shots';
-  const packs = ['classic', 'plum-pocket', 'terminal'] as const;
+  const packs = ['studio', 'terminal'] as const;
   const modes = [false, true] as const;
   const viewports = [
     { name: 'desktop', width: 1440, height: 900, mobile: false },

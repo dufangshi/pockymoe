@@ -11,7 +11,7 @@ const go = (page: Page, path: string) => page.evaluate(target => { history.pushS
 const where = (page: Page) => page.evaluate(() => location.pathname + location.search.replace(/[?&]desktopMockHost=1/, '').replace(/^&/, '?'));
 const shared = { id: 'grant-1', ownerUserId: 'someone', ownerUsername: 'blair', targetUserId: 'devices-test', targetUsername: 'Alex', deviceId: 'device-9', deviceName: 'Blair Studio', deviceConnected: true, scope: 'device', threadId: null, threadTitle: null, workspaceId: null, workspaceLabel: null, workspaceScope: 'all', workspaceIds: [], label: null, threadAccess: 'control', workspaceAccess: 'read', canCreateThreads: true, createdAt: '2026-10-01T00:00:00Z', revokedAt: null, expiresAt: null, lastAccessedAt: null, lastAccessedByUsername: null, accessEvents: [] };
 
-async function prepare(page: Page, pack = 'classic', dark = false, host = true) {
+async function prepare(page: Page, pack = 'studio', dark = false, host = true) {
   await page.addInitScript(() => localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'relay:devices-test'])}`, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} })));
   await seed(page, pack, dark, false, false, host, false, { sharedDevicesWithMe: [shared] });
   // Each device answers with its own values, so a wrong target is visible.
@@ -137,7 +137,7 @@ test('the settings window keeps this browser and the account, and opens device s
 
 test('the phone uses the same device center; the old page redirects with its query', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await prepare(page, 'classic', false, false);
+  await prepare(page, 'studio', false, false);
   await page.goto('/relay-devices?tab=shared&dir=out');
   await expect.poll(() => where(page)).toBe('/desktop/devices?tab=shared&dir=out');
   await go(page, '/desktop/devices');
@@ -162,7 +162,7 @@ test('the device center in every theme, light and dark, desktop and phone', asyn
     const view = phone ? await (await browser.newContext({ viewport: { width, height: 900 }, hasTouch: true })).newPage() : page;
     view.setDefaultTimeout(15_000);
     await view.setViewportSize({ width, height: 900 });
-    for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) {
+    for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) {
       await prepare(view, pack, dark, !phone);
       const name = `${pack}-${dark ? 'dark' : 'light'}-${width}`;
       await expect(view.locator('html')).toHaveAttribute('data-theme-preset', pack);

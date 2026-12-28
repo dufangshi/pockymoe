@@ -38,9 +38,9 @@ test('relay consent requires a browser choice before account selection and suppo
     await expect.poll(() => fetch(`${base}/healthz`).then(r => r.status).catch(() => 0)).toBe(200);
     const start = await prepare('google');
     const screenshots = resolve('.scratch/consent-review/screenshots'); await mkdir(screenshots, { recursive: true });
-    // Consent is deliberately Classic/system-mode on the API origin; selecting a
+    // Consent is deliberately base-styled, in system mode, on the API origin; selecting a
     // Web theme cannot alter the warning's meaning or hide the explicit choice.
-    for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark'] as const) {
+    for (const pack of ['studio', 'terminal']) for (const mode of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: mode });
       await page.goto(base + start.path);
       await page.evaluate(pack => localStorage.setItem('pockymoe-theme-preset', pack), pack);

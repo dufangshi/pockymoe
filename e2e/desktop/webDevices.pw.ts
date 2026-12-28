@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { seed } from './fixtures';
 
 const evidence = process.env.DESKTOP_EVIDENCE_DIR ?? '.scratch/web-devices';
-async function seedWeb(page: Page, pack = 'classic', dark = false) {
+async function seedWeb(page: Page, pack = 'studio', dark = false) {
   await page.addInitScript(() => {
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'relay:devices-test'])}`, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }));
     localStorage.setItem('pockymoe.sidebar-sections.v1:desktop', JSON.stringify({ shortcuts: true, workspace: true, recents: true }));
@@ -10,7 +10,7 @@ async function seedWeb(page: Page, pack = 'classic', dark = false) {
   await page.route('**/relay/account/workbench', route => route.fulfill({ json: { threads: Array.from({ length: 6 }, (_, i) => ({ deviceId: 'device-0', threadId: `t-${i}`, title: `Device statistics task ${i}`, workspaceId: 'w-0', workspaceLabel: 'Pockymoe', favorite: i === 0, visitedAt: new Date().toISOString() })), notifications: [] } }));
   await seed(page, pack, dark, false, false, false);
 }
-for (const [pack, dark] of [['classic', false], ['classic', true], ['plum-pocket', false], ['plum-pocket', true], ['terminal', false], ['terminal', true]] as const) {
+for (const [pack, dark] of [['studio', false], ['studio', true], ['terminal', false], ['terminal', true]] as const) {
   test(`statistics share browser navigation: ${pack} ${dark ? 'dark' : 'light'}`, async ({ page }) => {
     await seedWeb(page, pack, dark);
     expect(await page.evaluate(() => !!window.pockymoeHost)).toBe(false);

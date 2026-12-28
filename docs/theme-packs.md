@@ -1,11 +1,11 @@
 # Theme packs
 
 A theme pack restyles the Web UI: tokens, layout, fonts and agent art. Settings →
-Preferences → Appearance lists Classic (the built-in default, which needs no
-pack), the built-in packs and the packs imported into this browser. Each card has
+Preferences → Appearance lists the built-in packs (Studio, the default, and
+Terminal) and the packs imported into this browser. Each card has
 Export (every pack) and Remove (imported packs only); **Import…** takes a
 `.pockytheme` file. The choice and the imported packs are stored per browser.
-The built-in themes are described in [theme presets](theme-presets.md).
+The built-in and archived themes are described in [theme presets](theme-presets.md).
 
 A pack keeps the meanings set by the [UI and interaction principles](ui-principles.md):
 it may redraw status marks, icons and small controls, but every status stays
@@ -23,19 +23,19 @@ request uses are enforced by `statusAnimation.test.ts`.
 Answers and Markdown previews keep their structure: headings stay larger and
 bolder than body text (the shared UI sets h1 1.25em, h2 1.125em, h3 1.0625em,
 h4 1em semibold, h5/h6 0.9375em muted) and lists keep their markers. A pack may
-redraw markers (Terminal uses `- ` and `1.`, Plum Pocket draws its own bullets
-and numbers), but one that hides a list's markers must draw its own; Web's
+redraw markers (Terminal uses `- ` and `1.`), but one that hides a list's markers must draw its own; Web's
 `themeMarkdownMarkers.test.ts` checks this.
 
 The terminal cursor is steady even when terminal output requests a blink.
 Mermaid embeds static edge styling in its SVG, including expanded images.
 
-**Two screens always show Classic: the relay admin console and public share
-pages.** The admin console is an operations tool shared by whoever runs the
+<a id="where-packs-do-not-apply"></a>
+**Two screens always show the base styles, without a pack: the relay admin
+console and public share pages.** The admin console is an operations tool shared by whoever runs the
 relay, so it keeps one fixed look that its charts, tables and status marks were
 drawn for, instead of following a pack chosen for the workbench. A public share
 (`/s/{id}`) looks the same to every reader, whatever pack their browser has
-saved. While either is open, `pinTheme` in the registry applies Classic without
+saved. While either is open, `pinTheme` in the registry applies the base without
 touching the stored choice, other tabs or the Settings selection. The console's
 light or dark mode follows the color mode setting; a share's comes from the link
 (the sharer's mode when it was created). In both, a single-mode pack does not
@@ -64,13 +64,13 @@ LICENSE, *.txt    optional licence texts (fonts keep their own)
 ```json
 {
   "schema": 1,
-  "id": "plum-pocket",
-  "name": { "en": "Plum Pocket", "zh-CN": "梅子口袋" },
+  "id": "evening-ink",
+  "name": { "en": "Evening Ink", "zh-CN": "夜墨" },
   "description": { "en": "…", "zh-CN": "…" },
   "version": "1.0.0",
-  "author": "Pockymoe",
+  "author": "You",
   "license": "MIT; fonts OFL-1.1",
-  "engine": ">=0.12.89",
+  "engine": ">=0.14.50",
   "modes": ["light", "dark"],
   "swatches": ["#2f1a3b", "#fbf4e8", "#e8a93a", "#f0e0f4"],
   "chrome": { "light": "#2f1a3b", "dark": "#170d1d" },
@@ -188,21 +188,20 @@ Lists that grow in place (the sidebar, Git file lists, the inbox, settings) keep
 the bar's gutter reserved, so a bar appearing never moves them. The sidebar pulls
 that gutter into its own padding by `--sidebar-scroll-pull` (default
 `--scrollbar-size`); a pack whose sidebar padding is narrower than its bar sets
-a smaller value (Plum Pocket: 4px).
+a smaller value.
 
 **Thread rows.** The workbench places a row's ⋯ and its agent-thread count;
 a pack only gives measures, on `.matter-thread-entry`: `--row-inset` (the
 link's end padding, default 10px, 8px in the desktop sidebar) and `--row-line2`
 (how far the second line's middle sits below the row's: half the title's line
-height plus the gap between the lines; 9.5px, 8px in the desktop sidebar,
-Plum Pocket 9px). `--row-controls` (room kept for always-shown controls) and
+height plus the gap between the lines; 9.5px, 8px in the desktop sidebar). `--row-controls` (room kept for always-shown controls) and
 whether the ⋯ shows at rest belong to the layout; a pack does not set them or
 the link's end padding. An invisible `matter-agent-ghost` in the second line
 keeps the count's room: a pack that restyles `matter-agent-toggle`'s font gives
 the ghost the same font.
 
-**Document attributes.** `<html>` carries `data-theme-preset` (the pack id or
-`classic`), `data-theme-features` (the pack's flags, space separated) and
+**Document attributes.** `<html>` carries `data-theme-preset` (the pack id, or
+`classic` for the base styles), `data-theme-features` (the pack's flags, space separated) and
 `data-theme-effective` (`light` or `dark`).
 
 **Status styling.** Use the semantic status attributes already on the indicator.
@@ -212,13 +211,13 @@ Keep running map tiles and sections at a full-colour 1.5px inset ring in
 transcript text plain rather than gradient-clipped. Status styling is identical
 with reduced motion; only short request animations need a reduced-motion rule.
 
-**Neutral hooks** that Classic ignores:
+**Neutral hooks** that the base styles ignore:
 
 - outer pages: `data-page` on the page root (`workspaces`, `devices`,
   `relay-portal`, `relay-guide`, `login`, `account`, `admin`,
   `thread-import`, `port-preview`);
 - relay admin console: none. The console and its sign-in (`/relay-admin`)
-  always show Classic, in the light or dark mode the browser chose, whatever
+  always show the base styles, in the light or dark mode the browser chose, whatever
   pack is selected (see below);
 - settings: `settings-hint` on help text a pack may hide, `settings-note` on
   text that carries meaning (safety warnings, where a choice is saved, what a
@@ -228,7 +227,7 @@ with reduced motion; only short request animations need a reduced-motion rule.
   the theme cards are `theme-preset-card`, `theme-preset-option`,
   `theme-preset-name`, `theme-preset-meta`;
 - workbench: `.matter-thread-avatar[data-agent]` on thread rows, tabs and
-  grouped-tab menus (shown at 16×16 in Classic with the built-in harness tiles;
+  grouped-tab menus (shown at 16×16 by default with the built-in harness tiles;
   packs can resize, restyle or hide it), `matter-agent-threads`,
   `matter-agent-threads-summary`, `matter-agent-threads-menu`,
   `matter-agent-threads-item`, `matter-drawer-tools`, and `--load` (0–100)
@@ -297,7 +296,7 @@ kimi. Any other agent uses its id as a slug.
 The shared UI ships a built-in 32×32 SVG tile set (`src/assets/agents/*.svg`,
 compiled to `src/styles/agent-art.css` via `src/assets/agents/generate.mjs`) for
 all eleven canonical families plus a generic `agent` fallback. Every host of the
-shared UI (Web, embedded Agent UI, native WebViews) gets these tiles in Classic
+shared UI (Web, embedded Agent UI, native WebViews) gets these tiles
 without downloading a theme pack.
 
 The loader turns a pack's `agents` map into `--theme-agent-avatar` and
@@ -309,11 +308,11 @@ precedence is therefore independent of stylesheet load order:
 1. **Pack per-agent art** (`agents.<key>.avatar`) always wins for that harness.
 2. **Pack default art** (`agents.default.avatar`), when declared by the pack,
    applies to every harness the pack does not list individually. Packs with a
-   distinct visual style (such as Plum Pocket's mascots) declare `default` so
-   unlisted harnesses keep the pack's own aesthetic instead of mixing in Classic
-   tiles.
+   distinct visual style (such as Terminal's letter tiles) declare `default` so
+   unlisted harnesses keep the pack's own aesthetic instead of mixing in the
+   shared tiles.
 3. **Built-in shared UI tile** (`[data-agent='<key>']`, else `[data-agent]`
-   generic `agent` tile) applies in Classic, in hosts with no pack, and for any
+   generic `agent` tile) applies in hosts and screens with no pack, and for any
    unlisted harness in a pack that omits `agents.default.avatar`.
 4. **Monogram fallback** on `AgentChip` applies only when `--theme-agent-avatar`
    is explicitly set to `none` (e.g. `:theme [data-agent] { --theme-agent-avatar: none; }`)
@@ -342,17 +341,17 @@ when the applied pack lists the flag (`useThemeFeature(flag)`):
   pack validation and compilation (`pack.ts`), IndexedDB storage
   (`storage.ts`, database `pockymoe-theme-packs`) and the registry (`registry.ts`).
 - The Vite plugin `apps/supervisor-web/build/themePacksPlugin.ts` validates and
-  compiles `themes/*` at build time. It publishes `/themes/<id>.css`, the pack's
+  compiles `themes/*` (except `themes/archive/`) at build time. It publishes `/themes/<id>.css`, the pack's
   files under `/themes/<id>/` and `/themes/index.json`, and gives the app the
   manifests through `virtual:pockymoe-theme-packs`. The dev server serves the same
-  paths from the source folders and reloads when they change. A Classic user
-  downloads no theme CSS.
+  paths from the source folders and reloads when they change. Only the chosen
+  pack's CSS is downloaded.
 - Applying a pack fills the single `<style data-theme-pack>` that `main.tsx`
   creates before the app renders (after the host's stylesheets, before lazily
   loaded ones), then sets `data-theme-preset` and `data-theme-features` and the
   theme-color meta. Imported packs are validated and compiled again when applied.
 - `pinTheme(id)` shows one theme while a screen is mounted and returns a
-  function that restores the choice; applying a pin of Classic is synchronous,
+  function that restores the choice; applying a pin of the base styles is synchronous,
   so it lands before the first paint. The relay admin console and the public
   share page use it.
 - The registry's `fixedMode` is the applied pack's only mode (or null);
@@ -361,14 +360,15 @@ when the applied pack lists the flag (`useThemeFeature(flag)`):
   `data-theme-effective` and `color-scheme` together with a single-mode pack's
   stylesheet so it never shows with the other mode's tokens.
 - `main.tsx` waits for the stored pack (at most 1.5 s) before the first render.
-  An unknown, missing or broken pack falls back to Classic. Other tabs follow
+  An unknown, missing or broken pack falls back to Studio, and to
+  the base styles when Studio cannot load either; the stored choice is kept. Other tabs follow
   through `storage` events and a `BroadcastChannel`.
 - A transcript export inlines the document's stylesheets with their assets, which
   include only the applied pack, and keeps its `data-theme-preset` and flags.
 
 ## Making and testing a pack
 
-1. Export Plum Pocket from Settings (or copy `themes/plum-pocket/`) and change
+1. Export Studio or Terminal from Settings (or copy its folder in `themes/`) and change
    `id`, `name` and the styles.
 2. Zip the folder's contents (or the folder) and rename it to `.pockytheme`, then
    use Import…. Errors name the file and line.
@@ -378,4 +378,4 @@ when the applied pack lists the flag (`useThemeFeature(flag)`):
 A built-in pack is a folder under `themes/` whose name equals its `id`; the build
 fails when it does not validate. Tests: `apps/supervisor-web/src/lib/themePacks/*.test.ts`
 (validator, archives, CSS rules, registry) and `e2e/theme-packs.spec.ts`
-(export, import, apply, remove, single-mode and malicious packs).
+(export, import, apply, remove, archived, single-mode and malicious packs).

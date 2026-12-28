@@ -16,7 +16,7 @@ import { BuiltLibraries } from './built-libraries';
 
 void (async () => {
 const params = new URLSearchParams(location.search);
-const theme = params.get('theme') ?? 'classic', mode = params.get('mode') ?? 'light';
+const theme = params.get('theme') ?? 'studio', mode = params.get('mode') ?? 'light';
 await applyTheme(theme);
 document.documentElement.dataset.themeEffective = mode;
 document.documentElement.style.colorScheme = mode;

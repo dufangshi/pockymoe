@@ -121,7 +121,7 @@ test('the owner edits a thread\'s file in VS Code in the dock', async ({ browser
     if (SHOTS) {
       const shots = resolve('.scratch/screens/vscode-panel');
       await mkdir(shots, { recursive: true });
-      for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+      for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
         await web.addInitScript(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
         await web.setViewportSize({ width: 1440, height: 900 });
         await web.goto(device.url);

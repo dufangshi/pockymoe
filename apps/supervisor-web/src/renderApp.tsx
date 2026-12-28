@@ -23,7 +23,7 @@ initializeI18n();
 
 
 // The stored theme pack is applied before the first render, so the page does not
-// flash Classic; a slow pack applies when it arrives, a broken one falls back.
+// flash the base styles; a slow pack applies when it arrives, a broken one falls back.
 void initializeThemePacks({ timeoutMs: 1500 }).finally(() => {
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>

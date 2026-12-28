@@ -29,7 +29,7 @@ async function prepare(page: Page, pack: string, dark: boolean) {
   await seed(page, pack, dark);
   await page.locator('.pd-page').evaluate(element => { element.setAttribute('data-locale-preserved', 'yes'); });
 }
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 900]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 900]) {
   test(`one shared language ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1100 });
     await prepare(page, pack, dark);
@@ -88,7 +88,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
 }
 
 test('saved notice and existing product errors follow a Settings language change', async ({ page }) => {
-  await prepare(page, 'classic', false);
+  await prepare(page, 'studio', false);
   await switchLanguage(page, 'en');
   await page.getByRole('button', { name: 'More actions for MacBook Pro', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();

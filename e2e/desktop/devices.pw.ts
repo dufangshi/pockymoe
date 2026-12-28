@@ -5,7 +5,7 @@ const evidence = process.env.DESKTOP_EVIDENCE_DIR ?? 'test-results/desktop';
 test('partial lifetime data, offline cache, device rename and unsupported relay fallback', async ({ page }) => {
   // The tour's welcome card would sit over the device page's header.
   await page.addInitScript(() => localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'relay:devices-test'])}`, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} })));
-  await seed(page, 'classic', false, true);
+  await seed(page, 'studio', false, true);
   await expect(page.getByRole('article', { name: 'MacBook Pro', exact: true }).getByRole('button', { name: '更新以获取完整统计', exact: true })).toBeVisible();
   await page.getByRole('combobox', { name: '统计范围', exact: true }).click();
   await page.getByRole('option', { name: 'MacBook Pro', exact: true }).click();
@@ -13,7 +13,7 @@ test('partial lifetime data, offline cache, device rename and unsupported relay 
   await page.getByRole('group', { name: '统计时间范围', exact: true }).getByRole('button', { name: '全部', exact: true }).click();
   await expect(page.locator('.pd-usage-table tfoot')).toContainText('315');
   await page.locator('.pd-account-usage').scrollIntoViewIfNeeded();
-  await page.screenshot({ path: `${evidence}/partial-lifetime-classic-light.png` });
+  await page.screenshot({ path: `${evidence}/partial-lifetime-studio-light.png` });
   // Choosing a device for the statistics opens its page, whose header holds its one menu.
   const content = page.getByTestId('desktop-devices');
   await content.getByRole('button', { name: 'MacBook Pro 的更多操作', exact: true }).click();

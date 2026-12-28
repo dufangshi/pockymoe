@@ -9,7 +9,7 @@ const evidence = '.scratch/device-management/actions';
 const DEVICE_ACTIONS = ['打开', '新建线程', '重命名', '共享…', '隔离…', '设置…', '移除…'];
 const go = (page: Page, path: string) => page.evaluate(target => { history.pushState({}, '', target); dispatchEvent(new PopStateEvent('popstate')); }, path);
 const where = (page: Page) => page.evaluate(() => location.pathname + location.search.replace(/[?&]desktopMockHost=1/, ''));
-async function prepare(page: Page, pack = 'classic', dark = false, host = true) {
+async function prepare(page: Page, pack = 'studio', dark = false, host = true) {
   await page.addInitScript(() => localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'relay:devices-test'])}`, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} })));
   await seed(page, pack, dark, false, false, host);
   // MacBook Pro is isolated, and so is its first workspace.
@@ -222,7 +222,7 @@ test('an offline device opens and says it is offline; a workspace is managed lik
 test('the phone manages a device from the same menu on the same device center, renames it there, and opens it offline', async ({ browser }) => {
   // A phone: touch, as a long press needs.
   const page = await (await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })).newPage();
-  await prepare(page, 'classic', false, false);
+  await prepare(page, 'studio', false, false);
   await go(page, '/relay-devices');
   await expect.poll(() => where(page)).toBe('/desktop/devices');
   const card = page.getByRole('article', { name: 'MacBook Pro', exact: true });
@@ -260,7 +260,7 @@ test('menus, the device page and its settings in every theme, light and dark, de
     const view = phone ? await (await browser.newContext({ viewport: { width, height: 900 }, hasTouch: true })).newPage() : page;
     view.setDefaultTimeout(15_000);
     await view.setViewportSize({ width, height: 900 });
-    for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) {
+    for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) {
       await prepare(view, pack, dark, !phone);
       const name = `${pack}-${dark ? 'dark' : 'light'}-${width}`;
       await expect(view.locator('html')).toHaveAttribute('data-theme-preset', pack);

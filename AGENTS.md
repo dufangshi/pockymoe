@@ -18,8 +18,9 @@ checked out at `pockymoe-thread-ui/`. Documentation index: [docs/README.md](docs
 - Every change to the Web, the shared UI or a theme pack follows [docs/ui-principles.md](docs/ui-principles.md). Read it before designing a control, menu, window, status mark, input or wording.
 - Reuse the shared building blocks it names instead of making variants: `CopyButton`/`PathChip` for copying and paths, `StatusMark` for thread status, `useMenuKeyboard` for menus, `useModalFocus` for windows, `confirmAsync`/`ConfirmDialog` instead of `window.confirm`, `MiddleName` for truncated file names.
 - An exception needs a reason in a code comment and in that document, in the same commit.
+- Studio (default) and Terminal are the only maintained themes; packs in `themes/archive/` are frozen, so do not update or check them.
 - Theme packs change appearance only, never behavior or meaning ([docs/theme-packs.md](docs/theme-packs.md)).
-- Before finishing a UI change, look at it in every theme (Classic, Plum Pocket, Terminal), light and dark, at a phone and a desktop width.
+- Before finishing a UI change, look at it in both themes (Studio, Terminal), light and dark, at a phone and a desktop width.
 
 ## Checks and commits
 

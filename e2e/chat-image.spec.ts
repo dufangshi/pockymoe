@@ -53,7 +53,7 @@ test('sent image survives acknowledgement, settlement and thread remount; failed
   await expect(lightbox.locator('img')).toHaveJSProperty('naturalWidth', 180);
 });
 
-for (const theme of ['classic', 'plum-pocket', 'terminal']) test(`failed state in ${theme}, both modes and viewports`, async ({ page }) => {
+for (const theme of ['studio', 'terminal']) test(`failed state in ${theme}, both modes and viewports`, async ({ page }) => {
   await page.route('**/chat-image-*.png*', route => route.fulfill({ status: 503, body: 'offline fixture' }));
   for (const mode of ['light', 'dark']) for (const device of ['desktop', 'phone']) {
     await page.setViewportSize(device === 'phone' ? { width: 390, height: 844 } : { width: 1100, height: 760 });

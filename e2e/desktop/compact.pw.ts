@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { seed } from './fixtures';
 const evidence = process.env.DESKTOP_EVIDENCE_DIR ?? 'test-results/desktop/compact';
 mkdirSync(evidence, { recursive: true });
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 900, 390]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 900, 390]) {
   test(`compact real-account shape ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1100 });
     await seed(page, pack, dark, false, true);
@@ -55,7 +55,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
 }
 
 test('custom device/origin filters, legacy updater and stable refresh', async ({ page }) => {
-  await seed(page, 'classic', false, false, true);
+  await seed(page, 'studio', false, false, true);
   const old = page.getByRole('article', { name: 'wsl', exact: true });
   // The legacy updater is the device page's Settings tab, at its Supervisor (issue #115).
   await old.getByRole('button', { name: '更新以获取完整统计', exact: true }).click();

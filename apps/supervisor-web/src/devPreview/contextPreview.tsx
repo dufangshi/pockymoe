@@ -17,7 +17,7 @@ import { contextStepFixtures } from './contextStepFixtures';
     Add chrome=0 to hide the switches for screenshots. Development only. */
 const query = new URLSearchParams(location.search);
 const scenario = scenarios.find(entry => entry.id === query.get('scenario')) ?? scenarios[0]!;
-const theme = query.get('theme') ?? 'classic';
+const theme = query.get('theme') ?? 'studio';
 const mode = query.get('mode') === 'dark' ? 'dark' : 'light';
 const language = query.get('lang') ?? 'zh-CN';
 const THREAD_ID = 'preview-thread';
@@ -101,7 +101,7 @@ function Preview() {
         <nav style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: 10, fontSize: 12, borderBottom: '1px solid var(--theme-border)' }}>
           {scenarios.map(entry => <a key={entry.id} href={link({ scenario: entry.id })} title={entry.title} style={{ fontWeight: entry === scenario ? 700 : 400, textDecoration: 'underline' }}>{entry.id}</a>)}
           <span>·</span>
-          {['classic', 'plum-pocket', 'terminal'].map(id => <a key={id} href={link({ theme: id })} style={{ fontWeight: id === theme ? 700 : 400, textDecoration: 'underline' }}>{id}</a>)}
+          {['studio', 'terminal'].map(id => <a key={id} href={link({ theme: id })} style={{ fontWeight: id === theme ? 700 : 400, textDecoration: 'underline' }}>{id}</a>)}
           <span>·</span>
           {['light', 'dark'].map(id => <a key={id} href={link({ mode: id })} style={{ fontWeight: id === mode ? 700 : 400, textDecoration: 'underline' }}>{id}</a>)}
           <span>·</span>

@@ -1,6 +1,6 @@
 // /relay-admin: signs the relay admin in (password, then a second factor when
 // the admin has one) and shows the admin console (pages/relayAdmin). The
-// console always shows Classic, whatever theme pack the browser chose: one
+// console always shows the base styles, whatever theme pack the browser chose: one
 // fixed look for an operations tool. The choice itself is untouched and comes
 // back on leaving (docs/theme-packs.md, docs/ui-principles.md).
 import { ErrorMark } from '@pockymoe/thread-ui';
@@ -13,7 +13,7 @@ import { AuthCard, AuthField, AuthShell, AuthSubmit } from '../components/auth/A
 import { LoginVerification, usePendingLogin } from '../components/RelaySecurity';
 import { ApiError, enableRelayMode, fetchRelayAdminSession, relayAdminLogin, relayAdminLogout } from '../lib/api';
 import { devicesHref } from '../lib/devicesRoute';
-import { CLASSIC_THEME_ID, pinTheme } from '../lib/themePacks';
+import { BASE_THEME_ID, pinTheme } from '../lib/themePacks';
 import { adminApi } from './relayAdmin/adminApi';
 import { RelayAdminConsole } from './relayAdmin/RelayAdminConsole';
 
@@ -78,9 +78,9 @@ function AdminSignIn({ onLogin }: { onLogin: (input: { username: string; passwor
 
 export function RelayAdminPage() {
   useI18n();
-  // Classic while the console (or its sign-in) is shown; the stored theme
+  // The base styles while the console (or its sign-in) is shown; the stored theme
   // returns when it unmounts. A layout effect, so a pack never paints first.
-  useLayoutEffect(() => pinTheme(CLASSIC_THEME_ID), []);
+  useLayoutEffect(() => pinTheme(BASE_THEME_ID), []);
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [challenge, setChallenge] = usePendingLogin();
 

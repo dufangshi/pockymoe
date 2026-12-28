@@ -16,7 +16,7 @@ async function signed(page: Page, account: Account, done: Locator) {
   await expect(done).toBeVisible({ timeout: 30_000 });
 }
 
-const THEMES = [['classic', 'light'], ['classic', 'dark'], ['plum-pocket', 'light'], ['plum-pocket', 'dark'], ['terminal', 'light'], ['terminal', 'dark']] as const;
+const THEMES = [['studio', 'light'], ['studio', 'dark'], ['terminal', 'light'], ['terminal', 'dark']] as const;
 async function shots(page: Page, name: string, ready: () => Promise<void>) {
   const dir = process.env.E2E_SCREENS;
   if (!dir) return;
@@ -32,7 +32,7 @@ async function shots(page: Page, name: string, ready: () => Promise<void>) {
     }
   }
   await page.setViewportSize({ width: 1280, height: 860 });
-  await page.evaluate(() => { localStorage.setItem('pockymoe-theme-preset', 'classic'); localStorage.setItem('remote-codex-theme-mode', 'light'); });
+  await page.evaluate(() => { localStorage.setItem('pockymoe-theme-preset', 'studio'); localStorage.setItem('remote-codex-theme-mode', 'light'); });
   await page.reload();
 }
 

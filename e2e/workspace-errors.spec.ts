@@ -36,7 +36,7 @@ test('workspace errors stay readable when the system scheme differs, and Explore
     localStorage.setItem('remote-codex-theme-mode', 'light');
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [] }));
   });
-  for (const preset of ['classic', 'plum-pocket']) {
+  for (const preset of ['studio', 'terminal']) {
     const root = path.resolve(process.env.E2E_WORKSPACE_ROOT!, randomUUID());
     await mkdir(path.join(root, 'src'), { recursive: true });
     await writeFile(path.join(root, 'package.json'), '{ "name": "demo" }\n');
@@ -62,17 +62,13 @@ test('workspace errors stay readable when the system scheme differs, and Explore
     }
     if (!isMobile) await row.hover();
 
-    // Plum row actions are bare icons: no resting box on the always-visible phone trigger.
-    if (preset === 'plum-pocket' && isMobile) expect(await files.getByRole('button', { name: 'More actions for package.json', exact: true }).evaluate((e) => getComputedStyle(e).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
     // Escape closes the row menu even though focus is inside it.
     await files.getByRole('button', { name: 'More actions for package.json', exact: true }).click();
     const menu = page.getByRole('menu', { name: 'Actions for package.json' });
     await expect(menu).toBeVisible();
     await expect(menu.getByRole('menuitem', { name: 'Copy relative path for package.json', exact: true })).toBeVisible();
-    if (preset === 'plum-pocket') {
-      await expect(menu.getByRole('menuitem', { name: 'Copy relative path for package.json', exact: true })).toHaveText('Copy relative path');
-      for (const item of await menu.getByRole('menuitem').all()) expect(await item.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().height <= 44.5)).toBe(true);
-    }
+    await expect(menu.getByRole('menuitem', { name: 'Copy relative path for package.json', exact: true })).toHaveText('Copy relative path');
+    for (const item of await menu.getByRole('menuitem').all()) expect(await item.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().height <= 44.5)).toBe(true);
     await page.keyboard.press('Escape');
     await expect(menu).toHaveCount(0);
 

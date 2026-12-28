@@ -1,5 +1,5 @@
-/* Relay admin console. It always shows Classic (RelayAdminPage pins it while
-   it is mounted), so these rules read Classic's tokens in light and dark; theme
+/* Relay admin console. It always shows the base styles (RelayAdminPage pins it while
+   it is mounted), so these rules read the base tokens in light and dark; theme
    packs do not apply here (docs/theme-packs.md). Hover styles only under
    (hover: hover); focus rings only on :focus-visible (docs/ui-principles.md §16). */
 

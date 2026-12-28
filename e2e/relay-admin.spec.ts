@@ -121,8 +121,8 @@ c.commit()
     page.on('pageerror', (error) => logs.push(`browser exception: ${error.message}`));
     const preset = () => page.evaluate(() => document.documentElement.dataset.themePreset);
 
-    // The admin sign-in shows Classic whatever the chosen pack; the way to
-    // the user sign-in brings the pack back, and coming back pins Classic again.
+    // The admin sign-in shows the base styles whatever the chosen pack; the way to
+    // the user sign-in brings the pack back, and coming back pins the base again.
     await page.goto(`${base}/relay-admin`);
     await expect(page.getByRole('heading', { name: 'Relay admin sign-in' })).toBeVisible();
     await expect.poll(preset).toBe('classic');

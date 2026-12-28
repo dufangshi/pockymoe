@@ -120,7 +120,7 @@ updates when those logs are still available. See
 The small composer badge shows actual available windows, with remaining allowance,
 reset time and observation time on hover/tap. Opening a thread reads a shared
 device/harness cache; successful readings refresh about every five minutes.
-In Classic and Plum Pocket, the meter replaces a short segment of the composer's
+The meter replaces a short segment of the composer's
 bottom border, without reserving a row or changing the input/buttons' positions.
 Its opaque detail panel opens above the composer in the browser's top layer, retaining the
 current theme; tap outside or press Escape to dismiss it.

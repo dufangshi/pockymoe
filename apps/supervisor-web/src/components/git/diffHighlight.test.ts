@@ -96,7 +96,7 @@ describe('diffHighlight', () => {
       }
     }
 
-    // CSS-variables theme emits `--shiki-token-*` variables for theme packs (Plum Pocket).
+    // CSS-variables theme emits `--shiki-token-*` variables for theme packs.
     const cssVarTokens = highlightPatchFile(highlighter, tsFile, 'typescript', CSS_VARIABLES_SYNTAX_THEME);
     const cssVarExportColor = cssVarTokens.get(5)?.find(tok => tok.content.trim() === 'export')?.color;
     expect(cssVarExportColor).toMatch(/var\(--shiki-/);

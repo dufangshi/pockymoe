@@ -2661,10 +2661,10 @@ input:not(:where(.settings-workspace, .host-dialog, .plugin-settings-dialog) *) 
 }
 
 /* Light themes: fading by opacity also fades the label into the light page (white on
-   pale green measured 1.4:1 in Classic). An unavailable primary keeps its colour as a
+   pale green measured 1.4:1 in the base styles). An unavailable primary keeps its colour as a
    tint with a darkened label, and secondary buttons dim their label instead of the
    whole button, so every disabled label stays at least 3:1 (UI §11, §15). Packs that
-   draw their own disabled primary (Plum Pocket) keep it, now at full strength; the
+   draw their own disabled primary keep it, now at full strength; the
    secondary rule outranks a pack's resting colour, which would otherwise look enabled. */
 :where(:root[data-theme-effective='light']) .relay-button-primary:disabled {
   opacity: 1;

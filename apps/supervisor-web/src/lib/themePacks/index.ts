@@ -2,7 +2,8 @@ export { ThemePackError, type ThemePackErrorCode } from './errors';
 export { THEME_PACK_LIMITS } from './limits';
 export { localizedText, type ThemeManifest, type ThemeMode } from './manifest';
 export {
-  CLASSIC_THEME_ID,
+  BASE_THEME_ID,
+  DEFAULT_THEME_ID,
   THEME_PRESET_KEY,
   applyTheme,
   pinTheme,

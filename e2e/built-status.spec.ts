@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 test('production bundle applies running rings, steady agent colour and request spinners', async ({ page }) => {
-  for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.goto(`/e2e/fixtures/built-status.html?theme=${theme}&mode=${mode}`);
     await expect(page.locator('html')).toHaveAttribute('data-audit-ready', 'true');
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
@@ -58,7 +58,7 @@ test('thirty running threads keep no animation, status timer or beat attributes'
       return timeout(() => { stats.fired++; if (typeof callback === 'function') callback(...args); }, delay);
     }) as typeof window.setTimeout;
   });
-  for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.goto(`/e2e/fixtures/built-status.html?idle=1&theme=${theme}&mode=${mode}`);
     await expect(page.locator('html')).toHaveAttribute('data-audit-ready', 'true');
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);

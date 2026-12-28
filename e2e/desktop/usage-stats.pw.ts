@@ -613,7 +613,7 @@ async function seedRichFleet(
   };
 }
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
   test(`usage statistics ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1100 });
     await seed(page, pack, dark, false, false, true, true);
@@ -670,13 +670,13 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
 
 test('loading state shows skeletons and determinate progress bar while slow devices answer', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
-  const gate = await seedRichFleet(page, 'classic', true, { holdStats: true });
+  const gate = await seedRichFleet(page, 'studio', true, { holdStats: true });
   await expect(page.getByTestId('usage-skeleton')).toBeVisible();
   await expect(page.getByTestId('usage-charts-skeleton')).toBeVisible();
   await expect(page.getByRole('progressbar', { name: '正在读取设备统计' })).toBeVisible();
   await expect(page.locator('.pd-reading-status')).toContainText('正在读取 3 台设备 · 已返回 0 台');
   await page.locator('.pd-account-usage').scrollIntoViewIfNeeded();
-  await page.screenshot({ path: `${shotsDir}/loading-classic-dark-1280.png` });
+  await page.screenshot({ path: `${shotsDir}/loading-studio-dark-1280.png` });
 
   // Release 2 devices while holding the slow 3rd device: answered devices appear at once.
   gate.releaseDevices(entry => entry.deviceId !== 'dev-1');
@@ -689,7 +689,7 @@ test('loading state shows skeletons and determinate progress bar while slow devi
   await expect(page.getByTestId('usage-trends')).toBeVisible();
 });
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) {
   test(`rich usage suite ${pack} ${dark ? 'dark' : 'light'} desktop and phone`, async ({ page }) => {
     const tag = `${pack}-${dark ? 'dark' : 'light'}`;
     await page.setViewportSize({ width: 1280, height: 860 });
@@ -699,7 +699,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
 
     // 1. KPIs + Model breakdown (default)
     await page.locator('.pd-account-usage').scrollIntoViewIfNeeded();
-    if (pack === 'classic' && dark) {
+    if (pack === 'studio' && dark) {
       await page.screenshot({ path: `${shotsDir}/${tag}-1280-group-model.png` });
     }
 
@@ -722,8 +722,8 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
     await page.locator('.pd-account-usage').scrollIntoViewIfNeeded();
     await page.screenshot({ path: `${shotsDir}/${tag}-1280-threads-expanded.png` });
 
-    // Spot-check all other groupings in classic-dark
-    if (pack === 'classic' && dark) {
+    // Spot-check all other groupings in Studio dark
+    if (pack === 'studio' && dark) {
       for (const [label, slug] of [['工作区', 'workspace'], ['设备', 'device'], ['智能体', 'agent'], ['渠道', 'family'], ['来源', 'origin']] as const) {
         await groupBar.getByRole('button', { name: label, exact: true }).click();
         await expect(page.locator('.pd-breakdown-table tbody tr').first()).toBeVisible();
@@ -794,7 +794,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
 }
 
 test('category colours persist across range, metric and device filters', async ({ page }) => {
-  await seed(page, 'classic', false, false, false, true, true);
+  await seed(page, 'studio', false, false, false, true, true);
   const row = page.locator('.pd-usage-device-row').filter({ hasText: 'MacBook Pro' });
   const model = page.locator('.pd-account-models .pd-usage-table').getByRole('rowheader', { name: 'gpt-6.1-sol', exact: true });
   const deviceColor = await row.locator('.pd-horizontal-track i').evaluate(el => getComputedStyle(el).backgroundColor);
@@ -812,7 +812,7 @@ test('category colours persist across range, metric and device filters', async (
 
 test('rolling windows: 1h, 24h, 7d, 30d, all, custom, persistence, and old-device fallback', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
-  await seedRichFleet(page, 'classic', true);
+  await seedRichFleet(page, 'studio', true);
   await expect(page.getByTestId('usage-kpis')).toBeVisible();
   await expect(page.getByTestId('usage-trends')).toBeVisible();
 
@@ -902,7 +902,7 @@ test('rolling windows: 1h, 24h, 7d, 30d, all, custom, persistence, and old-devic
   await expect(bars).toHaveCount(6);
 });
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) {
   test(`rolling windows visual ${pack} ${dark ? 'dark' : 'light'} 1h 24h 7d desktop and phone`, async ({ page }) => {
     const tag = `${pack}-${dark ? 'dark' : 'light'}`;
     await page.setViewportSize({ width: 1280, height: 860 });

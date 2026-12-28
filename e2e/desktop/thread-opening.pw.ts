@@ -58,7 +58,7 @@ async function setupThreadMocks(page: Page, options: ThreadMockOptions = {}) {
       JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }),
     );
   });
-  await seed(page, 'classic', true);
+  await seed(page, 'studio', true);
   await page.route(/\/relay\/devices\/device-0\/api\/threads\/(t-\d+)(\?.*)?$/, async route => {
     const url = new URL(route.request().url());
     // Let DesktopIndexStore's background limit=1 summary polls hit the fixture
@@ -282,7 +282,7 @@ test('phone layout gives immediate feedback and commits slow thread opens within
       JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }),
     );
   });
-  await seed(page, 'classic', false, false, false, false);
+  await seed(page, 'studio', false, false, false, false);
   let releasePhoneT1: (() => void) | null = null;
   await page.route(/\/relay\/devices\/device-0\/api\/threads\/(t-\d+)(\?.*)?$/, async route => {
     const url = new URL(route.request().url());
