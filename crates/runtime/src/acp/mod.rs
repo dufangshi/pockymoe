@@ -23,6 +23,7 @@ pub use deepseek::{
 };
 pub(crate) mod dependencies;
 pub(crate) mod elicitation;
+pub(crate) mod form_order;
 pub(crate) use elicitation::{
     questions as elicitation_questions, response as elicitation_response,
 };
@@ -53,7 +54,9 @@ pub use catalog::{
 pub use dependencies::cleanup_installations as cleanup_adapter_installations;
 pub(crate) use modes::{has_collaboration_option, resolve_collaboration_config_value};
 pub use modes::{parse_available_modes, ProductSessionPolicy};
-pub(crate) use modes::{permission_questions, select_permission_option, PermissionChoice};
+pub(crate) use modes::{
+    permission_questions, select_permission_option, PermissionChoice, PLAN_CHARS,
+};
 pub use runtime::AcpRuntime;
 
 mod usage;

@@ -46,6 +46,8 @@ tracing.workspace = true
 tiktoken-rs = "0.12.1"
 url.workspace = true
 uuid.workspace = true
+# `@` file search: walks a working directory by its ignore rules.
+ignore.workspace = true
 walkdir.workspace = true
 which.workspace = true
 zip.workspace = true
@@ -64,4 +66,4 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread", "test-util"] }

@@ -10,7 +10,7 @@ import { MessageSquarePlus, Plus, Settings } from 'lucide-react';
 import { ErrorMark, MatterWorkbench } from '@pockymoe/thread-ui';
 import type { RelayEffectiveAccessDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import { fetchRelayAccess, fetchThreads, fetchWorkspace, fetchWorkspaces, fetchWorkspaceThreads, markWorkspaceOpened, relayModeActive } from '../lib/api';
-import { newThreadScope, workspaceShare } from '../lib/shareRules';
+import { newThreadScope, searchesDevice, workspaceShare } from '../lib/shareRules';
 import { currentRelayDeviceIdFromPath, currentWorkspacesHref, relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
 import { hasPreparedThread } from './threadCaches';
@@ -21,6 +21,7 @@ import { TourLauncherButton } from '../components/onboarding/TourProvider';
 import { useWorkbenchNavigation } from './useWorkbenchNavigation';
 import { useThreadListPolling } from './useThreadListPolling';
 import { appUrl } from '../lib/webBase';
+import { usePageSearch } from '../components/usePageSearch';
 import { workbenchUrls } from '../lib/workbenchUrls';
 
 const wideRail = () => window.matchMedia('(min-width: 640px)').matches;
@@ -78,7 +79,6 @@ export function ThreadsPage() {
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [workspaceId, deviceId, retry, hostScope, relayRoute]);
-  if (!workspaceId && !hostScope) return <Navigate to={currentWorkspacesHref()} replace />;
   const { openNewThread } = useCreateWindows();
   const createThread = () => openNewThread({ deviceId, workspaceId: workspaceId ?? workspace?.id ?? null });
   const navigateThread = (href: string) => {
@@ -91,10 +91,13 @@ export function ThreadsPage() {
     }
     navigate(href);
   };
+  const search = usePageSearch({ deviceId, deviceLabel: translate('search.localDevice'), workspaceId: workspaceId ?? workspace?.id, onNavigate: navigateThread,
+    allowGlobal: !hostScope && !loading && searchesDevice(access, relayRoute) });
+  if (!workspaceId && !hostScope) return <Navigate to={currentWorkspacesHref()} replace />;
   return <div className="thread-ui-shell thread-ui-viewport-constrained h-full" data-theme-effective={shell?.effectiveTheme ?? 'light'} data-theme-mode={shell?.themeMode ?? 'system'}>
     <MatterWorkbench
       title={workspace?.label ?? translate("workbench.workspace")} homeHref={hostScope ? undefined : appUrl(relayModeActive() ? devicesHref() : '/workspaces')}
-      options={workbenchUrls({ ...navigation, ...desktopWorkbench, emptyWorkspace: true, workspacePath: workspace?.absPath ?? '', activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
+      options={workbenchUrls({ ...navigation, ...desktopWorkbench, emptyWorkspace: true, workspacePath: workspace?.absPath ?? '', activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, ...search, ...(canCreate && workspace ? { onNewThread: createThread } : {}), ...(hostScope ? {} : { onOpenSettings: shell?.openSettings }), onNavigate: navigateThread,
         ...(relayModeActive() && !hostScope ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}),
         renderThreadMenu: (thread, context, row) => <RecentThreadMenu thread={thread} context={context} row={row} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} /> })}
       deviceMonitor={hostScope ? null : <TourLauncherButton />}

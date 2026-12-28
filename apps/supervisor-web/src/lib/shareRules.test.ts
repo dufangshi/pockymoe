@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import type { RelayEffectiveAccessDto } from '@pockymoe/shared';
-import { canUseTerminal, filesConfinedToWorkspace, newThreadScope, pathInsideWorkspace, workspaceShare } from './shareRules';
+import { canUseTerminal, filesConfinedToWorkspace, newThreadScope, pathInsideWorkspace, searchesDevice, workspaceShare } from './shareRules';
 
 const owner: RelayEffectiveAccessDto = { kind: 'owner', shareId: null, scope: 'owner', threadAccess: 'control', workspaceAccess: 'write', workspaceId: null };
 const shared = (scope: 'thread' | 'workspace' | 'device', patch: Partial<RelayEffectiveAccessDto> = {}): RelayEffectiveAccessDto => ({
@@ -44,5 +44,15 @@ describe('share rules', () => {
     expect(workspaceShare(shared('workspace'))).toBe(true);
     expect(workspaceShare(shared('workspace', { workspaceId: null }))).toBe(false);
     expect(workspaceShare(shared('device'))).toBe(false);
+  });
+
+  it('searches a device only for its owner and a whole-device share that reads threads', () => {
+    expect(searchesDevice(null, false)).toBe(true);
+    expect(searchesDevice(owner, true)).toBe(true);
+    expect(searchesDevice(shared('device', { threadAccess: 'read' }), true)).toBe(true);
+    expect(searchesDevice(shared('workspace'), true)).toBe(false);
+    expect(searchesDevice(shared('thread'), true)).toBe(false);
+    // Not known yet: refuse until it is.
+    expect(searchesDevice(null, true)).toBe(false);
   });
 });

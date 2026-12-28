@@ -400,6 +400,18 @@ mod tests {
             &Method::POST,
             "/api/threads/thread-1/pending-steers/pending-1/steer"
         ));
+        for (method, path) in [
+            (
+                Method::POST,
+                "/api/threads/thread-1/pending-steers/paused/resume",
+            ),
+            (Method::PUT, "/api/threads/thread-1/usage-limit"),
+        ] {
+            assert!(access_allows(&access, &method, path));
+            access.thread_access = "read".to_string();
+            assert!(!access_allows(&access, &method, path));
+            access.thread_access = "control".to_string();
+        }
         assert!(!access_allows(
             &access,
             &Method::POST,

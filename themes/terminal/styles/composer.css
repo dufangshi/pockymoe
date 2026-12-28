@@ -60,6 +60,10 @@
   :theme .thread-ui-shell [data-composer-layout] .thread-graph-composer-shell { border-radius: 0 !important; }
 }
 
+/* What the agent waits for: square like the composer below it. */
+:theme .request-dock :is(.request-card, .request-card-command, .request-card-diff, .request-card-topic, .request-card-option, .request-card-field, .request-card-button, .request-dock-controls button, .request-dock-folded, .request-dock-folded > small, .request-dock-note) { border-radius: 0; }
+:theme .request-card { box-shadow: none; }
+
 /* Context entry and panel: square, hairlines, no shadow. */
 :theme .thread-ui-shell [data-composer-layout] .composer-context-meter { border: 0; border-radius: 0; }
 :theme .thread-ui-shell [data-composer-layout] .composer-context-meter[aria-expanded='true'] { border-color: var(--theme-border-strong); background: var(--theme-surface); }
@@ -99,6 +103,6 @@
 
 /* Quotes: the selection pill, the annotations chip and list, the comment editor
    and the mark on a passage keep the pack's square geometry. */
-:theme .thread-ui-shell :is(.quote-tile, .quote-selection-pill, .quote-selection-action, .composer-quote-stack, .composer-quote-stack > button, .quote-stack-item, .quote-stack-go, .quote-icon-button, .quote-text-button, .quote-comment-editor textarea, .quote-mark-card, .quote-stack-n, .quote-mark-badge) {
+:theme .thread-ui-shell :is(.quote-tile, .quote-selection-pill, .quote-selection-action, .composer-quote-stack, .composer-quote-stack > button, .quote-stack-item, .quote-stack-go, .quote-icon-button, .quote-text-button, .quote-comment-editor textarea, .quote-mark-card, .quote-stack-n, .line-note, .thread-diff-add, .quote-mark-badge) {
   border-radius: 0;
 }

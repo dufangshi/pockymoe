@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { MiddleName } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { ChartLegend, useChartSeriesState, type ChartLegendItem } from './ChartLegend';
@@ -42,6 +43,7 @@ import {
   spansMultipleLocalDates,
 } from './windowing';
 import { useUsageColors } from './UsageColors';
+import { MODEL_PRICING_HREF } from './UsageEmpty';
 import { Info } from './UsagePanel';
 import type { DesktopIndex } from '../data/types';
 
@@ -148,11 +150,24 @@ function FleetPartialInfo({
   );
 }
 
+/** Turns ran, but this chart has nothing to draw from them: say what is missing. */
+function NoTrendData({ unpriced = false }: { unpriced?: boolean }) {
+  const { t } = useI18n();
+  return (
+    <div className="pd-chart-empty">
+      {unpriced
+        ? <span>{t('desktopDevices.usageNoPrices')} <Link className="pd-link" to={MODEL_PRICING_HREF}>{t('desktopDevices.setPrices')}</Link></span>
+        : t('desktopDevices.usageNoTokens')}
+    </div>
+  );
+}
+
 function StackedTrendPanel({
   buckets,
   granularity,
   timeZone,
   metric,
+  unpriced,
   threads,
   deviceNames,
   supportedCount,
@@ -162,6 +177,8 @@ function StackedTrendPanel({
   granularity: SeriesGranularity;
   timeZone: string;
   metric: UsageMetric;
+  /** Costs are asked for and no model that ran has a price. */
+  unpriced: boolean;
   threads: ThreadTreeNode[];
   deviceNames: Map<string, string>;
   supportedCount: number;
@@ -417,8 +434,8 @@ function StackedTrendPanel({
 
       <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
-      {!buckets.length || rawMaxTotal <= 0 ? (
-        <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div>
+      {supportedCount === 0 ? null : !buckets.length || rawMaxTotal <= 0 ? (
+        <NoTrendData unpriced={unpriced} />
       ) : asTable ? (
         <div className="pd-chart-data-table-wrap">
           <table className="pd-chart-data-table">
@@ -914,8 +931,8 @@ function CacheHitRatePanel({
 
       <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
-      {!series.length ? (
-        <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div>
+      {supportedCount === 0 ? null : !series.length ? (
+        <NoTrendData />
       ) : asTable ? (
         <div className="pd-chart-data-table-wrap">
           <table className="pd-chart-data-table">
@@ -1318,7 +1335,7 @@ function ActivityHeatmapPanel({
       <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
       {supportedCount === 0 ? null : effectiveTotal === 0 ? (
-        <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div>
+        <div className="pd-chart-empty">{t('desktopDevices.usageNoTimes')}</div>
       ) : !showWeekdayGrid ? (
         asTable ? (
           <div className="pd-chart-data-table-wrap">
@@ -1565,6 +1582,7 @@ export function UsageTrends({
           granularity={seriesInfo.granularity}
           timeZone={timeZone}
           metric={metric}
+          unpriced={metric === 'cost' && breakdowns.total.costUsd == null}
           threads={breakdowns.threads}
           deviceNames={deviceNames}
           supportedCount={seriesInfo.supportedCount}

@@ -196,6 +196,12 @@ async fn thread_summary_http_returns_public_chronology_and_rejects_bad_queries()
             "{query}"
         );
     }
+    let glance = json(&client, client.get(format!("{endpoint}?view=glance"))).await;
+    assert!(
+        glance["answer"].as_str().unwrap().ends_with("中🙂final"),
+        "{glance}"
+    );
+    assert_eq!(glance["model"], "ios-e2e-stream");
     assert_eq!(
         client
             .get(format!("{base}/api/threads/not-found/summary"))
@@ -921,6 +927,100 @@ async fn spawn_authenticated_supervisor() -> (tempfile::TempDir, u16) {
     (dir, port)
 }
 
+#[tokio::test]
+async fn a_waiting_request_shows_in_lists_takes_words_and_can_be_answered_once() {
+    let (_dir, port, root, state) = spawn_supervisor_state(vec![Provider::Codex], |_| {}).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let workspace = json(
+        &client,
+        client
+            .post(format!("{base}/api/workspaces"))
+            .json(&json!({"absPath":root,"label":"Approvals"})),
+    )
+    .await;
+    let thread = json(&client, client.post(format!("{base}/api/threads/start")).json(&json!({"workspaceId":workspace["id"],"provider":"codex","model":"ios-e2e-stream","approvalMode":"yolo"}))).await;
+    let id = thread["id"].as_str().unwrap().to_string();
+    for kind in ["start", "approval"] {
+        json(
+            &client,
+            client
+                .post(format!("{base}/api/e2e/events"))
+                .json(&json!({"type":kind,"threadId":id})),
+        )
+        .await;
+    }
+    for list in [
+        format!("{base}/api/threads"),
+        format!(
+            "{base}/api/workspaces/{}/threads",
+            workspace["id"].as_str().unwrap()
+        ),
+    ] {
+        let listed = json(&client, client.get(&list)).await;
+        assert_eq!(listed[0]["pendingRequest"]["count"], 1, "{list}");
+        assert_eq!(listed[0]["pendingRequest"]["kind"], "permissionRequest");
+    }
+    // Another open page learns what the thread may do now.
+    let mut events = state.bus.subscribe();
+    let guarded = json(
+        &client,
+        client
+            .patch(format!("{base}/api/threads/{id}/settings"))
+            .json(&json!({"sandboxMode":"workspace-write"})),
+    )
+    .await;
+    assert_eq!(guarded["approvalMode"], "guarded");
+    let told = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.payload["reason"] == "permission_changed" {
+                return event.thread_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(told, id);
+
+    let detail = json(&client, client.get(format!("{base}/api/threads/{id}"))).await;
+    assert_eq!(detail["pendingRequests"][0]["acceptsMessage"], true);
+    let respond = format!(
+        "{base}/api/threads/{id}/requests/{}/respond",
+        detail["pendingRequests"][0]["id"].as_str().unwrap()
+    );
+    let status = |body: Value| {
+        let request = client.post(&respond).json(&body);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    // Words go with a refusal, never with a permission.
+    assert_eq!(
+        status(json!({"allow":true,"message":"Only the tests"})).await,
+        400
+    );
+    let answered = json(
+        &client,
+        client
+            .post(&respond)
+            .json(&json!({"allow":false,"message":"Only the tests"})),
+    )
+    .await;
+    assert_eq!(answered["pendingRequests"], json!([]));
+    assert!(answered.to_string().contains("Only the tests"));
+    // The turn keeps who decided what, also once it is read again.
+    for detail in [
+        &answered,
+        &json(&client, client.get(format!("{base}/api/threads/{id}"))).await,
+    ] {
+        let record = &detail["turns"][0]["answeredRequests"][0];
+        assert_eq!(record["outcome"], "denied");
+        assert_eq!(record["message"], "Only the tests");
+        assert!(record.get("sender").is_none());
+    }
+    // Answered on another device meanwhile: a conflict, not a failure.
+    assert_eq!(status(json!({"allow":true})).await, 409);
+}
+
 async fn json(_client: &reqwest::Client, req: reqwest::RequestBuilder) -> Value {
     let response = req.send().await.unwrap();
     let status = response.status();
@@ -1128,13 +1228,48 @@ async fn pending_prompt_routes_match_the_frontend_contract() {
     assert_eq!(receipt["turns"], json!([]));
     assert_eq!(receipt["acceptedSteerIds"], json!([steer_id]));
 
+    // What a person queued waits for them after a stop.
+    for prompt in ["then commit", "then push"] {
+        json(
+            &client,
+            client
+                .post(format!("{base}/api/threads/{thread_id}/prompt"))
+                .json(&json!({"prompt":prompt})),
+        )
+        .await;
+    }
     json(
         &client,
         client.post(format!("{base}/api/threads/{thread_id}/interrupt")),
     )
     .await;
     let settled = wait_thread(&client, &base, thread_id).await;
-    assert_eq!(settled["pendingSteers"].as_array().map(Vec::len), Some(0));
+    let paused = settled["pendingSteers"].as_array().unwrap();
+    assert_eq!(paused.len(), 2);
+    assert_eq!(paused[0]["delivery"], "paused");
+    assert_eq!(paused[0]["pausedReason"], "stopped");
+    let first = paused[0]["id"].as_str().unwrap();
+    let resume = |id: &str| format!("{base}/api/threads/{thread_id}/pending-steers/{id}/resume");
+    json(&client, client.post(resume(first))).await;
+    let left = wait_for_pending_count(&client, &base, thread_id, 1).await;
+    assert_eq!(left["pendingSteers"][0]["prompt"], "then push");
+    let cleared = json(
+        &client,
+        client.delete(format!(
+            "{base}/api/threads/{thread_id}/pending-steers/paused"
+        )),
+    )
+    .await;
+    assert_eq!(cleared["pendingSteers"], json!([]));
+    let nothing = client.post(resume("paused")).send().await.unwrap();
+    assert!(nothing.status().is_client_error());
+    let limit = client
+        .put(format!("{base}/api/threads/{thread_id}/usage-limit"))
+        .json(&json!({"resume":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limit.status(), reqwest::StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -1373,6 +1508,20 @@ async fn http_files_prompt_interrupt_export_and_capabilities() {
             picker["turns"][0]["userPromptPreview"],
             "hello, reply me with hello"
         );
+        let outline = json(
+            &client,
+            client.get(format!(
+                "{base}/api/threads/{thread_id}/export-turns?view=outline"
+            )),
+        )
+        .await;
+        assert_eq!(outline["totalTurnCount"], 1);
+        assert_eq!(outline["turns"][0]["turnId"], picker["turns"][0]["turnId"]);
+        assert_eq!(
+            outline["turns"][0]["prompts"][0]["text"],
+            "hello, reply me with hello"
+        );
+        assert!(outline["turns"][0]["prompts"][0]["itemId"].is_string());
         let turn_id = picker["turns"][0]["turnId"].as_str().unwrap();
         let selected = client
             .get(format!(

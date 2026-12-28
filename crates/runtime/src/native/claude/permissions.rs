@@ -191,7 +191,25 @@ pub(super) fn summary(tool: &str, request: &Value, cwd: &str) -> String {
         "ExitPlanMode" => Some("Approve Plan".into()),
         _ => None,
     };
-    truncate(&text.unwrap_or_else(|| name.to_owned()), 400)
+    // A person decides on what stands here, so a command is given whole.
+    let limit = if operation(tool) == "command" {
+        crate::acp::PLAN_CHARS
+    } else {
+        400
+    };
+    truncate(&text.unwrap_or_else(|| name.to_owned()), limit)
+}
+
+/// What the tool does, for a request's `operation`.
+pub(super) fn operation(tool: &str) -> &'static str {
+    match tool {
+        "Bash" | "PowerShell" => "command",
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit",
+        "Read" | "Glob" | "Grep" => "read",
+        "WebFetch" | "WebSearch" => "network",
+        "ExitPlanMode" => "plan",
+        _ => "tool",
+    }
 }
 
 /// Why Claude asks: its description and the decision reason.
@@ -293,7 +311,7 @@ pub(super) fn dto_parts(
             .then(|| {
                 request["input"]["plan"]
                     .as_str()
-                    .map(|p| truncate(p.trim(), 300))
+                    .map(|p| truncate(p.trim(), crate::acp::PLAN_CHARS))
             })
             .flatten()
     });

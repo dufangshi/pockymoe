@@ -139,6 +139,17 @@ pub struct ActivityRow {
     pub ended_at: Option<String>,
 }
 
+impl ActivityRow {
+    fn unsuccessful(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "error" | "declined")
+    }
+
+    /// Whether an edit changed its file, as far as its harness reported.
+    fn applied(&self) -> bool {
+        !self.unsuccessful() && self.status != "interrupted"
+    }
+}
+
 const ACTIVITY_FILES: usize = 40;
 
 fn activity_key(kind: Option<&str>) -> Option<&'static str> {
@@ -169,15 +180,12 @@ fn tally_row(
     key: &str,
     row: &ActivityRow,
 ) {
+    tally(counts, "failed", i64::from(row.unsuccessful()));
+    // A refused, failed or stopped edit left the file as it was.
+    if key == "fileChanges" && !row.applied() {
+        return;
+    }
     tally(counts, key, 1);
-    tally(
-        counts,
-        "failed",
-        i64::from(matches!(
-            row.status.as_str(),
-            "failed" | "error" | "declined"
-        )),
-    );
     if key == "fileChanges" {
         tally(counts, "changedFiles", row.changed_files);
         tally(counts, "addedLines", row.added);
@@ -222,7 +230,7 @@ pub fn turn_activity(rows: &[ActivityRow]) -> serde_json::Map<String, serde_json
                 segment.insert("endedAt".into(), ended.clone().into());
             }
         }
-        if key != "fileChanges" || matches!(row.status.as_str(), "failed" | "error" | "declined") {
+        if key != "fileChanges" || !row.applied() {
             continue;
         }
         // One patch can list several files; its line counts stay with the first.
@@ -519,6 +527,27 @@ mod tests {
             })
         );
         assert!(turn_activity(&[row("prompt", "userMessage", "", true)]).is_empty());
+        // An edit the owner refused, or stopped before answering, edited nothing.
+        for (status, failed) in [("failed", true), ("declined", true), ("interrupted", false)] {
+            let refused = ActivityRow {
+                paths: Some("src/a.rs".into()),
+                changed_files: 1,
+                added: 3,
+                removed: 1,
+                ..row("edit", "fileChange", status, false)
+            };
+            let activity = turn_activity(&[refused]);
+            for key in [
+                "fileChanges",
+                "changedFiles",
+                "addedLines",
+                "fileCount",
+                "files",
+            ] {
+                assert!(!activity.contains_key(key), "{status}: {key}");
+            }
+            assert_eq!(activity.contains_key("failed"), failed, "{status}");
+        }
     }
 
     #[test]

@@ -61,6 +61,11 @@ export interface WorkbenchThreadPickerProps {
   onClose?: () => void;
   onCollaboration?: () => void;
   disabled?: boolean;
+  /** Without its own button: open while it hangs from this control (`onDismiss`
+      closes it), for another way to choose a thread, named by `title`. */
+  anchor?: HTMLElement | null;
+  title?: string;
+  onDismiss?: () => void;
 }
 type Location = {
   deviceId: string | null;
@@ -82,7 +87,15 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
     splitActive,
     onSelect,
   } = props;
-  const [open, setOpen] = useState(false);
+  const controlled = props.anchor !== undefined;
+  const [opened, setOpened] = useState(false);
+  const open = controlled ? Boolean(props.anchor) : opened;
+  const dismiss = useRef(props.onDismiss);
+  dismiss.current = props.onDismiss;
+  const setOpen = (next: boolean | ((value: boolean) => boolean)) => {
+    if (!controlled) setOpened(next);
+    else if (next === false) dismiss.current?.();
+  };
   const [location, setLocation] = useState<Location>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -100,6 +113,9 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
     setOpen(false);
     trigger.current?.focus();
   };
+  // Another control it hangs from stands in for the button.
+  const anchorNode = props.anchor;
+  if (controlled) trigger.current = (anchorNode ?? null) as HTMLButtonElement | null;
   useEffect(() => {
     setOpen(false);
     setLocation(null);
@@ -116,6 +132,15 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
       }
       setSheet(false);
       const width = Math.min(372, window.innerWidth - 24);
+      // From the composer there is room above, not below.
+      if (rect.top > window.innerHeight - rect.bottom && window.innerHeight - rect.bottom < 360) {
+        setPosition({
+          bottom: window.innerHeight - rect.top + 8,
+          left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+          maxHeight: Math.min(560, rect.top - 20),
+        });
+        return;
+      }
       const top = Math.min(
         rect.bottom + 8,
         Math.max(12, window.innerHeight - 180),
@@ -302,7 +327,7 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
     location?.workspace?.label ??
     location?.deviceName ??
     // A notification scope picker is named by its action, like the button that opens it.
-    (props.selectScope ? t(props.selectScope === 'device' ? 'settings.notificationsAddDevice' : 'settings.notificationsAddWorkspace') : t('workbench.splitSession'));
+    (props.selectScope ? t(props.selectScope === 'device' ? 'settings.notificationsAddDevice' : 'settings.notificationsAddWorkspace') : props.title ?? t('workbench.splitSession'));
   const popup = open ? (
           <>
           {sheet && !props.selectScope && <div className="workbench-thread-picker-scrim" aria-hidden="true" />}
@@ -561,6 +586,7 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
           </div>
           </>
   ) : null;
+  if (controlled) return open ? createPortal(popup, document.body) : null;
   return (
     <span className="workbench-thread-picker-actions">
       <button
@@ -597,7 +623,7 @@ export function WorkbenchThreadPicker(props: WorkbenchThreadPickerProps) {
     from the thread itself (running, failed, interrupted or idle). */
 function pickerStatus(thread: ThreadDto, navigationStatus: string | undefined) {
   if (navigationStatus) return navigationStatus;
-  if (thread.status === 'running' || thread.status === 'recovering') return 'running';
+  if (thread.status === 'running' || thread.status === 'recovering') return thread.pendingRequest?.count ? 'waiting' : 'running';
   if (thread.status === 'failed' || thread.status === 'interrupted') return thread.status;
   return 'idle';
 }

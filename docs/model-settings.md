@@ -10,10 +10,16 @@ opened from the model key (a popover on desktop, a bottom sheet on phones):
   (`GET /api/config/model-pricing`, matched like the cost estimate); a model the
   catalog does not know leaves those cells empty. The current model is checked
   and scrolled into view.
+  When an agent offers nine models or more, versions older than the newest of
+  the same line fold into one "Older models (N)" row at the end if there are at least
+  three of them. Only version numbers in the names decide; the current and the
+  default model are never folded, and the search covers all of them.
 - The current model's effort below the list: one compact slider row, the level
   beside the label ("Effort · high") and a slim track with a tick per level; it
   snaps between levels when dragged and with ←/→, Home and End, and applies the
   level when the drag ends.
+- On phones, the thread's permission modes below the effort, the same rows as the
+  permission menu in the toolbar.
 - For the thread's owner, a rail of the device's ready agents on the left, the
   current one first and marked with a dot; ←/→ move between agents. Picking a
   model of another agent moves the thread to it (see

@@ -1,3 +1,4 @@
+mod answered_requests;
 mod attachment_lineage;
 pub(crate) mod automation;
 mod automation_cron;
@@ -19,7 +20,10 @@ pub use quick_ask::{
 pub use side_chat::{SideChatCreated, SideChatInput};
 mod import_sync;
 mod inbox_reminder;
+mod live_plan;
 pub(crate) mod peer_work;
+mod queue_pause;
+pub use queue_pause::ALL_PAUSED;
 mod quick_ask;
 mod reliability;
 mod rewind;
@@ -32,6 +36,7 @@ pub(crate) mod thread_delete;
 pub(crate) mod thread_summary;
 mod turn_selection;
 mod update;
+mod usage_limit;
 mod watches;
 mod workspace_opens;
 
@@ -1124,6 +1129,13 @@ impl Supervisor {
                     let rows = query.query_map([thread_id], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                     rows
                 };
+                for turn in &transitioned {
+                    if turn_status=="interrupted" {
+                        queue_pause::settle_lost(&tx, thread_id, turn, &now)?;
+                    } else {
+                        queue_pause::lost(&tx, turn, &now)?;
+                    }
+                }
                 if turn_status=="interrupted" {
                     for turn in &transitioned {
                         automation::turn_ended(&tx,thread_id,turn,"interrupted",&now)?;
@@ -2783,6 +2795,7 @@ impl Supervisor {
             vec![]
         };
         Ok(ThreadDetailDto {
+            live_plan: self.live_plan(&thread)?,
             harness_switches: self.load_harness_switches(id)?,
             thread,
             workspace_path_status: if Path::new(&workspace.abs_path).exists() {
@@ -2799,6 +2812,7 @@ impl Supervisor {
             pending_steers: self.load_steers(id)?,
             active_subagents,
             pending_wakes: self.pending_wakes(id)?,
+            usage_limit: self.usage_limit(id)?,
             activity_notes: None,
             goal: self
                 .stored_goal(id)?
@@ -2894,6 +2908,7 @@ impl Supervisor {
         };
         let thread = self.get_thread(id)?;
         Ok(ThreadDetailDto {
+            live_plan: self.live_plan(&thread)?,
             harness_switches: self.load_harness_switches(id)?,
             thread,
             workspace,
@@ -2904,6 +2919,7 @@ impl Supervisor {
             pending_steers,
             active_subagents,
             pending_wakes: self.pending_wakes(id)?,
+            usage_limit: self.usage_limit(id)?,
             activity_notes: Some(vec![]),
             goal,
         })
@@ -3099,8 +3115,12 @@ impl Supervisor {
                 )?;
                 let mut page = Vec::with_capacity(turns.len());
                 for mut turn in turns {
-                    let (items, total_item_count, activity) =
-                        Self::load_turn_conversation(conn, &thread_id, &turn.id)?;
+                    let (items, total_item_count, activity) = Self::load_turn_conversation(
+                        conn,
+                        &thread_id,
+                        &turn.id,
+                        turn.status == "inProgress",
+                    )?;
                     let conversation_item_count = items.len();
                     turn.items = items;
                     if normalize_imported {
@@ -3135,6 +3155,7 @@ impl Supervisor {
         conn: &Connection,
         thread_id: &str,
         turn_id: &str,
+        working: bool,
     ) -> Result<(Vec<ThreadHistoryItemDto>, usize, Value)> {
         // One ordered pass over the turn: the item total and what a folded
         // summary reports (docs/architecture.md, History payloads).
@@ -3180,6 +3201,14 @@ impl Supervisor {
         }
         drop(cursor);
         let total_item_count = rows.len();
+        // An edit that is still open in a working turn may wait for an approval:
+        // it has not changed its file yet.
+        if working {
+            rows.retain(|row| {
+                row.kind.as_deref() != Some("fileChange")
+                    || !matches!(row.status.as_str(), "running" | "inprogress" | "pending")
+            });
+        }
         let activity = turn_activity(&rows);
         peer_work::annotate(conn, thread_id, turn_id, &mut items, false)?;
         Ok((items, total_item_count, Value::Object(activity)))
@@ -3334,7 +3363,8 @@ impl Supervisor {
     fn load_steers(&self, thread_id: &str) -> Result<Vec<ThreadPendingSteerDto>> {
         self.db.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT s.id, s.client_request_id, s.turn_id, s.display_prompt, s.delivery, s.created_at, k.value
+                "SELECT s.id, s.client_request_id, s.turn_id, s.display_prompt, s.delivery, s.created_at, k.value,
+                 CASE WHEN s.delivery='paused' THEN json_extract(s.payload_json,'$.paused.reason') END
                  FROM thread_pending_steers s LEFT JOIN kv k ON k.key='prompt-sender:'||s.id
                  WHERE s.thread_id=?1 AND s.delivery!='update-resume' ORDER BY s.created_at ASC",
             )?;
@@ -3349,6 +3379,7 @@ impl Supervisor {
                     sender: row
                         .get::<_, Option<String>>(6)?
                         .and_then(|raw| serde_json::from_str(&raw).ok()),
+                    paused_reason: row.get(7)?,
                 })
             })?;
             Ok(rows.filter_map(|r| r.ok()).collect())
@@ -3800,6 +3831,13 @@ impl Supervisor {
         now: &str,
     ) -> Result<()> {
         let available = self.plugins.availability(self);
+        let exhausted_until = (status == "failed")
+            .then(|| self.get_thread(thread_id).ok())
+            .flatten()
+            .and_then(|thread| {
+                self.subscription_usage
+                    .exhausted_until(Self::thread_harness_id(&thread))
+            });
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let conn = &tx;
@@ -3843,6 +3881,23 @@ impl Supervisor {
                  WHERE thread_id=?1 AND turn_id=?2 AND delivery='steer'",
                 params![thread_id, turn_id],
             )?;
+            if status == "recovering" {
+                queue_pause::lost(conn, turn_id, now)?;
+            } else {
+                queue_pause::forget_lost(conn, turn_id)?;
+            }
+            let limit = status == "failed" && error.is_some_and(usage_limit::is_limit);
+            if let Some(reason) = match status {
+                "interrupted" => Some(queue_pause::STOPPED),
+                "failed" if limit => Some(queue_pause::LIMIT),
+                "failed" => Some(queue_pause::FAILED),
+                _ => None,
+            } {
+                queue_pause::pause(conn, thread_id, turn_id, reason, now)?;
+            }
+            if limit {
+                usage_limit::record(conn, thread_id, turn_id, error.unwrap_or_default(), exhausted_until, now)?;
+            }
             crate::interaction::finish_notification(conn, thread_id, turn_id, status, now)?;
             if matches!(status, "completed" | "failed" | "interrupted") {
                 // Plugin configuration errors must not roll back the agent's completed turn.
@@ -3905,7 +3960,7 @@ impl Supervisor {
                 Ok(conn
                     .query_row(
                         "SELECT id,submitted_prompt,payload_json,turn_id FROM thread_pending_steers
-                 WHERE thread_id=?1 AND delivery='continuation' ORDER BY CASE WHEN id LIKE 'environment-continuation:%' THEN 0 ELSE 1 END,created_at,rowid LIMIT 1",
+                 WHERE thread_id=?1 AND delivery='continuation' ORDER BY CASE WHEN id LIKE 'environment-continuation:%' OR id LIKE 'limit-continuation:%' THEN 0 ELSE 1 END,created_at,rowid LIMIT 1",
                         params![thread_id],
                         |r| {
                             Ok((
@@ -4107,7 +4162,7 @@ impl Supervisor {
         let pending = self
             .find_pending_steer(thread_id, pending_steer_id)?
             .ok_or_else(|| anyhow!("Pending queued prompt was not found."))?;
-        if !["continuation", "cli-steer"].contains(&pending.delivery.as_str()) {
+        if !["continuation", "cli-steer", "paused"].contains(&pending.delivery.as_str()) {
             bail!("conflict: This prompt has already been steered.");
         }
         let active_turn_id = thread
@@ -4233,6 +4288,13 @@ impl Supervisor {
         };
         drop(live_turns);
         if !had_live_turn {
+            // Before the turn is settled: a pass of the queue in between would
+            // send what the person queued behind it.
+            if let Some(turn) = &interrupted_turn_id {
+                self.db.with(|conn| {
+                    queue_pause::pause(conn, thread_id, turn, queue_pause::STOPPED, &now_rfc3339())
+                })?;
+            }
             if let Ok(thread) = self.get_thread(thread_id) {
                 if let Some(session) = thread.provider_session_id {
                     let _ = self
@@ -4341,6 +4403,7 @@ impl Supervisor {
         let mut thread = self.get_thread(id)?;
         self.ensure_thread_profile(&thread)?;
         let recover = recovery.is_some() && Self::dsh_needs_recovery(&thread);
+        let permission_changed = sandbox.is_some();
         let approval = sandbox.as_deref().map(|mode| {
             if mode == "danger-full-access" {
                 "yolo".to_string()
@@ -4394,11 +4457,16 @@ impl Supervisor {
         }
         self.db.with(|connection| {
             let conn = connection.unchecked_transaction()?;
+            if recover {
+                // Choosing a model for a failed DSH thread asks for its queue
+                // to go on (docs/execution-reliability.md).
+                queue_pause::release(&conn, id, None, Some(queue_pause::FAILED), &now_rfc3339())?;
+            }
             if let Some(model) = model {
                 if recover && thread.model.as_ref() != Some(&model) {
                     conn.execute(
                         "UPDATE thread_pending_steers SET payload_json=json_set(payload_json,'$.model',?1,'$.reasoningEffort',?2)
-                         WHERE thread_id=?3 AND delivery='continuation' AND payload_json IS NOT NULL
+                         WHERE thread_id=?3 AND delivery IN ('continuation','paused') AND payload_json IS NOT NULL
                            AND json_extract(payload_json,'$.model')=?4
                            AND (json_extract(payload_json,'$.reasoningEffort') IS NULL
                                 OR json_extract(payload_json,'$.reasoningEffort')=?5)",
@@ -4459,6 +4527,15 @@ impl Supervisor {
         drop((recovery, harness));
         if recover {
             self.dispatch_inbox(id.to_owned());
+        }
+        if permission_changed {
+            // Another open page must not keep showing what the thread was allowed before.
+            self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
+                event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
+                thread_id: id.into(),
+                timestamp: now_rfc3339(),
+                payload: json!({ "reason": "permission_changed" }),
+            });
         }
         self.get_thread(id)
     }
@@ -5113,26 +5190,112 @@ impl Supervisor {
         request_id: &str,
         allow: bool,
         answer: Option<&str>,
+        sender: Option<&pockymoe_protocol::MessageSenderDto>,
     ) -> Result<ThreadDetailDto> {
+        self.settle_request(id, request_id, allow, answer, None, sender)
+            .await?;
+        self.get_thread_detail_view(id, Some(3), true).await
+    }
+
+    async fn settle_request(
+        &self,
+        id: &str,
+        request_id: &str,
+        allow: bool,
+        answer: Option<&str>,
+        message: Option<&str>,
+        sender: Option<&pockymoe_protocol::MessageSenderDto>,
+    ) -> Result<()> {
         let thread = self.get_thread(id)?;
-        ensure!(
-            self.runtime(thread.provider)?
-                .pending_requests(id)
-                .await
-                .iter()
-                .any(|request| request.id == request_id),
-            "request not found in this thread"
-        );
-        self.runtime(thread.provider)?
+        let runtime = self.runtime(thread.provider)?;
+        let Some(request) = runtime
+            .pending_requests(id)
+            .await
+            .into_iter()
+            .find(|request| request.id == request_id)
+        else {
+            bail!(crate::actor::REQUEST_GONE);
+        };
+        runtime
             .respond_permission(request_id, allow, answer)
             .await?;
+        // The harness has the answer; a record that cannot be written must not
+        // tell the person that it did not get through.
+        if let Err(error) =
+            self.record_answered_request(&thread, &request, allow, answer, message, sender)
+        {
+            tracing::warn!(thread_id = id, %error, "could not record an answered request");
+        }
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadRequestResolved,
             thread_id: id.into(),
             timestamp: now_rfc3339(),
             payload: json!({ "requestId": request_id }),
         });
+        Ok(())
+    }
+
+    /// Refuse a request and say what to do instead. The words are the person's
+    /// next message: saved before the refusal goes out, so they are never lost,
+    /// then steered into the turn that asked. Where the harness takes no input
+    /// mid-turn, or the refusal ended the turn, they start the next one.
+    pub async fn refuse_request(
+        self: &Arc<Self>,
+        id: &str,
+        request_id: &str,
+        message: &str,
+        sender: Option<&pockymoe_protocol::MessageSenderDto>,
+    ) -> Result<ThreadDetailDto> {
+        let runtime = self.runtime(self.get_thread(id)?.provider)?;
+        ensure!(
+            runtime
+                .pending_requests(id)
+                .await
+                .iter()
+                .any(|request| request.id == request_id),
+            crate::actor::REQUEST_GONE
+        );
+        let saved = self
+            .save_prompt(
+                id,
+                &SendThreadPromptInput {
+                    prompt: message.trim().into(),
+                    client_request_id: None,
+                    model: None,
+                    reasoning_effort: None,
+                    collaboration_mode: None,
+                    images: Vec::new(),
+                },
+                sender,
+            )
+            .await?;
+        self.keep_after_refusal(&saved)?;
+        if let Err(error) = self
+            .settle_request(id, request_id, false, None, Some(message.trim()), sender)
+            .await
+        {
+            let _ = self.cancel_pending_steer(id, &saved).await;
+            return Err(error);
+        }
+        if let Err(error) = self.steer_pending_prompt(id, &saved).await {
+            tracing::info!(thread_id = id, %error, "a refusal's message waits for the next turn");
+        }
+        self.dispatch_inbox(id.into());
         self.get_thread_detail_view(id, Some(3), true).await
+    }
+
+    /// Marks the running threads of a list that wait for a person.
+    pub async fn mark_pending_requests(&self, threads: &mut [ThreadDto]) {
+        for thread in threads.iter_mut().filter(|t| t.status == "running") {
+            let Ok(runtime) = self.runtime(thread.provider) else {
+                continue;
+            };
+            let requests = runtime.pending_requests(&thread.id).await;
+            thread.pending_request = requests
+                .iter()
+                .min_by(|a, b| a.created_at.cmp(&b.created_at))
+                .map(|first| answered_requests::waiting(first, requests.len()));
+        }
     }
 
     pub fn active_turn_count(&self) -> u32 {
@@ -5420,12 +5583,17 @@ fn turn_meta_row(row: &rusqlite::Row<'_>, catalog: &Value) -> rusqlite::Result<T
         deferred_item_count: None,
         earlier_item_count: None,
         activity: None,
+        answered_requests: row
+            .get::<_, Option<String>>(13)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default(),
         items: Vec::new(),
     })
 }
 
 /// Turn metadata columns read by [`turn_meta_row`].
-const TURN_META_COLUMNS: &str = "id, status, error, model, reasoning_effort, token_usage_json, started_at, completed_at, pricing_model_key, pricing_tier_key, origin, provider, agent_id";
+const TURN_META_COLUMNS: &str = "id, status, error, model, reasoning_effort, token_usage_json, started_at, completed_at, pricing_model_key, pricing_tier_key, origin, provider, agent_id, \
+    (SELECT json_group_array(json(r.note)) FROM thread_answered_requests r WHERE r.turn_id=id)";
 
 fn normalize_imported_turns(turns: &mut [ThreadTurnDto]) {
     for turn in turns {
@@ -5755,6 +5923,7 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> ThreadDto {
         profile_generation: row.get(33).unwrap_or(None),
         side_of_thread_id: row.get(34).unwrap_or(None),
         side_chat_count: row.get::<_, i64>(35).ok().filter(|count| *count > 0),
+        pending_request: None,
     };
     thread.harness_protocol = harness_protocol(&thread, row.get(31).unwrap_or(None));
     thread

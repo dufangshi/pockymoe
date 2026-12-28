@@ -272,6 +272,50 @@ async fn the_export_picker_shows_the_visible_request_of_an_imported_turn() {
     );
 }
 
+#[tokio::test]
+async fn the_outline_lists_every_prompt_of_every_turn_with_bounded_text() {
+    let (_dir, s) = setup();
+    let a = thread(&s).await;
+    turn(&s, &a, "one", 1);
+    item(&s, &a, "one", "ask", "userMessage", "Fix the discount");
+    item(&s, &a, "one", "reply", "agentMessage", "Done");
+    item(&s, &a, "one", "steer", "userMessage", "Also round to cents");
+    turn(&s, &a, "two", 2);
+    turn(&s, &a, "three", 3);
+    let quoted = format!(
+        "<pockymoe-quotes>\n<quote id=\"1\" from=\"assistant\">\n{}\n</quote>\n</pockymoe-quotes>\n\nAbout [QUOTE 1]: {}",
+        "passage ".repeat(100),
+        "长".repeat(900)
+    );
+    item(&s, &a, "three", "quoted", "userMessage", &quoted);
+
+    let outline = s.turn_outline(&a).await.unwrap();
+    let ids: Vec<_> = outline
+        .iter()
+        .map(|t| (t.turn_number, t.turn_id.as_str()))
+        .collect();
+    assert_eq!(ids, [(1, "one"), (2, "two"), (3, "three")]);
+    let prompts: Vec<_> = outline[0]
+        .prompts
+        .iter()
+        .map(|p| (p.item_id.as_str(), p.text.as_str()))
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            ("ask", "Fix the discount"),
+            ("steer", "Also round to cents")
+        ]
+    );
+    // A turn nobody asked for stays in the order, without a prompt.
+    assert!(outline[1].prompts.is_empty());
+    // The prompt's own words, not the passages it quotes, and never all of them.
+    let text = &outline[2].prompts[0].text;
+    assert!(text.starts_with("About [QUOTE 1]: 长"));
+    assert_eq!(text.chars().count(), 280);
+    assert!(s.turn_outline("missing").await.is_err());
+}
+
 fn found(s: &Supervisor, thread: &str, q: &str, limit: usize) -> Vec<(String, String)> {
     s.search_thread_messages(thread, q, limit).unwrap()["matches"]
         .as_array()

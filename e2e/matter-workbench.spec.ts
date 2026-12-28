@@ -133,9 +133,10 @@ test('search reveals an older collapsed message, Explorer resizes and connection
   await page.addInitScript(() => localStorage.setItem('remote-codex-theme-mode', 'light'));
   await page.goto(`/threads/${id}`);
   await expect(page.locator('[data-turn-id="search-turn-0"]')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Search thread', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+f');
   await page.getByRole('combobox', { name: 'Search messages' }).fill('hidden cobalt');
-  const result = page.locator('.workbench-search-results > button').filter({ hasText: 'hidden cobalt' });
+  const result = page.locator('.workbench-search-results').getByRole('option').filter({ hasText: 'hidden cobalt' });
   await expect(result).toHaveCount(1);
   await result.click();
   const target = page.locator('[data-message-id="progress-0"]');

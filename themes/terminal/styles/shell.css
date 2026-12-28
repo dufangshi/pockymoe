@@ -1,7 +1,7 @@
 /* Terminal: workbench shell. Hairline frames, a sunken top bar, square
    controls, and the selected row or tab drawn inverse, like a cursor line. */
 
-:theme .thread-ui-shell .matter-workbench { font-family: var(--term-font); }
+:theme .thread-ui-shell .matter-workbench { --workbench-font: var(--term-font); font-family: var(--term-font); }
 :theme .thread-ui-shell .matter-workbench :is(.matter-rail, .matter-topbar) { background: var(--term-sunken); }
 :theme .thread-ui-shell .matter-workbench .matter-topbar { border-bottom: 1px solid var(--term-edge); }
 :theme .thread-ui-shell .matter-workbench .matter-rail { border-right: 1px solid var(--term-line); }
@@ -190,3 +190,4 @@
 /* Unified Site Inbox keeps square terminal geometry. */
 :theme :is(.site-inbox-chip, .site-inbox-trigger, .site-inbox-badge, .site-inbox-panel, .site-inbox-notice, .site-inbox-card, .site-inbox-tab, .site-inbox-tab-count, .site-inbox-pill, .site-inbox-icon-btn, .site-inbox-banner) { border-radius: 0; }
 :theme :is(.site-inbox-panel, .site-inbox-notice) { box-shadow: 4px 4px 0 rgb(0 0 0 / 35%); font-family: var(--term-font); }
+:theme :is(.turn-outline-card-body, .turn-outline-card-list button, .turn-outline-tick::before, .turn-outline-list > li > button) { border-radius: 0; }

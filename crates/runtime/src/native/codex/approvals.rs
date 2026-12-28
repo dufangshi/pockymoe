@@ -245,6 +245,18 @@ pub(super) fn questions(title: &str, decisions: &[Decision]) -> Vec<Value> {
     permission_questions(title, &choices)
 }
 
+/// What an approval is about, for a request's `operation`.
+pub(super) fn operation(method: &str, params: &Value) -> &'static str {
+    match method {
+        "item/fileChange/requestApproval" | "applyPatchApproval" => "edit",
+        "item/commandExecution/requestApproval" if !params["networkApprovalContext"].is_null() => {
+            "network"
+        }
+        "item/commandExecution/requestApproval" | "execCommandApproval" => "command",
+        _ => "tool",
+    }
+}
+
 /// The JSON-RPC result for the user's choice. `answer` is the label or id the
 /// approval card sent; a bare allow/deny picks the first allow/reject choice.
 pub(super) fn response(
@@ -284,8 +296,10 @@ pub(super) fn response(
                     .any(|c| &c.option_id == id && (c.option_id == p.trim() || c.name == p.trim()))
             })
         });
+    // A label that names no offered choice refuses, whatever `allow` says.
+    let unmatched = named.is_none() && picked.is_some_and(|p| !p.trim().is_empty());
     let selected = named.or_else(|| {
-        if allow {
+        if allow && !unmatched {
             fallback(&["allow_once", "allow_always"])
         } else {
             decisions

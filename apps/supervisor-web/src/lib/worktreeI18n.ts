@@ -4,8 +4,11 @@ import { getLocale } from '@pockymoe/thread-ui/i18n';
 const messages = {
   toggle: ['新建 worktree', 'New worktree'],
   hint: ['在旁边的独立检出里工作，有自己的分支', 'Works in its own checkout beside the repository, on its own branch'],
-  branch: ['分支', 'Branch'],
-  base: ['起点', 'Base'],
+  where: ['在哪里工作', 'Where it works'],
+  folder: ['工作区目录', 'Workspace folder'],
+  folderHint: ['直接改工作区里的文件', 'Changes the files of the workspace itself'],
+  branch: ['新分支', 'New branch'],
+  base: ['从', 'From'],
   baseHint: ['新分支从这里开始', 'Where a new branch starts'],
   setupFailed: ['worktree 已建好，但仓库的 setup 失败', 'The worktree is ready but the repository setup failed'],
   setupRan: ['worktree setup 完成', 'Worktree setup finished'],

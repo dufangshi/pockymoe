@@ -132,6 +132,14 @@ another thread, returns 409 `conflict`; the client reloads the newest turns
 instead of receiving them again as an older page. The CLI transcript returns
 `before turn not found` for the same case.
 
+`GET /api/threads/{id}/export-turns?view=outline` lists every turn of a thread
+with its user messages, in order: `turns[].prompts[]` of `itemId`, `createdAt`,
+`origin` and the first 280 characters of `text`, without the quoted block in
+front. It reads turn metadata and user messages only, never starts a harness,
+and has the access rules of the thread itself. The Web's prompt list uses it for
+turns it has not loaded. Older Supervisors ignore `view` and answer the export
+picker's `userPromptPreview`, one per turn.
+
 HTML exports (`GET /api/threads/{id}/exports/html`), their turn picker
 (`GET /api/threads/{id}/export-turns`) and public links read only what they
 include. SQL picks the exported turns (`mode=latest` newest `limit`, or

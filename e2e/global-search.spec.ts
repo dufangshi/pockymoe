@@ -32,7 +32,8 @@ test('searches device and workspace histories and opens the original message wit
     await expect.poll(async () => (await (await request.get(`${apiBase}/api/threads/${thread.id}?view=summary`)).json()).thread.status).toBe('idle');
   }
   await page.goto(`/threads/${threads[0]!.id}`);
-  await page.getByRole('button', { name: 'Search thread', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+f');
   const input = page.getByRole('combobox', { name: 'Search messages' });
   const scope = page.getByRole('button', { name: 'Search scope' });
   await input.fill(needle);
@@ -45,7 +46,7 @@ test('searches device and workspace histories and opens the original message wit
   await selectControl(page, scope, 'device');
   await expect(results.getByRole('option')).toHaveCount(4);
   await expect(results).toContainText(workspaces[1]!.label);
-  await expect(page.getByText('Searches saved conversations on this device only.', { exact: false })).toBeVisible();
+  await expect(page.getByText('Searches saved threads on this device only.', { exact: false })).toBeVisible();
   // Scope + input remain operable on narrow screens, without horizontal overflow.
   await expect(scope).toBeVisible();
   await expect(input).toBeVisible();

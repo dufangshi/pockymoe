@@ -1061,7 +1061,7 @@
 
 .thread-git-commit-slot {
   flex: none;
-  border-top: 1px solid var(--theme-border);
+  border-bottom: 1px solid var(--theme-border);
   background: var(--theme-surface);
 }
 
@@ -1070,7 +1070,7 @@
   display: none;
 }
 
-/* Narrow: opening a file replaces list, resizer and commit box with the file's diff */
+/* Narrow: opening a file replaces commit box, list and resizer with the file's diff */
 .thread-git-panel[data-opened] .thread-git-files,
 .thread-git-panel[data-opened] .thread-git-resizer,
 .thread-git-panel[data-opened] .thread-git-commit-slot {
@@ -1238,42 +1238,6 @@
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
-}
-
-.thread-git-letter {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 16px;
-  height: 16px;
-  border-radius: 4px;
-  background: var(--theme-surface-strong);
-  color: var(--theme-fg-soft);
-  font: 600 10.5px/1 var(--font-mono, ui-monospace, monospace);
-}
-
-.thread-git-letter[data-change='added'],
-.thread-git-letter[data-change='untracked'] {
-  background: var(--status-success-bg);
-  color: var(--status-success-fg);
-}
-
-.thread-git-letter[data-change='modified'],
-.thread-git-letter[data-change='typeChanged'] {
-  background: var(--status-warning-bg);
-  color: var(--status-warning-fg);
-}
-
-.thread-git-letter[data-change='deleted'],
-.thread-git-letter[data-change='conflicted'] {
-  background: var(--status-danger-bg);
-  color: var(--status-danger-fg);
-}
-
-.thread-git-letter[data-change='renamed'],
-.thread-git-letter[data-change='copied'] {
-  background: var(--status-info-bg, var(--theme-surface-strong));
-  color: var(--status-info-fg, var(--theme-fg-soft));
 }
 
 .thread-git-file-name {
@@ -1628,17 +1592,6 @@
   border-color: var(--theme-accent-solid);
   background: var(--theme-accent-solid);
   color: var(--theme-accent-fg, #fff);
-}
-
-.thread-git-comment-quote {
-  margin: 8px 0;
-  padding: 6px 10px;
-  border-left: 3px solid var(--theme-accent-solid);
-  background: var(--theme-surface);
-  font: 12px/1.5 var(--font-mono, ui-monospace, monospace);
-  white-space: pre-wrap;
-  max-height: 160px;
-  overflow-y: auto;
 }
 
 .thread-git-find-bar {
@@ -2108,9 +2061,7 @@
 
   .thread-git-commit-slot {
     grid-area: commit;
-    border-top: 0;
     border-right: 1px solid var(--theme-border);
-    border-bottom: 1px solid var(--theme-border);
   }
 
   .thread-git-changes[data-empty] .thread-git-commit-slot,
@@ -2200,6 +2151,8 @@
   }
 
   .thread-git-commit-slot {
+    border-top: 1px solid var(--theme-border);
+    border-bottom: 0;
     padding-bottom: max(4px, env(safe-area-inset-bottom));
   }
 
@@ -2212,6 +2165,28 @@
 @media (hover: none) {
   .thread-git-row-icon { min-width: 36px; min-height: 36px; }
   .thread-git-hunk-btn { min-width: 34px; min-height: 34px; }
+}
+
+/* Touch: every file and hunk action is shown (nothing waits for a pointer to hover) with a
+   40px target; discarding keeps 8px to its neighbours. */
+@media (max-width: 639px), (pointer: coarse) {
+  .thread-git-file-item .thread-git-row-icon,
+  .thread-git-hunk-btn {
+    position: relative;
+  }
+  .thread-git-file-item .thread-git-row-icon::after,
+  .thread-git-hunk-btn::after {
+    content: '';
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 40px;
+    height: 40px;
+    transform: translate(-50%, -50%);
+  }
+  .thread-git-row-icons { gap: 4px; }
+  .thread-git-row-icons .thread-git-row-icon.is-danger { margin-inline: 4px; }
+  .thread-git-hunk-actions { gap: 8px; }
+  .thread-git-line[data-kind='hunk'] { min-height: 40px; }
 }
 
 /* Terminal theme: square corners throughout */
@@ -2228,7 +2203,6 @@
   .thread-git-commit-field textarea,
   .thread-git-commit-split,
   .thread-git-generate-btn,
-  .thread-git-letter,
   .thread-git-row-icon,
   .thread-git-row-menu,
   .thread-git-hunk-btn,

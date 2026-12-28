@@ -9,7 +9,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
 import { devicePageHref, devicesHref } from '../lib/devicesRoute';
 import { useAppShellNav } from '../components/AppShellNavContext';
-import { ConversationSearch } from '../components/ConversationSearch';
+import { usePageSearch } from '../components/usePageSearch';
 import { mapDevice } from '../components/ThreadMapHost';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import { useWorkbenchNavigation } from '../pages/useWorkbenchNavigation';
@@ -39,7 +39,6 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
   const [scope, setScope] = useState<MapScope>('all'); const [filter, setFilter] = useState('');
   const [quickLook, setQuickLook] = useState<string | null>(null);
   const [renameSupported, setRenameSupported] = useState<ReadonlySet<string>>(new Set());
-  const [searchOpen, setSearchOpen] = useState(false);
   const first = index.devices.find(device => device.connected) ?? index.devices[0];
   const firstThreads = useMemo(() => index.threads.filter(thread => thread.deviceId === first?.id), [first?.id, index.threads]);
   const navigation = useWorkbenchNavigation(null, firstThreads, first?.id ?? null, undefined, { sharesDeviceThreads: true, enabled: visible });
@@ -74,7 +73,7 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
   }), [index.activity, index.devices, index.threads, index.workspaces, locale]);
   const deviceIds = index.devices.map(device => device.id).sort().join(',');
   useEffect(() => {
-    if (!visible) { setSearchOpen(false); setQuickLook(null); return; }
+    if (!visible) { setQuickLook(null); return; }
     let active = true;
     for (const id of deviceIds.split(',').filter(Boolean)) void fetch(relayUrl(`relay/devices/${encodeURIComponent(id)}`), relayFetchInit(`relay/devices/${encodeURIComponent(id)}`, { method: 'OPTIONS', credentials: 'include' })).then(response => {
       if (active && /\bPATCH\b/i.test(response.headers.get('allow') ?? '')) setRenameSupported(previous => new Set([...previous, id]));
@@ -105,12 +104,14 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
     }
     navigate(path);
   }, [navigate]);
+  const newThread = () => openNewThread({ deviceId: first?.connected ? first.id : null });
+  const search = usePageSearch({ deviceId: first?.id ?? null, deviceLabel: first?.name ?? translate('desktopShell.devices'), workspaceId: firstThreads[0]?.workspaceId, allowGlobal: Boolean(first), onNavigate: navigateThread, enabled: visible });
   return <div className="desktop-map-scene thread-ui-shell thread-ui-viewport-constrained" hidden={!visible} inert={!visible} data-theme-effective={shell?.effectiveTheme} data-theme-mode={shell?.themeMode}>
-    <MatterWorkbench title={translate('desktopShell.map')} homeHref={appUrl(relayModeActive() ? devicesHref() : '/workspaces')} options={workbenchUrls({ ...navigation, ...desktopWorkbench, ...devicesHeader, workspaceControlsEnabled: false, emptyWorkspace: !visible, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onNavigate: navigateThread, onSearch: () => setSearchOpen(true), searchOpen,
+    <MatterWorkbench title={translate('desktopShell.map')} homeHref={appUrl(relayModeActive() ? devicesHref() : '/workspaces')} options={workbenchUrls({ ...navigation, ...desktopWorkbench, ...devicesHeader, workspaceControlsEnabled: false, emptyWorkspace: !visible, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onNavigate: navigateThread,
       ...(relayModeActive() ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}),
-      search: <ConversationSearch threadId={firstThreads[0]?.id ?? ''} workspaceId={firstThreads[0]?.workspaceId ?? ''} deviceLabel={first?.name ?? translate('desktopShell.devices')} deviceId={first?.id} initialScope="device" allowGlobal turns={[]} open={searchOpen} onOpen={() => setSearchOpen(true)} onClose={() => setSearchOpen(false)} onSelect={(_turns, turnId, itemId, query) => { if (firstThreads[0]) { setSearchOpen(false); navigateThread(`${threadHref(firstThreads[0].id, first?.id)}?${new URLSearchParams({ turnId, itemId, query })}`); } }} onNavigate={(match, query) => { setSearchOpen(false); navigateThread(`${threadHref(match.threadId, first?.id)}?${new URLSearchParams({ query, ...(match.turnId ? { turnId: match.turnId } : {}), ...(match.itemId ? { itemId: match.itemId } : {}) })}`); }} />,
+      ...search, onNewThread: newThread, onOpenSettings: shell?.openSettings,
       renderThreadMenu: (thread, context, row) => <RecentThreadMenu thread={thread} context={context} row={row} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} />,
-    })} settings={relayModeActive() ? <RelayUserMenu rail /> : <button aria-label={translate('desktopShell.settings')} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>} newThread={<button aria-label={translate('workbench.newThread')} onClick={() => openNewThread({ deviceId: first?.connected ? first.id : null })}><Plus data-icon="new-thread" /></button>} actions={null} threadMenu={null} connection={<span className="desktop-online-count">{translate('desktopShell.onlineCount', { count: formatNumber(index.devices.filter(device => device.connected).length) })}</span>} explorer={null} revealExplorer={0}>
+    })} settings={relayModeActive() ? <RelayUserMenu rail /> : <button aria-label={translate('desktopShell.settings')} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>} newThread={<button aria-label={translate('workbench.newThread')} onClick={newThread}><Plus data-icon="new-thread" /></button>} actions={null} threadMenu={null} connection={<span className="desktop-online-count">{translate('desktopShell.onlineCount', { count: formatNumber(index.devices.filter(device => device.connected).length) })}</span>} explorer={null} revealExplorer={0}>
       <div className="desktop-map-persistent" hidden={!mapVisible} inert={!mapVisible}><ThreadMap devices={devices} presentation="page" stableLayout openingKey={navigation.openingKey} scope={scope} onScopeChange={setScope} filterText={filter} onFilterChange={setFilter} deviceExtras={extras} revealKey={revealKey} pulseKeys={index.pulseKeys} onQuickLook={setQuickLook} onOpen={thread => onOpen(thread.key)} onNavigate={href => navigateThread(appPathname(href))} onRetry={id => { void store.probeDevice(id).then(online => { if (online) void store.refreshDevice(id); }); }} actions={index.error ? <ErrorMark message={index.error} onRetry={() => { void store.refresh(); }} /> : undefined} /></div>
       {visible && !mapVisible ? <div className="desktop-map-route"><DevicesPage onRevealDevice={revealDevice} /></div> : null}
       {mapVisible ? management.windows : null}

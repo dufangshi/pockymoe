@@ -111,6 +111,30 @@ describe('hierarchical split picker', () => {
       screen.getByRole('button', { name: 'Split view' }),
     ).toHaveFocus();
   });
+  it('hangs from another control under its own name, without a button', async () => {
+    vi.mocked(request).mockResolvedValue([]);
+    const control = document.createElement('button');
+    document.body.append(control);
+    const selected = vi.fn(), dismissed = vi.fn();
+    const picker = (anchor: HTMLElement | null) => (
+      <WorkbenchThreadPicker deviceId={null} workspaceId="current" threadId="host-thread" threads={[thread('host-thread'), thread('peer')]}
+        onSelect={selected} anchor={anchor} title="Send to another thread" onDismiss={dismissed} />
+    );
+    const { rerender } = render(picker(null));
+    expect(screen.queryByRole('button', { name: 'Split view' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    dismissed.mockClear();
+    rerender(picker(control));
+    const dialog = screen.getByRole('dialog', { name: 'Send to another thread' });
+    fireEvent.click(within(dialog).getByRole('button', { name: /peer/ }));
+    expect(selected).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'peer' }));
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(dismissed).toHaveBeenCalled();
+    expect(control).toHaveFocus();
+    rerender(picker(null));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    control.remove();
+  });
   it('supports local workspaces, retry, keyboard back and Escape without changing the selected route', async () => {
     let denied = true;
     vi.mocked(request).mockImplementation(async (path) => {

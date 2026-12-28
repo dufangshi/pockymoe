@@ -82,8 +82,9 @@ empty buckets are never dropped); `daily` is zero-filled across the local dates 
 a finite window, while `all` returns only dates with recorded executions. The totals can
 therefore exceed the sum of daily rows by the number of undated turns. For `byThread`, turns
 whose thread row was deleted retain their usage under a single `"deleted"` aggregate entry
-whenever persisted accounting rows still exist (while excluding `history_copy_of` fork copies);
-other orphan rows are never fabricated. No unrelated devices are included; the client aggregates devices.
+(excluding `history_copy_of` fork copies): deleting a thread keeps its accounting rows (tokens,
+model, times and price tier, no text), so totals do not shrink. Threads deleted before 0.14.54
+left no such rows and stay uncounted; orphan rows are never fabricated. No unrelated devices are included; the client aggregates devices.
 
 `today` adds 24 zero-filled local-clock `hourly` rows (`hour: 0..23`). Both repeated
 fall-back hours share their clock-hour bucket; a skipped spring-forward hour stays
@@ -594,7 +595,11 @@ relying on colour.
   M returned`). Devices appear incrementally as they answer; cached copies stay visible
   dimmed with an `"Updating"` badge until replaced, so values never flash to zero.
   Failed or offline devices appear in the missing-statistics footer count rather than
-  as zeros, and a settled empty range renders a distinct worded empty state.
+  as zeros. When no device has a turn to count, or none can be read, the figures,
+  breakdown and charts give way to one sentence with its next step (`UsageEmpty.tsx`):
+  show all time, clear the origin filter, start a thread, or update the device. With
+  turns but no model price, the cost views link to Model pricing on the account page
+  (`/relay-account#model-pricing`).
 - **Key figures row**: six summary cards (Tokens, Equivalent cost with `≥` when
   unpriced/partial, Turns with success rate, Cache hit rate with savings estimate when
   computable, Average & median turn duration, Parent-agent combined output speed)

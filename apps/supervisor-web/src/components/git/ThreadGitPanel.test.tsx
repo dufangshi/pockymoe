@@ -952,17 +952,17 @@ describe('owner write controls, branch picker, split action and commit box', () 
     expect(screen.queryByTestId('git-error-state')).toBeNull();
   });
 
-  it('keeps narrow DOM order aligned with visual order (files -> diff -> commit box) without CSS order jumps', async () => {
-    const { container } = render(<ThreadGitPanel threadId="thread" canWrite />);
-    await screen.findByRole('button', { name: 'View diff for src/app.rs' });
-    const changes = container.querySelector('.thread-git-changes')!;
-    const childClasses = Array.from(changes.children, node => node.className);
-    const filesIndex = childClasses.findIndex(cls => cls.includes('thread-git-files'));
-    const diffIndex = childClasses.findIndex(cls => cls.includes('thread-git-diff'));
-    const commitIndex = childClasses.findIndex(cls => cls.includes('thread-git-commit-slot'));
-    expect(filesIndex).toBeGreaterThanOrEqual(0);
-    expect(diffIndex).toBeGreaterThan(filesIndex);
-    expect(commitIndex).toBeGreaterThan(diffIndex);
+  it.each([
+    ['above the files on a computer', false, ['thread-git-commit-slot', 'thread-git-files', 'thread-git-diff']],
+    ['at the bottom on a phone', true, ['thread-git-files', 'thread-git-diff', 'thread-git-commit-slot']],
+  ] as const)('puts the commit box %s, in DOM order', async (_where, phone, expected) => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: phone && query === '(max-width: 639px)', addEventListener() {}, removeEventListener() {} }));
+    try {
+      const { container } = render(<ThreadGitPanel threadId="thread" canWrite />);
+      await screen.findByRole('button', { name: 'View diff for src/app.rs' });
+      const order = Array.from(container.querySelector('.thread-git-changes')!.children, node => node.className.split(' ')[0]);
+      expect(order.filter(name => (expected as readonly string[]).includes(name!))).toEqual(expected);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('asks running-agent confirmation per action kind with action and directory names, and skips Fetch', async () => {

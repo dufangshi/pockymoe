@@ -17,6 +17,17 @@ impl Supervisor {
         input: &SendThreadPromptInput,
         sender: Option<&pockymoe_protocol::MessageSenderDto>,
     ) -> Result<()> {
+        self.save_prompt(id, input, sender).await.map(|_| ())
+    }
+
+    /// The id of the queued prompt. A receipt that was already accepted keeps
+    /// its first row, so the id then names nothing.
+    pub(crate) async fn save_prompt(
+        &self,
+        id: &str,
+        input: &SendThreadPromptInput,
+        sender: Option<&pockymoe_protocol::MessageSenderDto>,
+    ) -> Result<String> {
         self.prepare_thread_prompt(id).await?;
         let thread = self.get_thread(id)?;
         self.ensure_prompt_allowed(&thread)?;
@@ -64,7 +75,7 @@ impl Supervisor {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated, thread_id: id.into(), timestamp: now,
             payload: json!({"reason":"pending_steer_updated","pendingSteers":self.load_steers(id)?}),
         });
-        Ok(())
+        Ok(pending_id)
     }
 
     pub fn dispatch_inbox(self: &Arc<Self>, id: String) {

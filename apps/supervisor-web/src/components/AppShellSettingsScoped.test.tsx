@@ -24,8 +24,35 @@ it('keeps every tab for a standalone Supervisor', () => {
     ['preferences', 'notifications', 'harnesses', 'sourceControl', 'upstreams', 'templates', 'resources', 'environments', 'device', 'workspace', 'outside-agents', 'vscode', 'plugins']);
 });
 
-it('marks only fully account-scoped tabs', () => {
-  expect(appSettingsSections().filter(s => s.account).map(s => s.id)).toEqual(['notifications']);
+it('puts everything this Supervisor keeps under the device, and only the preferences under the browser', () => {
+  const groups = appSettingsSections().map(section => [section.id, section.group?.id]);
+  expect(groups.filter(([, group]) => group === 'browser').map(([id]) => id)).toEqual(['preferences']);
+  // Without a relay the notification choices are this Supervisor's own, not a separate account's.
+  expect(groups.filter(([, group]) => group === 'device')).toHaveLength(groups.length - 1);
+  expect(appSettingsSections({ scoped: true }).every(section => !section.group)).toBe(true);
+});
+
+it('names the device in its heading and keeps the headings out of the tab order', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => Response.json(String(url).includes('storage') ? { deviceName: 'workshop' } : [])));
+  try {
+    open(false);
+    expect(await screen.findByText(': workshop')).toHaveAttribute('title', 'workshop');
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs[0]).toHaveAccessibleDescription('This browser');
+    expect(tabs[1]).toHaveAccessibleDescription(/^Device ?: workshop$/);
+    tabs[0]!.focus();
+    fireEvent.keyDown(tabs[0]!, { key: 'ArrowDown' });
+    expect(tabs[1]).toHaveFocus();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps model prices with the device that stores them', () => {
+  open(false, 'upstreams');
+  expect(screen.getByText('Model pricing', { selector: 'summary' })).toBeVisible();
+  fireEvent.click(screen.getByRole('tab', { name: 'Preferences' }));
+  expect(screen.queryByText('Model pricing')).toBeNull();
 });
 
 it('offers a Treer Agent UI only this browser\'s own preferences and hub maintenance', () => {

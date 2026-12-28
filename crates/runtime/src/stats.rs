@@ -2767,6 +2767,59 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_thread_keeps_what_it_used() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO threads(id,workspace_id,provider,title,fast_mode,created_at,updated_at,status)
+                 VALUES ('gone','ws','codex','Gone',1,'now','now','idle'),('kept','ws','codex','Kept',0,'now','now','idle')",
+                [],
+            )?;
+            let turn = |id: &str, thread: &str, copy: Option<&str>, status: &str| -> Result<()> {
+                let usage = json!({"total":{"inputTokens":900,"cachedInputTokens":0,"outputTokens":100,"totalTokens":1000}});
+                c.execute(
+                    "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json,history_copy_of)
+                     VALUES (?1,?2,?3,'2026-11-29T14:00:00Z','2026-11-29T14:01:00Z',1,'gpt-6.1-sol','gpt-6.1-sol',?4,?5)",
+                    params![id, thread, status, usage.to_string(), copy],
+                )?;
+                Ok(())
+            };
+            turn("t1", "gone", None, "completed")?;
+            turn("t2", "gone", None, "interrupted")?;
+            // A fork's copy of the deleted thread's turn is still not counted.
+            turn("copy", "kept", Some("t1"), "completed")?;
+            // A turn the reader rewound before deleting the thread.
+            c.execute(
+                "INSERT INTO rewound_turn_accounting SELECT id,thread_id,status,started_at,completed_at,model,token_usage_json,pricing_model_key,pricing_tier_key,origin,history_copy_of FROM thread_turns WHERE id='t2'",
+                [],
+            )?;
+            c.execute("DELETE FROM thread_turns WHERE id='t2'", [])?;
+            let now: DateTime<Utc> = "2026-11-29T20:00:00Z".parse()?;
+            let before = summarize(c, "today", "UTC", now, crate::usage::pricing())?;
+            assert_eq!(before["totals"]["tokens"], 2000);
+
+            crate::service::thread_delete::queue_thread_deletion(c, "gone")?;
+
+            let after = summarize(c, "today", "UTC", now, crate::usage::pricing())?;
+            for field in ["turns", "tokens", "costUsd"] {
+                assert_eq!(after["totals"][field], before["totals"][field], "{field}");
+            }
+            let rows = after["byThread"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["deleted"], true);
+            assert_eq!(rows[0]["tokens"], 2000);
+            // Only accounting stays: nothing of the thread or its turns.
+            let left: i64 = c.query_row(
+                "SELECT (SELECT COUNT(*) FROM threads WHERE id='gone')+(SELECT COUNT(*) FROM thread_turns WHERE thread_id='gone')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn stats_by_thread_lineage_two_models_deleted_agents_and_history_copies() -> Result<()> {
         let (_dir, db) = db();
         db.with(|c| {

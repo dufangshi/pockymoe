@@ -168,6 +168,22 @@ impl SubscriptionUsage {
             .map(|(_, value)| value)
     }
 
+    /// When the used-up allowance comes back: every window that is full must
+    /// reset before work can go on.
+    pub(crate) fn exhausted_until(&self, provider: &str) -> Option<String> {
+        let usage = self.latest(provider, Instant::now())?;
+        let now = Utc::now();
+        usage["windows"]
+            .as_array()?
+            .iter()
+            .filter(|w| w["usedPercent"].as_f64().is_some_and(|used| used >= 99.5))
+            .filter_map(|w| DateTime::parse_from_rfc3339(w["resetsAt"].as_str()?).ok())
+            .map(|at| at.to_utc())
+            .filter(|at| *at > now)
+            .max()
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    }
+
     /// A fresh harness observation wins over an older account read, including
     /// a definitive "unavailable" from the device's own login: the harness
     /// reports the account it actually runs on.

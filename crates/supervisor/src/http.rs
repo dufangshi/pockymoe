@@ -597,6 +597,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/threads/{id}/linked-files/{action}",
             get(crate::linked_files::read),
         )
+        .route(
+            "/api/threads/{id}/files/search",
+            get(crate::file_search::search_files),
+        )
         .route("/api/threads/{id}/settings", patch(thread_settings))
         .route("/api/threads/{id}/prompt", post(thread_prompt))
         .route("/api/threads/{id}/interrupt", post(thread_interrupt))
@@ -678,6 +682,12 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/threads/{id}/pending-steers/{pendingSteerId}/steer",
             post(steer_pending_prompt),
         )
+        // `paused` in place of an id means every paused message.
+        .route(
+            "/api/threads/{id}/pending-steers/{pendingSteerId}/resume",
+            post(resume_pending_steer),
+        )
+        .route("/api/threads/{id}/usage-limit", put(set_usage_limit_resume))
         .route("/api/threads/{id}/export-turns", get(export_turns))
         .route("/api/threads/{id}/publications", post(create_publication))
         .route(
@@ -2015,14 +2025,13 @@ async fn list_threads(
     Query(query): Query<ThreadListQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(
-        serde_json::to_value(without_side_chats(
-            state
-                .list_threads(query.workspace_id.as_deref(), query.include_agent_threads)
-                .map_err(map_err)?,
-        ))
-        .unwrap(),
-    ))
+    let mut threads = without_side_chats(
+        state
+            .list_threads(query.workspace_id.as_deref(), query.include_agent_threads)
+            .map_err(map_err)?,
+    );
+    state.mark_pending_requests(&mut threads).await;
+    Ok(Json(serde_json::to_value(threads).unwrap()))
 }
 
 /// A side chat is listed under its thread (`/side-chats`), never on its own.
@@ -2077,14 +2086,13 @@ async fn list_workspace_threads(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     state.get_workspace(&id).map_err(map_err)?;
-    Ok(Json(
-        serde_json::to_value(without_side_chats(
-            state
-                .list_threads(Some(&id), query.include_agent_threads)
-                .map_err(map_err)?,
-        ))
-        .unwrap(),
-    ))
+    let mut threads = without_side_chats(
+        state
+            .list_threads(Some(&id), query.include_agent_threads)
+            .map_err(map_err)?,
+    );
+    state.mark_pending_requests(&mut threads).await;
+    Ok(Json(serde_json::to_value(threads).unwrap()))
 }
 
 /// Starts a thread in the workspace the path names; a body naming another
@@ -2268,8 +2276,13 @@ async fn thread_summary(
     Query(query): Query<pockymoe_protocol::ThreadSummaryQuery>,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiErr> {
-    let summary = state.thread_summary(&id, &query).map_err(map_err)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(summary)))
+    let answer = if query.view.as_deref() == Some("glance") {
+        serde_json::to_value(state.thread_glance(&id).map_err(map_err)?)
+    } else {
+        serde_json::to_value(state.thread_summary(&id, &query).map_err(map_err)?)
+    };
+    let answer = answer.map_err(|error| map_err(error.into()))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(answer)))
 }
 
 #[derive(Deserialize)]
@@ -2889,6 +2902,7 @@ async fn thread_group(
             thread.root_thread_id = Some(id.clone());
         }
     }
+    state.mark_pending_requests(&mut threads).await;
     Ok(Json(serde_json::to_value(threads).unwrap()))
 }
 
@@ -2918,9 +2932,9 @@ async fn thread_side_chats(
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(
-        serde_json::to_value(state.list_side_chats(&id).map_err(map_err)?).unwrap(),
-    ))
+    let mut chats = state.list_side_chats(&id).map_err(map_err)?;
+    state.mark_pending_requests(&mut chats).await;
+    Ok(Json(serde_json::to_value(chats).unwrap()))
 }
 
 async fn create_thread_side_chat(
@@ -3152,13 +3166,40 @@ struct RespondBody {
     allow: Option<bool>,
     #[serde(default)]
     answers: Option<Value>,
+    /// Refuses, and tells the agent what to do instead.
+    #[serde(default)]
+    message: Option<String>,
 }
 
 async fn thread_respond(
     Path((id, request_id)): Path<(String, String)>,
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     body: Option<Json<RespondBody>>,
 ) -> Result<Json<Value>, ApiErr> {
+    let sender = crate::message_sender::sender(&state, &extensions);
+    if let Some(message) = body
+        .as_ref()
+        .and_then(|body| body.message.as_deref())
+        .filter(|message| !message.trim().is_empty())
+    {
+        if body.as_ref().and_then(|body| body.allow) != Some(false) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "message goes with a refusal: send allow=false",
+            ));
+        }
+        return Ok(Json(
+            serde_json::to_value(
+                state
+                    .refuse_request(&id, &request_id, message, sender.as_ref())
+                    .await
+                    .map_err(map_err)?,
+            )
+            .unwrap(),
+        ));
+    }
     let (allow, answer) = match body {
         Some(Json(body)) => (
             body.allow.unwrap_or(true),
@@ -3169,7 +3210,44 @@ async fn thread_respond(
     Ok(Json(
         serde_json::to_value(
             state
-                .respond_request(&id, &request_id, allow, answer.as_deref())
+                .respond_request(&id, &request_id, allow, answer.as_deref(), sender.as_ref())
+                .await
+                .map_err(map_err)?,
+        )
+        .unwrap(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct UsageLimitInput {
+    /// Continue the task once the allowance is back.
+    resume: bool,
+}
+
+async fn set_usage_limit_resume(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Json(input): Json<UsageLimitInput>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(
+        serde_json::to_value(
+            state
+                .set_limit_resume(&id, input.resume)
+                .await
+                .map_err(map_err)?,
+        )
+        .unwrap(),
+    ))
+}
+
+async fn resume_pending_steer(
+    Path((id, pending_steer_id)): Path<(String, String)>,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(
+        serde_json::to_value(
+            state
+                .resume_paused_prompts(&id, &pending_steer_id)
                 .await
                 .map_err(map_err)?,
         )
@@ -3183,10 +3261,12 @@ async fn cancel_pending_steer(
 ) -> Result<Json<Value>, ApiErr> {
     Ok(Json(
         serde_json::to_value(
-            state
-                .cancel_pending_steer(&id, &pending_steer_id)
-                .await
-                .map_err(map_err)?,
+            if pending_steer_id == pockymoe_runtime::ALL_PAUSED {
+                state.clear_paused_prompts(&id).await
+            } else {
+                state.cancel_pending_steer(&id, &pending_steer_id).await
+            }
+            .map_err(map_err)?,
         )
         .unwrap(),
     ))
@@ -3235,10 +3315,24 @@ async fn revoke_publication(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct ExportTurnsQuery {
+    view: Option<String>,
+}
+
+/// The thread's turns by their prompts: the export picker, or with
+/// `view=outline` the conversation's outline (bounded text, every prompt of a
+/// turn). One path, so whoever may read the thread may read either.
 async fn export_turns(
     Path(id): Path<String>,
+    Query(query): Query<ExportTurnsQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
+    if query.view.as_deref() == Some("outline") {
+        let turns = state.turn_outline(&id).await.map_err(map_err)?;
+        let total = turns.len();
+        return Ok(Json(json!({ "turns": turns, "totalTurnCount": total })));
+    }
     let options = state.export_turn_options(&id).map_err(map_err)?;
     let total = options.len();
     let turns: Vec<Value> = options

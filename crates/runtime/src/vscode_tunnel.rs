@@ -754,6 +754,7 @@ async fn spawn_child(state: &Arc<Supervisor>, paths: &Paths, name: &str) -> Resu
         inner.running_since = None;
         inner.generation
     };
+    let mut readers = Vec::new();
     for pipe in [
         child
             .stdout
@@ -768,7 +769,7 @@ async fn spawn_child(state: &Arc<Supervisor>, paths: &Paths, name: &str) -> Resu
     .flatten()
     {
         let state = state.clone();
-        tokio::spawn(async move {
+        readers.push(tokio::spawn(async move {
             let mut lines = BufReader::new(pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let event = classify(&line);
@@ -797,7 +798,7 @@ async fn spawn_child(state: &Arc<Supervisor>, paths: &Paths, name: &str) -> Resu
                     None => {}
                 }
             }
-        });
+        }));
     }
     let watchdog = state.clone();
     tokio::spawn(async move {
@@ -834,6 +835,12 @@ async fn spawn_child(state: &Arc<Supervisor>, paths: &Paths, name: &str) -> Resu
             #[cfg(not(unix))]
             let _ = pid;
         }
+        // The last lines say why it ended; they may still be in the pipes.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            futures_util::future::join_all(readers),
+        )
+        .await;
         let restart = {
             let mut inner = state.vscode_tunnel.inner.lock().unwrap();
             if inner.generation != generation {

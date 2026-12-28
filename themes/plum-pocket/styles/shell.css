@@ -64,7 +64,7 @@
     color: var(--plum-chrome-fg);
   }
 }
-:theme .thread-ui-shell .matter-workbench :is(.matter-rail, .matter-topbar) svg:not(:is(.workbench-search-field, .workbench-search-dropdown, .thread-subscription-usage-details) *) { width: 17px; height: 17px; stroke-width: 1.85; }
+:theme .thread-ui-shell .matter-workbench :is(.matter-rail, .matter-topbar) svg:not(:is(.workbench-search-field, .workbench-search-dropdown, .thread-subscription-usage, .thread-subscription-usage-details) *) { width: 17px; height: 17px; stroke-width: 1.85; }
 
 /* Rail: the pocket icon, then chunky mustard "felt buttons" for the active tool. */
 :theme .thread-ui-shell .matter-workbench .matter-rail { gap: 6px; padding: 5px 0 10px; }
@@ -640,6 +640,8 @@
 :theme .matter-tabs-row .matter-toolbar-toggle { --plum-icon: var(--plum-icon-tools); }
 /* Notifications bell and the online count sit on the chrome in both modes. */
 :theme .thread-ui-shell .matter-workbench .matter-tabs-end > button { color: var(--plum-chrome-soft); }
+/* Its colours are those of a dark surface: the chrome is dark in both modes. */
+:theme .thread-ui-shell .matter-workbench .matter-tabs-end > .changes-button { color-scheme: dark; }
 :theme .thread-ui-shell .matter-workbench .matter-tabs-end > button[aria-expanded='true'] { color: var(--plum-chrome-fg); }
 :theme .thread-ui-shell .matter-workbench .matter-tabs-end .matter-connection { color: var(--plum-chrome-muted); }
 @media (hover: hover) { :theme .thread-ui-shell .matter-workbench .matter-tabs-end > button:hover { color: var(--plum-chrome-fg); background: var(--plum-chrome-hover); } }
@@ -847,7 +849,7 @@
     background: transparent;
     justify-content: center;
   }
-  :theme .thread-ui-shell .matter-workbench .matter-topbar svg:not(:is(.workbench-search-field, .workbench-search-dropdown, .thread-subscription-usage-details) *),
+  :theme .thread-ui-shell .matter-workbench .matter-topbar svg:not(:is(.workbench-search-field, .workbench-search-dropdown, .thread-subscription-usage, .thread-subscription-usage-details) *),
   :theme .thread-ui-shell .matter-workbench .matter-topbar .matter-search-trigger svg { width: 18px; height: 18px; color: inherit; }
   :theme .thread-ui-shell .matter-workbench .matter-topbar :is(button, a)[aria-pressed='true']:not(:is(.workbench-search-field, .workbench-search-dropdown, .thread-subscription-usage-details) *) { color: #f6cf7c; }
   :theme .thread-ui-shell .matter-workbench .matter-topbar :is(button, a)[aria-pressed='true']:not(:is(.workbench-search-field, .workbench-search-dropdown, .thread-subscription-usage-details) *)::after {

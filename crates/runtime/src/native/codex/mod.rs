@@ -252,6 +252,14 @@ fn policy(settings: &SessionSettings) -> Value {
         collaboration_mode: settings.collaboration_mode.clone(),
     })
 }
+fn acts_alone(settings: &SessionSettings) -> bool {
+    ProductSessionPolicy {
+        approval_mode: settings.approval_mode.clone(),
+        sandbox_mode: settings.sandbox_mode.clone(),
+        collaboration_mode: settings.collaboration_mode.clone(),
+    }
+    .auto_approve()
+}
 fn event(bus: &EventBus, input: &StartTurnInput, kind: &str, mut payload: Value) {
     payload["turnId"] = json!(input.turn_id);
     bus.emit(ThreadEventEnvelope {
@@ -550,9 +558,16 @@ impl AgentRuntime for CodexRuntime {
                 let id=format!("native-codex:{}:{rpc_id}",session.process.id);
                 let asks=method.contains("requestUserInput") || method.contains("elicitation");
                 let decisions=approvals::decisions(&method,&params);
+                // Full access chosen while this turn runs: Codex keeps the turn's
+                // own policy and still asks, so the answer is given here.
+                let allowed=!asks && acts_alone(&session.settings.read().unwrap());
+                if allowed {
+                    session.process.respond(rpc_id,approvals::response(&method,&params,&decisions,true,None)).await?;
+                    continue;
+                }
                 let title=approval_title(&method,&params);
                 let questions=if asks {crate::acp::elicitation::questions(&params,method.contains("requestUserInput"))?} else {approvals::questions(&title,&decisions)};
-                let dto=ThreadActionRequestDto{id:id.clone(),kind:if asks {"requestUserInput"}else{"permissionRequest"}.into(),title,description:approval_description(&method,&params)?,turn_id:Some(input.turn_id.clone()),item_id:params["itemId"].as_str().map(str::to_owned),created_at:now_rfc3339(),questions};
+                let dto=ThreadActionRequestDto{id:id.clone(),kind:if asks {"requestUserInput"}else{"permissionRequest"}.into(),title,description:approval_description(&method,&params)?,turn_id:Some(input.turn_id.clone()),item_id:params["itemId"].as_str().map(str::to_owned),created_at:now_rfc3339(),questions,accepts_message:true,operation:(!asks).then(||approvals::operation(&method,&params).into())};
                 self.pending.lock().await.insert(id,Pending{process:session.process.clone(),rpc_id,method,thread:input.thread_id.clone(),dto:dto.clone(),params,bus:bus.clone(),decisions});event(&bus,&input,"thread.request.created",json!({"request":dto}));
             },
             update=updates.recv()=>{let Some(update)=update else {return Err(ExecutionUncertain("app-server notification stream closed".into()).into());};
@@ -752,7 +767,7 @@ impl AgentRuntime for CodexRuntime {
             return Ok(());
         }
         let mut pending = self.pending.lock().await;
-        let p = pending.get(id).context("Native Codex request not found")?;
+        let p = pending.get(id).context(crate::actor::REQUEST_GONE)?;
         let response = if p.method.contains("requestUserInput") || p.method.contains("elicitation")
         {
             crate::acp::elicitation::response(
@@ -1295,6 +1310,9 @@ fn approval_title(method: &str, params: &Value) -> String {
 /// network host or extra permissions it needs, and the root a patch writes.
 fn approval_description(method: &str, params: &Value) -> Result<Option<String>> {
     let mut lines: Vec<String> = Vec::new();
+    if method == "mcpServer/elicitation/request" {
+        lines.extend(params["message"].as_str().map(str::to_owned));
+    }
     if let Some(reason) = params["reason"].as_str().filter(|r| !r.is_empty()) {
         lines.push(reason.into());
     }

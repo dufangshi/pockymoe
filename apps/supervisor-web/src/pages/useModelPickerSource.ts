@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelOptionDto, ThreadDto } from '@pockymoe/shared';
-import { agentDisplayName, modelFactsFromCatalog, threadAgentKey, type ComposerModelPickerSource, type HandoffSummary } from '@pockymoe/thread-ui';
+import { agentDisplayName, threadAgentKey, type ComposerModelPickerSource, type HandoffSummary } from '@pockymoe/thread-ui';
 import { deviceRequest, interruptThread } from '../lib/api';
-import type { ModelPricingCatalog } from '../lib/modelPricingApi';
-import { normalizeModelName } from '../desktop/devices/usage';
+import { modelFactsOf, useModelPricing } from './useModelFacts';
 
 /** How long a listed agent's models are reused before the picker asks again. */
 const MODELS_FRESH_MS = 60_000;
@@ -30,27 +29,8 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
   /** Left out where the pane does not fork (the split pane). */
   onForked?: ((thread: ThreadDto) => void) | undefined;
 }): ComposerModelPickerSource | undefined {
-  const [pricing, setPricing] = useState<{ deviceId: string | null | undefined; catalog: ModelPricingCatalog | null }>();
-  useEffect(() => {
-    if (!canSwitch) return;
-    let generation = 0;
-    const refresh = () => {
-      const request = ++generation;
-      models.current.clear();
-      void deviceRequest<ModelPricingCatalog>(deviceId, 'api/config/model-pricing', { cache: 'no-store' })
-        .then((catalog) => { if (request === generation) setPricing({ deviceId, catalog }); })
-        .catch(() => {});
-    };
-    refresh();
-    window.addEventListener('model-pricing-updated', refresh);
-    window.addEventListener('model-catalog-updated', refresh);
-    return () => {
-      generation++;
-      window.removeEventListener('model-pricing-updated', refresh);
-      window.removeEventListener('model-catalog-updated', refresh);
-    };
-  }, [canSwitch, deviceId]);
-  const catalog = pricing && pricing.deviceId === deviceId ? pricing.catalog : null;
+  const models = useRef(new Map<string, { at: number; request: Promise<ModelOptionDto[]> }>());
+  const catalog = useModelPricing(deviceId, canSwitch, () => models.current.clear());
 
   // A pane without the page's agent list reads the device's agents itself.
   const [ownAgents, setOwnAgents] = useState<{ key: string; agents: ModelOptionDto[] }>();
@@ -72,7 +52,6 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
   }, [readOwn, ownKey, thread?.id, deviceId]);
   const knownAgents = pageAgents ?? (ownAgents?.key === ownKey ? ownAgents.agents : []);
 
-  const models = useRef(new Map<string, { at: number; request: Promise<ModelOptionDto[]> }>());
   const callbacks = useRef({ onSwitched, onForked });
   callbacks.current = { onSwitched, onForked };
   const canFork = Boolean(onForked);
@@ -89,11 +68,7 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
 
   return useMemo<ComposerModelPickerSource | undefined>(() => {
     if (!canSwitch) return undefined;
-    const facts = (model: ModelOptionDto & { contextWindow?: number }) => {
-      const wireModel = normalizeModelName(model.model).replace(/^pmroute-[\da-f-]{36}-/, '');
-      const rates = catalog ? modelFactsFromCatalog(catalog, { ...model, model: wireModel }) : null;
-      return model.contextWindow ? { ...rates, contextWindow: model.contextWindow } : rates;
-    };
+    const facts = (model: ModelOptionDto) => modelFactsOf(catalog, model);
     const agents = agentKey ? agentKey.split('\u0001').map((entry) => {
       const [id, name] = entry.split('\u0000') as [string, string];
       return { id, name: name || id };

@@ -52,12 +52,15 @@ retrying. Fresh installations and ordinary restarts skip this step.
 The backup contains account data and history. Keep it private and retain
 it until you have verified the upgrade. History cleanup leaves it intact.
 
-This version uses schema 44 with deferred full-text indexing. Older
+This version uses schema 46: deferred full-text indexing (44) and, since 46,
+the answers people gave to approvals and questions (`thread_answered_requests`,
+deleted with their turn). Older
 Supervisors reject the new schema. Recovering from the backup restores
 only the state at upgrade time. Review access changes made since then
 before reconnecting the device.
 To include changes made after the upgrade, use this version of the source tree
-to make a separate schema 42 copy of an offline schema 44 database. Allow
+to make a separate schema 42 copy of an offline database of schema 44 to 46 (the answers are
+dropped). Allow
 space for the expanded copy and its temporary journal. Use a private directory
 and a fresh destination name.
 

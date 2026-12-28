@@ -5,7 +5,7 @@
 
 /* ── Desk ─────────────────────────────────────────────────────────────── */
 
-:theme .thread-ui-shell .matter-workbench { background: var(--matter-chrome); font-family: var(--studio-font); }
+:theme .thread-ui-shell .matter-workbench { background: var(--matter-chrome); --workbench-font: var(--studio-font); font-family: var(--studio-font); }
 :theme :is(.matter-rail, .matter-sidebar) {
   --theme-surface: var(--matter-chrome);
   --theme-hover: var(--studio-nav-hover);

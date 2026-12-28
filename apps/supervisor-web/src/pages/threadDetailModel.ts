@@ -6,9 +6,11 @@ import {
   type ThreadDetailDto,
   type ThreadDto,
   type ThreadHistoryItemDto,
+  type ThreadLivePlanDto,
   type ThreadTurnPriceEstimateDto,
   type ThreadTurnTokenUsageDto,
 } from '@pockymoe/shared';
+import { ApiError } from '../lib/api';
 
 export function prependTurns(
   existing: ThreadDetailDto['turns'],
@@ -129,37 +131,38 @@ export function removePendingRequestFromDetail(
       };
 }
 
+/**
+ * The Supervisor's list of what it waits for, plus a request that arrived over
+ * the socket after that list was asked for. Everything else it does not list is
+ * settled, also when the event that said so was missed (a phone that slept):
+ * its card would offer answers nobody is waiting for.
+ */
 export function mergePendingRequests(
   current: ThreadDetailDto['pendingRequests'],
   incoming: ThreadDetailDto['pendingRequests'],
   resolvedRequestIds: ReadonlySet<string>,
+  { arrivals, askedAt }: {
+    /** When each request's own event arrived. */
+    arrivals?: ReadonlyMap<string, number>;
+    /** When the incoming list was asked for; unknown keeps what is there. */
+    askedAt?: number | undefined;
+  } = {},
 ) {
-  const filteredIncoming = incoming.filter(
-    (request) => !resolvedRequestIds.has(request.id),
-  );
-  const filteredCurrent = current.filter(
-    (request) => !resolvedRequestIds.has(request.id),
-  );
+  const listed = new Set(incoming.map((request) => request.id));
+  return [
+    ...incoming,
+    ...current.filter((request) => !listed.has(request.id)
+      && (askedAt === undefined || (arrivals?.get(request.id) ?? 0) >= askedAt)),
+  ]
+    .filter((request) => !resolvedRequestIds.has(request.id))
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+}
 
-  if (filteredCurrent.length === 0) {
-    return filteredIncoming;
-  }
-
-  const incomingById = new Map(
-    filteredIncoming.map((request) => [request.id, request] as const),
-  );
-  const merged = [
-    ...filteredCurrent.map(
-      (request) => incomingById.get(request.id) ?? request,
-    ),
-    ...filteredIncoming.filter(
-      (request) => !filteredCurrent.some((entry) => entry.id === request.id),
-    ),
-  ];
-
-  return merged.sort((left, right) =>
-    left.createdAt.localeCompare(right.createdAt),
-  );
+/** Nothing waits for this answer any more: it was given elsewhere, or the turn
+    ended. Devices before 0.14.54 answer 404 instead of 409. */
+export function requestIsGone(error: unknown) {
+  return error instanceof ApiError && (error.statusCode === 409
+    || (error.statusCode === 404 && /request not found/i.test(error.payload.message)));
 }
 
 export function isThreadActionRequest(
@@ -757,4 +760,13 @@ export function resolveThreadContextUsage(detail: Pick<ThreadDetailDto, 'thread'
       updatedAt:turn.completedAt ?? turn.startedAt ?? detail.thread.updatedAt };
   }
   return detail.thread.contextUsage;
+}
+
+/** The running turn's plan after a detail answer. A device that does not send the
+    plan in it (older ones, DSH) keeps what its events said, as long as that turn
+    still runs; an answer read before the newest event does not step back. */
+export function latestLivePlan(current: ThreadLivePlanDto | null, answered: ThreadLivePlanDto | null, activeTurnId: string | null) {
+  const running = current && current.turnId === activeTurnId ? current : null;
+  if (!running || !answered || answered.turnId !== running.turnId) return answered ?? running;
+  return Date.parse(answered.updatedAt) >= Date.parse(running.updatedAt) ? answered : running;
 }

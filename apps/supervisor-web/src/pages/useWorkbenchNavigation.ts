@@ -7,18 +7,19 @@ import { narrationQuery } from '../lib/transcriptPreferences';
 import { useHostScope } from '../lib/hostCapabilities';
 import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { ThreadDetailDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
+import type { ThreadActionRequestDto, ThreadDetailDto, ThreadDto, ThreadPendingRequestDto, WorkspaceDto } from '@pockymoe/shared';
 import type {
   WorkbenchNotification,
   WorkbenchThread,
+  WorkbenchFileTab,
 } from '@pockymoe/thread-ui';
-import { ApiError, isInvisibleThreadError, relayModeActive, request } from '../lib/api';
+import { ApiError, isInvisibleThreadError, relayModeActive, request, respondToThreadRequest } from '../lib/api';
 import { threadHref, threadsHref } from '../lib/relayRoutes';
 import { devicePageHref } from '../lib/devicesRoute';
 import { useMySandboxes } from '../lib/sandboxSetup';
 import { useOpeningThread } from '../lib/openingThread';
 import { isTourDevice, tourStateKey } from '../lib/tourSandbox/tourDevice';
-import { displayThreadTitle, threadThemeAgentKey } from '@pockymoe/thread-ui';
+import { displayThreadTitle, pendingRequestOf, threadThemeAgentKey } from '@pockymoe/thread-ui';
 
 /** The avatar key a theme shows for a thread's harness. */
 function threadAgentField(thread: { provider?: string | null; agentId?: string | null }): { agent?: string } {
@@ -39,7 +40,11 @@ interface ThreadReference {
   visitedAt: string;
   readCompletedAt?: string | null;
 }
-type ThreadActivity = { closedAt?: string | null; status: string; lastTurnCompletedAt?: string | null; parentThreadId?: string | null; rootThreadId?: string | null };
+type ThreadActivity = { closedAt?: string | null; status: string; lastTurnCompletedAt?: string | null; parentThreadId?: string | null; rootThreadId?: string | null;
+  /** From a thread list. */ pendingRequest?: ThreadPendingRequestDto | null;
+  /** From the shell's live index. */ requests?: readonly unknown[] };
+/** The open thread's activity: its page knows the requests themselves. */
+export const detailActivity = (detail: Pick<ThreadDetailDto, 'thread' | 'pendingRequests'>) => ({ ...detail.thread, requests: detail.pendingRequests });
 /**
  * `readCompletedAt` is the last turn the reader saw in a thread they opened
  * (null: opened, nothing read yet). For a thread never opened in this browser,
@@ -48,13 +53,30 @@ type ThreadActivity = { closedAt?: string | null; status: string; lastTurnComple
  */
 export function workbenchThreadStatus(activity: ThreadActivity | undefined, readCompletedAt?: string | null, firstSeenCompletedAt?: string) {
   if (!activity) return 'unknown';
-  if (['running', 'inProgress', 'recovering'].includes(activity.status)) return 'running';
+  if (['running', 'inProgress', 'recovering'].includes(activity.status)) return activity.pendingRequest?.count || activity.requests?.length ? 'waiting' : 'running';
   if (['failed', 'error', 'system_error'].includes(activity.status)) return 'failed';
   if (['unknown', 'not_loaded'].includes(activity.status)) return 'unknown';
   if (activity.status === 'interrupted') return 'interrupted';
   const seen = readCompletedAt !== undefined ? readCompletedAt : firstSeenCompletedAt;
   if (activity.lastTurnCompletedAt && (!seen || Date.parse(activity.lastTurnCompletedAt) > Date.parse(seen))) return 'unread';
   return 'idle';
+}
+/** What a waiting thread waits for: from a list, the open page, or the shell's index. */
+function waitingFor(activity: ThreadActivity | undefined): ThreadPendingRequestDto | null {
+  if (activity?.pendingRequest?.count) return activity.pendingRequest;
+  const first = activity?.requests?.[0];
+  if (!first || typeof first !== 'object') return null;
+  if ('questions' in first) return pendingRequestOf(activity!.requests as ThreadActionRequestDto[]);
+  const { kind, summary, createdAt } = first as { kind?: string; summary?: string; createdAt?: string };
+  return { count: activity!.requests!.length, kind: kind === 'input' ? 'requestUserInput' : 'permissionRequest', createdAt: createdAt ?? '', subject: summary ?? null, truncated: true };
+}
+/** Requests answered from the bell, until every list has been read again. */
+const answeredHere = new Set<string>();
+/** A row's status, with what it waits for. */
+function rowActivity(...of: Parameters<typeof workbenchThreadStatus>): Pick<WorkbenchThread, 'status' | 'waitingFor'> {
+  const status = workbenchThreadStatus(...of);
+  const pending = status === 'waiting' ? waitingFor(of[0]) : null;
+  return pending?.id && pending.count === 1 && answeredHere.has(pending.id) ? { status: 'running', waitingFor: null } : { status, waitingFor: pending };
 }
 interface NavigationSnapshot {
   threads: ThreadReference[];
@@ -65,11 +87,22 @@ const WORKSPACE_ORDER_KEY = 'pockymoe.workspace-order.v1';
 const OPEN_TABS_KEY = 'pockymoe.open-tabs.v1';
 const OPEN_TABS_LIMIT = 40;
 /** A conversation open as a desktop tab, as last seen (it may be on another device). */
-interface OpenTab { key: string; title: string; subtitle: string; href: string; agent?: string }
+interface OpenTab { key: string; title: string; subtitle: string; href: string; agent?: string;
+  /** Files opened from it as tabs of their own, in order. */
+  files?: OpenFileTab[] }
+/** A file open as a tab: `thread` is the conversation it was opened from (the tab's own or one of its agents'). */
+export interface OpenFileTab { thread: string; path: string }
+/** A file's tab is its conversation's page with the file named: a reload, Back and a bookmark all find it. */
+export function fileTabHref(file: OpenFileTab) {
+  return `${file.thread}?${new URLSearchParams({ file: file.path })}`;
+}
+const OPEN_FILES_LIMIT = 20;
+const isOpenFile = (file: unknown): file is OpenFileTab => !!file && typeof (file as OpenFileTab).thread === 'string' && typeof (file as OpenFileTab).path === 'string';
 function loadOpenTabs(key: string): OpenTab[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
-    return Array.isArray(value) ? value.filter((tab): tab is OpenTab => !!tab && typeof tab.key === 'string' && typeof tab.href === 'string' && typeof tab.title === 'string').slice(0, OPEN_TABS_LIMIT) : [];
+    return Array.isArray(value) ? value.filter((tab): tab is OpenTab => !!tab && typeof tab.key === 'string' && typeof tab.href === 'string' && typeof tab.title === 'string').slice(0, OPEN_TABS_LIMIT)
+      .map(tab => Array.isArray(tab.files) ? { ...tab, files: tab.files.filter(isOpenFile).slice(0, OPEN_FILES_LIMIT) } : tab) : [];
   } catch { return []; }
 }
 /**
@@ -291,8 +324,9 @@ export function useWorkbenchNavigation(
   const [busy, setBusy] = useState(false);
   const [navigationReady, setNavigationReady] = useState(false);
   const [readAt, setReadAt] = useState(Date.now());
-  const [notificationDetails, setNotificationDetails] = useState<Record<string, { title: string; summary: string; status: 'unread' | 'failed' | 'interrupted' }>>({});
+  const [notificationDetails, setNotificationDetails] = useState<Record<string, { title: string; summary: string; status: 'waiting' | 'unread' | 'failed' | 'interrupted' }>>({});
   const [notificationsOpened, setNotificationsOpened] = useState(0);
+  const [, setAnswers] = useState(0);
   // Renames and deletions made from the sidebar, shown before the device's
   // thread list catches up: a rename holds while the list keeps the old title.
   const [localEdits, setLocalEdits] = useState<{ renamed: Record<string, { from: string; to: string }>; removed: string[] }>({ renamed: {}, removed: [] });
@@ -623,7 +657,7 @@ export function useWorkbenchNavigation(
   const items: WorkbenchThread[] = refs.map((r) => {
     const local =
       r.deviceId === deviceId
-        ? (r.threadId === detail?.thread.id ? detail.thread : threads.find((t) => t.id === r.threadId))
+        ? (r.threadId === detail?.thread.id ? detailActivity(detail) : threads.find((t) => t.id === r.threadId))
         : undefined;
     const activity = local ?? statuses[referenceKey(r)];
     return {
@@ -636,7 +670,7 @@ export function useWorkbenchNavigation(
       ...(activity?.parentThreadId ? {parentKey: `${r.deviceId ?? 'local'}:${activity.parentThreadId}`} : {}),
       ...(activity?.rootThreadId ? {rootKey: `${r.deviceId ?? 'local'}:${activity.rootThreadId}`} : {}),
       closedAt: activity?.closedAt ?? null,
-      status: workbenchThreadStatus(activity, r.readCompletedAt ?? null),
+      ...rowActivity(activity, r.readCompletedAt ?? null),
       ...(local ? threadAgentField(local) : {}),
     };
   });
@@ -678,11 +712,13 @@ export function useWorkbenchNavigation(
           const eventTime = Date.parse(notification.occurredAt);
           const turn = value.turns.filter(t => t.completedAt && Math.abs(Date.parse(t.completedAt) - eventTime) < 60_000)
             .sort((a, b) => Math.abs(Date.parse(a.completedAt!) - eventTime) - Math.abs(Date.parse(b.completedAt!) - eventTime))[0];
+          // No turn ended then and something is still asked: it is that notice.
+          const asks = turn ? undefined : value.pendingRequests?.[0];
           const text = [...(turn?.items ?? [])].reverse().find(item => item.kind === 'agentMessage' && item.text.trim())?.text.trim().replace(/\s+/g, ' ') ?? '';
-          const summary = text ? Array.from(text).slice(0, 180).join('') + (Array.from(text).length > 180 ? '…' : '') : translate("workbench.openTheThreadToViewItsResponse");
+          const summary = asks ? asks.title : text ? Array.from(text).slice(0, 180).join('') + (Array.from(text).length > 180 ? '…' : '') : translate("workbench.openTheThreadToViewItsResponse");
           // The mark says how the turn ended, as in the sidebar.
-          const status = turn?.status === 'failed' ? 'failed' as const : turn?.status === 'interrupted' ? 'interrupted' as const : 'unread' as const;
-          if (alive) setNotificationDetails(previous => ({ ...previous, [notification.id]: { title: `${value.thread.title} · ${status === 'failed' ? translate("workbench.failed") : status === 'interrupted' ? translate("workbench.interrupted") : translate("workbench.completed")}`, summary, status } }));
+          const status = asks ? 'waiting' as const : turn?.status === 'failed' ? 'failed' as const : turn?.status === 'interrupted' ? 'interrupted' as const : 'unread' as const;
+          if (alive) setNotificationDetails(previous => ({ ...previous, [notification.id]: { title: `${value.thread.title} · ${status === 'waiting' ? translate("workbench.waitingForYou") : status === 'failed' ? translate("workbench.failed") : status === 'interrupted' ? translate("workbench.interrupted") : translate("workbench.completed")}`, summary, status } }));
         } catch { /* Leave metadata visible; retry unavailable previews when the bell opens again. */ }
       }
     }));
@@ -765,9 +801,9 @@ export function useWorkbenchNavigation(
           href: threadHref(thread.id, tabContext.deviceId), favorite: reference?.favorite ?? false,
           ...(thread.parentThreadId ? {parentKey: `${tabContext.deviceId ?? 'local'}:${thread.parentThreadId}`} : {}),
           ...(thread.rootThreadId ? {rootKey: `${tabContext.deviceId ?? 'local'}:${thread.rootThreadId}`} : {}),
-          status: reference
-            ? workbenchThreadStatus(thread.id === tabContext.detail?.thread.id ? tabContext.detail.thread : thread, reference.readCompletedAt ?? null)
-            : workbenchThreadStatus(thread, undefined, firstSeenOf(key, thread)),
+          ...(reference
+            ? rowActivity(thread.id === tabContext.detail?.thread.id ? detailActivity(tabContext.detail) : thread, reference.readCompletedAt ?? null)
+            : rowActivity(thread, undefined, firstSeenOf(key, thread))),
           closedAt: thread.closedAt ?? null,
           ...threadAgentField(thread),
         };
@@ -782,7 +818,7 @@ export function useWorkbenchNavigation(
   const familyByKey = new Map(familyThreads.map(({ deviceId: familyDevice, thread }) => {
     const key = `${familyDevice}:${thread.id}`;
     const reference = snapshot.threads.find(r => referenceKey(r) === key);
-    const activity = familyDevice === (deviceId ?? 'local') && thread.id === detail?.thread.id ? detail.thread : thread;
+    const activity = familyDevice === (deviceId ?? 'local') && thread.id === detail?.thread.id ? detailActivity(detail) : thread;
     // Its own workspace, also for an agent thread working away from its root.
     const rootReference = snapshot.threads.find(r => r.deviceId === familyDevice && r.threadId === (thread.rootThreadId ?? thread.id));
     const place = reference?.workspaceLabel
@@ -796,7 +832,7 @@ export function useWorkbenchNavigation(
       favorite: reference?.favorite ?? false,
       ...(thread.parentThreadId ? { parentKey: `${familyDevice}:${thread.parentThreadId}` } : {}),
       ...(thread.rootThreadId ? { rootKey: `${familyDevice}:${thread.rootThreadId}` } : {}),
-      status: workbenchThreadStatus(statuses[key]?.status === 'unknown' && familyDevice !== (deviceId ?? 'local')
+      ...rowActivity(statuses[key]?.status === 'unknown' && familyDevice !== (deviceId ?? 'local')
         ? { ...activity, status: 'unknown' } : activity,
         reference ? reference.readCompletedAt ?? null : undefined, reference ? undefined : firstSeenOf(key, activity)),
       closedAt: thread.closedAt ?? null,
@@ -819,8 +855,9 @@ export function useWorkbenchNavigation(
     [ownDevice, threads] as const,
     ...Object.entries(deviceLists).filter(([device]) => device !== ownDevice),
   ].flatMap(([device, list]) => list.flatMap(thread => {
-    const activity = device === ownDevice && thread.id === detail?.thread.id ? detail.thread : thread;
-    if (workbenchThreadStatus(activity) !== 'running') return [];
+    const activity = device === ownDevice && thread.id === detail?.thread.id ? detailActivity(detail) : thread;
+    const status = workbenchThreadStatus(activity);
+    if (status !== 'running' && status !== 'waiting') return [];
     const key = `${device}:${thread.id}`;
     const reference = referenceOn(device).find(r => r.threadId === thread.id);
     // How long its turn has run says the most about a running thread.
@@ -836,7 +873,7 @@ export function useWorkbenchNavigation(
       favorite: reference?.favorite ?? false,
       ...(thread.parentThreadId ? { parentKey: `${device}:${thread.parentThreadId}` } : {}),
       ...(thread.rootThreadId ? { rootKey: `${device}:${thread.rootThreadId}` } : {}),
-      status: 'running',
+      ...rowActivity(activity),
       closedAt: thread.closedAt ?? null,
       ...threadAgentField(thread),
     } satisfies WorkbenchThread];
@@ -857,7 +894,7 @@ export function useWorkbenchNavigation(
       subtitle: placeOf(listed.device, listed.thread).filter(Boolean).join(' · '),
       href: threadHref(listed.thread.id, listed.device === 'local' ? null : listed.device),
       favorite: false,
-      status: workbenchThreadStatus(listed.thread),
+      ...rowActivity(listed.thread),
       ...threadAgentField(listed.thread),
     } satisfies WorkbenchThread);
     if (root) activeThreads.push(root);
@@ -886,7 +923,7 @@ export function useWorkbenchNavigation(
       let next: OpenTab[];
       if (at >= 0) {
         const stored = tabs[at]!;
-        const merged = entry.agent || !stored.agent ? entry : { ...entry, agent: stored.agent };
+        const merged: OpenTab = { ...entry, ...(entry.agent || !stored.agent ? {} : { agent: stored.agent }), ...(stored.files ? { files: stored.files } : {}) };
         if (stored.title === merged.title && stored.subtitle === merged.subtitle && stored.href === merged.href && stored.agent === merged.agent) return tabs;
         next = tabs.map((tab, index) => index === at ? merged : tab);
       } else {
@@ -899,6 +936,13 @@ export function useWorkbenchNavigation(
     lastActiveTab.current = entry.key;
   }, [currentRoot?.key, currentRoot?.title, currentRoot?.subtitle, currentRoot?.href, currentRoot?.agent, routeThreadId, openTabsKey]);
   const storeOpenTabs = (update: (tabs: OpenTab[]) => OpenTab[]) => setOpenTabList(openTabsKey, update);
+  /** Changes a conversation's own file tabs: the open one's, unless named. */
+  const updateOpenFiles = (update: (files: OpenFileTab[]) => OpenFileTab[], key = currentRootKey) => storeOpenTabs(tabs => {
+    const tab = tabs.find(entry => entry.key === key);
+    const before = tab?.files ?? [];
+    const files = tab ? update(before) : before;
+    return files === before ? tabs : tabs.map(entry => entry === tab ? { ...entry, files: files.slice(-OPEN_FILES_LIMIT) } : entry);
+  });
   // Include a newly opened thread's tab on its very first render (before the
   // persistence effect runs) so an early-committed loading thread page never
   // jumps its tab strip when detail arrives.
@@ -915,9 +959,16 @@ export function useWorkbenchNavigation(
   // Each tab shows the conversation as known now, with its agent threads.
   const openTabThreads: WorkbenchThread[] = effectiveOpenTabs.flatMap(tab => {
     const live = known.get(tab.key);
-    const root: WorkbenchThread = live
-      ? (live.agent || !tab.agent ? live : { ...live, agent: tab.agent })
-      : { ...tab, favorite: false, status: 'idle' };
+    const { files, ...stored } = tab;
+    const root: WorkbenchThread = {
+      ...(live
+        ? (live.agent || !tab.agent ? live : { ...live, agent: tab.agent })
+        : { ...stored, favorite: false, status: 'idle' }),
+      ...(files?.length ? { files: files.map(file => {
+        const href = fileTabHref(file);
+        return { key: href, href, path: file.path, name: file.path.split(/[\\/]/).filter(Boolean).at(-1) ?? file.path };
+      }) } : {}),
+    };
     return [root, ...[...known.values()].filter(thread => thread.rootKey === tab.key && thread.key !== tab.key && !removedThreadKeys.has(thread.key))];
   });
   // A conversation deleted elsewhere (another browser, the CLI, an agent) leaves the
@@ -1011,6 +1062,12 @@ export function useWorkbenchNavigation(
     workspaceThreads: withDraft(workspaceThreads),
     openTabs: withDraft(openTabThreads),
     onCloseTab: (key: string) => storeOpenTabs(tabs => tabs.filter(tab => tab.key !== key)),
+    updateOpenFiles,
+    /** Closes a file's tab from a page that shows none of them; the thread page asks about edits first. */
+    onCloseFile: (file: WorkbenchFileTab) => {
+      const owner = openTabs.find(tab => tab.files?.some(entry => fileTabHref(entry) === file.key));
+      if (owner) updateOpenFiles(files => files.filter(entry => fileTabHref(entry) !== file.key), owner.key);
+    },
     onReorderOpenTabs: (keys: string[]) => storeOpenTabs(tabs => [...keys.flatMap(key => tabs.filter(tab => tab.key === key)), ...tabs.filter(tab => !keys.includes(tab.key))]),
     currentKey,
     favorite,
@@ -1052,6 +1109,18 @@ export function useWorkbenchNavigation(
     notifications,
     unreadCount: notifications.filter((n) => Date.parse(n.occurredAt) > readAt)
       .length,
+    onAnswerRequest: async (key: string, requestId: string, allow: boolean) => {
+      const at = key.indexOf(':');
+      const device = key.slice(0, at);
+      try {
+        await respondToThreadRequest(key.slice(at + 1), requestId, { allow }, device === 'local' ? null : device);
+      } catch (error) {
+        // Answered elsewhere, or its turn has ended: nothing waits here either way.
+        if (!(error instanceof ApiError && error.statusCode === 409)) throw error;
+      }
+      answeredHere.add(requestId);
+      setAnswers(count => count + 1);
+    },
     onReadNotifications: () => { setReadAt(Date.now()); setNotificationsOpened(value => value + 1); },
   };
 }

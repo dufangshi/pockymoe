@@ -789,6 +789,8 @@ async fn gate_provenance_matrix_http_and_websocket() {
         item_id: None,
         created_at: now_rfc3339(),
         questions: vec![],
+        accepts_message: true,
+        operation: None,
     };
     f.fake
         .seed_pending_requests(other_id, vec![pending("other-request")]);
@@ -815,7 +817,14 @@ async fn gate_provenance_matrix_http_and_websocket() {
         .await
         .unwrap()
         .status(),
-        404
+        // Another thread's request reads like one that is gone, and stays.
+        409
+    );
+    assert_eq!(
+        pockymoe_runtime::actor::AgentRuntime::pending_requests(f.fake.as_ref(), other_id)
+            .await
+            .len(),
+        1
     );
     f.fake.seed_pending_requests(root, vec![]);
     let listing: Value = request(&f, &h, reqwest::Method::GET, "/api/threads", true)

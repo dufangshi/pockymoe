@@ -12,7 +12,7 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { ErrorMark, TokenUsageCost, useVisibleClock } from '@pockymoe/thread-ui';
+import { ErrorMark, TokenUsageCost, useVisibleClock, type SubagentDirectory } from '@pockymoe/thread-ui';
 import type {
   NativeSubagentDetailDto,
   NativeSubagentDto,
@@ -151,13 +151,16 @@ function fallbackAgent(
 
 export function ThreadSubagentsControl({
   detail,
+  directory,
 }: {
   detail: ThreadDetailDto;
+  /** Lets the transcript name each sub-agent on its own row and open it here. */
+  directory?: SubagentDirectory;
 }) {
-  return <NativeSubagentsControl key={detail.thread.id} detail={detail} />;
+  return <NativeSubagentsControl key={detail.thread.id} detail={detail} {...(directory ? { directory } : {})} />;
 }
 
-function NativeSubagentsControl({ detail }: { detail: ThreadDetailDto }) {
+function NativeSubagentsControl({ detail, directory }: { detail: ThreadDetailDto; directory?: SubagentDirectory }) {
   useI18n();
   const provider =
     detail.thread.provider === 'acp'
@@ -198,6 +201,13 @@ function NativeSubagentsControl({ detail }: { detail: ThreadDetailDto }) {
   const activeRows = rows.filter(agent => !isFinished(agent));
   const unreadRows = rows.filter(agent => isFinished(agent) && seenBeforeVisit[agent.id] !== resultKey(agent));
   const readRows = rows.filter(agent => isFinished(agent) && seenBeforeVisit[agent.id] === resultKey(agent));
+
+  useEffect(() => { directory?.publish(rows); });
+  useEffect(() => {
+    if (!directory) return;
+    directory.setOpener(id => { select(id); setOpen(true); });
+    return () => { directory.setOpener(null); directory.publish([]); };
+  }, [directory]);
 
   // Mark results only while their list is being viewed. Keep this visit's layout
   // stable; the newly seen cards move into history on the next opening.

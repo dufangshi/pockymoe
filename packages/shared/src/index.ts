@@ -1206,6 +1206,8 @@ export interface ThreadDto {
   sideOfThreadId?: string | null;
   /** How many side chats this thread has; absent when none. */
   sideChatCount?: number | null;
+  /** Set in lists while the thread waits for an approval or an answer. */
+  pendingRequest?: ThreadPendingRequestDto | null;
 }
 
 /** A thread's turns (all time), the time they ran in all and since `since`, and its latest prompt. */
@@ -1277,6 +1279,8 @@ export interface MessageSenderDto {
 }
 
 export interface ThreadHistoryItemDto {
+  /** An answer the timeline places among a turn's items (`kind: 'answeredRequest'`); never sent by a device. */
+  answeredRequest?: ThreadAnsweredRequestDto;
   afterTurnId?: string | null;
   harnessSwitch?: { fromAgentId?: string; fromModel?: string; fromHarnessProtocol?: HarnessProtocolDto; agentId?: string; model?: string; harnessProtocol?: HarnessProtocolDto; turns: number };
   /** Set when storage cleanup removed this command's output or this edit's diff. */
@@ -1299,6 +1303,8 @@ export interface ThreadHistoryItemDto {
   transcriptOrder?: number | null;
   sourceTurnId?: string | null;
   origin?: string | null;
+  /** Set on what a native sub-agent did: the tool call that started it. */
+  parentToolCallId?: string | null;
   /** A harness notice's level (`origin: 'sessionNotice'`). */
   severity?: 'info' | 'warning' | 'error' | null;
   taskStatus?: string | null;
@@ -1567,6 +1573,8 @@ export interface ThreadTurnPriceEstimateDto {
 export type TurnStatusDto = 'completed' | 'interrupted' | 'failed' | 'inProgress' | 'recovering';
 
 export interface ThreadTurnDto {
+  /** What people answered to the agent's requests in this turn, oldest first. */
+  answeredRequests?: ThreadAnsweredRequestDto[];
   provider?: string | null;
   agentId?: string | null;
   id: string;
@@ -1598,6 +1606,8 @@ export interface ThreadActionQuestionDto {
   multiSelect?: boolean;
   isOther: boolean;
   isSecret: boolean;
+  /** A tool's form can leave this one open. */
+  optional?: boolean;
   options: ThreadActionQuestionOptionDto[] | null;
 }
 
@@ -1610,14 +1620,53 @@ export interface ThreadActionRequestDto {
   itemId: string | null;
   createdAt: string;
   questions: ThreadActionQuestionDto[];
+  /** A refusal can carry words for the agent. Absent on older devices. */
+  acceptsMessage?: boolean;
+  operation?: ThreadRequestOperationDto | null;
 }
 
-export interface ThreadAnsweredRequestNoteDto {
-  id: string;
-  turnId: string | null;
-  title: string;
-  summaryLines: string[];
+/** What a running thread waits for a person about, in one line for lists: the
+    first request of `count`. Older devices send no `id` or `subject`. */
+export interface ThreadPendingRequestDto {
+  count: number;
+  kind: ThreadActionRequestDto['kind'];
   createdAt: string;
+  id?: string | null;
+  operation?: ThreadRequestOperationDto | null;
+  subject?: string | null;
+  /** `subject` is not all of it: decide in the thread. */
+  truncated?: boolean;
+}
+
+/** What a request asks to do, where its source says so. */
+export type ThreadRequestOperationDto = 'command' | 'edit' | 'read' | 'network' | 'plan' | 'tool';
+
+export interface ThreadRequestAnswerDto {
+  question: string;
+  answers: string[];
+  /** The answer was a secret: only that there was one is kept. */
+  secret?: boolean;
+}
+
+/** What a person answered to an approval or a question, kept with its turn. */
+export interface ThreadAnsweredRequestDto {
+  id: string;
+  /** The timeline item the request was about. */
+  itemId?: string | null;
+  kind: ThreadActionRequestDto['kind'];
+  operation?: ThreadRequestOperationDto | null;
+  /** `dismissed`: questions left unanswered. */
+  outcome: 'allowed' | 'denied' | 'answered' | 'dismissed';
+  /** The command, file, tool or question that was decided on. */
+  subject: string;
+  /** The option that was chosen, in the harness's words. */
+  option?: string | null;
+  /** The words that went with a refusal. */
+  message?: string | null;
+  answers?: ThreadRequestAnswerDto[];
+  createdAt: string;
+  /** Set when someone other than the device owner answered. */
+  sender?: MessageSenderDto | null;
 }
 
 export interface ThreadActivityNoteDto {
@@ -1825,10 +1874,23 @@ export interface ThreadPendingSteerDto {
   clientRequestId: string | null;
   turnId: string;
   prompt: string;
-  delivery: 'steer' | 'continuation';
+  /** `paused` waits for the person: the task before it did not finish. */
+  delivery: 'steer' | 'continuation' | 'paused';
   createdAt: string;
   /** Set when someone other than the device owner sent it. */
   sender?: MessageSenderDto | null;
+  /** Why a paused message waits. */
+  pausedReason?: 'stopped' | 'failed' | 'limit' | 'interrupted' | null;
+}
+
+/** The latest turn ended because the account's allowance ran out. */
+export interface ThreadUsageLimitDto {
+  turnId: string;
+  at: string;
+  /** When it comes back, if the harness or the account says. */
+  resetsAt: string | null;
+  /** Continue the task once it is back. */
+  resume: boolean;
 }
 
 /** A `thread wait --wake` (`kind: "threads"`) or `inbox wait --wake` (`kind: "mail"`)
@@ -1895,7 +1957,7 @@ export interface ThreadDetailDto {
   activeSubagents?: ThreadSubagentDto[];
   /** Delegate wakes this thread registered; absent from older devices. */
   pendingWakes?: ThreadPendingWakeDto[];
-  answeredRequestNotes?: ThreadAnsweredRequestNoteDto[];
+  usageLimit?: ThreadUsageLimitDto | null;
   activityNotes?: ThreadActivityNoteDto[];
   goal?: ThreadGoalDto | null;
   goalHistory?: ThreadGoalDto[];
@@ -1909,6 +1971,38 @@ export function prependEarlierThreadTurns(
 ) {
   const existingIds = new Set(existing.map((turn) => turn.id));
   return [...earlier.filter((turn) => !existingIds.has(turn.id)), ...existing];
+}
+
+/**
+ * Puts turns loaded from anywhere in a conversation (a jump, a search hit, a
+ * gap) where they belong among the loaded ones. `added` is in order; a turn
+ * goes before the one that follows it there, else by its start time. Loaded
+ * turns are kept as they are.
+ */
+export function insertThreadTurns(
+  existing: ThreadDetailDto['turns'],
+  added: ThreadDetailDto['turns'],
+) {
+  const known = new Set(existing.map((turn) => turn.id));
+  if (added.every((turn) => known.has(turn.id))) return existing;
+  const result = [...existing];
+  let following: string | null = null;
+  for (const turn of [...added].reverse()) {
+    if (!known.has(turn.id)) {
+      known.add(turn.id);
+      const at = Date.parse(turn.startedAt ?? '');
+      const next = following;
+      const index = next !== null
+        ? result.findIndex((candidate) => candidate.id === next)
+        : Number.isFinite(at)
+          ? result.findIndex((candidate) => Date.parse(candidate.startedAt ?? '') > at)
+          : 0;
+      if (index < 0) result.push(turn);
+      else result.splice(index, 0, turn);
+    }
+    following = turn.id;
+  }
+  return result;
 }
 
 export function mergeLatestThreadTurns(
@@ -2003,6 +2097,41 @@ export interface ThreadExportTurnOptionDto {
 
 export interface ThreadExportTurnOptionsDto {
   turns: ThreadExportTurnOptionDto[];
+  totalTurnCount: number;
+}
+
+/** `GET /api/threads/{id}/summary?view=glance`: what a thread list says beyond the row. */
+export interface ThreadGlanceDto {
+  model: string | null;
+  reasoningEffort: string | null;
+  /** The branch checked out where the thread works. */
+  branch?: string;
+  /** The end of the newest answer. */
+  answer?: string;
+  /** The file changes of the newest turn that has any. */
+  changes?: { changedFiles: number; addedLines: number; removedLines: number };
+}
+
+/** One user message of a turn, by its first words (`export-turns?view=outline`). */
+export interface ThreadOutlinePromptDto {
+  /** Null from a device that names only the turn. */
+  itemId: string | null;
+  text: string;
+  createdAt: string | null;
+  origin?: string | null;
+}
+
+/** A turn of a conversation's outline: what was asked in it, loaded or not. */
+export interface ThreadOutlineTurnDto {
+  turnId: string;
+  turnNumber: number;
+  startedAt: string | null;
+  status: ThreadTurnDto['status'];
+  prompts: ThreadOutlinePromptDto[];
+}
+
+export interface ThreadTurnOutlineDto {
+  turns: ThreadOutlineTurnDto[];
   totalTurnCount: number;
 }
 
@@ -2314,7 +2443,8 @@ export interface ThreadActionRequestAnswerDto {
  */
 export type RespondThreadActionRequestInput =
   | { answers: Record<string, ThreadActionRequestAnswerDto>; allow?: undefined }
-  | { allow: boolean; answers?: undefined };
+  /** `message` goes with a refusal: the agent reads it as the person's next message. */
+  | { allow: boolean; answers?: undefined; message?: string };
 
 export interface ThreadEventPayloadMap {
   'thread.harness.ready': { turnId: string; instanceId: string };
@@ -2428,6 +2558,8 @@ export type ThreadEventEnvelope = {
 export interface ShellEventPayloadMap {
   'shell.connected': {
     viewerId: string;
+    /** The folder the terminal is in; null or missing where the device cannot tell. */
+    cwd?: string | null;
     diagnostics?: ShellDiagnosticsDto;
   };
   'shell.status': {
@@ -2446,6 +2578,8 @@ export interface ShellEventPayloadMap {
     cwdBaseName?: string;
     envPrefix?: string;
     isCommandRunning?: boolean;
+    /** The terminal's folder, sent when it changed. */
+    cwd?: string;
     ptyBytesRead?: number;
     ptyChunksRead?: number;
     replayBytes?: number;

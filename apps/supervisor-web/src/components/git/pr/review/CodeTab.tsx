@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { FileDiff, MessageSquarePlus, Trash2 } from 'lucide-react';
-import { ErrorMark, MiddleName, PathChip } from '@pockymoe/thread-ui';
+import { ChangeLetter, ErrorMark, MiddleName, PathChip, type FileChange } from '@pockymoe/thread-ui';
 import { FormDialog } from '../../../FormDialog';
 import { ReviewPatch, type LineComment } from '../../ReviewPatch';
 import { parsePatch, type PatchFile } from '../../patch';
@@ -12,8 +12,7 @@ import '../../thread-git.css';
 
 const baseName = (path: string) => path.split('/').pop() || path;
 const dirName = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
-const LETTER: Record<string, string> = { added: 'A', removed: 'D', renamed: 'R', copied: 'C', modified: 'M' };
-const CHANGE: Record<string, string> = { added: 'added', removed: 'deleted', renamed: 'renamed', copied: 'copied', modified: 'modified' };
+const CHANGE: Record<string, FileChange> = { added: 'added', removed: 'deleted', renamed: 'renamed', copied: 'copied', modified: 'modified' };
 const side = (value: 'left' | 'right' | null | undefined) => value === 'left' ? 'old' : 'new';
 
 export interface CodeTabProps {
@@ -80,7 +79,7 @@ export function CodeTab({ detail, files, filesError, drafts, shownHead, act, bus
         {list.map(file => <li key={file.path} data-viewed={file.viewed}>
           <input type="checkbox" aria-label={`${rt('viewed')}: ${file.path}`} checked={file.viewed === 'viewed'} onChange={event => setViewed([file.path], event.target.checked)} />
           <button type="button" className="thread-git-file" aria-pressed={path === file.path} title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={() => setPath(path === file.path ? '' : file.path)}>
-            <span className="thread-git-letter" data-change={CHANGE[file.status] ?? 'modified'} aria-hidden="true">{LETTER[file.status] ?? 'M'}</span>
+            <ChangeLetter change={CHANGE[file.status] ?? 'modified'} />
             <MiddleName name={baseName(file.path)} className="thread-git-file-name" />
             <span className="thread-git-file-dir"><bdi>{dirName(file.path)}</bdi></span>
             {file.viewed === 'changed' && <span className="pr-changed">{rt('changedSince')}</span>}

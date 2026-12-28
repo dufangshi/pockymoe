@@ -340,6 +340,8 @@ async fn release_reports_each_runtime_busy_reason() {
             item_id: None,
             created_at: now_rfc3339(),
             questions: Vec::new(),
+            accepts_message: true,
+            operation: None,
         }],
     );
     assert_eq!(

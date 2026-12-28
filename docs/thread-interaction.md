@@ -112,7 +112,8 @@ only piling up in its queue.
   `removed`, `queuedCount` and a `next` hint. A thread that is not running is left
   alone (`stopped: false`).
 - `thread queue ID` lists the waiting messages, oldest first: `messageId`, `state`
-  (`queued`, `held`, `steered` or `resume`), `fromThreadId`, `mine`, `createdAt`
+  (`queued`, `paused`, `held`, `steered` or `resume`; `paused` is a person's message
+  behind a task that was stopped or failed, and waits for them), `fromThreadId`, `mine`, `createdAt`
   and a 240-character `preview`.
 - `thread unqueue ID MESSAGE_ID...` or `--all` withdraws waiting messages.
 
@@ -767,10 +768,22 @@ A quote still in the prompt offers its comment there (**Add an optional
 comment…**, 🗑, **Cancel** / **Save**; Enter saves, Esc cancels); a sent quote
 shows its comment, if any. On a phone that card sits on top of the composer and
 rides above the keyboard. The mark goes with Esc, a press elsewhere, or when the
-passage scrolls out of view. A quote whose message cannot be shown (a code quote
-from the Git panel, or history that could not be loaded) opens its card instead:
-who said it and in which turn (or the file and lines), the passage, and the
-comment editor while it is still in the prompt.
+passage scrolls out of view. A quote whose message cannot be shown (history that
+could not be loaded) opens its card instead: who said it and in which turn, the
+passage, and the comment editor while it is still in the prompt.
+
+A line of a diff takes a comment the same way, in the Git panel and in the
+finished edits of the conversation: the **+** on the line under the mouse or in
+focus, or its number on a phone, opens the comment right under the line, and it
+waits in the prompt as one more annotation. Shift+click takes several lines. The
+comment stays under its line until the prompt is sent, and pressing it in the
+prompt goes there: to the note in a diff that is open, else to the line in the
+Git panel, else to its card with the file and lines.
+
+**⋯** on an annotation, in the list or under its line, sends it to another
+thread, or all of them at once. The chosen thread opens beside this one and the
+annotations wait in its composer, to be read over and sent there; they leave this
+prompt once they have arrived. They stay here if that thread cannot be opened.
 
 Sent, the passages go first and the prompt keeps a reference where it quotes
 them, so order and position survive and the model cannot take a quote for the
@@ -788,7 +801,8 @@ About [QUOTE 1]: …
 
 A quote's comment is the optional `comment` attribute (`&`, `"`, `<`, `>`
 escaped as entities, a new line as `&#10;`); a code quote adds `path`, `start`
-and `end`. Quotes are numbered in the order the prompt refers to them; one removed
+and `end`, and `side="old"` when the lines are removed ones, numbered as before
+the change. Quotes are numbered in the order the prompt refers to them; one removed
 from the text is not sent. The text is all there is, so history read back from a
 harness, forks, exports and another agent reading the thread see the same quotes
 and comments. The conversation shows the prompt's own words with a numbered mark
@@ -887,7 +901,11 @@ browser (local mode) drop a deleted thread the same way. A tab held and pulled d
 conversation opens split: while it is held, both halves say what a drop there
 does (the half under the pointer deepens); on the right it opens as the split, on
 the left it becomes the conversation and the open one moves to the right. Esc
-cancels the drag. Switching tabs, to another device's conversation too, keeps
+cancels the drag. A file opened with **Open in tab** (its ⋯ menu in the file
+tree) gets a tab right after its conversation's and covers the conversation's
+width; it moves, closes and is remembered with that conversation, and the address
+names it (`?file=`), so a reload or Back returns to it. Unsaved edits are asked
+about before its ✕ closes it. Phones have no tab strip and do not offer it. Switching tabs, to another device's conversation too, keeps
 the page in place (the app is never remounted for another device: its plugins
 and capabilities swap in, from what it answered last) and shows the conversation at once: a conversation read in this visit is
 shown as last read and refreshed quietly, and once a conversation shows, the
@@ -1114,6 +1132,26 @@ holes. The terminal's **Details** dialog (in its `⋯` / tab menu) shows per-ter
 bytes read from the PTY versus bytes delivered to the browser, replay buffer size,
 lagged chunk count and a one-click Reconnect action.
 
+## Finding text and opening files in the terminal
+
+Ctrl+F (⌘F on a Mac) in the terminal, Find in its right-click menu or in the
+terminal's `⋯` menu opens a small find bar in the pane's corner. It searches the
+whole scrollback, ignoring letter case, starts from the newest match on screen and
+steps with ↑/↓ (Enter and Shift+Enter); a selected word becomes the search, and Esc
+returns to the terminal. It keeps its place while output arrives and counts up to
+1000 matches. On Windows and Linux Ctrl+F stays with full-screen programs such as
+less and vim; the menus still open find there.
+
+URLs in the output open after a confirmation. Paths open the file in the side
+viewer, at the line when one follows (`src/a.ts:12:5`, `(12,5)`, `#L12`,
+`", line 12`); a folder opens in the tree. Only files that exist in the workspace
+become links, checked for the line under the pointer. The Supervisor sends the
+terminal's current folder with its output (`cwd`, on Linux), so a relative path is
+read from the folder it was printed in, then from the workspace root; without it,
+from the folder the terminal started in. Output replayed after a reconnect is read
+from the current folder. Names with spaces and bare words without an extension are
+not recognised.
+
 ## Terminal clipboard
 
 The terminal follows the usual desktop terminal conventions, adjustable in
@@ -1135,7 +1173,7 @@ enabled, stored in this browser):
   replay/snapshots are ignored. A denied write keeps only the latest text for
   the next pointer/key gesture in that terminal; a failed retry shows Copy
   failed. Disabling the preference or detaching drops pending text.
-- Right-click opens Copy, Paste, Select all, Copy last output and Clear, or can be
+- Right-click opens Copy, Paste, Select all, Find, Copy last output and Clear, or can be
   set to copy a selection and otherwise paste.
 - A paste of several lines into a shell without bracketed paste asks first, since
   the shell would run the lines one by one.

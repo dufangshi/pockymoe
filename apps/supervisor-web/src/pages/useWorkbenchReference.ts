@@ -1,11 +1,12 @@
 import { useHostScope } from '../lib/hostCapabilities';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { insertThreadTurns } from '@pockymoe/shared';
 import type {
   AgentProviderCapabilitiesDto, ModelOptionDto, RelayEffectiveAccessDto,
   RespondThreadActionRequestInput, ThreadDetailDto, ThreadEventEnvelope, UpdateThreadSettingsInput,
 } from '@pockymoe/shared';
 import {
-  isInvisibleThreadError, connectSupervisorEvents, cancelPendingSteer, fetchRelayAccess, fetchThreadCapabilitySnapshot,
+  isInvisibleThreadError, connectSupervisorEvents, cancelPendingSteer, resumePendingPrompt, setUsageLimitResume, fetchRelayAccess, fetchThreadCapabilitySnapshot,
   fetchThreadDetail, fetchThreadModels, interruptThread, relayModeActive,
   respondToThreadRequest, resumeThread, sendThreadPrompt, steerPendingPrompt,
   steerSubmittedPrompt, updateThreadSettings, type SendThreadPromptRequestInput,
@@ -13,7 +14,7 @@ import {
 import { translate as t } from '@pockymoe/thread-ui/i18n';
 import { useAttachmentUploads } from '../lib/threadUploads';
 import { useThreadView } from '../lib/threadView';
-import { createClientRequestId, prependTurns } from './threadDetailModel';
+import { createClientRequestId, prependTurns, requestIsGone } from './threadDetailModel';
 import { useScopedState } from './useScopedState';
 
 /** Events that arrive many times a second while a thread writes its answer. */
@@ -207,19 +208,39 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
       if (isCurrent()) setLoadingEarlier(false);
     }
   }, [threadId, owner, setDetail, setError, setLoadingEarlier, device]);
+  /** A page from anywhere in the history: where the outline jumps to, or a gap. */
+  const loadTurnPage = useCallback(async (page: { beforeTurnId?: string; limit: number }) => {
+    const next = await fetchThreadDetail(threadId!, page, device);
+    if (isCurrent()) setDetail(value => value ? { ...value, turns: insertThreadTurns(value.turns, next.turns) } : value);
+  }, [threadId, owner, setDetail, device]);
   return {
+    loadTurnPage,
     unavailable,
     deviceId: device, detail, error, busy, canControl, access, accessReady, disabledReason, capabilities, negotiatedImageCapable, models,
     onEvent, loadEarlier, loadingEarlier, respondingRequestId, send,
     uploadProgress: attachmentUploads.progress, cancelUpload: attachmentUploads.cancel,
     interrupt: () => mutate(() => interruptThread(threadId!, {}, device)),
     cancelQueued: (queueId: string) => mutate(() => cancelPendingSteer(threadId!, queueId, device)),
+    resumeQueued: (queueId: string) => mutate(() => resumePendingPrompt(threadId!, queueId, device)),
+    setLimitResume: (resume: boolean) => mutate(() => setUsageLimitResume(threadId!, resume, device)),
     steerQueued: (queueId: string) => mutate(() => steerPendingPrompt(threadId!, queueId, device)),
     updateSettings: (input: UpdateThreadSettingsInput) => mutate(() => updateThreadSettings(threadId!, input, device)),
     respond: async (requestId: string, input: RespondThreadActionRequestInput) => {
+      // The card shows a failure itself, so it is thrown on instead of reported
+      // for the whole pane.
       setRespondingRequestId(requestId);
-      try { await mutate(() => respondToThreadRequest(threadId!, requestId, input, device)); }
-      finally { setRespondingRequestId(null); }
+      let failure: unknown = null;
+      let answered = false;
+      try {
+        const ran = await mutate(async () => {
+          try { await respondToThreadRequest(threadId!, requestId, input, device); answered = true; }
+          catch (caught) { failure = caught; }
+        });
+        if (!ran && !failure) throw new Error(disabledReason ?? t('workbench.unableToAnswerThisRequest'));
+      } finally { setRespondingRequestId(null); }
+      if (answered) return;
+      if (requestIsGone(failure)) return 'gone' as const;
+      throw failure;
     },
     retry: () => { setError(null); setRevision(r => r + 1); },
   };

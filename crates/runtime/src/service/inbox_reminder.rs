@@ -46,7 +46,7 @@ impl Supervisor {
                     "SELECT EXISTS(SELECT 1 FROM threads t WHERE id=?1 AND closed_at IS NULL
                      AND status NOT IN ('running','recovering')
                      AND NOT EXISTS(SELECT 1 FROM thread_turns r WHERE r.thread_id=t.id AND r.status='inProgress')
-                     AND NOT EXISTS(SELECT 1 FROM thread_pending_steers p WHERE p.thread_id=t.id))",
+                     AND NOT EXISTS(SELECT 1 FROM thread_pending_steers p WHERE p.thread_id=t.id AND p.delivery<>'paused'))",
                     [&thread], |r| r.get(0),
                 )?;
                 if !idle { return Ok(false); }

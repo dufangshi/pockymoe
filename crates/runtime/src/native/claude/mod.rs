@@ -389,6 +389,8 @@ impl ClaudeRuntime {
             item_id: None,
             created_at: now_rfc3339(),
             questions,
+            accepts_message: true,
+            operation: None,
         };
         self.pending.lock().await.insert(
             id,
@@ -628,6 +630,8 @@ impl ClaudeRuntime {
             item_id: request["tool_use_id"].as_str().map(str::to_owned),
             created_at: now_rfc3339(),
             questions,
+            accepts_message: true,
+            operation: (!ask).then(|| permissions::operation(tool).into()),
         };
         let permission = Permission {
             session: session_id.into(),
@@ -1342,7 +1346,7 @@ impl AgentRuntime for ClaudeRuntime {
             .lock()
             .await
             .remove(id)
-            .context("Claude permission no longer pending")?;
+            .context(crate::actor::REQUEST_GONE)?;
         self.resolve(p, allow, answer).await
     }
     async fn pending_requests(&self, thread: &str) -> Vec<ThreadActionRequestDto> {

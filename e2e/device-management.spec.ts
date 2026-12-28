@@ -272,7 +272,7 @@ test('connections save without applying, apply apart from sync, and template pre
   await expect(
     grokRow.getByRole('button', { name: 'Apply Personal API to Grok Build' }),
   ).toBeEnabled();
-  await page.getByRole('tab', { name: 'Device', exact: true }).click();
+  await page.getByRole('tab', { name: 'Supervisor', exact: true }).click();
   await page
     .getByRole('button', { name: 'Import template', exact: true })
     .click();
@@ -419,7 +419,7 @@ test('thread settings categories and nested dialogs stay usable on narrow screen
   await page.keyboard.press('Escape');
   await expect(editor).toBeHidden();
   await expect(settings).toBeVisible();
-  await settings.getByRole('tab', { name: 'Session', exact: true }).click();
+  await settings.getByRole('tab', { name: 'Preferences', exact: true }).click();
   await expect(
     settings.getByText('Session details', { exact: true }),
   ).toBeVisible();

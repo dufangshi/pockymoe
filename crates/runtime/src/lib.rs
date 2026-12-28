@@ -15,6 +15,7 @@ pub mod environment;
 pub mod execution;
 pub mod fake;
 pub mod file_documents;
+pub mod file_search;
 pub mod files;
 pub mod history;
 pub mod host_hooks;
@@ -50,7 +51,7 @@ pub use db::Database;
 pub use restart::{RestartStrategy, HOST_MANAGED_RESTART_EXIT_CODE};
 pub use service::{
     bootstrap_runtimes, prompt_attachment_file_name, NewThreadWorktree, PromptAttachmentDir,
-    Supervisor, UploadedPromptAttachment,
+    Supervisor, UploadedPromptAttachment, ALL_PAUSED,
 };
 
 use anyhow::Result;

@@ -160,11 +160,12 @@ checkout before the new session starts; see [thread interaction](thread-interact
 
 ## New thread in its own worktree
 
-The new-thread form has a **New worktree** switch for the device owner (not for
-shares or host-integrated forms). On, it shows where the
-checkout goes and two optional fields: **Branch** (default `agent/NAME`; an
-existing branch is checked out as is) and **Base** (where a new branch starts,
-default `HEAD`). The thread's session starts in the new checkout. When the
+The new-thread window's **Where it works** button offers **New worktree** beside
+the workspace folder, for the device owner (not for shares or host-integrated
+forms). Chosen, it adds two optional fields, **From** (where a new branch starts,
+default `HEAD`) and **New branch** (default `agent/NAME`; an existing branch is
+checked out as is), and shows where the checkout goes. The thread's session starts
+in the new checkout. When the
 repository's [worktree setup](source-control.md#worktree-setup) fails, the thread
 and checkout stay; the form says so, with the output on its mark, and offers
 **Open thread**.

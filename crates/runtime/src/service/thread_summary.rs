@@ -1,6 +1,9 @@
 //! A text-only projection of the durable journal. Never loads harness history,
 //! tool bodies, UI projections, or a ThreadDetailDto.
 use super::*;
+
+mod glance;
+
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use pockymoe_protocol::{
     ThreadSummaryDto, ThreadSummaryMessage, ThreadSummaryQuery, ThreadSummaryRole,

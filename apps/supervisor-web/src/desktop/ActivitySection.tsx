@@ -22,7 +22,7 @@ const ActivityRow = memo(function ActivityRow({ item, favorite, opening, onOpen,
   useI18n();
   const state = item.state === 'needsInput' ? 'waiting' : item.state === 'completed' ? 'unread' : item.state;
   return <div className="matter-thread-row desktop-activity-row" data-activity-key={item.key} data-opening={opening || undefined} aria-busy={opening || undefined}>
-    <a href={appUrl(threadHref(item.threadId, item.deviceId))} aria-busy={opening || undefined} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); if (opening) return; onOpen(item.key); } }} title={item.title}>
+    <a href={appUrl(threadHref(item.threadId, item.deviceId))} aria-busy={opening || undefined} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); if (opening) return; onOpen(item.key); } }} data-thread-key={item.key} data-thread-title={item.title} data-thread-place={[item.deviceName, item.workspaceLabel].filter(Boolean).join(' · ')}>
       {opening ? <span className="thread-opening-ring" role="img" aria-label={translate('workbench.openingThread')} /> : <StatusMark status={state} />}<span className="matter-thread-copy"><span>{item.title}</span><small>{item.deviceName} · {item.workspaceLabel}</small></span>
       {item.state === 'running' ? <RunningTime since={item.since} /> : item.request ? <span className="desktop-activity-request">{item.request.kind === 'approval' ? translate('desktopShell.approval') : translate('desktopShell.input')}</span> : null}
     </a>{menu(item.key, favorite)}
@@ -37,7 +37,7 @@ export function ActivityFamily({ root, item, members, favorites, openingKey, onO
   return <div className="desktop-activity-family">
     <div className="matter-thread-row desktop-activity-row desktop-activity-family-row" data-activity-key={root.key} data-opening={rootOpening || undefined} aria-busy={rootOpening || undefined}>
       <button type="button" className="desktop-activity-family-toggle" aria-expanded={expanded} aria-label={translate('workbench.agentThreads', { value1: root.title, value2: members.length })} onClick={() => setExpanded(current => !current)}>{expanded ? <ChevronDown size={11} aria-hidden /> : <ChevronRight size={11} aria-hidden />}</button>
-      <a href={appUrl(threadHref(root.id, root.deviceId))} aria-busy={rootOpening || undefined} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); if (rootOpening) return; onOpen(root.key); } }} title={root.title}>
+      <a href={appUrl(threadHref(root.id, root.deviceId))} aria-busy={rootOpening || undefined} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); if (rootOpening) return; onOpen(root.key); } }} data-thread-key={root.key} data-thread-title={root.title} data-thread-place={[item.deviceName, item.workspaceLabel].filter(Boolean).join(' · ')}>
         {rootOpening ? <span className="thread-opening-ring" role="img" aria-label={translate('workbench.openingThread')} /> : <StatusMark status={status} />}<span className="matter-thread-copy"><span>{root.title}</span></span><span className="desktop-activity-time">{members.length}</span>
       </a>{menu(root.key, favorites.has(root.key))}
     </div>

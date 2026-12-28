@@ -87,7 +87,7 @@
 .pd-chart-panel { min-width: 0; }
 .pd-chart-panel header { display: flex; align-items: center; gap: 6px; height: 30px; }
 .pd-chart-panel h3 { font-size: 11px; font-weight: 500; }
-.pd-chart-empty { display: flex; align-items: center; justify-content: center; height: 140px; color: var(--theme-fg-muted); font-size: 11px; }
+.pd-chart-empty { display: flex; align-items: center; justify-content: center; height: 140px; padding: 0 12px; color: var(--theme-fg-muted); font-size: 11px; text-align: center; }
 /* An empty list reads top to bottom: what is missing, why it matters, the first step. */
 .pd-empty { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 40px 16px; color: var(--theme-fg-muted); text-align: center; }
 .pd-empty h2 { font-size: 14px; font-weight: 600; color: var(--theme-fg); }
@@ -136,8 +136,8 @@
 .pd-pager button { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; border-radius: 6px; background: transparent; color: inherit; }
 .pd-pager button:disabled { opacity: .4; }
 @media (hover: hover) { .pd-pager button:hover:not(:disabled) { background: var(--theme-hover); } }
-.pd-table-empty .pd-link { margin-left: 8px; }
-.pd-link { padding: 0; border: 0; background: none; color: var(--theme-accent-solid); font: inherit; }
+.pd-link { position: relative; padding: 0; border: 0; background: none; color: var(--theme-accent-strong); font: inherit; }
+@media (pointer: coarse) { .pd-link::after { content: ''; position: absolute; inset: -14px -8px; } }
 .pd-web-page { height: 100%; min-height: 0; overflow: auto; background: var(--theme-bg); }
 
 .pd-header-actions .pd-add-device { min-height: 30px; padding: 0 10px; color: var(--theme-accent-solid-fg); }
@@ -330,9 +330,9 @@
 .pd-account-models[data-refreshing], .pd-usage-device.is-refreshing { opacity: 0.62; }
 .pd-usage-label .pd-updating-badge { vertical-align: middle; }
 .pd-loading-devices-note { margin: 8px 0 0; color: var(--theme-fg-muted); font-size: 11px; }
-.pd-usage-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 28px 16px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-panel); text-align: center; margin-top: 8px; }
-.pd-usage-empty strong { font-size: 12px; font-weight: 600; color: var(--theme-fg); }
-.pd-usage-empty p { font-size: 11px; color: var(--theme-fg-muted); }
+.pd-usage-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 28px 16px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-panel); text-align: center; margin-top: 8px; }
+.pd-usage-empty p { max-width: 46ch; font-size: 12.5px; line-height: 1.5; color: var(--theme-fg-muted); text-wrap: balance; }
+.pd-usage-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 
 /* Skeleton shapes reuse .product-skeleton from index.css. */
 .pd-skeleton-donut { display: block; width: 148px; height: 148px; margin: 0 auto; border-radius: 50%; mask: radial-gradient(farthest-side, transparent calc(100% - 22px), #000 calc(100% - 21px)); -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 22px), #000 calc(100% - 21px)); }

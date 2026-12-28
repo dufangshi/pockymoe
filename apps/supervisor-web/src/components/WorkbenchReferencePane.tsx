@@ -1,7 +1,7 @@
 import { useHandoffModelNames } from '../pages/useHandoffModelNames';
 import { TurnNotification } from './TurnNotification';
-import { useMemo } from 'react';
-import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
+import { useCallback, useMemo } from 'react';
+import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, permissionModeOf, promptHistoryFromTurns, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
 import { composerAgentLabel } from '../pages/threadAgentLabel';
 import { translate as t, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
@@ -13,12 +13,13 @@ import {
   fetchThreadTurnDetail,
   fetchWorkspaceFileTree,
   fetchLinkedFile,
-  fetchThreadContext, fetchThreadContextSteps,
+  fetchThreadContext, fetchThreadContextSteps, fetchThreadTurnOutline,
   relayModeActive,
 } from '../lib/api';
 import { filesConfinedToWorkspace } from '../lib/shareRules';
 import type { useWorkbenchReference } from '../pages/useWorkbenchReference';
 import { resolveThreadContextUsage } from '../pages/threadDetailModel';
+import { useThreadFileSearch } from '../pages/useThreadFileSearch';
 
 export function WorkbenchReferencePane({
   controller,
@@ -48,6 +49,7 @@ export function WorkbenchReferencePane({
     load: options => fetchThreadContext(threadId, options, controller.deviceId),
     loadSteps: () => fetchThreadContextSteps(threadId, controller.deviceId),
   } : null, [threadId, controller.canControl, controller.deviceId]);
+  const loadTurnOutline = useCallback(() => fetchThreadTurnOutline(threadId!, controller.deviceId), [threadId, controller.deviceId]);
   const relayReference = controller.deviceId !== 'local' && relayModeActive();
   const referenceWorkspaceAccess = !relayReference || controller.access?.kind === 'owner'
     ? 'write'
@@ -60,6 +62,7 @@ export function WorkbenchReferencePane({
     !relayReference || controller.access?.kind === 'owner' || canReadLinkedFiles(controller.access);
   const referenceConfined = filesConfinedToWorkspace(controller.access, relayReference);
   const referenceAccessPending = relayReference && !controller.accessReady;
+  const searchFiles = useThreadFileSearch({ threadId, deviceId: controller.deviceId, enabled: !referenceAccessPending && referenceWorkspaceAccess !== 'none' });
   const adapter = useMemo(
     () => ({
       getImageAssetUrl: ({
@@ -116,9 +119,13 @@ export function WorkbenchReferencePane({
             adapter={{
               ...(onQuoteScope ? { onQuoteScope } : {}),
               openThread: onOpenThread,
+              loadTurnOutline,
+              loadTurnPage: controller.loadTurnPage,
               sendPrompt: controller.send,
               ...(controller.canControl ? {
                 cancelPendingSteer: async (_threadId, queueId) => { await controller.cancelQueued(queueId); },
+                resumePendingPrompt: async (_threadId: string, queueId: string) => { await controller.resumeQueued(queueId); },
+                setUsageLimitResume: async (_threadId: string, resume: boolean) => { await controller.setLimitResume(resume); },
                 ...(controller.capabilities?.turns.steer ? { steerPendingPrompt: async (_threadId: string, queueId: string) => { await controller.steerQueued(queueId); } } : {}),
               } : {}),
             }}
@@ -131,7 +138,6 @@ export function WorkbenchReferencePane({
               liveItems: detail.liveItems ?? null,
               respondingRequestId: controller.respondingRequestId,
               ...(controller.canControl ? { onRespondToRequest: controller.respond } : {}),
-              answeredRequestNotes: detail.answeredRequestNotes ?? [],
               activityNotes: detail.activityNotes ?? [],
               onLoadEarlier: loadEarlier,
               loadingEarlier,
@@ -148,6 +154,7 @@ export function WorkbenchReferencePane({
               agentLabel: composerAgentLabel(detail.thread) ?? detail.thread.provider,
               reasoningEffort: detail.thread.reasoningEffort,
               collaborationMode: detail.thread.collaborationMode,
+              permissionMode: permissionModeOf(detail.thread),
               fastMode: detail.thread.fastMode ?? false,
               modelOptions: controller.models,
               contextUsage: resolveThreadContextUsage(detail),
@@ -166,6 +173,10 @@ export function WorkbenchReferencePane({
               draftPrompt: draft.prompt,
               draftAttachments: draft.attachments,
               onDraftChange,
+              onSearchFiles: searchFiles,
+              // A guest's own prompts need their account, which this pane does not know.
+              promptHistory: () => !relayReference || controller.access?.kind === 'owner' ? promptHistoryFromTurns(detail.turns) : [],
+              livePlan: detail.livePlan && detail.livePlan.turnId === detail.thread.activeTurnId ? detail.livePlan : null,
               canInterrupt: Boolean(controller.canControl && detail.thread.activeTurnId),
               ...(controller.canControl ? {
                 ...(onOpenHarness ? { onOpenHarness } : {}),

@@ -663,9 +663,10 @@ impl Supervisor {
         let by_session = self.threads_by_session()?;
         let live: HashSet<String> = self.live.lock().await.keys().cloned().collect();
         let queued: HashSet<String> = self.db.with(|conn| {
-            // Held CLI steers never deliver on their own; everything else will.
+            // Held CLI steers and paused messages never deliver on their own;
+            // everything else will.
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT thread_id FROM thread_pending_steers WHERE delivery<>'cli-steer'",
+                "SELECT DISTINCT thread_id FROM thread_pending_steers WHERE delivery NOT IN ('cli-steer','paused')",
             )?;
             let ids = stmt
                 .query_map([], |row| row.get::<_, String>(0))?

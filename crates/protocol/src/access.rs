@@ -385,6 +385,12 @@ pub fn access_allows(access: &EffectiveAccess, method: &str, path: &str) -> bool
         {
             return method == "GET" && linked_files_allowed(access);
         }
+        // File names below the thread's directory, for the composer's `@` list:
+        // only for a caller who may list the workspace's files. The device
+        // checks the directory as well (`file_search::search_files`).
+        if pathname == format!("/api/threads/{thread_id}/files/search") {
+            return method == "GET" && access.workspace_access != "none";
+        }
         return shared_thread_path_allowed(
             method,
             pathname,
@@ -551,7 +557,7 @@ pub fn shared_thread_path_allowed(
     match method {
         "PATCH" => matches!(suffix, "/goal" | "/settings"),
         "DELETE" => suffix == "/goal",
-        "PUT" => suffix == "/hooks",
+        "PUT" => matches!(suffix, "/hooks" | "/usage-limit"),
         "POST" => {
             if matches!(
                 suffix,
@@ -571,7 +577,7 @@ pub fn shared_thread_path_allowed(
             let parts: Vec<&str> = suffix.split('/').filter(|part| !part.is_empty()).collect();
             parts.len() == 3
                 && ((parts[0] == "requests" && parts[2] == "respond")
-                    || (parts[0] == "pending-steers" && parts[2] == "steer"))
+                    || (parts[0] == "pending-steers" && matches!(parts[2], "steer" | "resume")))
         }
         _ => false,
     }
@@ -1048,6 +1054,11 @@ mod tests {
         assert_eq!(access.workspace_id.as_deref(), Some("ws"));
         assert!(access_allows(&access, "GET", "/api/threads/t"));
         assert!(access_allows(&access, "GET", "/api/threads/t/summary"));
+        assert!(access_allows(
+            &access,
+            "GET",
+            "/api/threads/t/export-turns?view=outline"
+        ));
         assert!(!access_allows(&access, "POST", "/api/threads/t/prompt"));
         assert!(!access_allows(&access, "GET", "/api/threads/other"));
         let control = effective_access_from_rows_in(
@@ -1133,6 +1144,28 @@ mod tests {
             "GET",
             list
         ));
+    }
+
+    #[test]
+    fn file_names_of_a_thread_follow_the_workspace_file_access() {
+        let path = "/api/threads/root/files/search?q=cart&limit=20";
+        for thread_access in ["read", "control"] {
+            let mut access = shared("thread", thread_access, "none");
+            access.thread_id = Some("root".into());
+            assert!(!access_allows(&access, "GET", path));
+            for workspace_access in ["read", "write"] {
+                access.workspace_access = workspace_access.into();
+                assert!(access_allows(&access, "GET", path));
+                assert!(!access_allows(&access, "POST", path));
+                assert!(!access_allows(
+                    &access,
+                    "GET",
+                    "/api/threads/other/files/search?q="
+                ));
+                assert!(!access_allows(&access, "GET", "/api/threads/root/files"));
+            }
+        }
+        assert!(access_allows(&owner_access(), "GET", path));
     }
 
     #[test]

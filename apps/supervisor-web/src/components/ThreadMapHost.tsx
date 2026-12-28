@@ -76,13 +76,15 @@ export function mapDevice(
     const prices = memberStats.map(item => item.priceEstimate).filter((price): price is NonNullable<ThreadActivityDto['priceEstimate']> => Boolean(price));
     const lastActive = members.flatMap(member => [member.lastTurnStartedAt, member.lastTurnCompletedAt])
       .filter((at): at is string => Boolean(at)).sort().at(-1);
+    const asks = members.find(member => member.pendingRequest?.count)?.pendingRequest;
     return {
       key: `${key}:${thread.id}`,
       title: thread.title.trim() || translate('workbench.splitUntitled'),
       href: appUrl(threadHref(thread.id, deviceId)),
       agent,
       agentName: agent ? themeAgentName(threadAgentKey(thread) || thread.provider, agent) : undefined,
-      running: members.some(member => workbenchThreadStatus(member) === 'running'),
+      running: members.some(member => ['running', 'waiting'].includes(workbenchThreadStatus(member))),
+      ...(asks ? { needsInput: { kind: asks.kind === 'requestUserInput' ? 'input' as const : 'approval' as const } } : {}),
       turns: activity ? sum('turns') : null,
       activeMs: activity ? sum('activeMs') : null,
       totalMs: activity ? sum('totalMs') : null,

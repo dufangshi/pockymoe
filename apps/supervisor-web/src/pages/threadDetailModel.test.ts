@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { ApiError } from '../lib/api';
 import type { ContextInspectionSnapshotDto, ThreadDetailDto } from '../../../../packages/shared/src/index';
 import {
   compareThreadDetailFreshness,
   mergeMonotonicThreadDetail,
+  mergePendingRequests,
   mergeThreadContextUsage,
+  requestIsGone,
+  latestLivePlan,
 } from './threadDetailModel';
 
 const base = { availability: 'available' as const, remainingPercent: 90, tokensInContextWindow: 10, modelContextWindow: 100, updatedAt: '2026-11-01T00:00:00Z' };
@@ -14,6 +18,37 @@ it('keeps the last analysis through a plain usage update, and takes a newer one'
   expect(mergeThreadContextUsage(undefined, base)).toBe(base);
   const newer = { ...details, usedTokens: 9 };
   expect(mergeThreadContextUsage({ ...base, details }, { ...base, details: newer }).details).toBe(newer);
+});
+
+describe('what a thread waits for', () => {
+  const request = (id: string, second = 0) => ({ id, kind: 'permissionRequest', createdAt: `2026-12-27T00:00:0${second}Z`, questions: [] }) as unknown as ThreadDetailDto['pendingRequests'][number];
+  const ids = (list: ThreadDetailDto['pendingRequests']) => list.map((entry) => entry.id);
+
+  it('drops a request the Supervisor no longer lists, also when the event that settled it was missed', () => {
+    expect(ids(mergePendingRequests([request('old')], [request('now', 1)], new Set(), { arrivals: new Map([['old', 10]]), askedAt: 20 }))).toEqual(['now']);
+  });
+
+  it('keeps a request that arrived while the list was on its way, oldest first', () => {
+    const merged = mergePendingRequests([request('late', 2)], [request('first', 1)], new Set(), { arrivals: new Map([['late', 30]]), askedAt: 20 });
+    expect(ids(merged)).toEqual(['first', 'late']);
+  });
+
+  it('never brings back one that was just answered', () => {
+    expect(ids(mergePendingRequests([], [request('answered'), request('open')], new Set(['answered'])))).toEqual(['open']);
+  });
+
+  it('keeps what is there when nobody knows when the list was asked for', () => {
+    expect(ids(mergePendingRequests([request('a')], [], new Set()))).toEqual(['a']);
+  });
+
+  it('tells a settled request from an answer that failed', () => {
+    const error = (status: number, message: string) => new ApiError(status, { code: 'x', message } as never);
+    expect(requestIsGone(error(409, 'This request was already answered'))).toBe(true);
+    expect(requestIsGone(error(404, 'request not found'))).toBe(true);
+    expect(requestIsGone(error(404, 'thread not found'))).toBe(false);
+    expect(requestIsGone(error(502, 'offline'))).toBe(false);
+    expect(requestIsGone(new TypeError('Failed to fetch'))).toBe(false);
+  });
 });
 
 function makeDetail(overrides: {
@@ -166,5 +201,23 @@ describe('compareThreadDetailFreshness and mergeMonotonicThreadDetail', () => {
 
     const sameTimestampAuth = makeDetail({ updatedAt: '2026-11-01T00:20:00.000Z', totalTurnCount: 2 });
     expect(mergeMonotonicThreadDetail(before, sameTimestampAuth, { authoritative: true }).accepted).toBe(true);
+  });
+});
+
+describe('latestLivePlan', () => {
+  const plan = (turnId: string, updatedAt: string) => ({ turnId, explanation: null, plan: [{ step: 'a', status: 'pending' }], updatedAt });
+  const shown = plan('t1', '2026-12-28T10:00:05.000Z');
+
+  it('keeps the events\' plan of the running turn when the answer has none', () => {
+    expect(latestLivePlan(shown, null, 't1')).toBe(shown);
+    expect(latestLivePlan(shown, null, 't2')).toBeNull();
+    expect(latestLivePlan(shown, null, null)).toBeNull();
+  });
+
+  it('takes the answer unless a newer event was already shown', () => {
+    const older = plan('t1', '2026-12-28T10:00:01.000Z'), newer = plan('t1', '2026-12-28T10:00:09.000Z');
+    expect(latestLivePlan(null, older, 't1')).toBe(older);
+    expect(latestLivePlan(shown, older, 't1')).toBe(shown);
+    expect(latestLivePlan(shown, newer, 't1')).toBe(newer);
   });
 });

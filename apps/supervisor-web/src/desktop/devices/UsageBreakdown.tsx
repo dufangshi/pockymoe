@@ -579,7 +579,6 @@ export interface UsageBreakdownProps {
   granularity: SeriesGranularity;
   timeZone?: string;
   refreshing?: boolean;
-  onShowAll?(): void;
   renderMap?(data: { rows: UsageRow[]; threads: ThreadTreeNode[]; totalMetric: number }): ReactNode;
 }
 
@@ -627,7 +626,6 @@ export function UsageBreakdown({
   granularity,
   timeZone = 'UTC',
   refreshing = false,
-  onShowAll,
   renderMap,
 }: UsageBreakdownProps) {
   const { t, formatNumber } = useI18n();
@@ -802,9 +800,8 @@ export function UsageBreakdown({
         ? t('desktopDevices.priceUnknown')
         : total.tokenUnknown
           ? t('desktopDevices.unknownUsage')
-          : !donutItems.length
-            ? t('desktopDevices.noModels')
-            : null;
+          // No rows at all: the table beside the ring says why.
+          : null;
 
   const donutLegendItems: ChartLegendItem[] = useMemo(
     () => [...donutItems]
@@ -1250,11 +1247,8 @@ export function UsageBreakdown({
                       <td colSpan={colCount} className="pd-table-empty">
                         {query
                           ? t('desktopDevices.noMatchingRows')
-                          : t(total.unknown ? 'desktopDevices.usageNeedsUpdate' : total.turns ? 'desktopDevices.noModels' : 'desktopDevices.noUsage')}
-                        {!query && partial && !total.unknown ? <Info message={t('desktopDevices.usagePartial')} /> : null}
-                        {!query && total.unknown && range !== 'all' && onShowAll ? (
-                          <button type="button" className="pd-link" onClick={onShowAll}>{t('desktopDevices.usageShowAll')}</button>
-                        ) : null}
+                          : t('desktopDevices.usageNoRows', { count: total.turns, group: colNameLabel })}
+                        {!query && partial ? <Info message={t('desktopDevices.usagePartial')} /> : null}
                       </td>
                     </tr>
                   ) : null}

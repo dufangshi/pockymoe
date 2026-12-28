@@ -27,6 +27,8 @@ const host = vi.hoisted(() => ({ scoped: false }));
 const relay = vi.hoisted(() => ({ on: false, access: vi.fn() }));
 vi.mock('../../lib/relayRoutes', async original => ({ ...(await original<typeof import('../../lib/relayRoutes')>()), currentRelayDeviceIdFromPath: () => (relay.on ? 'dev' : null) }));
 vi.mock('../../lib/hostCapabilities', () => ({ useHostScope: () => host.scoped ? { kind:'treerAgent' } : null }));
+// jsdom has none; the effort slider measures itself.
+vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 let installed: boolean;
 const agent = (ready: boolean) => ({ id: 'codex', model: 'codex', displayName: 'OpenAI Codex', isDefault: true, selectionKind: 'agent', acpAgent: { availability: ready ? 'ready' : 'adapter_missing', serverCommand: 'codex-acp', installCommand: 'npm install fixture', statusMessage: 'Ready' } });
 beforeEach(() => {
@@ -38,6 +40,13 @@ beforeEach(() => {
   api.install.mockImplementation(async () => { installed = true; });
   api.create.mockResolvedValue({ id: 'created-thread' });
 });
+const chip = (name: string) => screen.findByRole('combobox', { name });
+/** Pick an option of a button in the row of options. */
+async function choose(name: string, option: string | RegExp) {
+  fireEvent.click(await chip(name));
+  fireEvent.click(await screen.findByRole('option', { name: option }));
+}
+const notice = () => screen.findByTestId('thread-create-agent-notice');
 function mount() {
   const onCreated = vi.fn();
   render(<MemoryRouter><ThreadCreateForm initialTitle="Keep my title" onCreated={onCreated} /></MemoryRouter>);
@@ -71,6 +80,21 @@ it('cancel leaves the adapter untouched; failed installation keeps the form and 
   fireEvent.click(screen.getByRole('button', { name: 'Retry installation' }));
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
   expect(api.install).toHaveBeenCalledTimes(2);
+});
+it('starts with full access, says so, and asks first only when chosen for this thread', async () => {
+  installed = true; const created = mount();
+  const create = await screen.findByRole('button', { name: /New thread/i });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: 'Permissions: Full access' }));
+  expect(screen.getByRole('menuitemradio', { name: /Full access/ })).toBeChecked();
+  expect(screen.getByText('Edits files and runs commands without asking')).toBeInTheDocument();
+  expect(screen.getByText(/asks before network access/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('menuitemradio', { name: /Ask first/ }));
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Permissions: Ask first' })).toBeInTheDocument();
+  fireEvent.click(create);
+  await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
+  expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ approvalMode: 'guarded' }));
 });
 it('a ready adapter creates directly without prompting or reinstalling', async () => {
   installed = true; const created = mount();
@@ -136,28 +160,20 @@ function protocolAgents(claude = 'ready', acpCodex = 'ready') {
     acpEntry('acp:codex', 'Codex', acpCodex, 'codex'), acpEntry('acp:claude', 'Claude Code', 'ready', 'claude'), acpEntry('opencode', 'OpenCode'),
   ]);
 }
-it('offers native Codex and Claude first and the ACP agents under one choice', async () => {
+it('lists native Codex and Claude first and the ACP agents under a heading', async () => {
   protocolAgents();
   const created = mount();
-  const group = await screen.findByRole('radiogroup', { name: 'Agent' });
-  expect(within(group).getAllByRole('radio').map(radio => radio.closest('label')?.textContent)).toEqual(['Codex', 'Claude Code', 'ACP agent']);
-  expect(within(group).getByRole('radio', { name: 'Codex' })).toBeChecked();
+  const picker = await chip('Agent');
+  expect(picker).toHaveTextContent('Codex');
   // Only ACP to choose as the harness: no separate harness control.
-  expect(screen.queryByRole('radiogroup', { name: 'Backend' })).toBeNull();
-  expect(screen.queryByRole('radiogroup', { name: 'ACP agent' })).toBeNull();
+  expect(screen.queryByRole('combobox', { name: 'Backend' })).toBeNull();
   await waitFor(() => expect(api.models).toHaveBeenCalledWith('acp', expect.objectContaining({ agentId: 'codex' })));
-  fireEvent.click(within(group).getByRole('radio', { name: 'ACP agent' }));
-  const list = screen.getByRole('radiogroup', { name: 'ACP agent' });
-  expect(within(list).getAllByRole('radio').map(radio => radio.closest('label')?.querySelector('.font-medium')?.textContent)).toEqual(['ACP · Codex', 'ACP · Claude Code', 'OpenCode']);
-  expect(within(list).getByRole('radio', { name: /ACP · Codex/ })).toBeChecked();
-  await waitFor(() => expect(api.models).toHaveBeenCalledWith('acp', expect.objectContaining({ agentId: 'acp:codex' })));
-  fireEvent.click(within(list).getByRole('radio', { name: /OpenCode/ }));
-  // Back to native and again to ACP: the ACP agent chosen last is kept.
-  fireEvent.click(within(group).getByRole('radio', { name: 'Claude Code' }));
-  expect(screen.queryByRole('radiogroup', { name: 'ACP agent' })).toBeNull();
-  fireEvent.click(within(group).getByRole('radio', { name: 'ACP agent' }));
-  expect(within(screen.getByRole('radiogroup', { name: 'ACP agent' })).getByRole('radio', { name: /OpenCode/ })).toBeChecked();
-  fireEvent.click(within(screen.getByRole('radiogroup', { name: 'ACP agent' })).getByRole('radio', { name: /ACP · Claude Code/ }));
+  fireEvent.click(picker);
+  const list = await screen.findByRole('listbox');
+  expect(within(list).getAllByRole('option').map(option => option.querySelector('.new-thread-option-name')?.textContent)).toEqual(['Codex', 'Claude Code', 'ACP · Codex', 'ACP · Claude Code', 'OpenCode']);
+  expect(within(list).getAllByRole('presentation').map(heading => heading.textContent)).toEqual(['ACP agent']);
+  fireEvent.click(within(list).getByRole('option', { name: 'ACP · Claude Code' }));
+  await waitFor(() => expect(api.models).toHaveBeenCalledWith('acp', expect.objectContaining({ agentId: 'acp:claude' })));
   const create = screen.getByRole('button', { name: /New thread/i });
   await waitFor(() => expect(create).toBeEnabled()); fireEvent.click(create);
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
@@ -168,9 +184,8 @@ it('offers only the agent list when the single-agent backends are the same agent
   api.backends.mockResolvedValue(['codex', 'claude', 'opencode', 'acp'].map(provider => ({ provider, displayName: provider, enabled: true, capabilities: { sessions: { resume: true }, turns: { start: true } }, installation: { installed: true }, status: {} })));
   protocolAgents();
   const created = mount();
-  const group = await screen.findByRole('radiogroup', { name: 'Agent' });
-  expect(within(group).getByRole('radio', { name: 'Codex' })).toBeChecked();
-  expect(screen.queryByRole('radiogroup', { name: 'Backend' })).toBeNull();
+  expect(await chip('Agent')).toHaveTextContent('Codex');
+  expect(screen.queryByRole('combobox', { name: 'Backend' })).toBeNull();
   const create = screen.getByRole('button', { name: /New thread/i });
   await waitFor(() => expect(create).toBeEnabled()); fireEvent.click(create);
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
@@ -179,16 +194,15 @@ it('offers only the agent list when the single-agent backends are the same agent
 it('creates native Codex by default and says why a native agent without its CLI cannot start', async () => {
   protocolAgents('base_missing');
   const created = mount();
-  const group = await screen.findByRole('radiogroup', { name: 'Agent' });
   await waitFor(() => expect(api.models).toHaveBeenCalled());
   const modelCalls = api.models.mock.calls.length;
-  fireEvent.click(within(group).getByRole('radio', { name: 'Claude Code' }));
+  await choose('Agent', /Claude Code Not installed/);
   expect(screen.getByRole('button', { name: /New thread/i })).toBeDisabled();
   expect(api.models).toHaveBeenCalledTimes(modelCalls);
-  fireEvent.click(screen.getByRole('button', { name: 'Why it is unavailable' }));
-  expect(within(await screen.findByRole('dialog', { name: 'Why it is unavailable' })).getByText('Base agent missing')).toBeVisible();
-  fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
-  fireEvent.click(within(group).getByRole('radio', { name: 'Codex' }));
+  // In words beside the options, not only a grey button.
+  expect(await notice()).toHaveTextContent('Claude Code cannot start yet: claude is not installed on this device.');
+  await choose('Agent', 'Codex');
+  expect(screen.queryByTestId('thread-create-agent-notice')).toBeNull();
   const create = screen.getByRole('button', { name: /New thread/i });
   await waitFor(() => expect(create).toBeEnabled()); fireEvent.click(create);
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
@@ -198,8 +212,9 @@ it('creates native Codex by default and says why a native agent without its CLI 
 it('asks to install the adapter only for an ACP variant', async () => {
   protocolAgents('ready', 'adapter_missing');
   mount();
-  fireEvent.click(within(await screen.findByRole('radiogroup', { name: 'Agent' })).getByRole('radio', { name: 'ACP agent' }));
-  fireEvent.click(within(screen.getByRole('radiogroup', { name: 'ACP agent' })).getByRole('radio', { name: /ACP · Codex/ }));
+  await choose('Agent', /ACP · Codex/);
+  expect(await notice()).toHaveTextContent('ACP · Codex still needs its adapter.');
+  expect(within(await notice()).getByRole('button', { name: 'Install adapter' })).toBeEnabled();
   const create = screen.getByRole('button', { name: /New thread/i });
   await waitFor(() => expect(create).toBeEnabled()); fireEvent.click(create);
   expect(await screen.findByRole('dialog')).toBeVisible();
@@ -212,14 +227,14 @@ it('creates a thread in its own worktree with a branch and base, retried with th
   const created = mount();
   const create = await screen.findByRole('button', { name: /New thread/i });
   await waitFor(() => expect(create).toBeEnabled());
-  const toggle = screen.getByRole('switch', { name: 'New worktree' });
-  expect(screen.queryByLabelText('Branch')).toBeNull();
-  fireEvent.click(toggle);
+  // Which branch it starts from is asked only for a new worktree.
+  expect(screen.queryByLabelText('New branch')).toBeNull(); expect(screen.queryByLabelText('From')).toBeNull();
+  await choose('Where it works', /New worktree/);
   // Where it goes, from the title, before anything is created.
-  expect(toggle.closest('.thread-create-worktree')!.textContent).toContain('/project-a.worktrees/keep-my-title');
-  expect(screen.getByLabelText('Branch')).toHaveAttribute('placeholder', 'agent/keep-my-title');
-  fireEvent.change(screen.getByLabelText('Branch'), { target: { value: 'feature/x' } });
-  fireEvent.change(screen.getByLabelText('Base'), { target: { value: 'main~1' } });
+  expect(document.querySelector('form')!.textContent).toContain('/project-a.worktrees/keep-my-title');
+  expect(screen.getByLabelText('New branch')).toHaveAttribute('placeholder', 'agent/keep-my-title');
+  fireEvent.change(screen.getByLabelText('New branch'), { target: { value: 'feature/x' } });
+  fireEvent.change(screen.getByLabelText('From'), { target: { value: 'main~1' } });
   fireEvent.click(create);
   expect(await screen.findByRole('alert')).toHaveTextContent('network blip');
   fireEvent.click(create);
@@ -237,7 +252,7 @@ it('keeps a worktree thread whose setup failed, says why and opens it on request
   const created = mount();
   const create = await screen.findByRole('button', { name: /New thread/i });
   await waitFor(() => expect(create).toBeEnabled());
-  fireEvent.click(screen.getByRole('switch', { name: 'New worktree' }));
+  await choose('Where it works', /New worktree/);
   fireEvent.click(create);
   expect(await screen.findByRole('alert')).toHaveTextContent('The worktree is ready but the repository setup failed');
   expect(created).not.toHaveBeenCalled();
@@ -249,7 +264,8 @@ it('keeps a worktree thread whose setup failed, says why and opens it on request
 it('offers no worktree to a host-scoped form', async () => {
   host.scoped = true; installed = true; mount();
   await screen.findByRole('button', { name: /New thread/i });
-  expect(screen.queryByRole('switch', { name: 'New worktree' })).toBeNull();
+  await chip('Agent');
+  expect(screen.queryByRole('combobox', { name: 'Where it works' })).toBeNull();
 });
 it('marks an agent that needs a sign-in, says how, and opens the sign-in window', async () => {
   const signInMessage = 'Sign-in required: GitHub Copilot CLI is not signed in. To use it, run `copilot login --device-code` in a terminal on this machine, then try again.';
@@ -260,15 +276,12 @@ it('marks an agent that needs a sign-in, says how, and opens the sign-in window'
   ];
   api.agents.mockResolvedValue(signedOut);
   mount();
-  const copilot = (await screen.findByText('GitHub Copilot CLI')).closest('label')!;
-  expect(copilot).toHaveTextContent('Sign-in needed');
-  expect(copilot).toHaveTextContent('Sign in here: this opens a terminal on the device that runs copilot login --device-code.');
-  expect(within(copilot).getByRole('radio')).toBeEnabled();
-  const gemini = screen.getByText('Gemini CLI').closest('label')!;
-  expect(gemini).toHaveTextContent('Sign in with the agent\'s own command-line tool on this device, then try again.');
-  // Only an agent with a sign-in command gets the button.
-  expect(screen.getAllByRole('button', { name: /^Sign in to / })).toHaveLength(1);
-  expect(screen.getByText('OpenAI Codex').closest('label')).not.toHaveTextContent('Sign-in needed');
+  await choose('Agent', /Gemini CLI Sign-in needed/);
+  // Without a sign-in command there is no button, only how to do it.
+  expect(await notice()).toHaveTextContent("Gemini CLI is not signed in.Sign in with the agent's own command-line tool on this device, then try again.");
+  expect(screen.queryByRole('button', { name: /^Sign in to / })).toBeNull();
+  await choose('Agent', /GitHub Copilot CLI Sign-in needed/);
+  expect(await notice()).toHaveTextContent('GitHub Copilot CLI is not signed in.');
   const agentsBefore = api.agents.mock.calls.length;
   fireEvent.click(screen.getByRole('button', { name: 'Sign in to GitHub Copilot CLI' }));
   const window = await screen.findByRole('dialog', { name: 'Sign in to GitHub Copilot CLI' });
@@ -283,8 +296,8 @@ it('a scoped agent interface explains the sign-in but cannot open a terminal', a
   host.scoped = true;
   api.agents.mockResolvedValue([agent(true), { ...agent(true), id: 'copilot', model: 'copilot', displayName: 'GitHub Copilot CLI', isDefault: false, acpAgent: { ...agent(true).acpAgent, connectionStatus: 'sign_in_required', signInCommand: 'copilot login --device-code', statusMessage: 'Sign-in required: x' } }]);
   mount();
-  const copilot = (await screen.findByText('GitHub Copilot CLI')).closest('label')!;
-  expect(copilot).toHaveTextContent('Run copilot login --device-code in a terminal on this device to sign in, then try again.');
+  await choose('Agent', /GitHub Copilot CLI/);
+  expect(await notice()).toHaveTextContent('Run copilot login --device-code in a terminal on this device to sign in, then try again.');
   expect(screen.queryByRole('button', { name: /^Sign in to / })).toBeNull();
 });
 describe('a recipient with their own sign-ins (docs/device-profiles.md#launching)', () => {
@@ -307,46 +320,57 @@ it('draws no harness until it knows who reads the form, then hides what a holder
   api.agents.mockImplementation(async () => [agent(true), { ...agent(true), id: 'cursor', model: 'cursor', displayName: 'Cursor', isDefault: false }]);
   mount();
   expect(await screen.findByTestId('thread-create-agents-loading')).toBeInTheDocument();
-  expect(screen.queryByText('Cursor')).toBeNull();
-  expect(screen.queryByText('OpenAI Codex')).toBeNull();
+  expect(screen.queryByRole('combobox', { name: 'Agent' })).toBeNull();
   await act(async () => { answer({ kind: 'shared', ownProfile: true, threadAccess: 'control', workspaceAccess: 'write', shareId: null, workspaceId: null }); });
-  expect(await screen.findByText('OpenAI Codex')).toBeInTheDocument();
-  expect(screen.queryByText('Cursor')).toBeNull();
+  fireEvent.click(await chip('Agent'));
+  expect((await screen.findAllByRole('option')).map(option => option.textContent)).toEqual([expect.stringContaining('OpenAI Codex')]);
   expect(screen.queryByTestId('thread-create-agents-loading')).toBeNull();
 });
-it('marks an agent that needs a sign-in, says how, and opens the sign-in window', async () => {
-  const signInMessage = 'Sign-in required: GitHub Copilot CLI is not signed in. To use it, run `copilot login --device-code` in a terminal on this machine, then try again.';
-  const signedOut = [
-    agent(true),
-    { ...agent(true), id: 'copilot', model: 'copilot', displayName: 'GitHub Copilot CLI', isDefault: false, acpAgent: { ...agent(true).acpAgent, transport: 'native', serverCommand: 'copilot --acp', connectionStatus: 'sign_in_required', signInCommand: 'copilot login --device-code', statusMessage: signInMessage } },
-    { ...agent(true), id: 'gemini', model: 'gemini', displayName: 'Gemini CLI', isDefault: false, acpAgent: { ...agent(true).acpAgent, transport: 'native', serverCommand: 'gemini --acp', connectionStatus: 'sign_in_required', signInCommand: null, statusMessage: 'Sign-in required: Gemini CLI is not signed in.' } },
-  ];
-  api.agents.mockResolvedValue(signedOut);
-  mount();
-  const copilot = (await screen.findByText('GitHub Copilot CLI')).closest('label')!;
-  expect(copilot).toHaveTextContent('Sign-in needed');
-  expect(copilot).toHaveTextContent('Sign in here: this opens a terminal on the device that runs copilot login --device-code.');
-  expect(within(copilot).getByRole('radio')).toBeEnabled();
-  const gemini = screen.getByText('Gemini CLI').closest('label')!;
-  expect(gemini).toHaveTextContent('Sign in with the agent\'s own command-line tool on this device, then try again.');
-  // Only an agent with a sign-in command gets the button.
-  expect(screen.getAllByRole('button', { name: /^Sign in to / })).toHaveLength(1);
-  expect(screen.getByText('OpenAI Codex').closest('label')).not.toHaveTextContent('Sign-in needed');
-  const agentsBefore = api.agents.mock.calls.length;
-  fireEvent.click(screen.getByRole('button', { name: 'Sign in to GitHub Copilot CLI' }));
-  const window = await screen.findByRole('dialog', { name: 'Sign in to GitHub Copilot CLI' });
-  expect(window).toHaveAttribute('data-agent', 'copilot');
-  expect(window).toHaveAttribute('data-device', 'null');
-  fireEvent.click(within(window).getByRole('button', { name: 'Close sign-in' }));
-  // Closing the window shows the refreshed state.
-  await waitFor(() => expect(api.agents.mock.calls.length).toBeGreaterThan(agentsBefore));
-  expect(screen.queryByRole('dialog', { name: /Sign in to/ })).toBeNull();
+it('says that a signed-in agent returned no models, and reads them again', async () => {
+  installed = true; api.models.mockResolvedValue([]); mount();
+  expect(await notice()).toHaveTextContent('OpenAI Codex returned no models.');
+  expect(screen.getByRole('button', { name: /New thread/i })).toBeDisabled();
+  api.models.mockResolvedValue([{ id: 'model-a', model: 'model-a', displayName: 'Model A', isDefault: true, supportedReasoningEfforts: [], defaultReasoningEffort: null }]);
+  fireEvent.click(within(await notice()).getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: /New thread/i })).toBeEnabled());
+  expect(screen.queryByTestId('thread-create-agent-notice')).toBeNull();
 });
-it('a scoped agent interface explains the sign-in but cannot open a terminal', async () => {
-  host.scoped = true;
-  api.agents.mockResolvedValue([agent(true), { ...agent(true), id: 'copilot', model: 'copilot', displayName: 'GitHub Copilot CLI', isDefault: false, acpAgent: { ...agent(true).acpAgent, connectionStatus: 'sign_in_required', signInCommand: 'copilot login --device-code', statusMessage: 'Sign-in required: x' } }]);
+it('shows the default agent with what it needs when none can start', async () => {
+  protocolAgents('base_missing', 'base_missing');
+  api.agents.mockResolvedValue([nativeEntry('codex', 'Codex', 'base_missing'), nativeEntry('claude', 'Claude Code', 'base_missing')]);
   mount();
-  const copilot = (await screen.findByText('GitHub Copilot CLI')).closest('label')!;
-  expect(copilot).toHaveTextContent('Run copilot login --device-code in a terminal on this device to sign in, then try again.');
-  expect(screen.queryByRole('button', { name: /^Sign in to / })).toBeNull();
+  expect(await notice()).toHaveTextContent('Codex cannot start yet: codex is not installed on this device.');
+  expect(await chip('Agent')).toHaveTextContent('Codex');
+});
+it('picks a model and its effort in the composer\'s picker', async () => {
+  installed = true;
+  const efforts = ['low', 'high'].map(reasoningEffort => ({ reasoningEffort, description: '' }));
+  api.models.mockResolvedValue([
+    { id: 'a', model: 'model-a', displayName: 'Model A', isDefault: true, supportedReasoningEfforts: efforts, defaultReasoningEffort: 'low' },
+    { id: 'b', model: 'model-b', displayName: 'Model B', isDefault: false, supportedReasoningEfforts: efforts, defaultReasoningEffort: 'high' },
+  ]);
+  const created = mount();
+  const model = await screen.findByTestId('model-chip');
+  await waitFor(() => expect(model).toHaveTextContent('Model A'));
+  fireEvent.click(model);
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: /Model B/ }));
+  // Esc closes the picker alone and returns to its button.
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+  expect(model).toHaveFocus();
+  fireEvent.click(screen.getByRole('button', { name: /New thread/i }));
+  await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
+  expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ model: 'model-b', reasoningEffort: 'high' }));
+});
+it('puts the prompt first, five lines high and focused, and the title under More', async () => {
+  installed = true; render(<MemoryRouter><ThreadCreateForm onCreated={vi.fn()} /></MemoryRouter>);
+  const prompt = screen.getByLabelText(/First prompt/);
+  expect(prompt).toHaveFocus();
+  expect(prompt).toHaveAttribute('rows', '5');
+  // Writing starts while the device still answers.
+  fireEvent.change(prompt, { target: { value: 'Fix it' } });
+  expect(await screen.findByRole('button', { name: 'Create and send' })).toBeInTheDocument();
+  expect(screen.getByLabelText('Title')).not.toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'More' }));
+  expect(screen.getByLabelText('Title')).toBeVisible();
 });

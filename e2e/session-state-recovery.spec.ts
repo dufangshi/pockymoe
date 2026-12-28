@@ -23,6 +23,9 @@ test('ACP live state repairs a stale snapshot and queued composer input survives
     try {
       // The fixture exists only in the explicitly isolated Playwright database.
       expect(db.prepare('SELECT id FROM threads WHERE id=?').get(id)).toBeTruthy();
+      // The history triggers call the Supervisor's search functions.
+      db.function('search_body', { deterministic: true }, (text: unknown) => (text as string | null) ?? '');
+      db.function('search_fold', { deterministic: true }, (text: unknown) => ((text as string | null) ?? '').toLowerCase());
       db.prepare("UPDATE threads SET status='interrupted',last_error='stale fixture' WHERE id=?").run(id);
       db.prepare("UPDATE thread_turns SET status='interrupted',completed_at='stale' WHERE thread_id=?").run(id);
     } finally {db.close();}

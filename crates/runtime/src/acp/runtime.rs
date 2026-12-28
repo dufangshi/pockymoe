@@ -33,9 +33,10 @@ use super::catalog::{
 };
 use super::mapper::{MappedUpdate, TurnMapper};
 use super::modes::{
-    parse_available_modes, parse_permission_choices, permission_description, permission_questions,
-    permission_title, resolve_mode, resolve_mode_config_value, select_permission_option,
-    PermissionChoice, ProductSessionPolicy, SessionMode,
+    parse_available_modes, parse_permission_choices, permission_description, permission_operation,
+    permission_questions, permission_title, policy_permission_option, resolve_mode,
+    resolve_mode_config_value, select_permission_option, PermissionChoice, ProductSessionPolicy,
+    SessionMode,
 };
 use super::prompt::build_prompt_blocks;
 use super::rpc::{parse_spawn_command, AcpProcess};
@@ -52,6 +53,10 @@ use release::LoadRecord;
 #[cfg(all(test, unix))]
 #[path = "release_tests.rs"]
 mod release_tests;
+
+#[cfg(all(test, unix))]
+#[path = "permission_tests.rs"]
+mod permission_tests;
 
 #[cfg(all(test, unix))]
 #[path = "completion_tests.rs"]
@@ -3245,6 +3250,7 @@ impl AgentRuntime for AcpRuntime {
                     cancel_sent = true;
                     cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                     let _ = process.notify("session/cancel", json!({ "sessionId": session_id })).await;
+                    withdraw_requests(&self.inner, &input.thread_id, &input.turn_id).await;
                 }
                 _ = tokio::time::sleep_until(cancel_deadline), if cancel_sent && (!prompt_done || pending_prompts > 0) => {
                     // Never reuse a session while its previous prompt may still be
@@ -3815,6 +3821,7 @@ impl AgentRuntime for AcpRuntime {
     }
 
     async fn interrupt(&self, session_id: &str, turn_id: &str) -> Result<()> {
+        let asking;
         let goal_bridge = {
             let sessions = self.inner.sessions.lock().await;
             let Some(live) = sessions.get(session_id) else {
@@ -3830,6 +3837,7 @@ impl AgentRuntime for AcpRuntime {
             live.process
                 .notify("session/cancel", json!({ "sessionId": live.session_id }))
                 .await?;
+            asking = live.active.as_ref().map(|active| active.thread_id.clone());
             live.dsh
                 .clone()
                 .filter(|_| {
@@ -3839,6 +3847,9 @@ impl AgentRuntime for AcpRuntime {
                 })
                 .map(|bridge| (bridge, live.session_id.clone()))
         };
+        if let Some(thread_id) = asking {
+            withdraw_requests(&self.inner, &thread_id, turn_id).await;
+        }
         // Cancel stops the running round; pausing keeps the goal from re-arming.
         if let Some((bridge, raw_session)) = goal_bridge {
             pause_dsh_goal(&bridge, &raw_session).await;
@@ -3875,17 +3886,16 @@ impl AgentRuntime for AcpRuntime {
                     .find_map(|v| v["answers"].as_array()?.first()?.as_str())
             });
         let answer = selected.or(answer);
-        if let Some(pending) = self
+        let pending = self
             .inner
             .pending_permissions
             .lock()
             .await
             .remove(request_id)
-        {
-            let option = select_permission_option(&pending.options, allow, answer)
-                .unwrap_or_else(|| "cancelled".into());
-            let _ = pending.tx.send(option);
-        }
+            .ok_or_else(|| anyhow!(crate::actor::REQUEST_GONE))?;
+        let option = select_permission_option(&pending.options, allow, answer)
+            .unwrap_or_else(|| "cancelled".into());
+        let _ = pending.tx.send(option);
         for list in self.inner.pending_dtos.lock().await.values_mut() {
             list.retain(|item| item.id != request_id);
         }
@@ -5167,16 +5177,49 @@ async fn next_dsh_event(
     }
 }
 
+/// Whether a turn is still the one its session runs.
+async fn turn_active(inner: &Inner, thread_id: &str, turn_id: &str) -> bool {
+    inner.sessions.lock().await.values().any(|session| {
+        session
+            .active
+            .as_ref()
+            .is_some_and(|active| active.thread_id == thread_id && active.turn_id == turn_id)
+    })
+}
+
+/// A cancelled turn answers what it was still asking: ACP wants every open
+/// permission request resolved as cancelled, and nobody can answer it any more.
+async fn withdraw_requests(inner: &Inner, thread_id: &str, turn_id: &str) {
+    let ids: Vec<String> = inner
+        .pending_dtos
+        .lock()
+        .await
+        .get(thread_id)
+        .into_iter()
+        .flatten()
+        .filter(|request| request.turn_id.as_deref() == Some(turn_id))
+        .map(|request| request.id.clone())
+        .collect();
+    for id in ids {
+        // Dropping the sender resolves the wait as unanswered.
+        inner.pending_permissions.lock().await.remove(&id);
+        inner.pending_inputs.lock().await.remove(&id);
+    }
+}
+
 /// Show an ACP-shaped permission request in the active turn and wait for the
-/// user's option (None when cancelled, timed out or no turn can show it).
+/// user's option. There is no time limit: a person may be away for hours, and
+/// a silent refusal would let the agent go on as if they had said no. None when
+/// the turn is cancelled or over, or when no turn can show the request.
 async fn ask_permission(
     inner: &Inner,
     active: &Option<(String, String, EventBus)>,
     request_id: &str,
     params: &Value,
 ) -> Option<String> {
+    let (thread_id, turn_id, bus) = active.as_ref()?;
     let choices = parse_permission_choices(params);
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
     inner.pending_permissions.lock().await.insert(
         request_id.to_string(),
         PendingPermission {
@@ -5185,53 +5228,56 @@ async fn ask_permission(
         },
     );
     let title = permission_title(params);
-    if let Some((thread_id, turn_id, bus)) = active {
-        let dto = ThreadActionRequestDto {
-            id: request_id.to_string(),
-            kind: "permissionRequest".into(),
-            title: title.clone(),
-            description: permission_description(params),
-            turn_id: Some(turn_id.clone()),
-            item_id: params
-                .pointer("/toolCall/toolCallId")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            created_at: now_rfc3339(),
-            questions: permission_questions(&title, &choices),
-        };
-        inner
-            .pending_dtos
-            .lock()
-            .await
-            .entry(thread_id.clone())
-            .or_default()
-            .push(dto.clone());
-        bus.emit(ThreadEventEnvelope {
-            event_type: pockymoe_protocol::ThreadEventType::ThreadRequestCreated,
-            thread_id: thread_id.clone(),
-            timestamp: now_rfc3339(),
-            payload: json!({ "request": dto }),
-        });
-    }
-    let selected = tokio::time::timeout(Duration::from_secs(300), rx)
+    let dto = ThreadActionRequestDto {
+        id: request_id.to_string(),
+        kind: "permissionRequest".into(),
+        title: title.clone(),
+        description: permission_description(params),
+        turn_id: Some(turn_id.clone()),
+        item_id: params
+            .pointer("/toolCall/toolCallId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        created_at: now_rfc3339(),
+        questions: permission_questions(&title, &choices),
+        accepts_message: true,
+        operation: Some(permission_operation(params).into()),
+    };
+    inner
+        .pending_dtos
+        .lock()
         .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|option| option != "cancelled");
-    // Include timeout/cancellation, not just replies through HTTP. The
-    // LLM clock and question UI must not remain paused after resolution.
-    inner.pending_permissions.lock().await.remove(request_id);
-    if let Some((thread_id, turn_id, bus)) = active {
-        if let Some(list) = inner.pending_dtos.lock().await.get_mut(thread_id) {
-            list.retain(|request| request.id != request_id);
+        .entry(thread_id.clone())
+        .or_default()
+        .push(dto.clone());
+    bus.emit(ThreadEventEnvelope {
+        event_type: pockymoe_protocol::ThreadEventType::ThreadRequestCreated,
+        thread_id: thread_id.clone(),
+        timestamp: now_rfc3339(),
+        payload: json!({ "request": dto }),
+    });
+    let selected = loop {
+        tokio::select! {
+            option = &mut rx => break option.ok().filter(|option| option != "cancelled"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if !turn_active(inner, thread_id, turn_id).await {
+                    break None;
+                }
+            }
         }
-        bus.emit(ThreadEventEnvelope {
-            event_type: pockymoe_protocol::ThreadEventType::ThreadRequestResolved,
-            thread_id: thread_id.clone(),
-            timestamp: now_rfc3339(),
-            payload: json!({"requestId":request_id,"turnId":turn_id}),
-        });
+    };
+    // Include cancellation, not just replies through HTTP. The LLM clock and
+    // question UI must not remain paused after resolution.
+    inner.pending_permissions.lock().await.remove(request_id);
+    if let Some(list) = inner.pending_dtos.lock().await.get_mut(thread_id) {
+        list.retain(|request| request.id != request_id);
     }
+    bus.emit(ThreadEventEnvelope {
+        event_type: pockymoe_protocol::ThreadEventType::ThreadRequestResolved,
+        thread_id: thread_id.clone(),
+        timestamp: now_rfc3339(),
+        payload: json!({"requestId":request_id,"turnId":turn_id}),
+    });
     selected
 }
 
@@ -5361,9 +5407,9 @@ async fn handle_agent_request_unscoped(
             emit_request_resolved(active, &request_id);
         }
         "session/request_permission" => {
-            let choices = parse_permission_choices(&params);
             if policy.auto_approve() {
-                if let Some(option) = select_permission_option(&choices, true, None) {
+                let choices = parse_permission_choices(&params);
+                if let Some(option) = policy_permission_option(&choices) {
                     process
                         .respond(
                             req_id,
@@ -5539,6 +5585,10 @@ async fn ask_user(
     deadline: Option<std::time::Instant>,
 ) -> Value {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let description = params["message"]
+        .as_str()
+        .filter(|message| !questions.iter().any(|q| q["question"] == *message))
+        .map(str::to_owned);
     inner
         .pending_inputs
         .lock()
@@ -5548,11 +5598,14 @@ async fn ask_user(
         id: request_id.to_string(),
         kind: "requestUserInput".into(),
         title: "Question".into(),
-        description: None,
+        // A form's own words, unless its only question already says them.
+        description,
         turn_id: Some(turn_id.clone()),
         item_id,
         created_at: now_rfc3339(),
         questions,
+        accepts_message: true,
+        operation: None,
     };
     inner
         .pending_dtos
@@ -5578,8 +5631,7 @@ async fn ask_user(
         tokio::select! {
             reply = &mut rx => break reply.unwrap_or_else(|_| empty()),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                let still_active = inner.sessions.lock().await.values().any(|session|session.active.as_ref().is_some_and(|a|a.thread_id == *thread_id && a.turn_id == *turn_id));
-                if !still_active || deadline.is_some_and(|end| std::time::Instant::now() >= end) {break empty();}
+                if !turn_active(inner, thread_id, turn_id).await || deadline.is_some_and(|end| std::time::Instant::now() >= end) {break empty();}
             }
         }
     };

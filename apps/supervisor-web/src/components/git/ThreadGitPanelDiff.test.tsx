@@ -135,6 +135,17 @@ describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
     expect(add).toHaveBeenCalledWith(`Git diff · src/b.ts\n\n${PATCH_B}`);
   });
 
+  it('goes back to the uncommitted changes when they are asked for, from any other view', async () => {
+    vi.mocked(git.fetchThreadGitDiff).mockResolvedValue({ workingCopyId: 'wc-1', area: 'worktree', patch: PATCH_A, truncated: false });
+    const view = render(<ThreadGitPanel threadId="t1" canWrite />);
+    await waitFor(() => expect(document.querySelector('.thread-git-file-item')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'History' }));
+    await waitFor(() => expect(document.querySelector('.thread-git-file-item')).toBeNull());
+    view.rerender(<ThreadGitPanel threadId="t1" canWrite deliveryTarget={{ path: '' }} />);
+    await waitFor(() => expect(document.querySelectorAll('.thread-git-file-item')).toHaveLength(2));
+    expect(document.querySelector('.thread-git-panel')!.hasAttribute('data-opened')).toBe(false);
+  });
+
   it('clears the previous file and shows loading text when switching files, while keeping same-file ignore-whitespace refreshes inline (G2-12, G1-17)', async () => {
     const slowFileB = pending<git.GitDiff>();
     const slowWsDiff = pending<git.GitDiff>();

@@ -328,6 +328,11 @@
   background: var(--ws-content-panel);
   color: var(--ws-content-fg);
   box-shadow: var(--theme-shadow);
+  --theme-panel: var(--ws-content-panel);
+  --theme-fg: var(--ws-content-fg);
+  --theme-fg-muted: var(--ws-content-muted);
+  --theme-hover: var(--ws-content-hover);
+  --theme-border: var(--ws-content-border);
 }
 :theme .workbench-search-dropdown > p { margin: 4px 8px 6px; font-size: 11px; color: var(--ws-content-muted); }
 /* "0 matches" repeats the empty message; keep it for screen readers only. */
@@ -339,25 +344,7 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
-/* Result rows are full-width, not the chrome's round icon buttons. */
-:theme .thread-ui-shell .matter-workbench .matter-topbar .workbench-search-results > button {
-  display: block;
-  width: 100%;
-  height: auto;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--ws-content-fg);
-  font-size: 13px;
-  line-height: 1.5;
-  text-align: left;
-}
-:theme .thread-ui-shell .matter-workbench .matter-topbar .workbench-search-results > :is(button:active, button[aria-selected='true']) { background: var(--ws-content-hover); }
-@media (hover: hover) {
-  :theme .thread-ui-shell .matter-workbench .matter-topbar .workbench-search-results > :is(button:hover, button[aria-selected='true']) { background: var(--ws-content-hover); }
-}
-:theme .thread-ui-shell .matter-workbench .matter-topbar .workbench-search-results > button + button { margin-top: 2px; }
+:theme .thread-ui-shell .matter-workbench .workbench-search-results button { border-radius: 10px; }
 :theme .workbench-search-results strong {
   font-family: var(--plum-display);
   font-size: 11px;
