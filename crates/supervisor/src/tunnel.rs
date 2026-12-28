@@ -344,6 +344,7 @@ async fn run_connected_tunnel_with_deadline(
                                 device_id: id.into(),
                                 device_name: message["deviceName"].as_str().unwrap_or("").into(),
                                 port_preview_base_url: message["portPreviewBaseUrl"].as_str().map(str::to_owned),
+                                preview_sharing: message["previewSharing"] == true,
                                 public_base_url: message["publicBaseUrl"].as_str().map(str::to_owned),
                                 owner_name: message["ownerName"].as_str().map(|n| n.chars().take(100).collect()),
                             });
@@ -655,7 +656,7 @@ fn handle_message(
                 if mappings_changed {
                     // Announce the committed permission before returning the API
                     // result, so the owner's immediate Open request can resolve it.
-                    let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)}));
+                    let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::catalog(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)}));
                 }
                 let _ = outgoing.send(json!({
                     "type": "relay.response",
@@ -857,7 +858,7 @@ fn close_unauthorized_clients(
             false
         }
     });
-    let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::snapshot(state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(state)}));
+    let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::catalog(state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(state)}));
 }
 
 #[cfg(test)]

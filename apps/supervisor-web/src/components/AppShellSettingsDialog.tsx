@@ -10,6 +10,7 @@ import { RuntimeManagement } from './RuntimeManagement';
 import { LocalPasscodeSettings } from './LocalPasscodeSettings';
 import { UpstreamsSettings } from './UpstreamsSettings';
 import { ThreadTemplatesSettings } from './ThreadTemplatesSettings';
+import { PortMappingsControl } from './PortMappingsControl';
 import { HarnessResourceSettings } from './HarnessResourceSettings';
 import { DokploySettings } from './DokploySettings';
 import { environmentText } from '../lib/environmentI18n';
@@ -19,7 +20,7 @@ import { TourSettingsEntry } from './onboarding/TourProvider';
 import { ThemePresetSettings } from './ThemePresetSettings';
 import { useThemeRegistry } from '../lib/themePacks';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useHostScope } from '../lib/hostCapabilities';
+import { HostFeatureGate, useHostScope } from '../lib/hostCapabilities';
 import { fetchStorageOverview, relayModeActive } from '../lib/api';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import {
@@ -304,7 +305,7 @@ export function AppShellSettingsDialog({
 const DEVICE_PAGE_SECTIONS = ['device', 'harnesses', 'sourceControl', 'upstreams', 'templates', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'];
 
 /** Every section that belongs to the device settings window in Relay mode. */
-export const DEVICE_SETTINGS_SECTIONS = new Set(['general', ...DEVICE_PAGE_SECTIONS]);
+export const DEVICE_SETTINGS_SECTIONS = new Set(['general', 'ports', ...DEVICE_PAGE_SECTIONS]);
 
 /** Plugin settings open from the gear on their row in Plugins, not as top-level tabs.
  * A host scope (Treer Agent UI) gets Preferences and Device, which there holds only
@@ -353,6 +354,7 @@ export function deviceSettingsSections(deviceId: string, general: ReactNode): Se
   return [
     { id: 'general', label: translate('devices.settingsGeneral'), description: translate('devices.settingsGeneralDescription'), content: general },
     { ...byId('device'), content: <AppShellSettingsDialog key={deviceId} embedded section="device" deviceId={deviceId} /> },
+    { id: 'ports', label: translate('devices.portMappings'), description: preferencesText('portsHint'), content: <HostFeatureGate feature="previews"><PortMappingsControl key={deviceId} deviceId={deviceId} embedded /></HostFeatureGate> },
     ...DEVICE_PAGE_SECTIONS.filter(id => id !== 'device').map(id => ({
       ...byId(id),
       content: <AppShellSettingsDialog key={deviceId} embedded section={id} deviceId={deviceId} />,

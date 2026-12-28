@@ -1,9 +1,29 @@
 //! Which processes accept TCP connections on which ports. Used to tell a
 //! caller that ending a thread's process tree would stop a web service a
-//! preview address points at; never to grant or deny access to a port.
+//! preview address points at, and to detect replacement listeners.
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::collections::HashSet;
+
+pub fn listener_identity(port: u16) -> Vec<u64> {
+    let wanted = HashSet::from([port]);
+    #[cfg(target_os = "linux")]
+    let mut ids: Vec<u64> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .into_iter()
+        .filter_map(|table| std::fs::read_to_string(table).ok())
+        .flat_map(|table| proc_net_listeners(&table, &wanted))
+        .map(|(_, inode)| inode)
+        .collect();
+    #[cfg(not(target_os = "linux"))]
+    let mut ids: Vec<u64> = platform::all(&wanted)
+        .into_iter()
+        .map(|(_, pid)| u64::from(pid))
+        .collect();
+    ids.retain(|id| *id != 0);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
 
 /// `(port, pid)` for each of `ports` that one of `pids` listens on. A port that
 /// several of them hold (forked workers inherit the socket) is reported once,
@@ -135,16 +155,19 @@ mod platform {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    pub(super) fn listeners(pids: &[u32], wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
-        let found = if cfg!(windows) {
-            run("netstat", &["-ano", "-p", "TCP"]).map(|text| netstat_listeners(&text, wanted))
+    pub(super) fn all(wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
+        if cfg!(windows) {
+            run("netstat", &["-ano"]).map(|text| netstat_listeners(&text, wanted))
         } else {
             run("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
                 .map(|text| lsof_listeners(&text, wanted))
-        };
+        }
+        .unwrap_or_default()
+    }
+
+    pub(super) fn listeners(pids: &[u32], wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
         let pids: HashSet<u32> = pids.iter().copied().collect();
-        found
-            .unwrap_or_default()
+        all(wanted)
             .into_iter()
             .filter(|(_, pid)| pids.contains(pid))
             .collect()

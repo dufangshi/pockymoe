@@ -5077,6 +5077,7 @@ async fn handle_supervisor_with_timeout(
             "deviceName": device_name,
             "ownerName": owner_name,
             "portPreviewBaseUrl": state.preview.base.as_ref().map(url::Url::as_str),
+            "previewSharing": state.preview.base.as_ref().is_some_and(|base| base.scheme() == "https"),
             "publicBaseUrl": state.oauth.public_base_url
         })
         .to_string()

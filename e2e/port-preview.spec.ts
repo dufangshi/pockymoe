@@ -1,7 +1,6 @@
-import { promisify } from 'node:util';
+import { Fixture } from './helpers/account-key-fixture';
 import { test, expect } from '@playwright/test';
-import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
@@ -9,49 +8,101 @@ import { Readable } from 'node:stream';
 import { WebSocketServer } from 'ws';
 
 test.use({ actionTimeout: 15_000 });
-test('private device ports support browser links, HTTP streaming, WebSocket and immediate revocation', async ({ page, context }, testInfo) => {
+async function freePort() {
+  const server = createServer();
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const port = (server.address() as { port: number }).port;
+  await new Promise<void>(done => server.close(() => done()));
+  return port;
+}
+
+async function isolatedRelay(browser: import('@playwright/test').Browser, info: import('@playwright/test').TestInfo, secure: boolean) {
   const root = await mkdtemp(resolve('.local/port-preview-'));
-  const processes: ChildProcess[] = [];
-  const logs: string[] = [];
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(POCKYMOE|REMOTE_CODEX)_/.test(key)));
-  const password = randomBytes(24).toString('hex');
-  const freePort = async () => {
-    const server = createServer();
-    await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>(done => server.close(() => done()));
-    return port;
-  };
-  const rp = await freePort(), sp = await freePort();
-  const base = `http://127.0.0.1:${rp}`;
-  const binaries = resolve(process.env.E2E_SECURITY_BINARY ?? 'target/debug/pockymoe');
-  function start(command: string, extra: Record<string, string>) {
-    const proc = spawn(binaries, [command], {
-      env: { ...env, HOST: '127.0.0.1', POCKYMOE_E2E_FAKE_RUNTIME: '1',
-        RUST_LOG: 'info,pockymoe_relay::preview=debug,pockymoe_supervisor::ports=debug',
-        POCKYMOE_ADMIN_USERNAME: 'admin', POCKYMOE_ADMIN_PASSWORD: password,
-        POCKYMOE_SESSION_SECRET: randomBytes(32).toString('hex'),
-        POCKYMOE_RELAY_SESSION_SECRET: randomBytes(32).toString('hex'), ...extra },
-      stdio: ['ignore', 'pipe', 'pipe'],
+  await mkdir(join(root, 'home'));
+  const fixture = new Fixture(root, browser, info);
+  const port = await freePort();
+  Object.defineProperty(fixture, 'base', { value: `http://localhost:${port}` });
+  fixture.start('relay', { PORT: String(port), POCKYMOE_RELAY_DATA_DIR: join(root, 'relay'),
+    POCKYMOE_RELAY_REGISTRATION_ENABLED: 'true', POCKYMOE_RELAY_WEB_DIST_DIR: resolve('apps/supervisor-web/dist'),
+    POCKYMOE_PUBLIC_BASE_URL: fixture.base, POCKYMOE_PORT_PREVIEW_BASE_URL: secure ? 'https://preview.example.test' : `http://preview.localhost:${port}` });
+  return fixture;
+}
+
+test('device settings and CLI share the same revocable guest link on a protected device', async ({ browser }, info) => {
+  const fixture = await isolatedRelay(browser, info, true);
+  const service = createServer((_request, response) => response.end('isolated guest site'));
+  await new Promise<void>(done => service.listen(0, '127.0.0.1', done));
+  const port = (service.address() as { port: number }).port;
+  const visit = (link: string, cookie = '') => new Promise<number>((done, fail) => {
+    const request = httpRequest(fixture.base, { headers: { host: new URL(link).host, cookie }, signal: AbortSignal.timeout(10_000) }, response => {
+      response.resume();
+      done(response.statusCode!);
     });
-    for (const output of [proc.stdout, proc.stderr]) output!.on('data', data => logs.push(String(data)));
-    processes.push(proc); return proc;
+    request.on('error', fail); request.end();
+  });
+  try {
+    await expect.poll(() => fixture.api('/healthz').then(result => result.status).catch(() => 0)).toBe(200);
+    const owner = await fixture.account('guest-test');
+    const supervisorPort = String(await freePort());
+    const device = await fixture.device(owner, 1, { PORT: supervisorPort, POCKYMOE_RELAY_SUPERVISOR_PORT: supervisorPort });
+    await fixture.bind(owner, device);
+    const cli = async (...args: string[]) => {
+      const result = await fixture.cli(['--cli-config', device.cli, 'preview', ...args]);
+      expect(result.code).toBe(0);
+      return result.data;
+    };
+    const mapping = await cli('create', '--port', String(port), '--label', 'Guest site');
+    const { page } = owner;
+    await page.goto(`${fixture.base}/desktop/devices/${device.id}?tab=settings&section=ports`);
+    const panel = page.locator('.port-manager');
+    await panel.getByRole('button', { name: 'Private', exact: true }).click();
+    await panel.getByRole('button', { name: 'Passphrase' }).click();
+    const passphrase = randomBytes(20).toString('hex');
+    fixture.secrets.push(passphrase);
+    await panel.getByLabel(/at least 8/).fill(passphrase);
+    await panel.getByRole('button', { name: 'Create guest link' }).click();
+    const protectedUrl = await panel.getByRole('link').getAttribute('href');
+    expect(protectedUrl).not.toBe(mapping.url);
+    expect((await cli('list')).mappings[0].sharing.url).toBe(protectedUrl);
+    expect(await visit(protectedUrl!)).toBe(401);
+    const guestCookie = await new Promise<string>((done, fail) => {
+      const address = new URL(protectedUrl!);
+      const request = httpRequest(fixture.base + '/.pockymoe/preview-unlock', {
+        method: 'POST', signal: AbortSignal.timeout(10_000),
+        headers: { host: address.host, origin: address.origin, 'content-type': 'application/x-www-form-urlencoded' },
+      }, response => {
+        response.resume();
+        const cookie = response.headers['set-cookie']?.[0]?.split(';')[0];
+        if (response.statusCode !== 303 || !cookie) fail(new Error('The guest could not unlock the service'));
+        else done(cookie);
+      });
+      request.on('error', fail); request.end(new URLSearchParams({ password: passphrase }).toString());
+    });
+    expect(await visit(protectedUrl!, guestCookie)).toBe(200);
+    const shared = await cli('share', String(port), '--mode', 'public');
+    await expect.poll(() => visit(shared.sharing.url)).toBe(200);
+    expect(await visit(protectedUrl!, guestCookie)).toBe(404);
+    expect(await visit(mapping.url)).toBe(401);
+    await page.reload();
+    await panel.getByRole('button', { name: 'Public' }).click();
+    await panel.getByRole('button', { name: 'Private', exact: true }).click();
+    await panel.getByRole('button', { name: 'Revoke guest link' }).click();
+    await expect.poll(() => visit(shared.sharing.url)).toBe(404);
+    expect((await cli('list')).mappings[0].sharing.mode).toBe('private');
+  } finally {
+    await fixture.close();
+    service.closeAllConnections(); service.close();
   }
-  async function api(path: string, method = 'GET', data?: unknown, token?: string) {
-    const response = await fetch(base + path, { method,
-      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(data ? { 'content-type': 'application/json' } : {}) },
-      ...(data ? { body: JSON.stringify(data) } : {}), signal: AbortSignal.timeout(10_000) });
-    const text = await response.text();
-    return { status: response.status, data: text ? JSON.parse(text) : null };
-  }
-  async function account(username: string) {
-    expect((await api('/relay/auth/register', 'POST', { username, email: `${username}@example.test`, password })).status).toBe(200);
-    return (await api('/relay/auth/login', 'POST', { username, password })).data.token as string;
-  }
+});
+
+test('private device ports support browser links, HTTP streaming, WebSocket and immediate revocation', async ({ browser }, testInfo) => {
+  const fixture = await isolatedRelay(browser, testInfo, false);
+  const { base, password } = fixture;
+  const api = fixture.api.bind(fixture);
   let streamClosed = false;
   let observedCookies = '';
   const service = createServer(async (req, res) => {
-    observedCookies = req.headers.cookie ?? '';
+    if (req.method !== 'HEAD') observedCookies = req.headers.cookie ?? '';
     if (req.url === '/blocked') { res.writeHead(403); res.end('Blocked request. This host is not allowed.'); return; }
     if (req.url === '/forbidden') { res.writeHead(403); res.end('Login required'); return; }
     if (req.url === '/sse') {
@@ -79,10 +130,6 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
   const wsServer = new WebSocketServer({ server: service, path: '/ws' });
   wsServer.on('connection', socket => socket.on('message', data => socket.send(data.toString())));
   const port = await freePort();
-  async function cli(...args: string[]) {
-    const { stdout } = await promisify(execFile)(binaries, ['--cli-config', join(root, 'device.cli.json'), 'preview', ...args], { env, timeout: 20_000 });
-    return JSON.parse(stdout);
-  }
   // Native fetch in Node 24 ignores an explicitly supplied Host header. Use
   // node:http to reach the isolated listener with the actual preview authority.
   const fetchPreview = (url: URL, cookie?: string, init: RequestInit = {}) => new Promise<Response>((done, reject) => {
@@ -99,19 +146,19 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     req.on('error', reject); req.end(init.body);
   });
   try {
-    start('relay', { PORT: String(rp), POCKYMOE_RELAY_DATA_DIR: join(root, 'relay'),
-      POCKYMOE_RELAY_REGISTRATION_ENABLED: 'true', POCKYMOE_RELAY_WEB_DIST_DIR: resolve('apps/supervisor-web/dist'),
-      POCKYMOE_PUBLIC_BASE_URL: base, POCKYMOE_PORT_PREVIEW_BASE_URL: `http://preview.localhost:${rp}` });
-    await expect.poll(() => api('/healthz').then(r => r.status).catch(() => 0)).toBe(200);
-    const owner = await account('owner'), other = await account('other');
-    const created = await api('/relay/devices', 'POST', { name: 'Port preview device' }, owner);
-    expect(created.status).toBe(200);
-    const deviceId = created.data.device.id;
-    start('relay-supervisor', { PORT: String(sp), POCKYMOE_RELAY_SUPERVISOR_PORT: String(sp),
-      POCKYMOE_RELAY_SERVER_URL: base, POCKYMOE_RELAY_AGENT_TOKEN: created.data.token,
-      POCKYMOE_DATABASE_PATH: join(root, 'device.sqlite'), POCKYMOE_WORKSPACE_ROOT: join(root, 'workspaces') });
-    await expect.poll(() => api('/healthz').then(r => r.data.connectedSupervisors)).toBe(1);
-    const deviceApi = `/relay/devices/${deviceId}/api`;
+    await expect.poll(() => api('/healthz').then(result => result.status).catch(() => 0)).toBe(200);
+    const account = await fixture.account('owner');
+    const { page, context, cookie: owner } = account;
+    const recipient = await fixture.account('other');
+    const other = recipient.cookie;
+    const sp = await freePort();
+    const device = await fixture.device(account, 1, { PORT: String(sp), POCKYMOE_RELAY_SUPERVISOR_PORT: String(sp) });
+    const { api: deviceApi, id: deviceId } = device;
+    async function cli(...args: string[]) {
+      const result = await fixture.cli(['--cli-config', device.cli, 'preview', ...args]);
+      expect(result.code).toBe(0);
+      return result.data;
+    }
     // Real local CLI reserves a stable address while nothing is listening yet.
     const reserved = await cli('create', '--port', String(port), '--label', 'Test website');
     expect(reserved.hostname).toBe(`p-${reserved.id}.preview.localhost`);
@@ -126,15 +173,8 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     expect((await cli('check', String(port), '--path', '/forbidden')).check.status).toBe('httpError');
     expect((await cli('check', String(port), '--websocket-path', '/missing-ws')).check.websocket).toBe('handshakeFailed');
     expect((await cli('list')).mappings[0].id).toBe(reserved.id);
-    const work = join(root, 'workspace'); await mkdir(work);
-    const workspace = await api(deviceApi + '/workspaces', 'POST', { absPath: work, label: 'Preview' }, owner);
-    expect(workspace.status).toBe(200);
-    const thread = await api(deviceApi + '/threads/start', 'POST', { workspaceId: workspace.data.id, model: 'fake', title: 'Port preview' }, owner);
-    expect(thread.status).toBe(200);
-    const tid = thread.data.thread?.id ?? thread.data.id;
-    await context.addCookies([{ name: 'remote_codex_relay_session', value: owner, url: base }]);
-    await page.goto(`${base}/devices/${deviceId}/threads/${tid}`);
-    await page.getByRole('button', { name: 'Thread tools', exact: true }).click();
+    await page.goto(device.url);
+    await page.locator('[aria-controls="matter-thread-tools"]').click();
     const managerButton = page.getByRole('button', { name: 'Port mappings', exact: true });
     await managerButton.click();
     const manager = page.getByRole('dialog', { name: 'Port mappings', exact: true });
@@ -147,7 +187,10 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     const enableResponse = page.waitForResponse(r => r.url().includes('/api/port-mappings') && r.request().method() === 'POST');
     await manager.getByRole('button', { name: 'Enable', exact: true }).click();
     expect((await enableResponse).headers()['x-rcd-encrypted']).toBeTruthy();
-    await expect(manager.getByText(`Test website · 127.0.0.1:${port}`)).toBeVisible();
+    await expect(manager.getByText('Test website', { exact: true })).toBeVisible();
+    await expect(manager.getByText(`127.0.0.1:${port}`, { exact: true })).toBeVisible();
+    await manager.getByRole('button', { name: 'Check now' }).click();
+    await expect(manager.getByText('Online', { exact: true })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('port-mappings-manager.png') });
     const mapping = (await api(deviceApi + '/port-mappings', 'GET', undefined, owner)).data.mappings[0];
     // Idempotent enabling, validation and owner-only control.
@@ -160,6 +203,9 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     const openPath = `/relay/devices/${deviceId}/port-mappings/${mapping.id}/open`;
     expect((await api(openPath, 'POST', { path: '/' }, other)).status).toBe(403);
     expect((await api(openPath, 'POST', { path: '//evil.test' }, owner)).status).toBe(400);
+    await fixture.bind(account, device);
+    await page.locator('[aria-controls="matter-thread-tools"]').click();
+    await managerButton.click();
     // Real browser navigation through the public-style distinct origin, including WS.
     const direct = await context.newPage();
     await direct.goto(reserved.url + 'app?q=1');
@@ -172,7 +218,7 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     const fresh = await context.browser()!.newContext();
     try {
       const anonymous = await fresh.newPage();
-      await anonymous.goto(reserved.url);
+      await anonymous.goto(reserved.openUrl);
       await expect(anonymous).toHaveURL(/\/relay-portal\?returnTo=/);
       expect(decodeURIComponent(new URL(anonymous.url()).searchParams.get('returnTo')!)).toContain(`/devices/${deviceId}/ports/${reserved.id}`);
       await anonymous.getByRole('textbox', { name: 'Email or username', exact: true }).fill('owner');
@@ -181,9 +227,10 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
       await expect(anonymous.getByRole('heading', { name: 'Device web preview' })).toBeVisible();
       await expect(anonymous.locator('#ws')).toHaveText('hot reload');
       await fresh.clearCookies();
-      await fresh.addCookies([{ name: 'remote_codex_relay_session', value: other, url: base }]);
+      await fresh.addCookies(recipient.cookies);
+      const refused = anonymous.waitForResponse(response => new URL(response.url()).pathname === openPath && response.request().method() === 'POST');
       await anonymous.goto(reserved.openUrl);
-      await expect(anonymous.getByRole('alert')).toBeVisible();
+      expect((await refused).status()).toBe(403);
       expect(new URL(anonymous.url()).host).toBe(new URL(base).host);
     } finally { await fresh.close(); }
     const popupPromise = page.waitForEvent('popup');
@@ -224,16 +271,16 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     expect(new TextDecoder().decode((await reader.read()).value)).toContain('data: immediate');
     abort.abort(); await expect.poll(() => streamClosed).toBe(true);
     // A launch ticket is single-use and cannot authorize another mapping/owner.
-    const handoff = new URL((await api(openPath, 'POST', { path: '/' }, owner)).data.url);
+    const handoff = new URL((await api(`${openPath}?lease=${reserved.leaseId}`, 'POST', { path: '/' }, owner)).data.url);
     expect((await fetchPreview(handoff)).status).toBe(303);
     expect((await fetchPreview(handoff)).status).toBe(401);
     await manager.getByRole('button', { name: 'Stop', exact: true }).click();
+    await page.getByRole('dialog', { name: /Stop mapping/ }).getByRole('button', { name: 'Stop', exact: true }).click();
     await expect(manager.getByText('No enabled ports.')).toBeVisible();
     await expect(preview.locator('#ws')).toHaveText('Disconnected');
     url.pathname = '/'; expect((await fetchPreview(url, cookie)).status).toBe(404);
     // A chat-localhost link prompts; cancelling cannot re-enable the stopped port.
     await manager.getByRole('button', { name: 'Close', exact: true }).click();
-    await page.getByRole('button', { name: 'Thread tools', exact: true }).click();
     await expect(managerButton).not.toBeVisible();
     await page.locator('.thread-graph-scroll-content').evaluate((node, port) => {
       const link = document.createElement('a'); link.href = `http://localhost:${port}/app?q=1#section`;
@@ -243,7 +290,7 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     const confirm = page.getByRole('dialog', { name: 'Open device web service?' });
     await expect(confirm).toBeVisible();
     await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
-    expect((await api(deviceApi + '/port-mappings', 'GET', undefined, owner)).data.mappings).toEqual([]);
+    expect((await cli('list')).mappings).toEqual([]);
     await page.getByRole('link', { name: 'Open local test app' }).click();
     await expect(confirm.getByRole('button', { name: 'Enable and open' })).toBeEnabled();
     const linkedPromise = page.waitForEvent('popup');
@@ -264,15 +311,9 @@ test('private device ports support browser links, HTTP streaming, WebSocket and 
     await page.screenshot({ path: testInfo.outputPath('port-preview-toolbar.png') });
     await linked.close(); await preview.close();
   } finally {
-    await testInfo.attach('isolated-services.log', { body: logs.join(''), contentType: 'text/plain' });
-    await Promise.all(processes.map(proc => new Promise<void>(done => {
-      if (proc.exitCode !== null || proc.signalCode !== null) return done();
-      proc.once('exit', () => done()); proc.kill('SIGTERM');
-      setTimeout(() => proc.kill('SIGKILL'), 2000).unref();
-    })));
+    await fixture.close();
     for (const client of wsServer.clients) client.terminate();
     wsServer.close(); service.closeAllConnections();
     await new Promise<void>(done => service.close(() => done()));
-    await rm(root, { recursive: true, force: true });
   }
 });

@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe"
-version = "0.14.53"
+version = "0.14.54"
 dependencies = [
  "anyhow",
  "clap",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-protocol"
-version = "0.14.53"
+version = "0.14.54"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-relay"
-version = "0.14.53"
+version = "0.14.54"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-runtime"
-version = "0.14.53"
+version = "0.14.54"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-supervisor"
-version = "0.14.53"
+version = "0.14.54"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2733,6 +2733,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rusqlite",
+ "scrypt",
  "serde",
  "serde_json",
  "sha2",
@@ -2753,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "pockymoe-treer"
-version = "0.14.53"
+version = "0.14.54"
 dependencies = [
  "anyhow",
  "pockymoe-protocol",

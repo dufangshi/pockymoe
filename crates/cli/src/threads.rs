@@ -120,6 +120,17 @@ More: pockymoe guide preview"#)]
     },
     /// Show enabled mappings, exact allowlist hostnames and browser entry URLs.
     List,
+    /// Issue an eight-hour guest URL for a running HTTP service, or revoke it.
+    Share {
+        /// Mapping ID or port. A thread may only share its own mapping.
+        target: String,
+        /// Public exposes the entire service without login. Private revokes the URL.
+        #[arg(long, value_parser = ["public", "password", "private"])]
+        mode: String,
+        /// Read a passphrase from stdin, not command history (required for password mode).
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// Probe local HTTP and optionally a known WebSocket/HMR endpoint.
     Check {
         /// Mapping ID or local port.
@@ -1061,7 +1072,20 @@ impl Client {
         Ok(value)
     }
     pub async fn preview(&self, command: PreviewCommand) -> Result<Value> {
-        let input = preview_input(command);
+        let mut input = preview_input(command);
+        if input["operation"] == "previewShare" {
+            let password = input["mode"] == "password";
+            ensure!(
+                password == (input["passwordStdin"] == true),
+                "Use --password-stdin only and always with --mode password"
+            );
+            if password {
+                let mut secret = String::new();
+                std::io::stdin().take(259).read_to_string(&mut secret)?;
+                ensure!(secret.len() <= 258, "Passphrase too long");
+                input["password"] = json!(secret.trim_end_matches(['\r', '\n']));
+            }
+        }
         // Only a Supervisor without the operation needs updating; every other
         // refusal already says what is wrong.
         self.request(input).await.map_err(|error| {
@@ -1442,6 +1466,13 @@ fn preview_input(command: PreviewCommand) -> Value {
             json!({"operation":"previewCreate","port":port,"label":label,"path":path,"originMode":origin,"embed":embed})
         }
         PreviewCommand::List => json!({"operation":"previewList"}),
+        PreviewCommand::Share {
+            target,
+            mode,
+            password_stdin,
+        } => {
+            json!({"operation":"previewShare","target":target,"mode":mode,"passwordStdin":password_stdin})
+        }
         PreviewCommand::Show { target, path } => {
             json!({"operation":"previewShow","target":target,"path":path})
         }

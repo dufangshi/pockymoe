@@ -18,6 +18,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use uuid::Uuid;
 
+mod lifecycle;
+pub(crate) use lifecycle::{
+    catalog, check_endpoint, monitor, pin_if_running, record_probe, share, share_endpoint, view,
+};
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Mapping {
@@ -47,12 +52,17 @@ pub(crate) struct Mapping {
     /// the system for a panel it embeds; other approvals keep it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub embed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
 }
 
 /// Mapping settings a local caller chooses. `None` keeps an existing mapping's
 /// setting (a new mapping starts with it off).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MappingOptions {
+    pub managed: bool,
     pub preserve_origin: Option<bool>,
     pub embed: Option<bool>,
 }
@@ -130,10 +140,16 @@ pub(crate) fn local_lease(state: &Supervisor, id: &str) -> Result<Option<Lease>>
     state.db.with(|c| Ok(c.query_row("SELECT lease_id,expires_at FROM preview_leases WHERE mapping_id=?1 AND browser_id IS NULL AND expires_at>?2", rusqlite::params![id,crate::owner_trust::now()], |r|Ok(Lease{lease_id:r.get(0)?,expires_at:r.get(1)?})).optional()?))
 }
 fn lease_live(state: &Supervisor, mapping: &str, lease: Option<&str>) -> bool {
+    if let Some(id) = lease.and_then(|value| value.strip_prefix("guest:")) {
+        return lifecycle::guest_live(state, mapping, id);
+    }
     if !crate::owner_trust::strict(state) {
         return true;
     }
     let Some(lease) = lease else { return false };
+    lease_record_live(state, mapping, lease)
+}
+fn lease_record_live(state: &Supervisor, mapping: &str, lease: &str) -> bool {
     state.db.with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM preview_leases l WHERE l.mapping_id=?1 AND l.lease_id=?2 AND l.expires_at>?3 AND (l.browser_id IS NULL OR EXISTS(SELECT 1 FROM browser_registrations b JOIN device_owner_trust t ON t.account_key_id=b.account_key_id WHERE b.browser_id=l.browser_id AND b.account_key_id=l.account_key_id AND b.role='owner' AND NOT EXISTS(SELECT 1 FROM account_revocations r WHERE r.account_key_id=b.account_key_id AND r.kind='browser' AND r.subject_id=b.browser_id))))", rusqlite::params![mapping,lease,crate::owner_trust::now()], |r|r.get::<_,bool>(0))?)).unwrap_or(false)
 }
 pub(crate) async fn lease_endpoint(
@@ -200,7 +216,11 @@ fn local_mappings(conn: &rusqlite::Connection) -> Result<Vec<String>> {
 }
 
 pub(crate) async fn list(State(state): State<Arc<Supervisor>>) -> Json<Value> {
-    Json(json!({"mappings": snapshot(&state)}))
+    let mappings: Vec<_> = snapshot(&state)
+        .iter()
+        .map(|mapping| lifecycle::view(&state, mapping))
+        .collect();
+    Json(json!({"mappings":mappings}))
 }
 
 #[derive(Deserialize)]
@@ -226,7 +246,14 @@ pub(crate) async fn create(
         ),
         None,
     ) {
-        Ok(mapping) => Json(json!(mapping)).into_response(),
+        Ok(mapping) => match pin_if_running(&state, &mapping).await {
+            Ok(saved) => Json(view(&state, &saved)).into_response(),
+            Err(error) => (
+                StatusCode::CONFLICT,
+                Json(json!({"message":error.to_string()})),
+            )
+                .into_response(),
+        },
         Err(error) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"message":error.to_string()})),
@@ -285,6 +312,7 @@ pub(crate) fn create_panel_mapping(
         authority,
         None,
         MappingOptions {
+            managed: true,
             preserve_origin: None,
             embed: Some(true),
         },
@@ -384,6 +412,11 @@ fn create_mapping(
         let mut mappings: Vec<Mapping> = serde_json::from_str(&saved)?;
         let mut local = local_mappings(&tx)?;
         let mapping = if let Some(existing) = mappings.iter_mut().find(|m| m.port == port && m.environment_id.is_none()) {
+            if existing.managed && !options.managed { bail!("This port is reserved for a device panel"); }
+            if options.managed {
+                existing.managed = true;
+                existing.thread_id = None;
+            }
             // The latest thread to approve the port decides who else opens it;
             // owner approvals never take it away from that thread's recipients.
             if let Some(thread) = thread {
@@ -404,6 +437,7 @@ fn create_mapping(
                 thread_id: thread.map(str::to_owned),
                 preserve_origin: options.preserve_origin.unwrap_or(false),
                 embed: options.embed.unwrap_or(false),
+                listener: None, managed: options.managed,
             };
             mappings.push(mapping.clone());
             mapping
@@ -429,6 +463,7 @@ fn create_mapping(
         tx.commit()?;
         Ok(mapping)
     })?;
+    lifecycle::reconcile(state, &mapping);
     changed(state);
     Ok(mapping)
 }
@@ -549,6 +584,7 @@ fn remove_mapping_handles(state: &Supervisor, id: &str) -> Result<Vec<tokio::tas
         tx.commit()?;
         Ok(())
     })?;
+    lifecycle::forget(state, id);
     let mut pending = Vec::new();
     if let Some(handles) = active()
         .lock()
@@ -835,7 +871,7 @@ trait PreviewIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PreviewIo for T {}
 #[cfg(test)]
 async fn connect(state: &Supervisor, port: u16, ticket: &str) -> Result<()> {
-    connect_target(state, port, ticket, None).await
+    connect_target(state, port, ticket, None, None).await
 }
 async fn connect_mapping(state: &Supervisor, mapping: &Mapping, ticket: &str) -> Result<()> {
     if mapping.environment_id.is_some() {
@@ -846,6 +882,7 @@ async fn connect_mapping(state: &Supervisor, mapping: &Mapping, ticket: &str) ->
         mapping.port,
         ticket,
         upstream_cookie(state, &mapping.id),
+        Some(mapping),
     )
     .await
 }
@@ -855,6 +892,7 @@ async fn connect_target(
     port: u16,
     ticket: &str,
     cookie: Option<(String, String)>,
+    mapping: Option<&Mapping>,
 ) -> Result<()> {
     // Before the data channel: a refusal names the reason for the Relay, and a
     // connection that cannot be served never occupies a Relay stream.
@@ -871,6 +909,9 @@ async fn connect_target(
         .await
         .map_err(|_| Refusal::ServiceNotRunning)?
         .map_err(|_| Refusal::ServiceNotRunning)?;
+        if let Some(mapping) = mapping {
+            lifecycle::verify_listener(state, mapping).await?;
+        }
         socket.set_nodelay(true)?;
         match cookie {
             // Panel services: the device adds their secret to each request.
@@ -943,6 +984,8 @@ mod owner_mapping_tests {
             thread_id: Some("thread".into()),
             environment_id: Some("environment".into()),
             environment_generation: Some(1),
+            listener: None,
+            managed: false,
             preserve_origin: false,
             embed: false,
         };

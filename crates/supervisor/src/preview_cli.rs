@@ -88,6 +88,7 @@ fn describe(
             .append_pair("lease", &lease.lease_id)
             .append_pair("leaseExpiresAt", &lease.expires_at.to_string());
     }
+    let status = crate::ports::view(state, mapping);
     let open_step = if mapping.thread_id.is_some() {
         "Run preview check after starting the service. Share openUrl: the device owner and people this conversation is shared with can open it after signing in; no account token is needed in CLI output."
     } else {
@@ -98,6 +99,7 @@ fn describe(
         "url":url.as_str(),"origin":preview_origin,"hostname":hostname,"openUrl":control.as_str(),
         "relayConnected":state.relay_connected.load(Ordering::SeqCst),
         "access":if mapping.thread_id.is_some() { "thread" } else { "deviceOwner" },
+        "sharing":status["sharing"],"health":status["health"],"checkedAt":status["checkedAt"],
         "threadId":mapping.thread_id,
         "originMode":if mapping.preserve_origin { "preserve" } else { "loopback" },
         "embed":mapping.embed,
@@ -135,6 +137,8 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
             // Validate advertised configuration before persisting a mapping.
             let placeholder = crate::ports::Mapping {
                 id: "0".repeat(32),
+                listener: None,
+                managed: false,
                 environment_id: None,
                 environment_generation: None,
                 port,
@@ -162,10 +166,12 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 input["label"].as_str().unwrap_or(""),
                 caller,
                 crate::ports::MappingOptions {
+                    managed: false,
                     preserve_origin,
                     embed,
                 },
             )?;
+            let mapping = crate::ports::pin_if_running(state, &mapping).await?;
             describe(state, &mapping, requested_path)
         }
         operation => {
@@ -193,6 +199,19 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 crate::ports::remove_mapping(state, &mapping.id)?;
                 return Ok(json!({"id":mapping.id,"port":mapping.port,"stopped":true}));
             }
+            if operation == "previewShare" {
+                anyhow::ensure!(
+                    input["mode"] == "private" || state.relay_connected.load(Ordering::SeqCst),
+                    "Relay disconnected"
+                );
+                return crate::ports::share(
+                    state,
+                    &mapping,
+                    input,
+                    crate::ports::MappingAuthority::Local,
+                )
+                .await;
+            }
             let mut result = describe(state, &mapping, requested_path)?;
             if operation == "previewShow" {
                 anyhow::ensure!(
@@ -208,6 +227,7 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 .as_str()
                 .map(|p| path(Some(p)))
                 .transpose()?;
+            crate::ports::pin_if_running(state, &mapping).await?;
             result["check"] = check(
                 mapping.port,
                 result["origin"].as_str().unwrap(),
@@ -215,6 +235,13 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 ws_path,
             )
             .await?;
+            let alive = result["check"]["httpStatus"].is_number();
+            let checked = crate::ports::record_probe(state, &mapping, alive)
+                .await?
+                .context("Service changed or stopped; create a new mapping")?;
+            let status = crate::ports::view(state, &checked);
+            result["health"] = status["health"].clone();
+            result["checkedAt"] = status["checkedAt"].clone();
             if operation == "previewShow" {
                 let thread = caller.context("Thread required")?;
                 anyhow::ensure!(
@@ -402,6 +429,7 @@ mod tests {
             device_id: "device".into(),
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
+            preview_sharing: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -443,6 +471,7 @@ mod tests {
             device_id: "device".into(),
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
+            preview_sharing: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -517,6 +546,7 @@ mod tests {
             device_id: "device".into(),
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
+            preview_sharing: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -596,6 +626,7 @@ mod tests {
             device_id: "device".into(),
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
+            preview_sharing: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -631,6 +662,7 @@ mod tests {
             device_id: "device".into(),
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
+            preview_sharing: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -674,6 +706,7 @@ mod tests {
             device_id: "device".into(),
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
+            preview_sharing: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -762,6 +795,7 @@ mod tests {
             device_id: "device".into(),
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
+            preview_sharing: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));

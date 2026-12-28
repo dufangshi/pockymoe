@@ -8,11 +8,14 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio_util::sync::CancellationToken;
 
+mod guest;
+
 const COOKIE: &str = "__Host-rc_port_preview";
 const LOCAL_COOKIE: &str = "rc_port_preview";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Mapping {
+    guest: Option<guest::Access>,
     id: String,
     device: String,
     connection: Uuid,
@@ -223,6 +226,13 @@ impl Grant {
             && self.lease == other.lease
     }
 }
+impl Mapping {
+    fn target_id(&self) -> &str {
+        self.guest
+            .as_ref()
+            .map_or(&self.id, |access| &access.parent)
+    }
+}
 #[derive(Clone)]
 struct Launch {
     grant: Grant,
@@ -238,10 +248,12 @@ struct Stream {
 }
 #[derive(Default)]
 pub(super) struct Hub {
+    attempts: StdMutex<HashMap<String, (std::time::Instant, u8)>>,
     pub(super) base: Option<url::Url>,
     mappings: StdMutex<HashMap<String, Mapping>>,
     launches: StdMutex<HashMap<String, Launch>>,
     sessions: StdMutex<HashMap<String, Grant>>,
+    guest_sessions: StdMutex<HashMap<String, Grant>>,
     streams: StdMutex<HashMap<String, Stream>>,
     idle: StdMutex<IdlePool>,
     /// Signalled whenever a stream slot is freed, so requests over a limit
@@ -497,12 +509,16 @@ fn prewarm_http(state: &Arc<AppState>, mapping: &Mapping, grant: &Grant) {
         .count();
     let mapping_streams = streams
         .values()
-        .filter(|c| c.mapping.device == mapping.device && c.mapping.id == mapping.id)
+        .filter(|slot| {
+            slot.mapping.device == mapping.device && slot.mapping.target_id() == mapping.target_id()
+        })
         .count();
     let mapping_warming = pool
         .warming
         .iter()
-        .filter(|c| c.mapping.device == mapping.device && c.mapping.id == mapping.id)
+        .filter(|slot| {
+            slot.mapping.device == mapping.device && slot.mapping.target_id() == mapping.target_id()
+        })
         .count();
     let count = HTTP_PREWARM_TARGET
         .saturating_sub(same)
@@ -666,19 +682,23 @@ impl Hub {
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            *counts.entry(mapping.device.clone()).or_insert(0) += 1;
+            if mapping.guest.is_none() {
+                *counts.entry(mapping.device.clone()).or_insert(0) += 1;
+            }
         }
         counts
     }
     /// Open preview sessions and data streams per device, and in total.
     pub(super) fn usage(&self) -> (HashMap<String, (usize, usize)>, usize, usize) {
         let mut per_device: HashMap<String, (usize, usize)> = HashMap::new();
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        for grant in sessions.values() {
-            per_device.entry(grant.device.clone()).or_default().0 += 1;
+        let mut session_total = 0;
+        for store in [&self.sessions, &self.guest_sessions] {
+            let sessions = store.lock().unwrap_or_else(|error| error.into_inner());
+            for grant in sessions.values() {
+                per_device.entry(grant.device.clone()).or_default().0 += 1;
+            }
+            session_total += sessions.len();
         }
-        let session_total = sessions.len();
-        drop(sessions);
         let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         for stream in streams.values() {
             per_device.entry(stream.grant.device.clone()).or_default().1 += 1;
@@ -875,7 +895,7 @@ async fn issue_launch(
         .lock()
         .unwrap()
         .get(&id)
-        .filter(|m| m.device == device)
+        .filter(|m| m.device == device && m.guest.is_none())
         .cloned();
     let Some(user) = crate::authenticate(state, headers, &query.token).await else {
         return Err(unauthorized());
@@ -1048,24 +1068,44 @@ pub(super) fn update(
         {
             continue;
         }
-        catalog.insert(
-            id.into(),
-            Mapping {
-                id: id.into(),
-                device: device.into(),
-                connection,
-                port: port as u16,
-                // An unusable thread ID leaves the mapping owner-only.
-                thread: item["threadId"]
-                    .as_str()
-                    .filter(|thread| valid_thread_id(thread))
-                    .map(Into::into),
-                preserve_origin: item["preserveOrigin"].as_bool().unwrap_or(false),
-                embed: item["embed"].as_bool().unwrap_or(false),
-                stream_limit,
-            },
-        );
+        let mapping = Mapping {
+            guest: None,
+            id: id.into(),
+            device: device.into(),
+            connection,
+            port: port as u16,
+            // An unusable thread ID leaves the mapping owner-only.
+            thread: item["threadId"]
+                .as_str()
+                .filter(|thread| valid_thread_id(thread))
+                .map(Into::into),
+            preserve_origin: item["preserveOrigin"].as_bool().unwrap_or(false),
+            embed: item["embed"].as_bool().unwrap_or(false),
+            stream_limit,
+        };
+        if state
+            .preview
+            .base
+            .as_ref()
+            .is_some_and(|base| base.scheme() == "https")
+        {
+            if let Some(shared) = guest::alias(&mapping, &item["guest"]) {
+                catalog.entry(shared.id.clone()).or_insert(shared);
+            }
+        }
+        catalog.insert(id.into(), mapping);
     }
+    state
+        .preview
+        .guest_sessions
+        .lock()
+        .unwrap()
+        .retain(|_, grant| {
+            grant.device != device
+                || catalog
+                    .get(&grant.mapping)
+                    .is_some_and(|mapping| guest::matches(mapping, grant))
+        });
     state.preview.streams.lock().unwrap().retain(|_, s| {
         let live = catalog.get(&s.mapping.id).is_some_and(|m| m == &s.mapping);
         if !live {
@@ -1245,7 +1285,11 @@ pub(super) async fn middleware(
         return response;
     };
     let embed = mapping.embed;
-    let mut response = gateway(state, request, id, mapping).await;
+    let mut response = if mapping.guest.is_some() {
+        guest::gateway(state, request, mapping).await
+    } else {
+        gateway(state, request, id, mapping).await
+    };
     apply_framing(response.headers_mut(), &ancestors, embed);
     response
 }
@@ -1325,12 +1369,7 @@ fn apply_framing(headers: &mut HeaderMap, ancestors: &str, embed: bool) {
     }
 }
 
-async fn gateway(
-    state: Arc<AppState>,
-    mut request: Request,
-    id: String,
-    mapping: Mapping,
-) -> Response {
+async fn gateway(state: Arc<AppState>, request: Request, id: String, mapping: Mapping) -> Response {
     let Some(origin) = state.preview.origin(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1405,6 +1444,17 @@ async fn gateway(
     if !valid_grant(&state, &grant).await {
         return require_browser_login(&state, &request, &mapping);
     }
+    proxy(state, request, mapping, grant, origin).await
+}
+
+async fn proxy(
+    state: Arc<AppState>,
+    mut request: Request,
+    mapping: Mapping,
+    grant: Grant,
+    origin: url::Url,
+) -> Response {
+    let id = &mapping.id;
     if let Some(value) = request.headers().get(header::ORIGIN) {
         if !value
             .to_str()
@@ -1521,6 +1571,15 @@ pub(crate) async fn session_keeps_mapping(
 }
 
 async fn valid_grant(state: &AppState, grant: &Grant) -> bool {
+    if grant.session.is_empty() {
+        return state
+            .preview
+            .mappings
+            .lock()
+            .unwrap()
+            .get(&grant.mapping)
+            .is_some_and(|mapping| guest::matches(mapping, grant));
+    }
     // Use the thread the device reports now, so moving the mapping to another
     // thread or revoking a share ends a recipient's access at the next check.
     let thread = state
@@ -1751,7 +1810,8 @@ async fn open_stream(
         let closing = {
             let mut streams = state.preview.streams.lock().unwrap();
             let same_device = |s: &Mapping| s.device == mapping.device;
-            let same_mapping = |s: &Mapping| same_device(s) && s.id == mapping.id;
+            let same_mapping =
+                |other: &Mapping| same_device(other) && other.target_id() == mapping.target_id();
             let device_full = streams.values().filter(|s| same_device(&s.mapping)).count()
                 >= PREVIEW_STREAMS_DEVICE;
             let mapping_full = streams
@@ -1828,7 +1888,7 @@ async fn open_stream(
             .filter(|s| s.connection_id == mapping.connection)
             .ok_or_else(|| anyhow::anyhow!("Device offline"))?;
         socket.tx.try_send(
-            json!({"type":"preview.open","mappingId":mapping.id,"ticket":ticket,"leaseId":grant.lease}).to_string(),
+            json!({"type":"preview.open","mappingId":mapping.target_id(),"ticket":ticket,"leaseId":grant.lease}).to_string(),
         )?;
     }
     let stream = match tokio::time::timeout(Duration::from_secs(10), rx).await {
@@ -2602,6 +2662,7 @@ mod tests {
         Arc::get_mut(&mut state).unwrap().oauth.public_base_url =
             Some("https://relay.example.test".into());
         let mapping = Mapping {
+            guest: None,
             id: "a".repeat(32),
             device: "device".into(),
             connection: Uuid::new_v4(),
@@ -2754,6 +2815,129 @@ mod tests {
             relay,
             device,
         }
+    }
+
+    #[tokio::test]
+    async fn guest_links_rotate_require_access_for_assets_and_do_not_unlock_the_parent() {
+        let fixture = http_fixture("preview-guests", Duration::ZERO, |request| async move {
+            assert!(!request.headers().contains_key(header::COOKIE));
+            Ok("shared app".into_response())
+        })
+        .await;
+        let connection =
+            fixture.state.preview.mappings.lock().unwrap()[&fixture.mapping].connection;
+        let publish = |guest: Value| {
+            update(
+                &fixture.state,
+                "device",
+                connection,
+                &json!([{"id":fixture.mapping,"port":4013,"guest":guest}]),
+                None,
+            )
+        };
+        let request = |host: &str| {
+            fixture
+                .browser
+                .get(format!("{}/asset", fixture.base))
+                .header(header::HOST, format!("p-{host}.preview.example.test"))
+        };
+        let public = "a".repeat(32);
+        let protected = "b".repeat(32);
+        let expires = chrono::Utc::now().timestamp_millis() + 60_000;
+        publish(json!({"id":public,"mode":"public","expiresAt":expires}));
+        assert_eq!(
+            request(&public).send().await.unwrap().text().await.unwrap(),
+            "shared app"
+        );
+        assert_eq!(
+            request(&fixture.mapping).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let verifier = crate::node_scrypt_hash("example passphrase", &protected).unwrap();
+        publish(json!({"id":protected,"mode":"password","verifier":verifier,"expiresAt":expires}));
+        assert!(!request(&public).send().await.unwrap().status().is_success());
+        assert_eq!(
+            request(&protected).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(&protected)
+                .header(header::UPGRADE, "websocket")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let host = format!("p-{protected}.preview.example.test");
+        let origin = format!("https://{host}");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let unlock = |source: &str, secret: &str| {
+            client
+                .post(format!(
+                    "{}/.pockymoe/preview-unlock?to=%2Fasset",
+                    fixture.base
+                ))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, source)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(format!("password={secret}"))
+        };
+        assert_eq!(
+            unlock("https://other.example", "example+passphrase")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            unlock(&origin, "incorrect").send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = unlock(&origin, "example+passphrase").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("{origin}/asset")
+        );
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        assert_eq!(
+            request(&protected)
+                .header(header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "shared app"
+        );
+        assert_eq!(
+            request(&fixture.mapping)
+                .header(header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        publish(Value::Null);
+        assert!(!request(&protected)
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
     }
 
     async fn warm_done(fixture: &HttpFixture) {
