@@ -6,7 +6,13 @@ const render = (ui: ReactElement) => { const view = baseRender(ui, { wrapper: Me
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import * as schedulesData from '../lib/schedules/data';
+import { fetchPortMappings, type PortMapping } from '../lib/portPreview';
+import { clearDeviceResourceCache } from '../lib/useDeviceResource';
 import { useThreadInspector } from './ThreadInspector';
+
+vi.mock('../lib/portPreview', async original => ({ ...await original<typeof import('../lib/portPreview')>(), fetchPortMappings: vi.fn() }));
+vi.mock('./PortMappingsControl', () => ({ PortMappingsControl: (props: { deviceId: string; embedded?: boolean }) => <p>ports {props.deviceId} embedded={String(props.embedded)}</p> }));
+vi.mock('./SitePreview', () => ({ SitePreview: ({ manage }: { manage(): void }) => <button onClick={manage}>Manage from preview</button> }));
 
 vi.mock('../lib/schedules/data', async original => ({ ...await original<typeof import('../lib/schedules/data')>(), useSchedulesAttention: vi.fn() }));
 // The panels have their own tests; here they only report what they were given.
@@ -24,6 +30,9 @@ type HarnessProps = {
   closeFiles?: () => boolean | void;
   gitAvailable?: boolean;
   schedulesAvailable?: boolean;
+  owner?: boolean;
+  previews?: boolean;
+  offline?: boolean;
 };
 function Harness({
   id = 'one',
@@ -32,11 +41,16 @@ function Harness({
   closeFiles = () => {},
   gitAvailable = true,
   schedulesAvailable = true,
+  owner = true,
+  previews = false,
+  offline = false,
 }: HarnessProps) {
   const { toolPanels, inspector } = useThreadInspector({
     thread: thread(id),
     deviceId: device,
-    canManage: true,
+    canManage: owner,
+    deviceOffline: offline,
+    ...(previews ? { webPreview: {} } : {}),
     gitAvailable,
     schedulesAvailable,
     filesOpen,
@@ -75,7 +89,9 @@ function Harness({
 }
 
 beforeEach(() => {
-  vi.clearAllMocks(); localStorage.clear(); setLocale('en', false);
+  vi.clearAllMocks(); localStorage.clear(); clearDeviceResourceCache();
+  vi.mocked(fetchPortMappings).mockResolvedValue({ mappings: [] });
+  setLocale('en', false);
   vi.mocked(schedulesData.useSchedulesAttention).mockReturnValue(undefined);
 });
 
@@ -159,7 +175,7 @@ it('offers file views on both headers but keeps mapped sites owner-only and resp
     const { filesHeaderActions, inspector, toolPanels } = useThreadInspector({
       thread: thread('one'), deviceId: 'device', canManage: owner, gitAvailable: true,
       filesOpen: files, closeFiles, fileDock: { view: 'canvas', open },
-      webPreview: { managerOpen: false, manage: vi.fn() },
+      webPreview: {},
     });
     return <><button onClick={toolPanels[0]!.onToggle}>Dock</button>{files ? filesHeaderActions : inspector?.actions}</>;
   }
@@ -259,4 +275,55 @@ it('sets compactHeader only when the header switch replaces the title row', () =
   expect(screen.getByTestId('compact-flag')).toHaveTextContent('true');
   view.rerender(<CompactHarness schedulesAvailable={false} />);
   expect(screen.getByTestId('compact-flag')).toHaveTextContent('false');
+});
+
+it('gives Ports its own entry with the number of mapped ports, beside the shared one', async () => {
+  vi.mocked(fetchPortMappings).mockResolvedValue({ mappings: [{ id: 'a' }, { id: 'b' }] as PortMapping[] });
+  render(<Harness previews />);
+  const ports = await screen.findByRole('button', { name: 'Port mappings · 2 enabled' });
+  expect(screen.getByTestId('ports-count')).toHaveTextContent('2');
+  const dock = screen.getByRole('button', { name: 'Thread panel' });
+  expect(dock).toHaveAttribute('title', 'Thread panel (Git · Schedules · Web preview)');
+
+  fireEvent.click(ports);
+  expect(await screen.findByText('ports device-a embedded=true')).toBeVisible();
+  expect(ports).toHaveAttribute('aria-pressed', 'true');
+  expect(dock).toHaveAttribute('aria-pressed', 'false');
+  expect(localStorage.getItem('pockymoe.workbench.inspector')).toBe('ports');
+
+  fireEvent.click(dock);
+  expect(await screen.findByText('git device-a:one')).toBeVisible();
+  const switcher = screen.getByRole('group', { name: 'Panel views' });
+  fireEvent.click(within(switcher).getByRole('button', { name: 'Ports' }));
+  expect(screen.getByRole('complementary', { name: 'Port mappings' })).toBeVisible();
+  expect(localStorage.getItem('pockymoe.workbench.inspector.last')).toBe('git');
+  fireEvent.click(ports);
+  expect(screen.queryByRole('complementary')).toBeNull();
+});
+
+it('opens Ports from the web preview', async () => {
+  render(<Harness previews />);
+  fireEvent.click(screen.getByRole('button', { name: 'Thread panel' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Web preview' }));
+  fireEvent.click(await screen.findByText('Manage from preview'));
+  expect(await screen.findByText('ports device-a embedded=true')).toBeVisible();
+});
+
+it.each([{ owner: false, previews: true }, { owner: true, previews: false }])('has no Ports entry and reads nothing for %o', props => {
+  localStorage.setItem('pockymoe.workbench.inspector', 'ports');
+  render(<Harness {...props} />);
+  expect(screen.queryByRole('button', { name: /Port mappings/ })).toBeNull();
+  expect(screen.queryByRole('complementary')).toBeNull();
+  expect(fetchPortMappings).not.toHaveBeenCalled();
+});
+
+it('keeps the Ports entry without a number while the device is offline or cannot answer', async () => {
+  const view = render(<Harness previews offline />);
+  expect(screen.getByRole('button', { name: 'Port mappings' })).toBeVisible();
+  expect(fetchPortMappings).not.toHaveBeenCalled();
+  vi.mocked(fetchPortMappings).mockRejectedValue(new Error('Not found'));
+  view.rerender(<Harness previews />);
+  await waitFor(() => expect(fetchPortMappings).toHaveBeenCalled());
+  expect(screen.getByRole('button', { name: 'Port mappings' })).toBeVisible();
+  expect(screen.queryByTestId('ports-count')).toBeNull();
 });

@@ -38,14 +38,21 @@ test('preview leases authorize bound Web, CLI and thread-recipient previews whil
     const owner = await f.account('preview-owner');
     const bound = await f.device(owner, 1, agentDriver);
     await f.bind(owner, bound);
-    await owner.page.locator('[aria-controls="matter-thread-tools"]').click();
+    const waitForMapping = async (device: Device, mappingId: string) => {
+      const route = `/relay/devices/${device.id}/port-mappings/${mappingId}/open`;
+      await expect.poll(async () => {
+        const response = await f.api(route, 'POST', { path: '/' }, owner.cookie);
+        return response.data?.code ?? response.status;
+      }, { message: 'Wait for the mapping heartbeat to reach the relay' }).toBe(device.id === bound.id ? 'preview_lease_required' : 200);
+    };
     await owner.page.getByRole('button', { name: 'Port mappings', exact: true }).click();
-    const manager = owner.page.getByRole('dialog', { name: 'Port mappings', exact: true });
+    const manager = owner.page.getByTestId('thread-ports');
     await expect(manager.getByRole('button', { name: 'Enable', exact: true })).toBeEnabled();
     await manager.getByRole('spinbutton', { name: 'HTTP port', exact: true }).fill('16275');
     await manager.getByRole('textbox', { name: 'Port label', exact: true }).fill('Lease test app');
     await manager.getByRole('button', { name: 'Enable', exact: true }).click();
-    await expect(manager.getByText('Lease test app · 127.0.0.1:16275', { exact: true })).toBeVisible();
+    await expect(manager.getByText('Lease test app', { exact: true })).toBeVisible();
+    await expect(manager.getByText('127.0.0.1:16275', { exact: true })).toBeVisible();
     const mappings = ok(await browserRequest(owner.page, bound.api + '/port-mappings'), 'Real UI port mapping').mappings;
     const mapping = mappings.find((row: any) => row.port === 16275);
     expect(!!mapping, 'Real Web UI created the bound device mapping').toBe(true);
@@ -120,6 +127,7 @@ test('preview leases authorize bound Web, CLI and thread-recipient previews whil
     const stopped = await f.cli(['--cli-config', bound.cli, 'preview', 'create', '--port', '16277', '--path', '/stopped']);
     expect(stopped.code, 'CLI reserves a preview for a port without a service').toBe(0);
     f.secrets.push(stopped.data.leaseId);
+    await waitForMapping(bound, stopped.data.id);
     const stoppedPage = await owner.context.newPage();
     let stoppedGateway: string | undefined;
     stoppedPage.on('response', response => {
@@ -158,8 +166,7 @@ test('preview leases authorize bound Web, CLI and thread-recipient previews whil
     const unbound = await f.device(owner, 2, agentDriver);
     const legacy = ok(await f.api(unbound.api + '/port-mappings', 'POST', { port: 16275, label: 'Unbound app' }, owner.cookie), 'Unbound mapping');
     const legacyOpen = `/relay/devices/${unbound.id}/port-mappings/${legacy.id}/open`;
-    await expect.poll(async () => (await f.api(legacyOpen, 'POST', { path: '/unbound-preview?app=legacy' }, owner.cookie)).status,
-      { message: 'Wait for the unbound mapping heartbeat to reach the relay' }).toBe(200);
+    await waitForMapping(unbound, legacy.id);
     const legacyLaunch = ok(await f.api(legacyOpen, 'POST', { path: '/unbound-preview?app=legacy' }, owner.cookie), 'Unbound preview without lease');
     expect(new URL(legacyLaunch.url).searchParams.has('lease'), 'Unbound launch needs no lease').toBe(false);
     const legacyPage = await owner.context.newPage();
@@ -183,12 +190,14 @@ test('preview leases authorize bound Web, CLI and thread-recipient previews whil
       const preview = JSON.parse(await readFile(result, 'utf8'));
       f.secrets.push(preview.leaseId);
       expect(preview.access, `${label}: thread mapping`).toBe('thread');
+      await waitForMapping(device, preview.id);
       const page = await friend.context.newPage();
       const before = requests.filter(request => request.path === '/shared-preview').length;
       await navigate(page, preview.openUrl);
       await expect(page.getByRole('alert'), `${label}: without a share the recipient is refused`).toBeVisible();
       expect(requests.filter(request => request.path === '/shared-preview').length).toBe(before);
       const share = ok(await f.api('/relay/shares', 'POST', { targetIdentifier: 'preview-friend', deviceId: device.id, threadId: device.thread, threadAccess: 'read', workspaceAccess: 'none' }, owner.cookie), `${label}: share the thread`);
+      ok(await f.api(`/relay/shares/${share.id}/accept`, 'POST', undefined, friend.cookie), `${label}: recipient accepts the share`);
       await navigate(page, preview.openUrl);
       await expect(page.getByRole('heading', { name: 'ACCOUNT_KEY_PREVIEW', exact: true }), `${label}: the recipient opens the CLI link`).toBeVisible();
       expect(new URL(page.url()).hostname).toBe(`p-${preview.id}.preview.localhost`);

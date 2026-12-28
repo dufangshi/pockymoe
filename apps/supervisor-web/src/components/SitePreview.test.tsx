@@ -26,7 +26,7 @@ it('does not grant an ordinary mapping, a reassigned site or a stale card automa
   const mapping = { id: 'mapped', port: 4013, label: 'Site', createdAt: 'now', threadId: 'thread', embed: true };
   const load = vi.mocked(loadPortMappings);
   load.mockResolvedValue([{ mappings: [mapping] }, { available: true }]);
-  const props = { deviceId: 'device', threadId: 'thread', manage: vi.fn(), managerOpen: false };
+  const props = { deviceId: 'device', threadId: 'thread', manage: vi.fn() };
   const view = render(<SitePreview {...props} />);
   await screen.findByText('Site · 4013');
   expect(openDevicePortPreview).not.toHaveBeenCalled();

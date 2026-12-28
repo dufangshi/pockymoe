@@ -10,9 +10,19 @@ fragment) identify the app in the owner’s delivery history, never a launch URL
 lease. The browser checks the current mapping and obtains its own launch. An
 ordinary mapping, a check and a list operation never request automatic display.
 
-Open **Devices → device → Settings → Port mappings**, or use **Port mappings**
-in Thread tools or the Web preview dock. Enter an HTTP
-port and optional label, then enable and open it in a new tab. Clicking a chat
+On a computer, select **Port mappings** in the thread's tool rail. The number
+shows how many mappings are enabled on the device, not how many are responding.
+On a phone, choose **More actions → Port mappings** in the bottom dock, or
+use Thread tools if the bottom dock is off. The panel opens beside the
+conversation on a computer and fills the workspace on a phone. Closing the
+panel does not stop the mappings.
+
+The same controls are available under **Devices → device → Settings → Port
+mappings** and from **Web preview**. For a Supervisor older than 0.14.54, use
+**Update device** in the panel to open the device's update settings. Refreshing
+the Web alone cannot enable health checks and guest links on an old device.
+
+Enter an HTTP port and optional label, then enable and open it in a new tab. Clicking a chat
 link to `http://localhost:4013/...` or `http://127.0.0.1:4013/...` offers a
 confirmation before enabling and opening that port. Cancelling makes no change.
 Private mappings belong to the device and persist across Supervisor restarts

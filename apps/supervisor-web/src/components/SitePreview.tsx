@@ -11,11 +11,9 @@ export interface SitePreviewControls {
   delivery?: Extract<Delivery, {kind: 'site'}> | null;
   threadId?: string;
   clearDelivery?(): void;
-  managerOpen: boolean;
-  manage(): void;
 }
 
-export function SitePreview({ deviceId, manage, managerOpen, delivery, threadId, clearDelivery }: SitePreviewControls & { deviceId: string }) {
+export function SitePreview({ deviceId, manage, delivery, threadId, clearDelivery }: SitePreviewControls & { deviceId: string; manage(): void }) {
   const { locale } = useI18n();
   const label = threadFileLabel(locale);
   const [sites, setSites] = useState<PortMapping[] | null>(null);
@@ -24,7 +22,6 @@ export function SitePreview({ deviceId, manage, managerOpen, delivery, threadId,
   const [attempt, setAttempt] = useState(0);
   const [reload, setReload] = useState(0);
   useEffect(() => {
-    if (managerOpen) return;
     const controller = new AbortController();
     setError(null);
     setSites(null);
@@ -41,7 +38,7 @@ export function SitePreview({ deviceId, manage, managerOpen, delivery, threadId,
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : translate('devices.couldNotLoadPortMappings'));
     });
     return () => controller.abort();
-  }, [deviceId, managerOpen, attempt, delivery, threadId, locale]);
+  }, [deviceId, attempt, delivery, threadId, locale]);
   const current = sites?.find(site => site.id === selected);
   const refresh = label('Refresh');
   const name = (site: PortMapping) => `${site.label || '127.0.0.1'} · ${site.port}`;
