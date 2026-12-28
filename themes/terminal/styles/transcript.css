@@ -113,7 +113,7 @@
   border-radius: 0;
   animation: none;
 }
-:theme .thread-ui-shell .tlog-spinner::before { content: '▌'; color: var(--theme-accent-solid); }
+:theme .thread-ui-shell .tlog-spinner::before { content: '▌'; display: inline-block; color: var(--theme-accent-solid); animation: var(--status-motion-blink); }
 
 :theme .thread-ui-shell :is(.tlog-command, .tlog-output, .tlog-diff) {
   border-radius: 0;
@@ -162,5 +162,3 @@
 @media (max-width: 639px) {
   :theme .thread-ui-shell { --term-gutter: 2.4ch; }
 }
-
-:theme .thread-ui-shell .tlog-spinner { transform: none !important; }

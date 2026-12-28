@@ -1,5 +1,20 @@
 import { expect, test } from '@playwright/test';
 
+/** Long-lived marks, with the motion each has per theme. */
+const motions = (theme: string) => ({
+  '[data-audit="status"] .matter-status-dot[data-status="running"]': theme === 'terminal' ? 'status-blink' : 'status-turn',
+  '[data-audit="status"] .matter-status-dot[data-status="agents-running"]': 'status-breathe',
+  '[data-audit="badge"] [data-running] > svg': 'status-breathe',
+  '[data-audit="map"] .thread-map-running-dot': 'status-breathe',
+  '[data-audit="transcript"] .thread-turn-head-dot': 'status-breathe',
+  '[data-audit="transcript"] .thread-room-running': 'status-turn',
+  '[data-audit="agents"] .thread-background-agent-status svg': 'status-breathe',
+  '[data-audit="agents"] .thread-wait-mark svg': 'status-flip',
+  '[data-audit="host"] .status-arc': 'status-turn',
+  '[data-audit="host"] .native-agents-running-count svg': 'status-turn',
+  '[data-audit="host"] .env-state-mark': 'status-turn',
+});
+
 test('production bundle applies running rings, steady agent colour and request spinners', async ({ page }) => {
   for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.goto(`/e2e/fixtures/built-status.html?theme=${theme}&mode=${mode}`);
@@ -10,12 +25,14 @@ test('production bundle applies running rings, steady agent colour and request s
     const ring = await avatar.evaluate(el => ({ shadow: getComputedStyle(el).boxShadow, token: getComputedStyle(el).getPropertyValue('--tab-ring').trim() }));
     expect(ring.token).not.toBe('');
     expect(ring.shadow).toContain('2px');
-    expect(ring.shadow).toContain('4.5px');
+    await expect.poll(() => avatar.evaluate(el => getComputedStyle(el, '::after').animationName)).toBe('status-breathe');
+    for (const [mark, motion] of Object.entries(motions(theme))) await expect(page.locator(mark), mark).toHaveCSS('animation-name', motion);
+    for (const status of ['waiting', 'unread', 'idle', 'interrupted', 'failed', 'unknown']) {
+      await expect(page.locator(`[data-audit="status"] .matter-status-dot[data-status="${status}"]`)).toHaveCSS('animation-name', 'none');
+    }
     const running = page.locator('[data-audit="status"] .matter-status-dot[data-status="running"]');
-    await expect(running).toHaveCSS('opacity', '1');
     if (theme === 'terminal') await expect(running).toHaveCSS('border-top-width', '0px');
     else await expect(running).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
-    await expect(page.locator('[data-audit="transcript"] .thread-turn-head-dot')).toHaveCSS('opacity', '1');
     await expect(page.locator('[data-audit="thought"] .tlog-title')).toHaveCSS('background-image', 'none');
     for (const text of ['.tlog-title', '.thread-graph-history-group-verb']) {
       await expect(page.locator(`[data-audit="thought"] ${text}`)).not.toHaveCSS('color', 'rgba(0, 0, 0, 0)');
@@ -39,12 +56,18 @@ test('production bundle applies running rings, steady agent colour and request s
     await expect(avatar).not.toHaveCSS('box-shadow', 'none');
     await expect(badge).toHaveCSS('color', color);
     await expect(spinner).toHaveCSS('animation-name', 'none');
+    // Reduced motion leaves every mark at rest in its full shape.
+    for (const mark of Object.keys(motions(theme))) {
+      await expect(page.locator(mark), mark).toHaveCSS('animation-name', 'none');
+      await expect(page.locator(mark), mark).toHaveCSS('opacity', '1');
+    }
+    expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
     await page.emulateMedia({ reducedMotion: 'no-preference' });
   }
 });
 
 
-test('thirty running threads keep no animation, status timer or beat attributes', async ({ page }) => {
+test('thirty running threads share one compositor clock without timers', async ({ page }) => {
   await page.addInitScript(() => {
     const stats = { scheduled: 0, fired: 0 };
     Object.assign(window, { auditTimers: stats });
@@ -63,14 +86,25 @@ test('thirty running threads keep no animation, status timer or beat attributes'
     await expect(page.locator('html')).toHaveAttribute('data-audit-ready', 'true');
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
     await expect(page.locator('.fixture-sidebar .matter-status-dot[data-status="running"]')).toHaveCount(30);
-    await expect.poll(() => page.evaluate(() => document.getAnimations().length)).toBe(0);
+    // Same start, same frames: thirty marks must not draw at thirty different times.
+    const clock = () => page.evaluate(() => {
+      const all = document.getAnimations() as CSSAnimation[];
+      return { count: all.length, starts: [...new Set(all.map(animation => animation.startTime))],
+        properties: [...new Set(all.flatMap(animation => (animation.effect as KeyframeEffect).getKeyframes()
+          .flatMap(frame => Object.keys(frame).filter(key => !['offset', 'computedOffset', 'easing', 'composite'].includes(key)))))] };
+    });
+    await expect.poll(async () => (await clock()).starts).toEqual([0]);
+    const { count, properties } = await clock();
+    expect(count).toBeGreaterThanOrEqual(30);
+    expect(properties.filter(property => property !== 'transform' && property !== 'opacity')).toEqual([]);
     await expect(page.locator('[data-beat]')).toHaveCount(0);
     const stats = () => page.evaluate(() => (window as unknown as { auditTimers: { scheduled: number; fired: number } }).auditTimers);
     const settled = await stats();
-    // Observe more than three cycles of the removed clock; no page timer may run.
     await page.waitForTimeout(1300);
     expect(await stats()).toEqual(settled);
-    expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
+    // The desktop client pauses rendering through this attribute; the marks rest with it.
+    await page.evaluate(() => { document.documentElement.dataset.pockymoeRendering = 'paused'; });
+    await expect.poll(() => page.evaluate(() => document.getAnimations().length)).toBe(0);
   }
 });
 

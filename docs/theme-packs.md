@@ -12,11 +12,13 @@ it may redraw status marks, icons and small controls, but every status stays
 recognizable by shape alone, menus, windows and copy behave the same, and text
 stays aligned on the shared baseline in the pack's fonts.
 
-Status indicators are static in every motion preference. Packs preserve the
-open running arc (Terminal uses its solid cursor block), the agents-running ring
-and centre dot, and each other state's distinct shape. They add no status
-animations, transitions, timers, observers or per-frame loops. Only bounded,
-short request/loading indicators use the explicit `request-spin` and
+Marks for work in progress move; every other status is static. The shared UI owns
+the four motions (`--status-motion-turn`, `-breathe`, `-flip` and `-blink`,
+[ui-principles](ui-principles.md) §6). A pack that redraws a mark keeps its
+motion or picks another of the four, as Terminal does with its blinking cursor
+block; it defines no status keyframes of its own and never animates a shadow, a
+colour or a size, which would repaint on every frame. Only bounded, short
+request/loading indicators use the explicit `request-spin` and
 `request-pulse` classes; these honour reduced motion. The allowed animations and
 request uses are enforced by `statusAnimation.test.ts`.
 
@@ -206,10 +208,11 @@ the ghost the same font.
 
 **Status styling.** Use the semantic status attributes already on the indicator.
 Keep running map tiles and sections at a full-colour 1.5px inset ring in
-`--thread-map-live`, and running avatar tabs at a 2px ring plus a steady 4.5px,
-28% halo. Keep the running agent badge green, live dots filled, and active
-transcript text plain rather than gradient-clipped. Status styling is identical
-with reduced motion; only short request animations need a reduced-motion rule.
+`--thread-map-live`, and running avatar tabs at a 2px ring; the breathing halo
+around it is the avatar's `::after`. Keep the running agent badge green, live dots
+filled, and active transcript text plain rather than gradient-clipped. The
+`--status-motion-*` properties turn to `none` with reduced motion, so a pack needs
+no reduced-motion rule for a mark; its resting shape must be complete.
 
 **Neutral hooks** that the base styles ignore:
 

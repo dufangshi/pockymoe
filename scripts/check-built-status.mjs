@@ -21,6 +21,11 @@ function check(label, dir) {
     'box-shadow:inset0001.5pxvar(--thread-map-live)',
     'box-shadow:0002pxvar(--tab-ring)',
     '.matter-group-toggle.is-badge[data-running]>svg{color:var(--matter-agents-glow,#20bc87)',
+    '@keyframesstatus-turn{',
+    '@keyframesstatus-breathe{',
+    '--status-motion-turn:none',
+    'animation:var(--status-motion-turn)',
+    'animation:var(--status-motion-breathe)',
     '.request-spin{animation:request-spin',
     '.request-pulse{animation:request-pulse',
     '.edge-animation-slow,.edge-animation-fast{animation:none!important;stroke-dashoffset:0!important;}',
@@ -28,7 +33,7 @@ function check(label, dir) {
   for (const removed of ['data-beat', 'installStatusBeat', 'STATUS_BEAT_MS']) {
     assert.ok(!built.includes(removed), `${label}: removed status clock remains: ${removed}`);
   }
-  console.log(`${label}: static running styles and request exceptions present; no status clock`);
+  console.log(`${label}: running styles, status motion and request exceptions present; no status clock`);
 }
 check('tracked shared UI', shared);
 if (!process.argv.includes('--shared-only')) check('production Web', web);

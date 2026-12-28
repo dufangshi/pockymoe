@@ -83,7 +83,7 @@ ul.env-list > li + li { border-top: 1px solid var(--theme-border); }
 .env-state[data-state='stopped'] .env-state-mark { border: 1.5px solid var(--theme-fg-muted); }
 .env-state:is([data-state='creating'], [data-state='starting'], [data-state='stopping']) .env-state-mark {
   width: 10px; height: 10px; border: 1.5px solid var(--theme-accent-solid); border-top-color: transparent;
-  animation: none;
+  animation: var(--status-motion-turn);
 }
 .env-state[data-state='error'] { color: var(--status-danger-fg); }
 .env-state[data-state='error'] .env-state-mark { width: 8px; height: 8px; border-radius: 1px; background: var(--status-danger-fg); transform: rotate(45deg); }
