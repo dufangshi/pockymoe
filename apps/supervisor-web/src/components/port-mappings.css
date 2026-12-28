@@ -7,7 +7,7 @@
 }
 .port-create { display: grid; grid-template-columns: minmax(6rem, 1fr) 2fr auto; gap: 8px; margin-bottom: 12px; }
 .port-create button { white-space: nowrap; }
-.port-create input { background: var(--theme-surface-strong); }
+.port-create input:where([type='number'], [type='text'], :not([type])) { background: var(--theme-surface-strong); }
 .port-manager > ul { margin-bottom: 12px; }
 .port-entry { padding-block: 12px; border-bottom: 1px solid var(--theme-border); }
 .port-row { display: grid; grid-template-columns: minmax(0, 1fr) 7rem 8rem auto; align-items: center; gap: 6px; }
