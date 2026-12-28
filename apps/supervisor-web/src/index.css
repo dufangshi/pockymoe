@@ -1099,7 +1099,7 @@ fieldset {
   color: var(--status-neutral-fg);
 }
 
-:root[data-theme-effective='light'] .ui-action-primary {
+:root[data-theme-effective='light'] .ui-action-primary:not(:disabled) {
   color: var(--action-primary-fg);
   box-shadow: 0 6px 14px oklch(0.35 0.05 76 / 0.14);
 }
@@ -2875,6 +2875,43 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 .new-thread-device-option { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; vertical-align: middle; }
 .new-thread-device-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .new-thread-device-detail { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--theme-fg-muted); font-size: 12px; }
+/* The closed button names the device; who shares it is in the list. */
+.pm-select-value-label .new-thread-device-detail { display: none; }
+.new-thread-device, .new-thread-workspace { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
+.new-thread-device { gap: 6px; }
+/* The workspace and adding one: two halves of one button. */
+.new-thread-workspace .option-chip-field { max-width: 17rem; }
+.new-thread-workspace:has(.new-thread-add-workspace) .pm-select.option-chip { border-start-end-radius: 0; border-end-end-radius: 0; }
+.new-thread-add-workspace { flex: none; justify-content: center; width: 32px; padding: 0; margin-left: -1px; border-start-start-radius: 0; border-end-start-radius: 0; }
+/* The window itself holds focus on a touch keyboard; its frame already says where it is. */
+.new-thread-window.new-thread-window:focus-visible { outline: none; }
+/* The message comes first: at least five lines, growing with what is written. */
+.new-thread-prompt { display: block; min-height: 138px; margin-top: 2px; max-height: 40dvh; resize: none; field-sizing: content; font-size: 14px; line-height: 24px; }
+.new-thread-option { display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%; vertical-align: middle; }
+.new-thread-agent-mark { display: inline-flex; flex: none; }
+.new-thread-option-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.new-thread-option-note { flex: none; color: var(--status-warning-fg); font-size: 12px; }
+.pm-select-value-label .new-thread-option-note { display: none; }
+.new-thread-chip-skeleton { width: 7rem; height: 32px; border-radius: 8px; }
+.new-thread-more { border-color: transparent; color: var(--theme-fg-muted); }
+.new-thread-more[aria-expanded='true'] > svg { transform: rotate(180deg); }
+/* Why the agent cannot start, and the way to fix it. */
+.new-thread-notice { display: flex; gap: 8px; font-size: 13px; line-height: 20px; color: var(--theme-fg); }
+.new-thread-notice > svg { flex: none; width: 15px; height: 15px; margin-top: 6px; color: var(--status-warning-fg); }
+.new-thread-notice > div { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.new-thread-notice > div > span { min-width: 0; padding: 4px 0; overflow-wrap: anywhere; }
+.new-thread-notice > div > span + span { color: var(--theme-fg-muted); }
+.new-thread-notice-action { display: inline-flex; align-items: center; min-height: 28px; padding: 0 8px; border: 1px solid var(--theme-border); border-radius: 6px; font-size: 12px; font-weight: 500; }
+.new-thread-notice-action:active:not(:disabled) { background: var(--theme-hover); }
+.new-thread-notice-action:disabled { opacity: .55; }
+@media (hover: hover) { .new-thread-notice-action:hover:not(:disabled) { background: var(--theme-hover); } }
+@media (max-width: 639px), (pointer: coarse) {
+  .new-thread-prompt { font-size: 16px; }
+  .new-thread-add-workspace { width: 40px; }
+  .new-thread-chip-skeleton { height: 40px; }
+  .new-thread-notice-action { min-height: 40px; padding: 0 12px; }
+}
+[data-theme-preset=terminal] :is(.new-thread-notice-action, .new-thread-chip-skeleton) { border-radius: 0; }
 /* The workspace window names the device it adds to beside its title. */
 .workspace-window-device { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--theme-fg-muted); font-size: 12px; font-weight: 400; }
 

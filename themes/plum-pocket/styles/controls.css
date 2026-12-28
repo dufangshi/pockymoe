@@ -313,9 +313,10 @@
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='range'] { accent-color: var(--theme-accent-solid); }
 
 /* ── Inputs, selects and text areas ───────────────────────────────────────── */
+/* An input whose frame is drawn around it (a chip, the model search) has no frame of its own. */
 
 :theme :is(.relay-input, .host-form-control, .host-input),
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))) {
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))):not(.option-chip-value, .model-picker-search) {
   min-height: var(--pc-control-h);
   border: 1px solid var(--pc-edge) !important;
   border-radius: 10px !important;
@@ -325,7 +326,7 @@
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 :theme :is(.relay-input, .host-form-control, .host-input):focus-visible,
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))):focus-visible {
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) :is(select, textarea, input:is([type='text'], [type='search'], [type='url'], [type='number'], [type='password'], [type='email'], :not([type]))):not(.option-chip-value, .model-picker-search):focus-visible {
   border-color: var(--pc-edge-focus) !important;
   outline: none;
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--theme-accent-solid) 20%, transparent) !important;
@@ -341,6 +342,7 @@
 }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea { padding: 8px 10px; }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea.pr-long-textarea { min-height: 112px; }
+:theme .host-dialog .thread-create-form textarea.new-thread-prompt { min-height: 138px; }
 :theme :is(.relay-input, .host-form-control, .host-input, .settings-panel :is(input, textarea))::placeholder { color: var(--theme-fg-muted); }
 
 /* ── Buttons: small felt keys, sized to their label ───────────────────────── */

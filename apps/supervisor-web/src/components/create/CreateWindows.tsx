@@ -1,13 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { ErrorMark, Select } from '@pockymoe/thread-ui';
+import { ErrorMark, Select, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import { FormDialog } from '../FormDialog';
 import { AppShellNavContext, type AppShellNavContextValue } from '../AppShellNavContext';
 import { DeviceStateMark } from '../DeviceStateMark';
 import { WorkspaceForm, type WorkspaceFormInput } from '../WorkspaceForm';
-import { ThreadCreateForm, type ThreadCreateDraft } from '../../pages/thread-create/ThreadCreateForm';
+import { ThreadCreateForm, type ThreadCreateChoices, type ThreadCreateDraft } from '../../pages/thread-create/ThreadCreateForm';
 import { ApiError, createWorkspace, fetchRelayPortal, fetchWorkspaceSettings, relayModeActive } from '../../lib/api';
 import { HostCapabilitiesProvider } from '../../lib/hostCapabilities';
 import { currentRelayDeviceIdFromPath, threadHref, threadsHref } from '../../lib/relayRoutes';
@@ -67,7 +67,13 @@ const pageDevice = (requested: string | null | undefined) => (requested !== unde
 export function CreateWindowsProvider({ children, shellNav }: { children: ReactNode; shellNav: AppShellNavContextValue }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const [thread, setThread] = useState<Opened<NewThreadRequest> | null>(null);
+  const [thread, setThread] = useState<(Opened<NewThreadRequest> & { overSettings: boolean }) | null>(null);
+  // Settings opened from the new-thread window (an agent to install) is a window of the
+  // same layer: the new-thread window steps aside for it and comes back as it was.
+  const settingsOpen = Boolean(shellNav.settingsOpen || shellNav.deviceSettingsOpen);
+  const settingsNow = useRef(settingsOpen);
+  settingsNow.current = settingsOpen;
+  const kept = useRef<KeptThread | null>(null);
   // A workspace window opened from the new-thread window is stacked on it and returns its workspace there.
   const [workspace, setWorkspace] = useState<Opened<NewWorkspaceRequest> & { stacked: boolean } | null>(null);
   const [addedWorkspace, setAddedWorkspace] = useState<WorkspaceDto | null>(null);
@@ -78,7 +84,7 @@ export function CreateWindowsProvider({ children, shellNav }: { children: ReactN
   const openNewThread = useCallback((request: NewThreadRequest = {}) => {
     setAddedWorkspace(null);
     setWorkspace(null);
-    setThread({ ...request, deviceId: pageDevice(request.deviceId), key: ++counter.current, anchor: request.anchor ?? pathname.current, opener: document.activeElement });
+    setThread({ ...request, deviceId: pageDevice(request.deviceId), key: ++counter.current, anchor: request.anchor ?? pathname.current, opener: document.activeElement, overSettings: settingsNow.current });
   }, []);
   const openNewWorkspace = useCallback((request: NewWorkspaceRequest = {}) => {
     setWorkspace({ ...request, deviceId: pageDevice(request.deviceId), key: ++counter.current, anchor: request.anchor ?? pathname.current, opener: document.activeElement, stacked: false });
@@ -106,10 +112,11 @@ export function CreateWindowsProvider({ children, shellNav }: { children: ReactN
       {children}
       {/* The windows read the shell's preferences (the default harness) wherever they are drawn. */}
       <AppShellNavContext.Provider value={shellNav}>
-      {thread ? (
+      {thread && (!settingsOpen || thread.overSettings) ? (
         <NewThreadWindow
           key={thread.key}
           request={thread}
+          kept={kept}
           addedWorkspace={addedWorkspace}
           onRestoreFocus={restore(thread.opener)}
           onAddWorkspace={(deviceId) => setWorkspace({ deviceId, key: ++counter.current, anchor: thread.anchor, opener: document.activeElement, stacked: true })}
@@ -139,8 +146,12 @@ export function CreateWindowsProvider({ children, shellNav }: { children: ReactN
   );
 }
 
-function NewThreadWindow({ request, addedWorkspace, onAddWorkspace, onClose, onCreated, onRestoreFocus }: {
+/** What a window that stepped aside had: its device, words and choices. */
+interface KeptThread { key: number; deviceId: string | null; draft: ThreadCreateDraft; choices: ThreadCreateChoices | null }
+
+function NewThreadWindow({ request, kept, addedWorkspace, onAddWorkspace, onClose, onCreated, onRestoreFocus }: {
   request: Opened<NewThreadRequest>;
+  kept: { current: KeptThread | null };
   addedWorkspace: WorkspaceDto | null;
   onAddWorkspace(deviceId: string | null): void;
   onClose(): void;
@@ -150,7 +161,8 @@ function NewThreadWindow({ request, addedWorkspace, onAddWorkspace, onClose, onC
   useI18n();
   // Local mode has one Supervisor, and the tour one sample device: nothing to choose.
   const picking = relayModeActive() && !onTourRoute();
-  const [deviceId, setDeviceId] = useState<string | null>(request.deviceId);
+  const [before] = useState(() => (kept.current?.key === request.key ? kept.current : null));
+  const [deviceId, setDeviceId] = useState<string | null>(before ? before.deviceId : request.deviceId);
   const portal = useDeviceResource('account', 'new-thread-devices', async () => newThreadDevices(await fetchRelayPortal()), { enabled: picking });
   const devices = portal.data ?? null;
   // No page device (the map, the devices overview): the first device that can take one.
@@ -158,24 +170,40 @@ function NewThreadWindow({ request, addedWorkspace, onAddWorkspace, onClose, onC
     if (picking && !deviceId && devices) setDeviceId(firstNewThreadDevice(devices));
   }, [picking, deviceId, devices]);
   const [busy, setBusy] = useState(false);
-  const draft = useRef<ThreadCreateDraft>({ title: request.title ?? '', prompt: request.prompt ?? '', agentId: '' });
+  const draft = useRef<ThreadCreateDraft>(before?.draft ?? { title: request.title ?? '', prompt: request.prompt ?? '', agentId: '' });
   // What carries over to another device: the words and the harness; the rest is that device's.
   const [carried, setCarried] = useState<ThreadCreateDraft>(draft.current);
   const [workspaceFor, setWorkspaceFor] = useState<{ deviceId: string | null; workspace: WorkspaceDto } | null>(null);
   useEffect(() => { if (addedWorkspace) setWorkspaceFor({ deviceId, workspace: addedWorkspace }); }, [addedWorkspace]); // eslint-disable-line react-hooks/exhaustive-deps
-  const onDraftChange = useCallback((next: ThreadCreateDraft) => { draft.current = next; }, []);
+  const onDraftChange = useCallback((next: ThreadCreateDraft, choices: ThreadCreateChoices) => {
+    draft.current = next;
+    kept.current = { key: request.key, deviceId, draft: next, choices };
+  }, [kept, request.key, deviceId]);
   function chooseDevice(next: string) {
     if (next === deviceId) return;
     setCarried(draft.current);
     setWorkspaceFor(null);
     setDeviceId(next);
   }
+  // Closing drops what was written: ask first (docs/ui-principles.md §4).
+  const asking = useRef(false);
+  async function close() {
+    const { prompt } = draft.current;
+    if (!prompt.trim() || prompt === (request.prompt ?? '')) { onClose(); return; }
+    if (asking.current) return;
+    asking.current = true;
+    const leave = await confirmAsync({
+      title: translate('workbench.closeNewThreadTitle'), description: translate('workbench.closeNewThreadBody'), confirmLabel: translate('workbench.closeNewThreadConfirm'),
+    });
+    asking.current = false;
+    if (leave) onClose();
+  }
   const deviceField = picking ? (
     <NewThreadDevicePicker devices={devices} current={deviceId} error={portal.error} onRetry={() => void portal.reload()} disabled={busy} onChange={chooseDevice} />
   ) : null;
   const ready = !picking || deviceId;
   return (
-    <FormDialog secondary testId="create-thread-dialog" className="new-thread-window sm:!max-w-[34rem]" title={translate('workbench.newThread')} busy={busy} onClose={onClose} onRestoreFocus={onRestoreFocus}>
+    <FormDialog secondary testId="create-thread-dialog" className="new-thread-window sm:!max-w-[40rem]" title={translate('workbench.newThread')} busy={busy} onClose={() => void close()} onRestoreFocus={onRestoreFocus}>
       {ready ? (
         <HostCapabilitiesProvider scope={deviceId ?? 'local'}>
           <ThreadCreateForm
@@ -184,6 +212,7 @@ function NewThreadWindow({ request, addedWorkspace, onAddWorkspace, onClose, onC
             deviceField={deviceField}
             // The page's workspace belongs to the page's device.
             initialWorkspaceId={deviceId === request.deviceId ? request.workspaceId ?? null : null}
+            {...(before?.choices && before.deviceId === deviceId ? { initialChoices: before.choices } : {})}
             initialTitle={carried.title}
             initialPrompt={carried.prompt}
             {...(carried.agentId ? { initialAgentId: carried.agentId } : {})}
@@ -191,13 +220,13 @@ function NewThreadWindow({ request, addedWorkspace, onAddWorkspace, onClose, onC
             onAddWorkspace={() => onAddWorkspace(deviceId)}
             onDraftChange={onDraftChange}
             onBusyChange={setBusy}
-            onCancel={onClose}
+            onCancel={() => void close()}
             onCreated={(thread) => onCreated(thread, deviceId)}
           />
         </HostCapabilitiesProvider>
       ) : (
         <div className="thread-create-form space-y-3 text-sm">
-          {deviceField}
+          <div className="option-chips">{deviceField}</div>
           {devices ? <p className="host-muted text-xs leading-5" role="status">{translate('workbench.noDeviceForNewThread')}</p> : null}
           <div className="form-dialog-actions">
             <button type="button" data-dialog-cancel onClick={onClose} className="host-secondary-button min-h-11 rounded-md border px-4 text-sm font-medium transition">{translate('workbench.cancel')}</button>
@@ -218,7 +247,7 @@ function deviceDetail(device: NewThreadDevice) {
 }
 
 /**
- * The device the new thread starts on, above its workspace: the account's
+ * The device the new thread starts on, first in the row of options: the account's
  * devices and those shared with it. One that is offline or whose share does not
  * allow new threads stays listed, greyed, with the reason (§11).
  */
@@ -231,7 +260,6 @@ function NewThreadDevicePicker({ devices, current, error, disabled, onChange, on
   onRetry(): void;
 }) {
   useI18n();
-  const id = 'new-thread-device';
   const listed = devices ?? [];
   // The page's device is shown before the list arrives (and if the list leaves it out).
   const rows = current && !listed.some(device => device.id === current)
@@ -243,6 +271,7 @@ function NewThreadDevicePicker({ devices, current, error, disabled, onChange, on
     const detail = deviceDetail(device);
     return {
       value: device.id,
+      text: device.name,
       label: <span className="new-thread-device-option">
         <DeviceStateMark showLabel={false} state={device.connected ? 'online' : 'offline'} />
         <span className="new-thread-device-name">{device.name}</span>
@@ -253,21 +282,18 @@ function NewThreadDevicePicker({ devices, current, error, disabled, onChange, on
   });
   const message = error ? (error instanceof Error ? error.message : translate('devices.unableToLoadDevices')) : null;
   return (
-    <div data-testid="new-thread-device">
-      <label className="host-form-label text-xs font-medium" htmlFor={id}>{translate('devices.device')}</label>
-      <div className="flex min-w-0 items-center gap-2">
-        <Select
-          id={id}
-          value={current ?? ''}
-          disabled={disabled || !devices}
-          placeholder={translate('workbench.chooseADevice')}
-          options={options}
-          onValueChange={onChange}
-          className="host-form-control new-thread-device-select mt-1.5 h-10 w-full min-w-0 flex-1 rounded-lg border px-3 text-sm outline-none transition"
-        />
-        {message ? <ErrorMark message={message} onRetry={onRetry} /> : null}
-      </div>
-    </div>
+    <span className="new-thread-device" data-testid="new-thread-device">
+      <Select
+        aria-label={translate('devices.device')}
+        value={current ?? ''}
+        disabled={disabled || !devices}
+        placeholder={translate('workbench.chooseADevice')}
+        options={options}
+        onValueChange={onChange}
+        className="option-chip"
+      />
+      {message ? <ErrorMark message={message} onRetry={onRetry} /> : null}
+    </span>
   );
 }
 

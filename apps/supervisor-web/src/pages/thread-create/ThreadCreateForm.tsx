@@ -1,12 +1,12 @@
 import { useHostScope } from '../../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { Select, ErrorMark, PathChip, agentDisplayName, formatReasoningEffortLabel, matchesSendModKey, permissionHint, PERMISSION_LABEL } from '@pockymoe/thread-ui';
+import { AgentChip, ComposerSheetWindow, ErrorMark, ModelChip, PathChip, PermissionChip, Select, agentDisplayName, matchesSendModKey, themeAgentKey, useAgentArt, useTouchKeyboard } from '@pockymoe/thread-ui';
 import type { FormEvent, ReactNode } from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { mySetupHref } from '../../lib/devicesRoute';
 import { seedThreadDraft } from '../useThreadDrafts';
 import { Link } from 'react-router-dom';
-import { Plus } from 'lucide-react';
+import { ChevronDown, Folder, GitBranch, Plus, TriangleAlert } from 'lucide-react';
 
 import {
   AgentBackendDto,
@@ -41,6 +41,7 @@ import {
 import { workspaceShare } from '../../lib/shareRules';
 import { currentRelayDeviceIdFromPath } from '../../lib/relayRoutes';
 import { worktreeNameFromTitle, worktreePathPreview, worktreeText } from '../../lib/worktreeI18n';
+import { modelFactsOf, useModelPricing } from '../useModelFacts';
 import { readWorkspaceSort, sortWorkspaces, useWorkspaceSort } from '../../lib/workspaceOrder';
 
 function canStart(backend: AgentBackendDto) {
@@ -69,6 +70,11 @@ function pickReadyAgent(agents: ModelOptionDto[], preferred?: string) {
   );
 }
 
+/** One that can start, else the default: shown with what it still needs. */
+function pickAgent(agents: ModelOptionDto[], preferred?: string) {
+  return pickReadyAgent(agents, preferred) ?? agents.find((entry) => entry.isDefault) ?? agents[0] ?? null;
+}
+
 function errorText(caught: unknown, fallback: string) {
   if (caught instanceof ApiError) {
     return caught.payload.message;
@@ -84,9 +90,8 @@ class RunModeNotApplied extends Error {
 }
 
 /* Runtimes that list `harnessProtocol` run Codex and Claude natively by default: the
-   form offers them first and the ACP agents (ACP Codex and Claude among them) under
-   one "ACP agent" choice. Older runtimes list every agent flat, as before. */
-const ACP_GROUP = 'acp';
+   list has them first and the ACP agents (ACP Codex and Claude among them) under an
+   "ACP agent" heading. Older runtimes list every agent flat. */
 const isNativeEntry = (entry: ModelOptionDto) => entry.acpAgent?.harnessProtocol === 'native';
 
 /** Harnesses that keep their sign-in in the device's shared keyring cannot run with a person's own sign-ins (docs/device-profiles.md#launching). */
@@ -111,25 +116,28 @@ class WorktreeSetupFailed extends Error {
 
 const requestId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
-function Field({
-  id,
-  label,
-  children,
-}: {
-  id?: string;
-  label: string;
-  children: ReactNode;
-}) {
-  const { locale: i18nLocale } = useI18n();
-  return (
-    <div>
-      <label className="host-form-label text-xs font-medium" htmlFor={id}>
-        {label}
-      </label>
-      {children}
-    </div>
-  );
+/** An agent's mark in the agent list, which is drawn outside the window. */
+function AgentMark({ agent }: { agent: string }) {
+  const root = useRef<HTMLSpanElement>(null);
+  useAgentArt(root, [agent]);
+  return <span ref={root} className="new-thread-agent-mark"><AgentChip agent={themeAgentKey(agent)} /></span>;
 }
+
+/** Why the chosen agent cannot start a thread yet; null when it can. */
+type AgentProblem = 'signIn' | 'adapter' | 'cli' | 'unreachable';
+function agentProblem(entry: ModelOptionDto): AgentProblem | null {
+  const meta = entry.acpAgent;
+  if (meta?.availability === 'base_missing') return 'cli';
+  if (meta?.availability === 'adapter_missing') return 'adapter';
+  if (meta?.availability !== 'ready') return 'unreachable';
+  return meta.connectionStatus === 'sign_in_required' ? 'signIn' : null;
+}
+const PROBLEM_NOTE = {
+  signIn: 'workbench.signInNeeded',
+  adapter: 'workbench.adapterNeeded',
+  cli: 'workbench.agentNotInstalled',
+  unreachable: 'workbench.unavailable',
+} as const;
 
 /** A workspace path in a picker: home as `~`, and when long the first and last
     segments with an ellipsis between (docs/ui-principles.md §14). */
@@ -145,6 +153,8 @@ export function shortPath(path: string, max = 44) {
 
 /** What the window keeps when the device changes: the reader's words, and the harness they picked. */
 export interface ThreadCreateDraft { title: string; prompt: string; agentId: string }
+/** The other choices, kept while the window steps aside for Settings; not across devices. */
+export interface ThreadCreateChoices { workspaceId: string; askFirst: boolean; worktreeOn: boolean; worktreeBranch: string; worktreeBase: string }
 
 /**
  * The new-thread form, the body of the one new-thread window (`NewThreadWindow`,
@@ -157,6 +167,7 @@ export function ThreadCreateForm({
   initialTitle = '',
   initialPrompt = '',
   initialAgentId,
+  initialChoices,
   addedWorkspace,
   onAddWorkspace,
   onDraftChange,
@@ -173,11 +184,13 @@ export function ThreadCreateForm({
   initialPrompt?: string | null | undefined;
   /** The harness picked on another device, chosen again here when it is ready. */
   initialAgentId?: string | undefined;
+  /** Choices made before the window stepped aside for Settings. */
+  initialChoices?: ThreadCreateChoices | undefined;
   /** A workspace just added from this window: listed and selected. */
   addedWorkspace?: WorkspaceDto | null | undefined;
   /** Opens the workspace window for this device (the `+` beside the workspace). */
   onAddWorkspace?: (() => void) | undefined;
-  onDraftChange?: ((draft: ThreadCreateDraft) => void) | undefined;
+  onDraftChange?: ((draft: ThreadCreateDraft, choices: ThreadCreateChoices) => void) | undefined;
   /** True while creating: the window does not close then. */
   onBusyChange?: ((busy: boolean) => void) | undefined;
   onCreated: (thread: ThreadDto) => void;
@@ -186,7 +199,6 @@ export function ThreadCreateForm({
   const { locale: i18nLocale } = useI18n();
   const shellNav = useAppShellNav();
   const formId = useId();
-  const controlClass = 'host-form-control mt-1.5 h-10 w-full rounded-lg border px-3 text-sm outline-none transition';
   const defaultBackend = shellNav?.defaultBackend ?? defaultAgentBackendId;
 
   const hostScope = useHostScope();
@@ -195,6 +207,8 @@ export function ThreadCreateForm({
   const [workspaceSort] = useWorkspaceSort();
   const [backends, setBackends] = useState<AgentBackendDto[]>([]);
   const [allAgentOptions, setAgentOptions] = useState<ModelOptionDto[]>([]);
+  // Read at least once for the chosen workspace: before that the buttons are placeholders.
+  const [agentsRead, setAgentsRead] = useState(false);
   // A recipient whose grant gives them their own sign-ins on this device.
   const [profileHolder, setProfileHolder] = useState(false);
   // Who reads the form is known: until then the harness list is not drawn,
@@ -202,11 +216,12 @@ export function ThreadCreateForm({
   const [accessKnown, setAccessKnown] = useState(false);
   const agentOptions = useMemo(() => (profileHolder ? allAgentOptions.filter(profileHarnessShown) : allAgentOptions), [allAgentOptions, profileHolder]);
   const [models, setModels] = useState<ModelOptionDto[]>([]);
+  const [modelsRead, setModelsRead] = useState(false);
   const [provider, setProvider] = useState<AgentBackendIdDto>(defaultBackend);
   const [workspaceId, setWorkspaceId] = useState('');
   // A workspace share starts threads only in its workspace, through that workspace's route.
   const [sharedWorkspaceId, setSharedWorkspaceId] = useState<string | null>(null);
-  const [agentId, setAgentId] = useState('');
+  const [agentId, setAgentId] = useState(initialChoices ? initialAgentId ?? '' : '');
   const [model, setModel] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffortDto | null>(null);
   // DSH run modes (agent presets); applied to the new thread before its first turn.
@@ -214,19 +229,21 @@ export function ThreadCreateForm({
   const [runMode, setRunMode] = useState('');
   // Created, but startup or run mode still has to be applied: never create twice.
   // Full access unless this thread is told to ask; the choice is not remembered.
-  const [askFirst, setAskFirst] = useState(false);
+  const [askFirst, setAskFirst] = useState(initialChoices?.askFirst ?? false);
   const [created, setCreated] = useState<ThreadDto | null>(null);
   const [routeDeviceId] = useState(() => (deviceId !== undefined ? deviceId : currentRelayDeviceIdFromPath()));
   // Requests name the device only when the window chose one; otherwise they go where the page's go.
   const device = deviceId ?? undefined;
   // A new thread in its own worktree (docs/worktrees.md); the request id makes a
   // retried submit return the first worktree instead of creating a second.
-  const [worktreeOn, setWorktreeOn] = useState(false);
-  const [worktreeBranch, setWorktreeBranch] = useState('');
-  const [worktreeBase, setWorktreeBase] = useState('');
+  const [worktreeOn, setWorktreeOn] = useState(initialChoices?.worktreeOn ?? false);
+  const [worktreeBranch, setWorktreeBranch] = useState(initialChoices?.worktreeBranch ?? '');
+  const [worktreeBase, setWorktreeBase] = useState(initialChoices?.worktreeBase ?? '');
   const worktreeRequests = useRef(new Map<string, string>());
   const [setupFailed, setSetupFailed] = useState(false);
   const [title, setTitle] = useState(() => initialTitle ?? '');
+  // The title is under "More"; one that came with the link or the last device is in view.
+  const [moreOpen, setMoreOpen] = useState(() => Boolean(initialTitle));
   // The first prompt, optional: written here, the thread is created and sent in
   // one step (quick start); left empty, the thread opens with an empty composer.
   const [firstPrompt, setFirstPrompt] = useState(() => (initialPrompt ?? '').slice(0, 20_000));
@@ -243,8 +260,6 @@ export function ThreadCreateForm({
   const [adapterError, setAdapterError] = useState<string | null>(null);
   // The device lists Codex and Claude by protocol (native, or ACP under the ACP agent).
   const [agentsByProtocol, setAgentsByProtocol] = useState(false);
-  // The ACP agent last chosen, restored when the "ACP agent" choice is picked again.
-  const lastAcpAgent = useRef('');
   // Sign in from the picker: the device's owner only (`/api/shells/*`), in the
   // same window as Settings → Harnesses.
   const [signInEntry, setSignInEntry] = useState<ModelOptionDto | null>(null);
@@ -262,8 +277,7 @@ export function ThreadCreateForm({
     );
     return () => { cancelled = true; };
   }, [routeDeviceId, Boolean(hostScope)]);
-  async function afterSignIn() {
-    setSignInEntry(null);
+  async function refreshAgents() {
     try {
       const agents = await fetchAgentBackendAgents('acp', undefined, device);
       if (!alive.current) return;
@@ -273,14 +287,31 @@ export function ThreadCreateForm({
       /* The list keeps its last state; reopening the form reloads it. */
     }
   }
+  // The prompt takes focus; on a touch keyboard the window does, or the keyboard would open at once.
+  const form = useRef<HTMLFormElement>(null);
+  const sheetWindow = useRef<HTMLElement | null>(null);
+  const prompt = useRef<HTMLTextAreaElement>(null);
+  const touchKeyboard = useTouchKeyboard();
+  useEffect(() => {
+    sheetWindow.current = form.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+    const field = prompt.current;
+    if (touchKeyboard) { sheetWindow.current?.focus({ preventScroll: true }); return; }
+    if (!field) return;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(field.value.length, field.value.length);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Prices and context windows in the model picker: the device's owner only, like the endpoint.
+  const pricing = useModelPricing(routeDeviceId, signInOwner);
   // A hidden harness never stays chosen: pick the first one the holder may use.
   useEffect(() => {
     if (!profileHolder || !agentId || agentOptions.some((entry) => entry.model === agentId)) return;
-    setAgentId(pickReadyAgent(agentOptions)?.model ?? '');
+    setAgentId(pickAgent(agentOptions)?.model ?? '');
   }, [profileHolder, agentOptions, agentId]);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  useEffect(() => { onDraftChange?.({ title, prompt: firstPrompt, agentId }); }, [title, firstPrompt, agentId, onDraftChange]);
+  useEffect(() => {
+    onDraftChange?.({ title, prompt: firstPrompt, agentId }, { workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase });
+  }, [title, firstPrompt, agentId, workspaceId, askFirst, worktreeOn, worktreeBranch, worktreeBase, onDraftChange]);
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
   // A workspace added from the window: listed (the list may not have it yet) and chosen.
   useEffect(() => {
@@ -297,10 +328,7 @@ export function ThreadCreateForm({
     provider === 'acp' && agentOptions.some((entry) => entry.selectionKind === 'agent');
   const selectedAgent = agentOptions.find((entry) => entry.model === agentId) ?? null;
   const protocolAware = agentOptions.some((entry) => Boolean(entry.acpAgent?.harnessProtocol));
-  const nativeAgents = protocolAware ? agentOptions.filter(isNativeEntry) : [];
-  const acpAgents = protocolAware ? agentOptions.filter((entry) => !isNativeEntry(entry)) : agentOptions;
-  const agentGroup = selectedAgent && isNativeEntry(selectedAgent) ? selectedAgent.model : ACP_GROUP;
-  // Only the ACP harness to choose from: the agent choice below says everything.
+  // Only the ACP harness to choose from: the agent choice says everything.
   const backendChoiceHidden = (protocolAware || agentsByProtocol) && provider === 'acp';
 
   const fieldsLocked = busy || Boolean(created);
@@ -312,12 +340,14 @@ export function ThreadCreateForm({
   function applyModels(records: ModelOptionDto[]) {
     const next = pickModel(records);
     setModels(records);
+    setModelsRead(true);
     setModel(next?.model ?? '');
     setReasoningEffort(next?.defaultReasoningEffort ?? null);
   }
 
   useEffect(() => {
     setTitle(initialTitle ?? '');
+    if (initialTitle) setMoreOpen(true);
   }, [initialTitle]);
 
   useEffect(() => {
@@ -351,7 +381,7 @@ export function ThreadCreateForm({
         setProvider(protocolAgents ? 'acp' : chooseProvider(backendRecords, defaultBackend));
         setBackends(backendRecords);
         setWorkspaces(workspaceRecords);
-        const requested = initialWorkspaceId ?? null;
+        const requested = initialChoices?.workspaceId || (initialWorkspaceId ?? null);
         setWorkspaceId(
           requested === null
             ? (sortWorkspaces(workspaceRecords, readWorkspaceSort())[0]?.id ?? '')
@@ -382,6 +412,7 @@ export function ThreadCreateForm({
     let cancelled = false;
     const controller = new AbortController();
     setModels([]);
+    setModelsRead(false);
     setModel('');
     setReasoningEffort(null);
     setError(null);
@@ -392,11 +423,14 @@ export function ThreadCreateForm({
             return;
           }
           setAgentOptions(agents);
-          setAgentId((current) => pickReadyAgent(agents, current || initialAgentId)?.model ?? '');
+          setAgentsRead(true);
+          // The reader's choice stays, also when it cannot start yet: the line under the buttons says why.
+          setAgentId((current) => (agents.some((entry) => entry.model === current) ? current : pickAgent(agents, initialAgentId)?.model ?? ''));
         })
         .catch((caught) => {
           if (!cancelled) {
             setAgentOptions([]);
+            setAgentsRead(true);
             setAgentId('');
             setError({ at: 'models', message: errorText(caught, translate("workbench.unableToLoadACPAgents")) });
           }
@@ -436,13 +470,14 @@ export function ThreadCreateForm({
     let cancelled = false;
     const controller = new AbortController();
     setModels([]);
+    setModelsRead(false);
     setModel('');
     setReasoningEffort(null);
     setRunModes([]);
     setRunMode('');
     setError(null);
-    // Nothing to ask yet: the adapter (ACP) or the agent's own CLI (native) is missing.
-    if (selectedAgent?.acpAgent?.availability === 'adapter_missing' || selectedAgent?.acpAgent?.availability === 'base_missing') return;
+    // Nothing to ask yet: the adapter (ACP) or the agent's own CLI is missing.
+    if (selectedAgent && selectedAgent.acpAgent?.availability !== 'ready') return;
     const query = { agentId, cwd: selectedWorkspace.absPath, signal: controller.signal, ...(device !== undefined ? { deviceId: device } : {}) };
     const canSelect = !hostScope && agentId === 'deepseek';
     const owner = canSelect && routeDeviceId
@@ -485,7 +520,8 @@ export function ThreadCreateForm({
     if (selected === 'acp') {
       const agents = await fetchAgentBackendAgents('acp', undefined, device);
       setAgentOptions(agents);
-      setAgentId(pickReadyAgent(agents)?.model ?? '');
+      setAgentsRead(true);
+      setAgentId(pickAgent(agents)?.model ?? '');
       return;
     }
     applyModels(await fetchAgentBackendModels(selected, device));
@@ -542,15 +578,6 @@ export function ThreadCreateForm({
       seedThreadDraft(`${routeDeviceId ?? 'local'}:${thread.id}`, firstPrompt, true);
     }
     onCreated(thread);
-  }
-  function chooseAcpAgent(model: string) {
-    lastAcpAgent.current = model;
-    setAgentId(model);
-  }
-  function chooseAgentGroup(group: string) {
-    if (group !== ACP_GROUP) { setAgentId(group); return; }
-    const next = pickReadyAgent(acpAgents, lastAcpAgent.current);
-    setAgentId(next?.model ?? '');
   }
   async function createInWorktree(thread: Parameters<typeof createThread>[0]) {
     const options = {
@@ -635,18 +662,7 @@ export function ThreadCreateForm({
     }
   }
 
-  if (loading) {
-    // The device stays switchable while a slow one answers.
-    return (
-      <div className="thread-create-form space-y-3 text-sm">
-        {deviceField}
-        <div className="host-empty-state rounded-lg border px-6 py-10 text-center" role="status">
-          {translate("workbench.loadingCreationForm")}</div>
-      </div>
-    );
-  }
-
-  const backendUnavailable = selectedBackend && !canStart(selectedBackend);
+  const backendUnavailable = !loading && selectedBackend && !canStart(selectedBackend);
   const selectedBackendAction = selectedBackend?.installation.installed ? translate("workbench.update") : translate("workbench.install");
   const selectedBackendActionAvailable = !hostScope && selectedBackend
     ? selectedBackend.installation.installed
@@ -660,36 +676,166 @@ export function ThreadCreateForm({
     ? translate("workbench.updating")
     : translate("workbench.installing");
 
+  const agentName = selectedAgent ? agentDisplayName(selectedAgent.model, selectedAgent.displayName) : selectedBackend?.displayName ?? '';
+  const problem = selectedAgent ? agentProblem(selectedAgent) : null;
+  const agentReady = provider !== 'acp' || selectedAgent?.acpAgent?.availability === 'ready';
+  const agentsPending = loading || !accessKnown || (provider === 'acp' && Boolean(workspaceId) && !agentsRead);
+  const modelsPending = agentReady && !modelsRead && Boolean(workspaceId) && !error;
+  const optionsLocked = fieldsLocked || installingAgentId !== null;
+  const retryModels = () => { setError(null); setModelsAttempt((value) => value + 1); };
+  const openHarnessSettings = signInOwner && shellNav?.openSettingsSection
+    ? () => shellNav.openSettingsSection!('harnesses', routeDeviceId)
+    : null;
+  const worktreeName = worktreeNameFromTitle(title);
+
+  /* What keeps the chosen agent from starting, in words, with the way to fix it
+     (docs/ui-principles.md §4): a grey button alone does not say it. */
+  function agentNotice(): ReactNode {
+    if (agentsPending) return null;
+    const meta = selectedAgent?.acpAgent;
+    const settings = openHarnessSettings
+      ? <button type="button" className="new-thread-notice-action" onClick={openHarnessSettings}>{translate('settings.harnessSettings')}</button>
+      : <span>{translate('workbench.askDeviceOwner')}</span>;
+    if (error?.at === 'models') return notice(
+      agentName ? translate('workbench.agentModelsFailed', { agent: agentName }) : error.message,
+      <ErrorMark message={error.message} onRetry={retryModels} />,
+    );
+    if (provider === 'acp' && !selectedAgent) return workspaceId ? notice(translate('workbench.noAgentsOnDevice'), settings) : null;
+    if (problem === 'cli') return notice(
+      translate('workbench.agentCliMissing', { agent: agentName, command: meta?.baseCommand || agentName }), settings);
+    if (problem === 'unreachable') return notice(
+      translate('workbench.agentUnreachable', { agent: agentName }),
+      <>{settings}{meta?.statusMessage ? <ErrorMark message={meta.statusMessage} /> : null}</>);
+    if (problem === 'adapter') return notice(
+      translate('workbench.agentAdapterMissing', { agent: agentName }),
+      hostScope || !meta?.installCommand ? <span>{translate('workbench.askDeviceOwner')}</span> : (
+        <button type="button" className="new-thread-notice-action" onClick={() => askAdapterInstall(selectedAgent!, false)}
+          disabled={optionsLocked || meta.busy}>
+          {installingAgentId === selectedAgent!.id || meta.busy ? translate('workbench.installing') : translate('workbench.installAdapter')}
+        </button>
+      ));
+    if (problem === 'signIn') return notice(
+      translate('workbench.agentSignInFirst', { agent: agentName }),
+      signInOwner && meta?.signInCommand ? (
+        <button type="button" className="new-thread-notice-action" onClick={() => setSignInEntry(selectedAgent)} disabled={optionsLocked}
+          aria-label={translate('devices.signInTo', { value1: agentName })} title={translate('workbench.signInFromTheWeb', { value1: meta.signInCommand })}>
+          {translate('workbench.signInAction')}
+        </button>
+      ) : profileHolder && routeDeviceId ? (
+        // A recipient signs in to their own setup, on its page (docs/device-profiles.md#web).
+        <Link to={mySetupHref(routeDeviceId)} className="new-thread-notice-action" data-testid="thread-create-my-setup">{translate('profiles.mySetup')}</Link>
+      ) : (
+        <span>{meta?.signInCommand ? translate('workbench.signInWithCommand', { value1: meta.signInCommand }) : translate('workbench.signInWithTheAgentCli')}</span>
+      ));
+    if (modelsRead && models.length === 0) return notice(
+      translate('workbench.agentNoModels', { agent: agentName }),
+      <>
+        <button type="button" className="new-thread-notice-action" onClick={retryModels}>{translate('common.retry')}</button>
+        {openHarnessSettings ? settings : null}
+      </>);
+    return null;
+  }
+  function notice(text: string, action: ReactNode) {
+    return (
+      <div className="new-thread-notice" role="status" data-testid="thread-create-agent-notice">
+        <TriangleAlert data-icon="warning" aria-hidden="true" />
+        <div><span>{text}</span>{action}</div>
+      </div>
+    );
+  }
+
+  const agentOption = (entry: ModelOptionDto, group?: string) => {
+    const name = agentDisplayName(entry.model, entry.displayName);
+    const needs = agentProblem(entry);
+    const note = needs ? translate(PROBLEM_NOTE[needs])
+      : entry.acpAgent?.statusMessage?.startsWith('ACP verification failed:') ? translate('workbench.connectionFailed') : null;
+    return {
+      value: entry.model,
+      text: name,
+      ...(group ? { group } : {}),
+      label: (
+        <span className="new-thread-option">
+          <AgentMark agent={entry.model} />
+          <span className="new-thread-option-name">{name}</span>
+          {note ? <span className="new-thread-option-note">{note}</span> : null}
+        </span>
+      ),
+    };
+  };
+  const lines = (label: string, detail: string) => <span className="option-chip-lines"><span>{label}</span><small>{detail}</small></span>;
+
   return (
     // The window's body scrolls; the actions stay at its bottom edge (§4).
-    <form onSubmit={handleSubmit} className="thread-create-form text-sm">
+    <ComposerSheetWindow.Provider value={sheetWindow}>
+    <form ref={form} onSubmit={handleSubmit} className="thread-create-form text-sm">
       <div className="space-y-3">
-      <Field id={`${formId}-thread-first-prompt`} label={translate("workbench.firstPrompt")}>
-        <textarea
-          id={`${formId}-thread-first-prompt`}
-          disabled={fieldsLocked}
-          value={firstPrompt}
-          rows={2}
-          onChange={(event) => setFirstPrompt(event.target.value)}
-          onKeyDown={(event) => {
-            // The composer's own send keys: Ctrl or Command with Enter creates and sends.
-            if (event.key === 'Enter' && matchesSendModKey(event) && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              event.currentTarget.form?.requestSubmit();
-            }
-          }}
-          placeholder={translate("workbench.firstPromptPlaceholder")}
-          className="host-form-control mt-1.5 min-h-[4.5rem] w-full resize-y rounded-lg border px-3 py-2 text-sm leading-6 outline-none transition"
-        />
-      </Field>
-      {!backendChoiceHidden ? <fieldset>
-        <legend className="host-form-label text-xs font-medium">{translate("workbench.backend")}</legend>
-        <Select
+      <textarea
+        ref={prompt}
+        id={`${formId}-thread-first-prompt`}
+        aria-label={translate("workbench.firstPrompt")}
+        disabled={fieldsLocked}
+        value={firstPrompt}
+        rows={5}
+        onChange={(event) => setFirstPrompt(event.target.value)}
+        onKeyDown={(event) => {
+          // The composer's own send keys: Ctrl or Command with Enter creates and sends.
+          if (event.key === 'Enter' && matchesSendModKey(event) && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        placeholder={translate("workbench.firstPromptPlaceholder")}
+        className="host-form-control new-thread-prompt w-full rounded-lg border px-3 py-2 outline-none transition"
+      />
+
+      {/* Everything else is one row of small buttons with their values. */}
+      <div className="option-chips" data-testid="thread-create-options">
+        {deviceField}
+        {loading ? (
+          <span className="product-skeleton new-thread-chip-skeleton" role="status" aria-label={translate("workbench.loadingCreationForm")} />
+        ) : (
+          <span className="new-thread-workspace">
+            <span className="option-chip-field">
+              <Folder data-icon="folder" aria-hidden="true" />
+              <Select
+                id={`${formId}-thread-workspace`}
+                aria-label={translate("workbench.workspace")}
+                disabled={fieldsLocked}
+                value={workspaceId}
+                placeholder={translate("workbench.chooseAWorkspace")}
+                onValueChange={setWorkspaceId}
+                className="option-chip"
+                options={sortWorkspaces(workspaces, workspaceSort).map((workspace) => ({
+                  value: workspace.id,
+                  text: `${workspace.label} · ${shortPath(workspace.absPath)}`,
+                  label: lines(workspace.label, shortPath(workspace.absPath)),
+                }))}
+              />
+            </span>
+            {/* A workspace is added in its own window, stacked on this one, for this device. */}
+            {canAddWorkspace ? (
+              <button
+                type="button"
+                onClick={onAddWorkspace}
+                disabled={fieldsLocked}
+                aria-label={translate("files.addWorkspace")}
+                title={translate("files.addWorkspace")}
+                className="option-chip new-thread-add-workspace"
+                data-testid="thread-create-add-workspace"
+              >
+                <Plus data-icon="add" aria-hidden="true" />
+              </button>
+            ) : null}
+          </span>
+        )}
+        {!loading && !backendChoiceHidden ? (
+          <Select
             id={`${formId}-thread-backend`}
+            aria-label={translate("workbench.backend")}
             disabled={fieldsLocked || runtimeBusyProvider !== null}
             value={provider}
             onValueChange={(selectedValue) => setProvider(selectedValue as AgentBackendIdDto)}
-            className={controlClass}
+            className="option-chip"
           >
             {backends.map((backend) => (
               <option key={backend.provider} value={backend.provider} disabled={!canStart(backend)}>
@@ -702,349 +848,167 @@ export function ThreadCreateForm({
                 {translate("workbench.aCPAgentEnableOnDevice")}</option>
             ) : null}
           </Select>
-
-        {selectedBackend && provider !== 'acp' ? (
-          <div className="mt-3 flex flex-col gap-2 border-b border-[var(--theme-border)] pb-4 sm:flex-row sm:items-center sm:justify-between">
-            <p className="flex min-w-0 items-center gap-1.5 text-xs leading-5 text-[var(--theme-fg-muted)]">
-              {selectedBackend.installation.installed
-                ? translate("workbench.installed", { value1: selectedBackend.installation.installedVersion ? ` · ${selectedBackend.installation.installedVersion}` : '' })
-                : translate("workbench.runtimeIsNotInstalled")}
-              {/* The runtime's last failure is behind a mark, not a sentence. */}
-              {!selectedBackend.installation.installed && (selectedBackend.installation.lastError ?? selectedBackend.status.lastError)
-                ? <ErrorMark message={(selectedBackend.installation.lastError ?? selectedBackend.status.lastError)!} />
-                : null}
-            </p>
-            {selectedBackendActionAvailable ? (
-              <span className="flex shrink-0 items-center gap-2">
-                <button
-                  aria-label={`${selectedBackendAction} ${selectedBackend.displayName}`}
-                  className="host-secondary-button min-h-10 shrink-0 rounded-md border px-3 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
-                  disabled={fieldsLocked || selectedBackendBusy || runtimeBusyProvider !== null}
-                  onClick={() => void handleRuntimeAction(selectedBackend)}
-                  type="button"
-                >
-                  {selectedBackendBusy ? selectedBackendBusyLabel : translate("workbench.runtime", { value1: selectedBackendAction })}
-                </button>
-                {error?.at === 'runtime' ? <ErrorMark message={error.message} /> : null}
-              </span>
-            ) : null}
-          </div>
         ) : null}
-        {!acpAdvertised ? (
-          <p className="mt-2 text-xs leading-5 text-[var(--theme-fg-muted)]">
-            {translate("workbench.aCPIsNotEnabledOnThisSupervisor")}<code className="mx-1 font-mono">acp</code>
-            {translate("workbench.to")} <code className="font-mono">POCKYMOE_ENABLED_AGENT_PROVIDERS</code>.
-          </p>
-        ) : null}
-      </fieldset> : null}
-
-      {deviceField}
-      <Field id={`${formId}-thread-workspace`} label={translate("workbench.workspace")}>
-        <div className="flex min-w-0 items-end gap-2">
+        {agentsPending ? (
+          <span className="product-skeleton new-thread-chip-skeleton" aria-busy="true" data-testid="thread-create-agents-loading" />
+        ) : isAcpAgentSelection ? (
           <Select
-            id={`${formId}-thread-workspace`}
+            id={`${formId}-thread-agent`}
+            aria-label={translate("workbench.agent")}
+            disabled={optionsLocked}
+            value={agentId}
+            onValueChange={setAgentId}
+            className="option-chip"
+            options={protocolAware
+              ? [
+                ...agentOptions.filter(isNativeEntry).map((entry) => agentOption(entry)),
+                ...agentOptions.filter((entry) => !isNativeEntry(entry)).map((entry) => agentOption(entry, translate("workbench.acpAgentGroup"))),
+              ]
+              : agentOptions.map((entry) => agentOption(entry))}
+          />
+        ) : null}
+        {!agentsPending && agentReady && (models.length > 0 || modelsPending) ? (
+          <ModelChip
+            model={model}
+            models={models}
+            effort={reasoningEffort}
+            facts={signInOwner ? (option) => modelFactsOf(pricing, option) : undefined}
             disabled={fieldsLocked}
-            value={workspaceId}
-            onValueChange={(selectedValue) => setWorkspaceId(selectedValue)}
-            className={`${controlClass} min-w-0 flex-1`}
-          >
-            {!workspaceId ? <option value="">{translate("workbench.chooseAWorkspace")}</option> : null}
-            {sortWorkspaces(workspaces, workspaceSort).map((workspace) => (
-              <option key={workspace.id} value={workspace.id}>
-                {workspace.label} · {shortPath(workspace.absPath)}
-              </option>
-            ))}
-          </Select>
-          {/* A workspace is added in its own window, stacked on this one, for this device. */}
-          {canAddWorkspace ? (
-            <button
-              type="button"
-              onClick={onAddWorkspace}
-              disabled={fieldsLocked}
-              aria-label={translate("files.addWorkspace")}
-              title={translate("files.addWorkspace")}
-              className="host-secondary-button inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border transition disabled:cursor-not-allowed disabled:opacity-60"
-              data-testid="thread-create-add-workspace"
-            >
-              <Plus data-icon="add" aria-hidden="true" className="h-4 w-4" />
-            </button>
-          ) : null}
-        </div>
-        {!hostScope && workspaces.length === 0 ? (
-          <p className="mt-2 text-xs leading-5 text-[var(--theme-fg-muted)]">
-            {translate("workbench.addAWorkspaceBeforeCreatingAThread")}
-          </p>
-        ) : initialWorkspaceId && !workspaces.some((workspace) => workspace.id === initialWorkspaceId) ? (
-          <p className="mt-2 text-xs leading-5 text-[var(--status-warning-fg)]" role="status">
-            {translate("workbench.theRequestedWorkspaceIsUnavailableChooseAnother")}</p>
-        ) : null}
-      </Field>
-
-      {isAcpAgentSelection ? (
-        <fieldset>
-          <legend className="host-form-label text-xs font-medium">{translate("workbench.agent")}</legend>
-          {!accessKnown ? <div className="product-skeleton mt-2 h-24 w-full rounded-lg" role="status" aria-busy="true" data-testid="thread-create-agents-loading" /> : null}
-          {accessKnown && protocolAware ? (
-            <div className="mt-2 flex min-w-0 items-center gap-2">
-              <div aria-label={translate("workbench.agent")} className="product-segmented !grid min-w-0 flex-1 grid-cols-3 sm:!flex" role="radiogroup">
-                {[...nativeAgents.map((entry) => ({ value: entry.model, label: entry.displayName })), { value: ACP_GROUP, label: translate("workbench.acpAgentGroup") }].map((choice) => (
-                  <label className="product-segment relative min-w-0 flex-1 truncate" key={choice.value}>
-                    <input
-                      checked={agentGroup === choice.value}
-                      className="sr-only"
-                      disabled={fieldsLocked || installingAgentId !== null}
-                      name={`${formId}-agent-group`}
-                      onChange={() => chooseAgentGroup(choice.value)}
-                      type="radio"
-                      value={choice.value}
-                    />
-                    {choice.label}
-                  </label>
-                ))}
-              </div>
-              {/* A native agent needs only its own CLI; without it, say so here. */}
-              {selectedAgent && isNativeEntry(selectedAgent) && selectedAgent.acpAgent?.availability !== 'ready'
-                ? <ErrorMark kind="unavailable" message={translate("workbench.baseAgentMissing")} detail={selectedAgent.acpAgent?.baseCommand || undefined} />
-                : null}
-            </div>
-          ) : null}
-          {accessKnown && agentGroup === ACP_GROUP ? <div
-            className={`mt-2 max-h-32 divide-y divide-[var(--theme-border)] overflow-y-auto overscroll-contain rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)]`}
-            role="radiogroup"
-            aria-label={translate(protocolAware ? "workbench.acpAgentGroup" : "workbench.agent")}
-          >
-            {acpAgents.map((entry) => {
-              const meta = entry.acpAgent;
-              const ready = meta?.availability === 'ready' || meta?.availability === 'adapter_missing';
-              const adapterMissing = meta?.availability === 'adapter_missing';
-              const installing = installingAgentId === entry.id || meta?.busy === true;
-              const signInNeeded = meta?.availability === 'ready' && meta.connectionStatus === 'sign_in_required';
-              const canSignIn = signInNeeded && signInOwner && Boolean(meta?.signInCommand);
-              const selected = entry.model === agentId;
-              const statusLabel =
-                meta?.availability === 'base_missing'
-                  ? translate("workbench.baseAgentMissing")
-                  : adapterMissing
-                    ? translate("workbench.adapterNeeded")
-                    : meta?.availability === 'server_unavailable'
-                      ? translate("workbench.aCPUnavailable")
-                      : signInNeeded ? translate("workbench.signInNeeded") : meta?.statusMessage === 'Ready' ? translate("workbench.ready") : meta?.statusMessage?.startsWith('ACP verification failed:') ? translate("workbench.connectionFailed") : translate("workbench.installed_7bb440");
-              return (
-                <div key={entry.id} className="flex min-w-0 items-stretch gap-2 px-2 py-2">
-                  <label
-                    title={meta?.statusMessage}
-                    className={`product-radio-option relative min-w-0 flex-1 rounded-md px-2.5 py-2 text-left outline-none transition ${
-                      selected
-                        ? 'bg-[var(--theme-surface-strong)] text-[var(--theme-fg)]'
-                        : ready
-                          ? 'text-[var(--theme-fg)] hover:bg-[var(--theme-hover)]'
-                          : 'cursor-not-allowed text-[var(--theme-fg-muted)] opacity-70'
-                    }`}
-                  >
-                    <input
-                      checked={selected}
-                      className="sr-only"
-                      disabled={!ready || fieldsLocked || installingAgentId !== null}
-                      name={`${formId}-agent`}
-                      onChange={() => chooseAcpAgent(entry.model)}
-                      type="radio"
-                      value={entry.model}
-                    />
-                    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className="truncate font-medium">{agentDisplayName(entry.model, entry.displayName)}</span>
-                      <span className="host-pill rounded-full px-2 py-0.5 text-[0.68rem]">{statusLabel}</span>
-                    </span>
-                    <span className="mt-1 block truncate font-mono text-[0.68rem] text-[var(--theme-fg-muted)]">
-                      {meta?.serverCommand ?? translate("workbench.unavailable")}
-                    </span>
-                    {/* How to sign in stays visible: a title is not reachable by touch. */}
-                    {signInNeeded && <span className="mt-1 block text-[0.68rem] leading-4 text-[var(--theme-fg-muted)]">
-                      {canSignIn
-                        ? translate("workbench.signInFromTheWeb", { value1: meta?.signInCommand })
-                        : meta?.signInCommand
-                          ? translate("workbench.signInWithCommand", { value1: meta?.signInCommand })
-                          : translate("workbench.signInWithTheAgentCli")}
-                    </span>}
-                  </label>
-                  {canSignIn ? (
-                    <button
-                      type="button"
-                      onClick={() => setSignInEntry(entry)}
-                      disabled={fieldsLocked || installingAgentId !== null}
-                      aria-label={translate('devices.signInTo', { value1: entry.displayName })}
-                      className="host-secondary-button my-auto min-h-11 shrink-0 rounded-md border px-3 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {translate('workbench.signInAction')}
-                    </button>
-                  ) : null}
-                  {/* A recipient signs in to their own setup, on its page (docs/device-profiles.md#web). */}
-                  {signInNeeded && profileHolder && routeDeviceId ? (
-                    <Link
-                      to={mySetupHref(routeDeviceId)}
-                      className="host-secondary-button my-auto inline-flex min-h-11 shrink-0 items-center rounded-md border px-3 text-xs font-medium transition"
-                      data-testid="thread-create-my-setup"
-                    >
-                      {translate('profiles.mySetup')}
-                    </Link>
-                  ) : null}
-                  {!hostScope && adapterMissing && meta?.installCommand ? (
-                    <button
-                      type="button"
-                      onClick={() => askAdapterInstall(entry, false)}
-                      disabled={fieldsLocked || installing || installingAgentId !== null}
-                      className="host-secondary-button my-auto min-h-11 shrink-0 rounded-md border px-3 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {installing ? translate("workbench.installing") : translate("workbench.installAdapter")}
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div> : null}
-        </fieldset>
-      ) : null}
-
-      {worktreeAvailable ? (
-        <div className="thread-create-worktree">
-          <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium">
-            <input
-              id={`${formId}-worktree`}
-              type="checkbox"
-              role="switch"
-              checked={worktreeOn}
-              disabled={fieldsLocked}
-              onChange={(event) => { setWorktreeOn(event.currentTarget.checked); setError(null); }}
-              className="h-5 w-5 shrink-0 accent-[var(--theme-accent-solid)] disabled:cursor-not-allowed disabled:opacity-50"
-            />
-            {worktreeText('toggle')}
-          </label>
-          {worktreeOn ? (
-            <>
-              {selectedWorkspace && worktreeNameFromTitle(title) ? (
-                <PathChip
-                  path={worktreePathPreview(selectedWorkspace.absPath, worktreeNameFromTitle(title)!)}
-                  display={shortPath(worktreePathPreview(selectedWorkspace.absPath, worktreeNameFromTitle(title)!), 60)}
-                  className="mb-2 max-w-full text-xs"
-                />
-              ) : null}
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Field id={`${formId}-worktree-branch`} label={worktreeText('branch')}>
-                  <input id={`${formId}-worktree-branch`} value={worktreeBranch} disabled={fieldsLocked}
-                    onChange={(event) => setWorktreeBranch(event.target.value)}
-                    placeholder={`agent/${worktreeNameFromTitle(title) ?? '…'}`}
-                    className={controlClass} autoComplete="off" spellCheck={false} />
-                </Field>
-                <Field id={`${formId}-worktree-base`} label={worktreeText('base')}>
-                  <input id={`${formId}-worktree-base`} value={worktreeBase} disabled={fieldsLocked}
-                    onChange={(event) => setWorktreeBase(event.target.value)}
-                    placeholder="HEAD" title={worktreeText('baseHint')}
-                    className={controlClass} autoComplete="off" spellCheck={false} />
-                </Field>
-              </div>
-            </>
-          ) : (
-            <p className="-mt-1 text-xs leading-5 text-[var(--theme-fg-muted)]">{worktreeText('hint')}</p>
-          )}
-        </div>
-      ) : null}
-
-      <div className={selectedModel?.supportedReasoningEfforts.length ? 'grid gap-5 sm:grid-cols-2' : ''}>
-        <Field id={`${formId}-thread-model`} label={translate("workbench.model")}>
-          <Select
-            id={`${formId}-thread-model`}
-            value={model}
-            disabled={fieldsLocked || models.length === 0}
-            onValueChange={(selectedValue) => {
-              const next = models.find((entry) => entry.model === selectedValue) ?? null;
-              setModel(selectedValue);
-              setReasoningEffort((current) =>
-                current && next?.supportedReasoningEfforts.some((entry) => entry.reasoningEffort === current)
-                  ? current
-                  : (next?.defaultReasoningEffort ?? null),
-              );
+            placeholder={translate('workbench.loadingModels')}
+            onChange={(next) => {
+              if (next.model) setModel(next.model);
+              if (next.reasoningEffort !== undefined) setReasoningEffort(next.reasoningEffort);
             }}
-            className={controlClass}
-          >
-            {models.length === 0 ? <option value="">{translate(selectedAgent?.acpAgent?.availability === 'adapter_missing' ? "workbench.adapterNeeded" : "workbench.noModelsAvailable")}</option> : null}
-            {models.map((entry) => (
-              <option key={entry.id} value={entry.model}>
-                {entry.displayName}
-              </option>
-            ))}
-          </Select>
-        </Field>
-
-        {selectedModel && selectedModel.supportedReasoningEfforts.length > 0 ? (
-          <Field id={`${formId}-thread-effort`} label={translate("workbench.reasoningEffort")}>
-            <Select
-              id={`${formId}-thread-effort`}
-              disabled={fieldsLocked}
-              value={reasoningEffort ?? ''}
-              onValueChange={(selectedValue) =>
-                setReasoningEffort((selectedValue || null) as ReasoningEffortDto | null)
-              }
-              className={controlClass}
-            >
-              {selectedModel.supportedReasoningEfforts.map((entry) => (
-                <option key={entry.reasoningEffort} value={entry.reasoningEffort}>
-                  {entry.reasoningEffort ? formatReasoningEffortLabel(entry.reasoningEffort) : translate("workbench.providerDefault")}
-                </option>
-              ))}
-            </Select>
-          </Field>
+          />
         ) : null}
-
         {provider === 'acp' && agentId === 'deepseek' && runModes.length > 0 ? (
-          <Field id={`${formId}-thread-run-mode`} label={translate("settings.dshRunMode")}>
-            <Select
-              id={`${formId}-thread-run-mode`}
-              disabled={busy || Boolean(created)}
-              value={runMode}
-              onValueChange={(selectedValue) => setRunMode(selectedValue)}
-              className={controlClass}
-            >
-              {runModes.map((mode) => (
-                <option key={mode.id} value={mode.id} disabled={Boolean(mode.broken)}>{dshRunModeName(mode)}</option>
-              ))}
-            </Select>
-            <p className="host-muted mt-1 text-xs">
-              {dshRunModeHint(runModes.find((mode) => mode.id === runMode))}
-            </p>
-          </Field>
+          <Select
+            id={`${formId}-thread-run-mode`}
+            aria-label={translate("settings.dshRunMode")}
+            disabled={fieldsLocked}
+            value={runMode}
+            onValueChange={setRunMode}
+            className="option-chip"
+            options={runModes.map((mode) => ({
+              value: mode.id,
+              text: dshRunModeName(mode),
+              label: lines(dshRunModeName(mode), dshRunModeHint(mode)),
+              disabled: Boolean(mode.broken),
+            }))}
+          />
         ) : null}
+        {!loading ? (
+          <PermissionChip value={askFirst ? 'ask' : 'full'} agent={provider === 'acp' ? agentId : provider} disabled={fieldsLocked}
+            onChange={(mode) => setAskFirst(mode === 'ask')} />
+        ) : null}
+        {!loading && worktreeAvailable ? (
+          <span className="option-chip-field">
+            <GitBranch data-icon="branch" aria-hidden="true" />
+            <Select
+              id={`${formId}-worktree`}
+              aria-label={worktreeText('where')}
+              disabled={fieldsLocked}
+              value={worktreeOn ? 'worktree' : 'folder'}
+              onValueChange={(next) => { setWorktreeOn(next === 'worktree'); setError(null); }}
+              className="option-chip"
+              options={[
+                { value: 'folder', text: worktreeText('folder'), label: lines(worktreeText('folder'), worktreeText('folderHint')) },
+                { value: 'worktree', text: worktreeText('toggle'), label: lines(worktreeText('toggle'), worktreeText('hint')) },
+              ]}
+            />
+          </span>
+        ) : null}
+        {/* Which branch it starts from matters only for a new worktree. */}
+        {!loading && useWorktree ? (
+          <>
+            <label className="option-chip-input" title={worktreeText('baseHint')}>
+              <span>{worktreeText('base')}</span>
+              <input className="option-chip-value" value={worktreeBase} disabled={fieldsLocked}
+                onChange={(event) => setWorktreeBase(event.target.value)}
+                placeholder="HEAD" autoComplete="off" autoCapitalize="none" spellCheck={false} />
+            </label>
+            <label className="option-chip-input">
+              <span>{worktreeText('branch')}</span>
+              <input className="option-chip-value" value={worktreeBranch} disabled={fieldsLocked}
+                onChange={(event) => setWorktreeBranch(event.target.value)}
+                placeholder={`agent/${worktreeName ?? '…'}`} autoComplete="off" autoCapitalize="none" spellCheck={false} />
+            </label>
+          </>
+        ) : null}
+        <button type="button" className="option-chip new-thread-more" aria-expanded={moreOpen} aria-controls={`${formId}-more`}
+          onClick={() => setMoreOpen((open) => !open)}>
+          <span className="option-chip-text">{!moreOpen && title.trim() ? title.trim() : translate('workbench.moreOptions')}</span>
+          <ChevronDown data-icon="chevron-down" aria-hidden="true" />
+        </button>
       </div>
 
-      <fieldset>
-        <legend className="host-form-label text-xs font-medium">{translate('chat.permission')}</legend>
-        <div aria-label={translate('chat.permission')} className="product-segmented mt-1.5 !grid grid-cols-2 sm:!flex" role="radiogroup">
-          {(['full', 'ask'] as const).map((mode) => (
-            <label className="product-segment relative min-w-0 flex-1 truncate" key={mode}>
-              <input type="radio" className="sr-only" name={`${formId}-permission`} value={mode} disabled={fieldsLocked}
-                checked={askFirst === (mode === 'ask')} onChange={() => setAskFirst(mode === 'ask')} />
-              {translate(PERMISSION_LABEL[mode])}
-            </label>
-          ))}
+      {agentNotice()}
+      {!loading && !hostScope && workspaces.length === 0 ? (
+        <p className="text-xs leading-5 text-[var(--theme-fg-muted)]">
+          {translate("workbench.addAWorkspaceBeforeCreatingAThread")}
+        </p>
+      ) : !loading && initialWorkspaceId && !workspaces.some((workspace) => workspace.id === initialWorkspaceId) ? (
+        <p className="text-xs leading-5 text-[var(--status-warning-fg)]" role="status">
+          {translate("workbench.theRequestedWorkspaceIsUnavailableChooseAnother")}</p>
+      ) : null}
+      {useWorktree && selectedWorkspace && worktreeName ? (
+        <PathChip
+          path={worktreePathPreview(selectedWorkspace.absPath, worktreeName)}
+          display={shortPath(worktreePathPreview(selectedWorkspace.absPath, worktreeName), 60)}
+          className="max-w-full text-xs"
+        />
+      ) : null}
+      {!loading && selectedBackend && provider !== 'acp' ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="flex min-w-0 items-center gap-1.5 text-xs leading-5 text-[var(--theme-fg-muted)]">
+            {selectedBackend.installation.installed
+              ? translate("workbench.installed", { value1: selectedBackend.installation.installedVersion ? ` · ${selectedBackend.installation.installedVersion}` : '' })
+              : translate("workbench.runtimeIsNotInstalled")}
+            {/* The runtime's last failure is behind a mark, not a sentence. */}
+            {!selectedBackend.installation.installed && (selectedBackend.installation.lastError ?? selectedBackend.status.lastError)
+              ? <ErrorMark message={(selectedBackend.installation.lastError ?? selectedBackend.status.lastError)!} />
+              : null}
+          </p>
+          {selectedBackendActionAvailable ? (
+            <span className="flex shrink-0 items-center gap-2">
+              <button
+                aria-label={`${selectedBackendAction} ${selectedBackend.displayName}`}
+                className="host-secondary-button min-h-10 shrink-0 rounded-md border px-3 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={fieldsLocked || selectedBackendBusy || runtimeBusyProvider !== null}
+                onClick={() => void handleRuntimeAction(selectedBackend)}
+                type="button"
+              >
+                {selectedBackendBusy ? selectedBackendBusyLabel : translate("workbench.runtime", { value1: selectedBackendAction })}
+              </button>
+              {error?.at === 'runtime' ? <ErrorMark message={error.message} /> : null}
+            </span>
+          ) : null}
         </div>
-        <p className="host-muted mt-1.5 text-xs">{translate(permissionHint(askFirst ? 'ask' : 'full', provider === 'acp' ? agentId : provider))}</p>
-      </fieldset>
-
-      <Field id={`${formId}-thread-title`} label={translate("workbench.title")}>
+      ) : null}
+      {!loading && !backendChoiceHidden && !acpAdvertised ? (
+        <p className="text-xs leading-5 text-[var(--theme-fg-muted)]">
+          {translate("workbench.aCPIsNotEnabledOnThisSupervisor")}<code className="mx-1 font-mono">acp</code>
+          {translate("workbench.to")} <code className="font-mono">POCKYMOE_ENABLED_AGENT_PROVIDERS</code>.
+        </p>
+      ) : null}
+      <div id={`${formId}-more`} hidden={!moreOpen}>
+        <label className="host-form-label text-xs font-medium" htmlFor={`${formId}-thread-title`}>{translate("workbench.title")}</label>
         <input
           id={`${formId}-thread-title`}
           disabled={fieldsLocked}
           value={title}
           onChange={(event) => setTitle(event.target.value)}
           placeholder={translate("workbench.optionalFallsBackToFirstPrompt")}
-          className={controlClass}
+          className="host-form-control mt-1.5 h-10 w-full rounded-lg border px-3 text-sm outline-none transition"
         />
-      </Field>
+      </div>
 
       {signInEntry && (
         <HarnessSignInDialog
           deviceId={relayModeActive() ? routeDeviceId : null}
           agentId={signInEntry.id}
           name={signInEntry.displayName}
-          onClose={() => void afterSignIn()}
+          onClose={() => { setSignInEntry(null); void refreshAgents(); }}
         />
       )}
       {adapterPrompt ? (
@@ -1087,7 +1051,7 @@ export function ThreadCreateForm({
         <button
           type="submit"
           disabled={
-            busy ||
+            busy || loading ||
             Boolean(hostScope && selectedAgent?.acpAgent?.availability === 'adapter_missing') ||
             !selectedBackend ||
             !canStart(selectedBackend) ||
@@ -1101,12 +1065,11 @@ export function ThreadCreateForm({
             : created ? setupFailed ? worktreeText('openThread') : translate("workbench.retryRunMode")
             : firstPrompt.trim() ? translate("workbench.createAndSend") : translate("workbench.createThread_ea3fa3")}
         </button>
-        {error && error.at !== 'runtime' ? (
+        {error && error.at !== 'runtime' && error.at !== 'models' ? (
           <ErrorMark
             message={error.message}
             detail={error.detail}
             onRetry={error.at === 'load' ? () => { setError(null); setLoading(true); setLoadAttempt((value) => value + 1); }
-              : error.at === 'models' ? () => { setError(null); setModelsAttempt((value) => value + 1); }
               : undefined}
           />
         ) : backendUnavailable ? (
@@ -1114,5 +1077,6 @@ export function ThreadCreateForm({
         ) : null}
       </div>
     </form>
+    </ComposerSheetWindow.Provider>
   );
 }

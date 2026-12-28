@@ -96,8 +96,9 @@
 /* Dialogs portal outside the workbench (the new-thread dialog and others). The
    shared UI gives them its neutral defaults; under Classic they take the page's
    own tokens and font instead, as Plum Pocket and Terminal already do with
-   their `:is(.thread-ui-shell, .thread-graph-dialog)` tokens. */
-:root:root:root:is(:not([data-theme-preset]), [data-theme-preset='classic']) .thread-graph-dialog {
+   their `:is(.thread-ui-shell, .thread-graph-dialog)` tokens. A composer menu
+   opened inside one (the new-thread window) takes them too. */
+:root:root:root:is(:not([data-theme-preset]), [data-theme-preset='classic']) :is(.thread-graph-dialog, .host-dialog .thread-ui-shell) {
   font-family: inherit;
   --accent: inherit;
   --accent-foreground: inherit;

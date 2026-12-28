@@ -103,6 +103,22 @@ it('opens on the page device and workspace, switches device keeping the words, a
   expect(screen.getByTestId('where')).toHaveTextContent('/devices/dev-b/threads/new-thread');
 });
 
+it('asks before closing over a prompt that was written', async () => {
+  mount('/devices/dev-a/threads');
+  fireEvent.click(screen.getByRole('button', { name: 'open new thread' }));
+  const dialog = await windowNamed('New thread');
+  fireEvent.change(await within(dialog).findByLabelText(/First prompt/), { target: { value: 'Half a thought' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  const ask = await windowNamed('Close the new thread\\?');
+  expect(ask).toHaveTextContent('The prompt you wrote will be lost.');
+  fireEvent.click(within(ask).getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Close the new thread?' })).toBeNull());
+  expect(screen.getByLabelText(/First prompt/)).toHaveValue('Half a thought');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  fireEvent.click(within(await windowNamed('Close the new thread\\?')).getByRole('button', { name: 'Close' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+});
+
 it('a /threads/new link opens the window over the workspace page with its prompt, and leaves no history entry', async () => {
   mount('/devices/dev-a/threads/new?workspaceId=wa&title=PR%20%237&prompt=Why%3F');
   const dialog = await windowNamed('New thread');
@@ -166,4 +182,24 @@ it('a workspace added on its own opens that workspace\'s threads', async () => {
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   expect(api.createWorkspace).toHaveBeenCalledWith({ gitUrl: 'https://github.com/o/repo.git', label: 'repo' }, 'dev-a');
   expect(screen.getByTestId('where')).toHaveTextContent('/devices/dev-a/threads?workspaceId=w-new');
+});
+
+it('steps aside for Settings and comes back as it was', async () => {
+  const page = (settingsOpen: boolean) => <MemoryRouter initialEntries={['/devices/dev-a/threads']}>
+    <CreateWindowsProvider shellNav={{ defaultBackend: 'acp', deviceSettingsOpen: settingsOpen } as never}><Opener /></CreateWindowsProvider>
+  </MemoryRouter>;
+  window.history.replaceState({}, '', '/devices/dev-a/threads');
+  const view = render(page(false));
+  fireEvent.click(screen.getByRole('button', { name: 'open new thread' }));
+  const dialog = await windowNamed('New thread');
+  fireEvent.change(within(dialog).getByLabelText(/First prompt/), { target: { value: 'Half a thought' } });
+  fireEvent.click(await within(dialog).findByRole('button', { name: 'Permissions: Full access' }));
+  fireEvent.click(within(dialog).getByRole('menuitemradio', { name: /Ask first/ }));
+  view.rerender(page(true));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  view.rerender(page(false));
+  const back = await windowNamed('New thread');
+  expect(within(back).getByLabelText(/First prompt/)).toHaveValue('Half a thought');
+  expect(await within(back).findByRole('button', { name: 'Permissions: Ask first' })).toBeInTheDocument();
+  expect(within(back).getByRole('combobox', { name: 'Workspace' })).toHaveTextContent('Alpha');
 });
