@@ -96,6 +96,7 @@ function capture(event: Event) {
   const detail: Record<string, unknown> = { trusted: event.isTrusted };
   if (event instanceof InputEvent) {
     detail.inputType = event.inputType;
+    detail.cancelable = event.cancelable;
     detail.isComposing = event.isComposing;
     detail.data = event.data;
     detail.ranges = event.getTargetRanges?.().map(range => ({
@@ -106,6 +107,12 @@ function capture(event: Event) {
   else if (event instanceof KeyboardEvent) detail.key = event.key;
   snapshot(editor, event.type, detail);
 }
+
+document.addEventListener('beforeinput', event => {
+  if (!event.defaultPrevented || !onTourRoute()) return;
+  const editor = event.target instanceof Element ? event.target.closest<HTMLDivElement>(selector) : null;
+  if (editor) snapshot(editor, 'prevented', { inputType: event.inputType });
+});
 
 for (const name of ['beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend', 'selectionchange',
   'keydown', 'keyup', 'focus', 'blur', 'paste', 'cut', 'drop', 'pointerdown', 'pointerup']) {
