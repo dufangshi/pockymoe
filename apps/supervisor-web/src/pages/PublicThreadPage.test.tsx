@@ -58,7 +58,7 @@ it('explains missing and wrong keys and stops retrying until the fragment change
   expect(fetch).toHaveBeenCalledTimes(3);
 });
 
-it('shows every reader the Classic theme in the sharer\'s mode, with turn navigation, and restores the page after', async () => {
+it('shows every reader the base styles in the sharer\'s mode, with turn navigation, and restores the page after', async () => {
   const root = document.documentElement;
   root.setAttribute('data-theme-effective', 'dark');
   root.style.colorScheme = 'dark';

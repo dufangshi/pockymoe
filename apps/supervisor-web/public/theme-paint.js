@@ -12,6 +12,6 @@
     root.setAttribute('data-theme-effective', effective);
     root.style.colorScheme = effective;
     root.style.backgroundColor = paint.effective === effective && paint.background
-      ? paint.background : effective === 'light' ? '#f4f6f3' : '#111416';
+      ? paint.background : effective === 'light' ? '#ffffff' : '#1c1c1a';
   } catch (error) { /* Storage blocked: the app paints on load. */ }
 })();

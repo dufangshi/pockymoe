@@ -68,7 +68,7 @@
 /* ── Model ────────────────────────────────────────────────────────────── */
 
 /* One line: the agent's tile, the model, its effort, a chevron. In a narrow
-   composer (phones, split panes) name and effort stack as they do in Classic. */
+   composer (phones, split panes) name and effort stack as they do in the base styles. */
 :theme .thread-ui-shell [data-composer-layout] .composer-model-label {
   flex-direction: row;
   gap: 6px;

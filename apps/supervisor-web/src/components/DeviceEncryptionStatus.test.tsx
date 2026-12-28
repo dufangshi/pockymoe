@@ -83,7 +83,7 @@ describe('combined device connection indicator', () => {
       const button = screen.getByRole('button', { name: /Reconnecting/ });
       expect(button).toHaveAttribute('data-connection', 'down');
       expect(button).toHaveTextContent('Disconnected · reconnecting');
-      expect(button.querySelector('.static-status-arc')).toBeNull();
+      expect(button.querySelector('.status-arc')).toBeNull();
     } finally {
       vi.useRealTimers();
     }

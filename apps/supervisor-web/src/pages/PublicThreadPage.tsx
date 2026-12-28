@@ -3,7 +3,7 @@ import { LanguageSwitcher } from '@pockymoe/thread-ui/i18n';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { decryptPublicImages, decryptPublicSnapshot, PublicLinkKeyError, type PublicImages } from '../lib/publicLinkCrypto';
-import { CLASSIC_THEME_ID, pinTheme, useThemeRegistry } from '../lib/themePacks';
+import { BASE_THEME_ID, pinTheme, useThemeRegistry } from '../lib/themePacks';
 import { useParams } from 'react-router-dom';
 import {
   PublicTranscript,
@@ -23,10 +23,10 @@ export function PublicThreadPage() {
     return () => window.removeEventListener('hashchange', changed);
   }, []);
   const [error, setError] = useState('');
-  // Every reader sees a share in Classic, in the sharer's light or dark: the
+  // Every reader sees a share in the base styles, in the sharer's light or dark: the
   // reader's own pack is pinned away while the page is shown, without touching
   // the stored choice, and comes back when it unmounts (docs/theme-packs.md).
-  useLayoutEffect(() => pinTheme(CLASSIC_THEME_ID), []);
+  useLayoutEffect(() => pinTheme(BASE_THEME_ID), []);
   // Re-run the document effect below after the app's own theme effect, which a
   // pin can trigger (a single-mode pack stops fixing the mode).
   const themeRegistry = useThemeRegistry();

@@ -2,7 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 // Deliberately consume the published entry and its injected styles. Importing
 // source CSS here would conceal a missing stylesheet in the tracked bundle.
-import { I18nProvider, StatusMark } from '@pockymoe/thread-ui';
+import { I18nProvider, installStatusMotion, StatusMark } from '@pockymoe/thread-ui';
 import { Bot, LoaderCircle, Hourglass, Layers } from 'lucide-react';
 import '../../src/lib/themePacks/anchor';
 import { applyTheme } from '../../src/lib/themePacks/registry';
@@ -15,8 +15,9 @@ import { BuiltLifecycle } from './built-lifecycle';
 import { BuiltLibraries } from './built-libraries';
 
 void (async () => {
+installStatusMotion();
 const params = new URLSearchParams(location.search);
-const theme = params.get('theme') ?? 'classic', mode = params.get('mode') ?? 'light';
+const theme = params.get('theme') ?? 'studio', mode = params.get('mode') ?? 'light';
 await applyTheme(theme);
 document.documentElement.dataset.themeEffective = mode;
 document.documentElement.style.colorScheme = mode;
@@ -33,9 +34,9 @@ createRoot(document.getElementById('root')!).render(<I18nProvider><div className
   {row('agents', 'Background agents / waiting hourglass', <><span className="thread-background-agent-status"><Bot />2 agents running</span><span className="thread-wait-mark"><Hourglass />Sleeping</span></>)}
   {row('thought', 'Thought and operation text', <><div className="tlog-current is-thought"><div className="tlog-row"><span className="tlog-title">Thinking through the next change</span></div></div><div className="is-running-batch"><span className="thread-graph-history-group-verb">Reading</span> <span className="thread-graph-history-group-description">the workspace files</span></div></>)}
   {row('phone', 'Phone running dot (phone width)', <span className="matter-running-icon"><Layers /><i /></span>)}
-  {row('plum', 'Plum active transcript / small avatar', <div className="thread-graph-turn" data-turn-active="true"><div className="thread-transcript-agent"><span className="matter-thread-avatar" data-agent="codex" /></div><div className="thread-graph-turn-footer"><span className="matter-thread-avatar" data-agent="codex" /></div></div>)}
+  {row('flagged', 'Active transcript / small avatar', <div className="thread-graph-turn" data-turn-active="true"><div className="thread-transcript-agent"><span className="matter-thread-avatar" data-agent="codex" /></div><div className="thread-graph-turn-footer"><span className="matter-thread-avatar" data-agent="codex" /></div></div>)}
   {row('pending', 'Connection / reconnect / share pending', <><span className="thread-connection-pending">Connecting…</span><span className="thread-live-connection-reconnecting">Reconnecting…</span><span className="share-pending-status"><i className="share-pending-pulse" />Waiting for approval</span></>)}
-  {row('host', 'Native agents / environment / resource job', <><span className="native-agents-running-count"><Bot />2</span><span className="env-state" data-state="starting"><i className="env-state-mark" />Starting</span><div className="pm-res-job-bar is-indeterminate"><span /></div></>)}
+  {row('host', 'Native agents / environment / resource job', <><LoaderCircle className="status-arc" /><span className="native-agents-running-count"><LoaderCircle />2</span><span className="env-state" data-state="starting"><i className="env-state-mark" />Starting</span><div className="pm-res-job-bar is-indeterminate"><span /></div></>)}
   {!params.has('idle') && row('busy', 'Generic busy button / pulse', <><button><LoaderCircle className="request-spin" />Saving…</button><span className="request-pulse">Loading…</span></>)}
 </div>}</div></I18nProvider>);
 const style = document.createElement('style');

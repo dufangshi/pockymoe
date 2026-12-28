@@ -46,7 +46,7 @@ const MOCK_MODELS = [
 
 async function setupMixedWorkbench(
   page: Page,
-  { pack = 'classic', dark = false, phoneDockOff = false, host = true }: { pack?: string; dark?: boolean; phoneDockOff?: boolean; host?: boolean } = {},
+  { pack = 'studio', dark = false, phoneDockOff = false, host = true }: { pack?: string; dark?: boolean; phoneDockOff?: boolean; host?: boolean } = {},
 ) {
   const now = Date.now();
   const rootSpecs = MIXED_THREADS.filter(t => !t.rootThreadId);
@@ -150,7 +150,7 @@ async function setupMixedWorkbench(
             startedAt: new Date(now - 180_000).toISOString(),
             completedAt: new Date(now - 120_000).toISOString(),
             items: [
-              { id: 'u-1', kind: 'userMessage', text: 'Inspect the harness icon tiles in Classic, Terminal, and Plum Pocket.' },
+              { id: 'u-1', kind: 'userMessage', text: 'Inspect the harness icon tiles in Studio and Terminal.' },
               { id: 'a-1', kind: 'agentMessage', text: 'All harness tiles are rendered crisp at 16px in tabs and aligned with their titles.' },
             ],
           },
@@ -186,7 +186,7 @@ async function setupMixedWorkbench(
   await page.route('**/api/config/model-pricing*', route => route.fulfill({ json: { models: {} } }));
 }
 
-for (const pack of ['classic', 'terminal', 'plum-pocket'] as const) {
+for (const pack of ['studio', 'terminal'] as const) {
   test(`${pack}: tabs, grouped children, model picker rail, thread map, and phone tab strip show harness icons`, async ({ browser }) => {
     if (shotsDir) mkdirSync(shotsDir, { recursive: true });
 
@@ -221,33 +221,23 @@ for (const pack of ['classic', 'terminal', 'plum-pocket'] as const) {
       expect(avatars.map(a => a.agent)).toEqual(['antigravity', 'claude', 'codex', 'deepseek', 'qwen', 'kimi', 'gemini', 'custom-bot']);
       for (const item of avatars) {
         expect(item.ariaHidden).toBe('true');
-        if (pack === 'plum-pocket') {
-          expect(item.width).toBe(20);
-          expect(item.height).toBe(20);
-        } else {
-          expect(item.width).toBe(16);
-          expect(item.height).toBe(16);
-        }
+        expect(item.width).toBe(16);
+        expect(item.height).toBe(16);
       }
 
       // Verify exact art precedence per theme pack.
       const byAgent = Object.fromEntries(avatars.map(a => [a.agent!, a.avatarVar]));
-      if (pack === 'classic') {
+      if (pack === 'studio') {
         expect(byAgent.antigravity).toContain('data:image/svg+xml');
         expect(byAgent.qwen).toContain('data:image/svg+xml');
         expect(byAgent.kimi).toContain('data:image/svg+xml');
         expect(byAgent['custom-bot']).toContain('data:image/svg+xml');
         expect(byAgent.antigravity).not.toBe(byAgent['custom-bot']);
-      } else if (pack === 'terminal') {
+      } else {
         expect(byAgent.antigravity).toContain('/themes/terminal/assets/agents/antigravity.svg');
         expect(byAgent.qwen).toContain('/themes/terminal/assets/agents/qwen.svg');
         expect(byAgent.kimi).toContain('/themes/terminal/assets/agents/kimi.svg');
         expect(byAgent['custom-bot']).toContain('/themes/terminal/assets/agents/agent.svg');
-      } else {
-        expect(byAgent.claude).toContain('/themes/plum-pocket/assets/agents/claude.webp');
-        expect(byAgent.antigravity).toContain('/themes/plum-pocket/assets/agents/antigravity.webp');
-        expect(byAgent.qwen).toContain('/themes/plum-pocket/assets/agents/qwen.webp');
-        expect(byAgent.kimi).toContain('/themes/plum-pocket/assets/agents/kimi.webp');
       }
 
       // Verify narrow truncating tab keeps full avatar width while its title truncates.
@@ -257,8 +247,8 @@ for (const pack of ['classic', 'terminal', 'plum-pocket'] as const) {
         const title = tab.querySelector<HTMLElement>('.matter-tab-title')!;
         return { avatarW: Math.round(avatar.width), avatarH: Math.round(avatar.height), scrollW: title.scrollWidth, clientW: title.clientWidth };
       });
-      expect(truncMetrics.avatarW).toBe(pack === 'plum-pocket' ? 20 : 16);
-      expect(truncMetrics.avatarH).toBe(pack === 'plum-pocket' ? 20 : 16);
+      expect(truncMetrics.avatarW).toBe(16);
+      expect(truncMetrics.avatarH).toBe(16);
       expect(truncMetrics.scrollW).toBeGreaterThan(truncMetrics.clientW);
 
       // Verify running tab wears the steady ring + halo in all themes.
@@ -287,8 +277,8 @@ for (const pack of ['classic', 'terminal', 'plum-pocket'] as const) {
       );
       expect(childAgents.map(c => c.agent)).toEqual(['deepseek', 'qwen']);
       for (const child of childAgents) expect(child.w).toBeGreaterThanOrEqual(16);
-      if (shotsDir && pack === 'classic' && !dark) {
-        await groupMenu.screenshot({ path: `${shotsDir}/grouped-menu-classic-light.png` });
+      if (shotsDir && pack === 'studio' && !dark) {
+        await groupMenu.screenshot({ path: `${shotsDir}/grouped-menu-studio-light.png` });
       }
       await page.keyboard.press('Escape');
 
@@ -349,7 +339,7 @@ for (const pack of ['classic', 'terminal', 'plum-pocket'] as const) {
         await expect(phoneTabs.locator('.matter-group-toggle')).toHaveCount(1);
         await expect(phoneTabs.locator('.matter-group-tab > .matter-thread-avatar')).toHaveCount(8);
         const phoneFirstAvatar = await phoneTabs.locator('.matter-group-tab > .matter-thread-avatar').first().boundingBox();
-        expect(Math.round(phoneFirstAvatar!.width)).toBe(pack === 'plum-pocket' ? 20 : 16);
+        expect(Math.round(phoneFirstAvatar!.width)).toBe(16);
         if (shotsDir) {
           const mode = dark ? 'dark' : 'light';
           await phonePage.locator('.matter-tabs-row:visible').first().screenshot({ path: `${shotsDir}/tabs-${pack}-${mode}-phone.png` });

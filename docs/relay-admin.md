@@ -19,7 +19,7 @@ it can add an authenticator or passkey under **Settings › Admin account**).
   cookie (sent with the `X-Remote-Codex-Auth-Realm: admin` header); the
   administrator never gets the ordinary `remote_codex_relay_session` cookie, so
   signing in or out as a user in the same browser does not touch it.
-- The console and its sign-in always show the Classic look, light or dark as the
+- The console and its sign-in always show the base styles, light or dark as the
   browser's color mode says, whatever theme pack the browser chose; leaving the
   console brings the pack back ([theme packs](theme-packs.md)).
 

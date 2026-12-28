@@ -5,7 +5,8 @@ import { ThemePackError } from './errors';
 import { AGENT_KEY_PATTERN, validateManifest } from './manifest';
 import { readThemePackArchive, validatePackFiles, writeThemePackArchive } from './pack';
 import {
-  CLASSIC_THEME_ID,
+  BASE_THEME_ID,
+  DEFAULT_THEME_ID,
   THEME_PRESET_KEY,
   applyTheme,
   configureThemeRegistryForTests,
@@ -14,6 +15,7 @@ import {
   getThemeRegistryState,
   importThemePack,
   pinTheme,
+  readStoredThemeId,
   removeThemePack,
   selectTheme,
   themeChromeColor,
@@ -78,9 +80,8 @@ afterEach(() => {
 });
 
 describe('theme registry', () => {
-  it('lists Classic first, then built-in packs', () => {
+  it('lists the built-in packs, and not the base styles', () => {
     expect(getThemeRegistryState().entries.map((entry) => [entry.id, entry.source])).toEqual([
-      [CLASSIC_THEME_ID, 'classic'],
       ['builtin-demo', 'builtin'],
     ]);
   });
@@ -96,18 +97,18 @@ describe('theme registry', () => {
     expect(getThemeRegistryState()).toMatchObject({ selected: 'builtin-demo', applied: 'builtin-demo' });
     expect(themeChromeColor('light')).toBe('#112233');
 
-    await selectTheme(CLASSIC_THEME_ID);
+    await applyTheme(BASE_THEME_ID);
     expect(packStyle()?.textContent).toBe('');
     expect(html.dataset.themePreset).toBe('classic');
     expect(html.dataset.themeFeatures).toBe('');
     expect(themeChromeColor('dark')).toBe('#171713');
   });
 
-  it('pins Classic for one screen without changing the choice, and puts the choice back', async () => {
+  it('pins the base for one screen without changing the choice, and puts the choice back', async () => {
     serve({ [builtin.css]: { body: BUILTIN_CSS, type: 'text/css; charset=utf-8' } });
     await selectTheme('builtin-demo');
-    const release = pinTheme(CLASSIC_THEME_ID);
-    // Classic applies at once, before the next paint.
+    const release = pinTheme(BASE_THEME_ID);
+    // The base applies at once, before the next paint.
     expect(html.dataset.themePreset).toBe('classic');
     expect(packStyle()?.textContent).toBe('');
     expect(html.dataset.themeFeatures).toBe('');
@@ -124,7 +125,26 @@ describe('theme registry', () => {
     expect(html.dataset.themePreset).toBe('builtin-demo');
   });
 
-  it('falls back to Classic when a pack is unknown or its stylesheet is missing', async () => {
+  it('starts with the default theme, also for a browser that had chosen Classic', async () => {
+    expect(DEFAULT_THEME_ID).toBe('studio');
+    expect(readStoredThemeId()).toBe(DEFAULT_THEME_ID);
+    localStorage.setItem(THEME_PRESET_KEY, 'classic');
+    expect(readStoredThemeId()).toBe(DEFAULT_THEME_ID);
+  });
+
+  it('gives an archived or removed theme way to the default, and brings it back once imported', async () => {
+    const studio: BuiltinThemePack = { ...builtin, id: DEFAULT_THEME_ID, css: '/themes/studio.css?v=1', manifest: validateManifest(testManifest({ id: DEFAULT_THEME_ID })) };
+    localStorage.setItem(THEME_PRESET_KEY, 'test-pack');
+    await configureThemeRegistryForTests({ storage: memoryThemePackStorage(), builtins: [studio, builtin] });
+    serve({ [studio.css]: { body: ':root { --x: 1; }', type: 'text/css' } });
+    await applyTheme('test-pack');
+    expect(html.dataset.themePreset).toBe(DEFAULT_THEME_ID);
+    expect(localStorage.getItem(THEME_PRESET_KEY)).toBe('test-pack');
+    await importThemePack(await packFile());
+    expect(html.dataset.themePreset).toBe('test-pack');
+  });
+
+  it('falls back to the base when the default cannot be loaded either', async () => {
     await applyTheme('nowhere');
     expect(html.dataset.themePreset).toBe('classic');
     // The SPA fallback answers a missing file with index.html.
@@ -157,7 +177,7 @@ describe('theme registry', () => {
     await removeThemePack('test-pack');
     expect(getThemeRegistryState().entries.some((entry) => entry.id === 'test-pack')).toBe(false);
     expect(html.dataset.themePreset).toBe('classic');
-    expect(localStorage.getItem(THEME_PRESET_KEY)).toBe('classic');
+    expect(localStorage.getItem(THEME_PRESET_KEY)).toBe(DEFAULT_THEME_ID);
   });
 
   it('replaces an imported pack with the same id and re-applies it', async () => {
@@ -183,7 +203,7 @@ describe('theme registry', () => {
     expect(html.style.colorScheme).toBe('light');
     expect(themeChromeColor(effectiveColorMode('dark'))).toBe('#fdf2f6');
 
-    await selectTheme(CLASSIC_THEME_ID);
+    await applyTheme(BASE_THEME_ID);
     expect(getThemeRegistryState().fixedMode).toBeNull();
     expect(effectiveColorMode('dark')).toBe('dark');
     expect(themeChromeColor(effectiveColorMode('dark'))).toBe('#171713');
@@ -195,11 +215,11 @@ describe('theme registry', () => {
     expect(effectiveColorMode('dark')).toBe('dark');
   });
 
-  it('refuses to import over a built-in pack or Classic and never removes them', async () => {
+  it('refuses to import over a built-in pack or the base and never removes them', async () => {
     await expect(importThemePack(await packFile(testManifest({ id: 'builtin-demo' })))).rejects.toMatchObject({ code: 'reserved' });
     await expect(importThemePack(await packFile(testManifest({ id: 'classic' })))).rejects.toBeInstanceOf(ThemePackError);
     await expect(removeThemePack('builtin-demo')).rejects.toThrow(/not an imported theme/);
-    await expect(removeThemePack(CLASSIC_THEME_ID)).rejects.toThrow(/not an imported theme/);
+    await expect(removeThemePack(BASE_THEME_ID)).rejects.toThrow(/not an imported theme/);
   });
 
   it('rejects a pack whose CSS reaches the network and stores nothing', async () => {

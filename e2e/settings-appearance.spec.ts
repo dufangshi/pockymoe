@@ -70,46 +70,44 @@ test('theme presets restyle the app, combine with color modes and persist across
   const root = page.locator('html');
   const token = (name: string) => page.evaluate(n => getComputedStyle(document.documentElement).getPropertyValue(n).trim(), name);
   await page.goto('/workspaces');
-  await expect(root).toHaveAttribute('data-theme-preset', 'classic');
+  await expect(root).toHaveAttribute('data-theme-preset', 'studio');
   await dismissTour(page);
   await page.getByRole('button', { name: 'Open Navigation' }).click();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: SETTINGS });
   await dialog.getByRole('radio', { name: 'Light', exact: true }).locator('..').click();
   const presets = dialog.getByRole('radiogroup', { name: 'Theme' });
-  await expect(presets.getByRole('radio', { name: /^Classic/ })).toBeChecked();
-  await presets.locator('label').filter({ hasText: 'Plum Pocket' }).click();
-  await expect(root).toHaveAttribute('data-theme-preset', 'plum-pocket');
+  await expect(presets.getByRole('radio', { name: /^Studio/ })).toBeChecked();
+  await presets.locator('label').filter({ hasText: 'Terminal' }).click();
+  await expect(root).toHaveAttribute('data-theme-preset', 'terminal');
   // Focusing the card's hidden radio must not scroll the clipped dialog itself.
   expect(await dialog.evaluate(node => node.scrollTop)).toBe(0);
-  await expect(presets.getByRole('radio', { name: /^Plum Pocket/ })).toBeChecked();
-  expect(await token('--theme-accent-solid')).toBe('#e8a93a');
+  await expect(presets.getByRole('radio', { name: /^Terminal/ })).toBeChecked();
+  expect(await token('--theme-accent-solid')).toBe('#0a47c4');
   await dialog.getByRole('radio', { name: 'Dark', exact: true }).locator('..').click();
   await expect(dialog).toHaveAttribute('data-theme-effective', 'dark');
-  expect(await token('--theme-accent-solid')).toBe('#f0b54a');
+  expect(await token('--theme-accent-solid')).toBe('#4de3a2');
   await page.keyboard.press('Escape');
 
   await page.goto(`/threads/${thread.id}`);
-  await expect(root).toHaveAttribute('data-theme-preset', 'plum-pocket');
+  await expect(root).toHaveAttribute('data-theme-preset', 'terminal');
   await expect(root).toHaveAttribute('data-theme-effective', 'dark');
   const composer = page.locator('.matter-workbench .thread-graph-composer-shell');
-  // A solid felt edge with a stitched seam inside it.
-  await expect(composer).toHaveCSS('border-top-style', 'solid');
-  await expect.poll(() => composer.evaluate((node) => getComputedStyle(node, '::before').borderTopStyle)).toBe('dashed');
+  // Terminal's own corners and letter tiles, from the pack's files.
+  await expect(composer).toHaveCSS('border-top-left-radius', '0px');
   if (!mobile) {
     const avatar = page.locator('.matter-thread-row .matter-thread-avatar[data-agent="codex"]').first();
     await expect(avatar).toBeVisible();
-    await expect(avatar).toHaveCSS('background-image', /codex\.webp/);
+    await expect(avatar).toHaveCSS('background-image', /themes\/terminal\/assets\/agents\/codex\.svg/);
   }
-  await page.screenshot({ path: testInfo.outputPath('plum-pocket-dark.png') });
+  await page.screenshot({ path: testInfo.outputPath('terminal-dark.png') });
 
   await page.getByRole('button', { name: 'Open settings', exact: true }).click();
   const inside = page.getByRole('dialog', { name: SETTINGS });
-  await inside.getByRole('radiogroup', { name: 'Theme' }).locator('label').filter({ hasText: 'Classic' }).click();
-  await expect(root).toHaveAttribute('data-theme-preset', 'classic');
+  await inside.getByRole('radiogroup', { name: 'Theme' }).locator('label').filter({ hasText: 'Studio' }).click();
+  await expect(root).toHaveAttribute('data-theme-preset', 'studio');
   expect(await inside.evaluate(node => node.scrollTop)).toBe(0);
   await expect(root).toHaveAttribute('data-theme-effective', 'dark');
   await page.keyboard.press('Escape');
-  await expect(composer).toHaveCSS('border-top-style', 'solid');
-  for (const avatar of await page.locator('.matter-thread-avatar').all()) await expect(avatar).toBeHidden();
+  await expect(composer).not.toHaveCSS('border-top-left-radius', '0px');
 });

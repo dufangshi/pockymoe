@@ -200,7 +200,7 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
     if (SHOTS) {
       const shots = path.resolve('.scratch/screens/plane-plugin');
       await mkdir(shots, { recursive: true });
-      for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+      for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
         await page.addInitScript(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
         for (const [width, height] of [[1440, 900], [390, 844]] as const) {
           await page.setViewportSize({ width, height });
@@ -269,7 +269,7 @@ test('a Slack report rule and the agent write switch are saved from the form', a
 async function shots(page: Page) {
   const dir = path.resolve('.scratch/screens/plane-triage');
   await mkdir(dir, { recursive: true });
-  for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.addInitScript(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
     for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await page.setViewportSize({ width, height });

@@ -7,7 +7,7 @@
    4. File list (collapsible Staged + Changes groups), commit box (above list on
       wide docks >= 720px, pinned at bottom on narrow/phone), and shared diff area
       with one-line sticky toolbar.
-   Theme tokens only so theme packs (Classic, Plum Pocket, Terminal) restyle it. */
+   Theme tokens only so theme packs restyle it. */
 
 .thread-git-panel {
   container: thread-git / inline-size;

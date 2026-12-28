@@ -9,7 +9,7 @@ const appearance = (locator: Locator) => locator.evaluate(element => {
   return [style.color, style.backgroundColor, style.borderColor, style.boxShadow, style.transform];
 });
 
-for (const preset of ['classic', 'plum-pocket', 'terminal']) {
+for (const preset of ['studio', 'terminal']) {
   for (const mode of ['light', 'dark']) {
     test(`${preset} ${mode}: mouse feedback clears and keyboard/touch actions remain reachable`, async ({ page, request }, info) => {
       await page.addInitScript(({ preset, mode }) => {

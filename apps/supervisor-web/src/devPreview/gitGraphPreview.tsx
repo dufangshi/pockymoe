@@ -10,13 +10,13 @@ import { THEME_PRESET_KEY, initializeThemePacks } from '../lib/themePacks';
 import { gitGraphPreviewScenarios as scenarios } from './gitGraphFixtures';
 
 /** Dev-only preview for GitGraph:
-    /git-graph-preview.html?scenario=agents&theme=classic&mode=light&lang=zh-CN&width=600
+    /git-graph-preview.html?scenario=agents&theme=studio&mode=light&lang=zh-CN&width=600
     Supports live lab API:
     /git-graph-preview.html?live=1&api=http://127.0.0.1:18972&thread=<id>&theme=terminal&mode=dark
     Add chrome=0 to hide preview controls for clean screenshots. */
 const query = new URLSearchParams(location.search);
 const scenario = scenarios.find(entry => entry.id === query.get('scenario')) ?? scenarios[0]!;
-const theme = query.get('theme') ?? 'classic';
+const theme = query.get('theme') ?? 'studio';
 const mode = query.get('mode') === 'dark' ? 'dark' : 'light';
 const language = query.get('lang') ?? 'zh-CN';
 const widthParam = query.get('width') ?? '600';
@@ -97,7 +97,7 @@ function Preview() {
             </a>
           ))}
           <span>·</span>
-          {['classic', 'plum-pocket', 'terminal'].map(id => (
+          {['studio', 'terminal'].map(id => (
             <a key={id} href={link({ theme: id })} style={{ fontWeight: id === theme ? 700 : 400, textDecoration: 'underline' }}>
               {id}
             </a>

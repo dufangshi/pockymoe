@@ -1,11 +1,12 @@
-/* Publishes the built-in theme packs in `themes/<id>/` (repo root) as static files:
+/* Publishes the built-in theme packs in `themes/<id>/` (repo root) as static files
+   (`themes/archive/` holds packs that are only kept for import):
 
    /themes/index.json        ids, versions, hashes and file lists
    /themes/<id>.css          the compiled stylesheet (asset URLs point below)
    /themes/<id>/<path>       the pack's own files, for assets and Export
 
    The app imports `virtual:pockymoe-theme-packs` (manifests, hashes, file lists),
-   so a Classic user downloads no theme CSS at all. URLs carry `?v=<hash>`
+   and fetches the chosen pack's stylesheet. URLs carry `?v=<hash>`
    because the relay serves non-HTML files as immutable. The dev server serves
    the same paths from the source folders and reloads when they change. */
 
@@ -44,6 +45,7 @@ export async function loadBuiltinThemePacks(themesDir: string, base = '/'): Prom
     return packs;
   }
   for (const folder of entries) {
+    if (folder === 'archive') continue;
     const dir = path.join(themesDir, folder);
     if (!statSync(dir).isDirectory()) continue;
     const pack = validatePackFiles(readTree(dir));

@@ -397,7 +397,7 @@ test('substantial answers survive refresh between folded work sections', async (
     }
   } finally { db.close(); }
   await page.addInitScript(() => {
-    localStorage.setItem('pockymoe-theme-preset', 'plum-pocket');
+    localStorage.setItem('pockymoe-theme-preset', 'studio');
     localStorage.setItem('remote-codex-theme-mode', 'dark');
     localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([window.location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }));
   });
@@ -432,7 +432,7 @@ test('substantial answers survive refresh between folded work sections', async (
   await expect(turn.getByText('Implementation verified.', { exact: true })).toBeVisible();
 });
 
-for (const preset of ['classic', 'plum-pocket'] as const) test(`thread loading stays visible until content arrives (${preset})`, async ({ page, request }, testInfo) => {
+for (const preset of ['studio', 'terminal'] as const) test(`thread loading stays visible until content arrives (${preset})`, async ({ page, request }, testInfo) => {
   const id = await createThread(request);
   const detail = await (await request.get(`${base}/api/threads/${id}`)).json();
   const at = new Date().toISOString();

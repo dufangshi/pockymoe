@@ -87,15 +87,15 @@
   --git-lane-fg: #ffffff;
 }
 
-/* Classic's primary buttons use the accent fill, which now passes AA itself. */
+/* The base styles' primary buttons use the accent fill, which now passes AA itself. */
 :root:root:root[data-theme-effective='light'][data-theme-preset='classic'] {
   --action-primary-bg: var(--theme-accent-solid);
   --action-primary-bg-hover: var(--theme-accent-solid-hover);
 }
 
 /* Dialogs portal outside the workbench (the new-thread dialog and others). The
-   shared UI gives them its neutral defaults; under Classic they take the page's
-   own tokens and font instead, as Plum Pocket and Terminal already do with
+   shared UI gives them its neutral defaults; under the base styles they take the page's
+   own tokens and font instead, as Studio and Terminal already do with
    their `:is(.thread-ui-shell, .thread-graph-dialog)` tokens. A composer menu
    opened inside one (the new-thread window) takes them too. */
 :root:root:root:is(:not([data-theme-preset]), [data-theme-preset='classic']) :is(.thread-graph-dialog, .host-dialog .thread-ui-shell) {

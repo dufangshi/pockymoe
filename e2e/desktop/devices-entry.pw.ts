@@ -8,7 +8,7 @@ import { seed } from './fixtures';
 async function webDevices(page: Page) {
   await page.addInitScript(() => localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'relay:devices-test'])}`, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} })));
   await page.route('**/relay/account/workbench', route => route.fulfill({ json: { threads: [], notifications: [] } }));
-  await seed(page, 'classic', false, false, false, false);
+  await seed(page, 'studio', false, false, false, false);
 }
 
 /** WCAG contrast of an element's text against its own background colour. */
@@ -39,7 +39,7 @@ async function contrast(page: Page, selector: string) {
   });
 }
 
-for (const pack of ['classic', 'terminal'] as const) {
+for (const pack of ['studio', 'terminal'] as const) {
   test(`the passcode sign-in keeps its disabled button readable: ${pack} light`, async ({ page }) => {
     await page.addInitScript((pack) => { localStorage.setItem('remote-codex-theme-mode', 'light'); localStorage.setItem('pockymoe-theme-preset', pack); localStorage.setItem('remote-codex.locale', 'zh-CN'); }, pack);
     await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:\d+\/\?token=/, socket => socket.onMessage(() => undefined));

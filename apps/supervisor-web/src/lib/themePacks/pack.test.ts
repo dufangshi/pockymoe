@@ -112,7 +112,7 @@ describe('pack files', () => {
       document.body.append(claude, antigravity);
 
       try {
-        // Classic: built-in tiles apply.
+        // Base styles: built-in tiles apply.
         document.documentElement.dataset.themePreset = 'classic';
         packStyle.textContent = '';
         expect(getComputedStyle(claude).getPropertyValue('--theme-agent-avatar')).toContain('data:image/svg+xml');

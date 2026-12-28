@@ -99,11 +99,11 @@
 :theme .matter-status-dot[data-status='running'] {
   width: 6px; height: 11px; border: 0; border-radius: 0;
   background: var(--theme-accent-solid);
-  animation: none;
+  animation: var(--status-motion-blink);
 }
 :theme .matter-status-dot[data-status='agents-running'] {
   width: 7px; height: 11px; border-width: 1.5px; background: none;
-  animation: none;
+  animation: var(--status-motion-breathe);
 }
 :theme .matter-status-dot[data-status='interrupted'] { width: 9px; height: 3px; border: 0; background: #c08a3e; }
 :theme .matter-status-dot[data-status='unread'] { box-shadow: none; }
@@ -162,6 +162,7 @@
 :theme .matter-thread-group[data-avatar] > .matter-group-tab[aria-current='page'] > .matter-thread-avatar + .matter-status-dot { box-shadow: 0 0 0 2px var(--theme-bg); }
 :theme .matter-thread-group[data-avatar] > .matter-group-tab > .matter-thread-avatar + .matter-status-dot[data-status='interrupted'] { width: 8px; height: 3px; }
 :theme .matter-thread-group[data-avatar] > .matter-group-tab > .matter-thread-avatar + .matter-status-dot[data-status='failed'] { rotate: 45deg; }
+:theme .thread-ui-shell .matter-thread-group[data-avatar] > .matter-group-tab:has(> .matter-status-dot:is([data-status='running'], [data-status='agents-running'])) > .matter-thread-avatar::after { border-radius: 0; }
 
 /* Relay admin console: square cards, chips and controls on hairlines. */
 :root:root:theme { --admin-radius: 0; }

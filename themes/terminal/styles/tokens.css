@@ -1,7 +1,7 @@
 /* Terminal theme pack: monospace throughout, square corners, hairlines and one
    accent (ink blue in light mode, phosphor green in dark mode). The loader
    rewrites `:theme` to `:root[data-theme-preset="terminal"]`
-   (docs/theme-packs.md). Rules are one step more specific than Classic's. */
+   (docs/theme-packs.md). Rules are one step more specific than the base's. */
 
 :root:root:theme {
   --term-font: ui-monospace, 'SF Mono', 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', 'Noto Sans Mono CJK SC', 'Sarasa Mono SC', 'PingFang SC', 'Microsoft YaHei UI', monospace;

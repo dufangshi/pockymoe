@@ -9,7 +9,7 @@ import '../index.css';
 
 const query = new URLSearchParams(location.search);
 const mode = query.get('mode') ?? 'light';
-localStorage.setItem(THEME_PRESET_KEY, query.get('theme') ?? 'classic');
+localStorage.setItem(THEME_PRESET_KEY, query.get('theme') ?? 'studio');
 localStorage.setItem('remote-codex.locale', 'en');
 document.documentElement.classList.toggle('dark', mode === 'dark');
 document.documentElement.dataset.themeEffective = mode;

@@ -176,7 +176,7 @@ export function SideChatsControl({
         <div className="workbench-thread-picker-scroll">
           {loading && !rows && (
             <div className="workbench-thread-picker-state" role="status">
-              <Loader2 size={15} className="is-spinning" />
+              <Loader2 size={15} className="request-spin" />
               {t('workbench.splitLoading')}
             </div>
           )}
@@ -215,7 +215,7 @@ export function SideChatsControl({
                   disabled={deleting === thread.id || status === 'running' || status === 'waiting'}
                   onClick={() => void remove(thread)}
                 >
-                  {deleting === thread.id ? <Loader2 size={15} className="is-spinning" /> : <Trash2 size={15} />}
+                  {deleting === thread.id ? <Loader2 size={15} className="request-spin" /> : <Trash2 size={15} />}
                 </button>
               </div>
             );

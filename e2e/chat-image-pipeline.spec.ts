@@ -381,7 +381,7 @@ test('real composer image pipeline and worker ageing recover without restart', a
         await page.keyboard.press('Escape');
       }
       if (process.env.E2E_IMAGE_VISUALS === '1') {
-        for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) for (const device of ['desktop', 'phone']) {
+        for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) for (const device of ['desktop', 'phone']) {
           await page.setViewportSize(device === 'phone' ? { width: 390, height: 844 } : { width: 1100, height: 760 });
           await page.evaluate(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
           await page.reload();

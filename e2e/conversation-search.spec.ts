@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}`;
 
-for (const preset of ['classic', 'plum-pocket'] as const) test(`topbar search queries excerpts lazily and opens only the selected older turn (${preset})`, async ({ page, request }, testInfo) => {
+for (const preset of ['studio', 'terminal'] as const) test(`topbar search queries excerpts lazily and opens only the selected older turn (${preset})`, async ({ page, request }, testInfo) => {
   await page.addInitScript(value => localStorage.setItem('pockymoe-theme-preset', value), preset);
   const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, `search-${randomUUID()}`);
   await mkdir(absPath, { recursive: true });

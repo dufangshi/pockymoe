@@ -84,7 +84,7 @@ test('device monitor shows cores, memory and real watts, and marks failed sample
         }),
   );
   await page.addInitScript(() => {
-    localStorage.setItem('pockymoe-theme-preset', 'plum-pocket');
+    localStorage.setItem('pockymoe-theme-preset', 'studio');
     localStorage.setItem('remote-codex-theme-mode', 'dark');
   });
   await page.goto(`/threads/${thread.id ?? thread.thread.id}`);

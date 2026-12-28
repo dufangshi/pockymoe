@@ -1,6 +1,7 @@
 import { appUrl } from '../webBase';
-/* The theme registry: Classic, the built-in packs and the packs imported into this
-   browser. Applying a pack fills one `<style data-theme-pack>` (created at startup,
+/* The theme registry: the built-in packs and the packs imported into this
+   browser. The app's own stylesheets are the base under every pack; the base alone
+   shows on pinned screens and when no pack can be loaded. Applying a pack fills one `<style data-theme-pack>` (created at startup,
    after the app's own stylesheets and before lazily loaded ones, so the cascade
    order never depends on timing) and then sets `<html data-theme-preset>` and
    `data-theme-features`. The choice is stored per browser like before. */
@@ -16,10 +17,13 @@ import { indexedDbThemePackStorage, memoryThemePackStorage, type StoredPackInfo,
 import type { BuiltinThemePack } from './types';
 
 export const THEME_PRESET_KEY = 'pockymoe-theme-preset';
-export const CLASSIC_THEME_ID = 'classic';
+/** The base styles with no pack over them. Not a theme to choose: the value is
+ *  what stylesheets, hosts and transcript exports know it by. */
+export const BASE_THEME_ID = 'classic';
+export const DEFAULT_THEME_ID = 'studio';
 const CHANNEL = 'pockymoe-theme-packs';
 
-export type ThemeSource = 'classic' | 'builtin' | 'imported';
+export type ThemeSource = 'builtin' | 'imported';
 
 export interface ThemeEntry {
   id: string;
@@ -31,35 +35,18 @@ export interface ThemeRegistryState {
   entries: ThemeEntry[];
   /** The stored choice. */
   selected: string;
-  /** The theme on the page: the choice, or Classic while it loads or when it failed. */
+  /** The theme on the page: the choice, or what stands in while it loads or when it failed. */
   applied: string;
   /** The color mode the applied pack fixes (it supports only that one), or null. */
   fixedMode: ThemeMode | null;
 }
 
-const CLASSIC: ThemeEntry = {
-  id: CLASSIC_THEME_ID,
-  source: 'classic',
-  manifest: {
-    schema: 1,
-    id: CLASSIC_THEME_ID,
-    name: 'Classic',
-    version: '',
-    author: 'Pockymoe',
-    modes: ['light', 'dark'],
-    swatches: ['#e2e7e2', '#0f1317', '#008650', '#a2afb9'],
-    chrome: { light: '#f3f6f7', dark: '#171713' },
-    styles: [],
-    fonts: [],
-    agents: {},
-    features: [],
-  },
-};
+const BASE_CHROME: Record<ThemeMode, string> = { light: '#f3f6f7', dark: '#171713' };
 
 let builtins: BuiltinThemePack[] = builtinPacks;
 let storage: ThemePackStorage = typeof indexedDB === 'undefined' ? memoryThemePackStorage() : indexedDbThemePackStorage;
 let imported: StoredPackInfo[] = [];
-let state: ThemeRegistryState = { entries: entriesFor([]), selected: readStoredThemeId(), applied: CLASSIC_THEME_ID, fixedMode: null };
+let state: ThemeRegistryState = { entries: entriesFor([]), selected: readStoredThemeId(), applied: BASE_THEME_ID, fixedMode: null };
 const listeners = new Set<() => void>();
 let styleElement: HTMLStyleElement | null = null;
 /** The applied pack's manifest (the registry's entries may still be loading). */
@@ -72,7 +59,6 @@ let importedCache: { id: string; hash: string; css: string; urls: string[] } | n
 
 function entriesFor(list: StoredPackInfo[]): ThemeEntry[] {
   return [
-    CLASSIC,
     ...builtins.map((pack): ThemeEntry => ({ id: pack.id, source: 'builtin', manifest: pack.manifest })),
     ...list
       .filter((pack) => !builtins.some((builtin) => builtin.id === pack.id))
@@ -88,9 +74,11 @@ function update(patch: Partial<ThemeRegistryState>) {
 
 export function readStoredThemeId() {
   try {
-    return localStorage.getItem(THEME_PRESET_KEY) || CLASSIC_THEME_ID;
+    const stored = localStorage.getItem(THEME_PRESET_KEY);
+    // The base was a choice named Classic until it was archived (docs/theme-presets.md).
+    return !stored || stored === BASE_THEME_ID ? DEFAULT_THEME_ID : stored;
   } catch {
-    return CLASSIC_THEME_ID;
+    return DEFAULT_THEME_ID;
   }
 }
 
@@ -124,8 +112,7 @@ export function effectiveColorMode(preferred: ThemeMode, current: ThemeRegistryS
 
 /** Browser chrome color (`<meta name="theme-color">`) for the applied theme. */
 export function themeChromeColor(mode: ThemeMode) {
-  const manifest = appliedManifest ?? CLASSIC.manifest;
-  return manifest.chrome?.[mode] ?? CLASSIC.manifest.chrome![mode]!;
+  return appliedManifest?.chrome?.[mode] ?? BASE_CHROME[mode];
 }
 
 function ensureStyleElement() {
@@ -207,9 +194,9 @@ let pinned: string | null = null;
 /**
  * Shows one theme on the page while a screen needs it, without changing the
  * stored choice, other tabs or the Settings selection; the release function
- * puts the choice back. The relay admin console pins Classic: one fixed look
- * for an operations tool (docs/theme-packs.md, docs/ui-principles.md). Applying
- * Classic is synchronous, so a pin from a layout effect lands before paint.
+ * puts the choice back. The relay admin console and public shares pin the base:
+ * one fixed look (docs/theme-packs.md, docs/ui-principles.md). Applying the base
+ * is synchronous, so a pin from a layout effect lands before paint.
  */
 export function pinTheme(id: string): () => void {
   pinned = id;
@@ -221,13 +208,14 @@ export function pinTheme(id: string): () => void {
   };
 }
 
-/** Applies a theme; anything unknown or broken falls back to Classic. */
+/** Applies a theme. One that is unknown (archived, removed) or broken gives way to
+ *  the default theme, and that one to the base. */
 export async function applyTheme(requested: string): Promise<void> {
   const id = pinned ?? requested;
   const sequence = ++applySequence;
   try {
-    if (id === CLASSIC_THEME_ID) {
-      setDocumentTheme(CLASSIC_THEME_ID, '', null);
+    if (id === BASE_THEME_ID) {
+      setDocumentTheme(BASE_THEME_ID, '', null);
       return;
     }
     const builtin = builtins.find((pack) => pack.id === id);
@@ -247,8 +235,10 @@ export async function applyTheme(requested: string): Promise<void> {
     setDocumentTheme(id, css, manifest);
   } catch (error) {
     if (sequence !== applySequence) return;
-    console.warn('[theme packs] falling back to Classic:', error);
-    setDocumentTheme(CLASSIC_THEME_ID, '', null);
+    const fallback = id !== DEFAULT_THEME_ID && builtins.some((pack) => pack.id === DEFAULT_THEME_ID) ? DEFAULT_THEME_ID : BASE_THEME_ID;
+    console.warn(`[theme packs] falling back to ${fallback}:`, error);
+    await applyTheme(fallback);
+    return;
   }
   // The previous imported pack's blob URLs are no longer referenced.
   if (importedCache && importedCache.id !== state.applied) releaseImportedCache();
@@ -328,15 +318,15 @@ export async function importThemePack(file: Blob): Promise<ThemeManifest> {
   return pack.manifest;
 }
 
-/** Removes an imported pack; Classic takes over when it was selected. */
+/** Removes an imported pack; the default theme takes over when it was selected. */
 export async function removeThemePack(id: string) {
   if (themeEntry(id)?.source !== 'imported') throw new Error(`${id} is not an imported theme`);
   await storage.remove(id);
   if (importedCache?.id === id) releaseImportedCache();
   await refreshImported();
   broadcast();
-  if (state.selected === id) await selectTheme(CLASSIC_THEME_ID);
-  else if (state.applied === id) await applyTheme(CLASSIC_THEME_ID);
+  if (state.selected === id) await selectTheme(DEFAULT_THEME_ID);
+  else if (state.applied === id) await applyTheme(DEFAULT_THEME_ID);
 }
 
 async function packFiles(id: string): Promise<ThemePackFiles> {
@@ -368,7 +358,7 @@ export async function exportThemePack(id: string): Promise<{ fileName: string; b
  *  or after `timeoutMs`; a slow pack still applies when it arrives. */
 export function initializeThemePacks({ timeoutMs = 1500 } = {}) {
   ensureStyleElement();
-  if (!document.documentElement.dataset.themePreset) setDocumentTheme(CLASSIC_THEME_ID, '', null);
+  if (!document.documentElement.dataset.themePreset) setDocumentTheme(BASE_THEME_ID, '', null);
   window.addEventListener('storage', (event) => {
     if (event.key !== THEME_PRESET_KEY && event.key !== null) return;
     const id = readStoredThemeId();
@@ -398,6 +388,6 @@ export function configureThemeRegistryForTests(options: { storage?: ThemePackSto
   appliedManifest = null;
   pinned = null;
   applySequence += 1;
-  state = { entries: entriesFor([]), selected: readStoredThemeId(), applied: CLASSIC_THEME_ID, fixedMode: null };
+  state = { entries: entriesFor([]), selected: readStoredThemeId(), applied: BASE_THEME_ID, fixedMode: null };
   return refreshImported();
 }

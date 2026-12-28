@@ -55,7 +55,7 @@ test('mobile host retains phone UI, sends haptics, closes sheets before history 
   await command(page, { id: 'root', type: 'back' });
   await expect.poll(() => page.evaluate(() => (window as any).mobileEvidence.results.root)).toEqual({ ok: true, data: { handled: false } });
   await mkdir(evidence, { recursive: true });
-  for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const pack of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.evaluate(({ pack, mode }) => { localStorage.setItem('pockymoe-theme-preset',pack); localStorage.setItem('remote-codex-theme-mode',mode); }, { pack, mode });
     await page.reload(); await expect(composer).toBeVisible();
     await expect.poll(() => page.evaluate(() => (window as any).mobileEvidence.appearances.at(-1)?.pack)).toBe(pack);
@@ -141,7 +141,7 @@ test('cancelled system sign-in shows its failure across phone and desktop theme 
   await page.route('**/relay/auth/mobile/exchange', route => { exchanges++; return route.fulfill({ status: 401, json: {} }); });
   await mkdir(path.resolve('.scratch/security-review/screenshots'), { recursive: true });
   await page.goto('/relay-portal');
-  for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const pack of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.evaluate(({ pack, mode }) => { localStorage.setItem('pockymoe-theme-preset', pack); localStorage.setItem('remote-codex-theme-mode', mode); }, { pack, mode });
     await page.reload();
     await page.getByRole('button', { name: 'Continue with Google' }).click();

@@ -96,13 +96,13 @@ test('Treer UI prefix opens only the bound thread and accepts a prompt', async (
     expect(requests.slice(beforeDevice).filter(r => r.path.startsWith('/api/management/') && (r.path !== '/api/management/supervisor' || r.status !== 200))).toEqual([]);
     await settings.getByRole('tab', { name: 'Preferences' }).click();
     await expect(settings.getByText('Model pricing')).toHaveCount(0);
-    // A built-in theme pack loads through the tunnel prefix instead of falling back to Classic.
-    await settings.locator('label[data-preset="plum-pocket"]').click();
-    await expect(page.locator('html')).toHaveAttribute('data-theme-preset', 'plum-pocket');
+    // A built-in theme pack loads through the tunnel prefix instead of falling back to the base styles.
+    await settings.locator('label[data-preset="terminal"]').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme-preset', 'terminal');
     expect(requests.filter(r => r.path.startsWith('/themes/') && r.status !== 200)).toEqual([]);
-    expect(requests.some(r => r.path.startsWith('/themes/plum-pocket.css'))).toBe(true);
-    await settings.locator('label[data-preset="classic"]').click();
-    await expect(page.locator('html')).toHaveAttribute('data-theme-preset', 'classic');
+    expect(requests.some(r => r.path.startsWith('/themes/terminal.css'))).toBe(true);
+    await settings.locator('label[data-preset="studio"]').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme-preset', 'studio');
     await page.keyboard.press('Escape');
     // The thread map stays: its one root is this hub, with only the tunnel's threads.
     const beforeMap = requests.length;

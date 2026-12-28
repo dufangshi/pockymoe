@@ -48,7 +48,7 @@ test('触屏抬手后清除铃铛和命令行的点击背景，保留订阅和�
   test.skip(!isMobile, '触屏回归');
   const href = await fixture(page, request);
   await page.goto(href);
-  for (const preset of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const preset of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.evaluate(({ preset, mode }) => {
       localStorage.setItem('pockymoe-theme-preset', preset);
       localStorage.setItem('remote-codex-theme-mode', mode);
@@ -86,7 +86,7 @@ test('鼠标移开后恢复背景，键盘焦点仍清晰可见', async ({ page,
   test.skip(isMobile, '桌面鼠标和键盘回归');
   const href = await fixture(page, request);
   await page.goto(href);
-  for (const preset of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const preset of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
     await page.evaluate(({ preset, mode }) => {
       localStorage.setItem('pockymoe-theme-preset', preset);
       localStorage.setItem('remote-codex-theme-mode', mode);

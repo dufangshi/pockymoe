@@ -1,6 +1,6 @@
 /* Commit graph across branches & worktree overview. Theme tokens only
    (--theme-*, --status-*, --git-lane-1..6, --git-lane-fg, --git-graph-radius)
-   so Classic, Plum Pocket and Terminal restyle appearance without changing
+   so the themes restyle appearance without changing
    meaning (docs/theme-packs.md). */
 
 .git-graph {

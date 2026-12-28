@@ -14,7 +14,7 @@ async function signed(page: Page, account: Account, done: Locator) {
   await expect(done).toBeVisible({ timeout: 30_000 });
 }
 
-const THEMES = [['classic', 'light'], ['classic', 'dark'], ['plum-pocket', 'light'], ['plum-pocket', 'dark'], ['terminal', 'light'], ['terminal', 'dark']] as const;
+const THEMES = [['studio', 'light'], ['studio', 'dark'], ['terminal', 'light'], ['terminal', 'dark']] as const;
 async function shots(page: Page, name: string, ready: () => Promise<void>, sizes: readonly (readonly [number, number, string])[] = [[1280, 860, 'desktop'], [390, 844, 'phone']]) {
   const dir = process.env.E2E_SCREENS;
   if (!dir) return;
@@ -28,7 +28,7 @@ async function shots(page: Page, name: string, ready: () => Promise<void>, sizes
     }
   }
   await page.setViewportSize({ width: 1280, height: 860 });
-  await page.evaluate(() => { localStorage.setItem('pockymoe-theme-preset', 'classic'); localStorage.setItem('remote-codex-theme-mode', 'light'); });
+  await page.evaluate(() => { localStorage.setItem('pockymoe-theme-preset', 'studio'); localStorage.setItem('remote-codex-theme-mode', 'light'); });
   await page.reload();
 }
 
@@ -260,7 +260,7 @@ test('projects: a workspace attachment lets the member work in that workspace on
         const change = page.getByRole('dialog', { name: `Change access of Web on ${name}` });
         await expect(change.getByTestId('attach-choose')).toBeVisible();
         await expect(change.getByRole('radio', { name: 'API workspace' })).toBeChecked();
-        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-change-access-desktop-classic-${mode}.png`, fullPage: true });
+        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-change-access-desktop-studio-${mode}.png`, fullPage: true });
         await change.getByRole('button', { name: 'Cancel', exact: true }).click();
       }
       await page.evaluate(() => localStorage.setItem('remote-codex-theme-mode', 'light'));
@@ -284,11 +284,11 @@ test('projects: a workspace attachment lets the member work in that workspace on
         await page.reload();
         const fork = page.getByTestId('attachment-fork');
         await expect(fork.getByTestId('fork-branch')).toHaveCount(2);
-        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-fork-choice-desktop-classic-${mode}.png`, fullPage: true });
+        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-fork-choice-desktop-studio-${mode}.png`, fullPage: true });
         await fork.getByTestId('fork-branch').nth(1).getByRole('button', { name: 'Follow this list', exact: true }).click();
         const confirm = page.getByRole('dialog', { name: /Follow this admin list/ }).or(page.getByRole('alertdialog', { name: /Follow this admin list/ })).first();
         await expect(confirm).toBeVisible();
-        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-fork-confirm-desktop-classic-${mode}.png`, fullPage: true });
+        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-fork-confirm-desktop-studio-${mode}.png`, fullPage: true });
         await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
       }
       await page.unrouteAll({ behavior: 'ignoreErrors' });

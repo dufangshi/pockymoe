@@ -9,7 +9,7 @@ test('monitor keeps its closed reading budget and preserves every theme at deskt
   });
   await page.clock.install();
   await page.clock.pauseAt(Date.now());
-  for (const theme of ['classic', 'plum-pocket', 'terminal']) {
+  for (const theme of ['studio', 'terminal']) {
     for (const mode of ['light', 'dark']) {
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: 900 });

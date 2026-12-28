@@ -406,9 +406,9 @@ test('turn strip follows latest, leaves following after scrolling up, and jumps 
   await expect.poll(() => scroll.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3);
 });
 
-test('the bottom panel joins the dock and the Plum status row fits at 360px', async ({ page, request }) => {
+test('the bottom panel joins the dock and the status row fits at 360px', async ({ page, request }) => {
   await page.setViewportSize({ width: 360, height: 844 });
-  await page.addInitScript(() => localStorage.setItem('pockymoe-theme-preset', 'plum-pocket'));
+  await page.addInitScript(() => localStorage.setItem('pockymoe-theme-preset', 'studio'));
   await page.route('**/subscription-usage**', (route) =>
     route.fulfill({
       json: {
@@ -432,7 +432,7 @@ test('the bottom panel joins the dock and the Plum status row fits at 360px', as
   );
   const [id] = await fixture(request);
   await page.goto(`/threads/${id}`);
-  await expect(page.locator('html')).toHaveAttribute('data-theme-preset', 'plum-pocket');
+  await expect(page.locator('html')).toHaveAttribute('data-theme-preset', 'studio');
   const dock = page.locator('nav.matter-phone-dock');
   const workbench = page.locator('.matter-workbench');
   const assertPanel = async (selector: string) => {
@@ -625,7 +625,7 @@ test('the dock returns after the tap that leaves a focused field, or after a pla
   await expect(dock).toBeVisible();
 });
 
-for (const preset of ['classic', 'plum-pocket']) test(`workspace drawer follows touch drags and leaves scrolling and composer gestures alone (${preset})`, async ({ page, request }, testInfo) => {
+for (const preset of ['studio', 'terminal']) test(`workspace drawer follows touch drags and leaves scrolling and composer gestures alone (${preset})`, async ({ page, request }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(value => localStorage.setItem('pockymoe-theme-preset', value), preset);
   const [id] = await fixture(request);

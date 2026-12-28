@@ -48,7 +48,7 @@ SOFTWARE.
 
 The Web UI bundles these fonts under the SIL Open Font License 1.1. Each license
 is next to its font: DM Sans in `apps/supervisor-web/public/fonts/`, Nunito and
-Fredoka in the Plum Pocket theme pack (`themes/plum-pocket/assets/fonts/`).
+Fredoka in the archived Plum Pocket theme pack (`assets/fonts/` in `themes/archive/plum-pocket.pockytheme`).
 
 - DM Sans (`dm-sans-OFL.txt`), https://github.com/googlefonts/dm-fonts
 - Nunito (`nunito-OFL.txt`), https://github.com/googlefonts/nunito

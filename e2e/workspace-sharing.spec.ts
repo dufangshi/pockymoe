@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { Fixture, acceptInvitation, approveGrant, browserRequest, finishShare, ok, screenshot, shareDialog } from './helpers/account-key-fixture';
 
-const THEMES = ['classic', 'plum-pocket', 'terminal'] as const;
+const THEMES = ['studio', 'terminal'] as const;
 /** Every theme, light and dark, at a desktop and a phone width: `prepare` brings
     the page back to the state to capture after each reload. Only when
     screenshots are wanted (E2E_SHOT_DIR); a normal run checks the state once. */
@@ -128,7 +128,7 @@ test('a signed workspace share starts when its recipient accepts, reaching its t
     await expect(menuDialog.getByRole('radio', { name: /^This workspace/ })).toBeChecked();
     await expect(menuDialog.getByRole('radio', { name: /^This thread|^Whole device/ })).toHaveCount(0);
     await expect(menuDialog.getByText('ws-recipient', { exact: true })).toBeVisible();
-    if (process.env.E2E_SHOT_DIR) for (const width of [1280, 390]) for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+    if (process.env.E2E_SHOT_DIR) for (const width of [1280, 390]) for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
       await owner.page.setViewportSize({ width, height: width > 600 ? 720 : 844 });
       await owner.page.evaluate(([t, m]) => {
         localStorage.setItem('pockymoe-theme-preset', t);

@@ -28,7 +28,7 @@ async function openThread(page: Page, options: { host: boolean; hostPlatform?: '
     const path = new URL(route.request().url()).pathname;
     return /\.(ts|tsx|js|css)$/.test(path) || path.includes('/src/') || path.includes('node_modules') ? route.fallback() : route.fulfill({ status: 404, json: { code: 'not_found', message: 'not found' } });
   });
-  await seed(page, 'classic', false, false, false, options.host);
+  await seed(page, 'studio', false, false, false, options.host);
   // Every thread the workbench lists, and a resume, answers with its workspace, as a Supervisor does.
   await page.route(/\/relay\/devices\/device-\d+\/api\/threads\/t-\d+(\/resume)?(\?.*)?$/, async route => {
     const now = new Date().toISOString(), id = new URL(route.request().url()).pathname.match(/\/threads\/(t-\d+)/)![1]!;

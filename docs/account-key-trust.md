@@ -1304,8 +1304,8 @@ full link later.
   turn navigation (previous and next turn, and Latest) sits at the bottom right;
   as in the thread, a phone shows only Latest. On a live link, Latest keeps
   following new content while the reader stays at the end.
-- Every reader sees the page in Classic, in the light or dark mode the link
-  was created with: the page pins Classic over the reader's own theme pack
+- Every reader sees the page in the base styles, in the light or dark mode the link
+  was created with: the page pins them over the reader's own theme pack
   without changing their stored choice ([theme packs](theme-packs.md)).
 - Images: both kinds embed the `[PHOTO …]` images of the shared prompts, read
   through the thread's image checks ([prompt attachments](prompt-attachments.md#forks)).

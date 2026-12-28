@@ -16,7 +16,7 @@ const parameters = new URLSearchParams(location.search);
 const mode = parameters.get('mode') === 'dark' ? 'dark' : 'light';
 document.documentElement.dataset.themeEffective = mode;
 document.documentElement.classList.toggle('dark', mode === 'dark');
-await applyTheme(parameters.get('pack') ?? 'classic');
+await applyTheme(parameters.get('pack') ?? 'studio');
 const shell = {
   id: 'terminal-fixture', threadId: 'thread-fixture', workspaceId: 'workspace-fixture',
   label: null, tmuxSessionName: 'fixture', backend: 'pty' as const, cwd: '/tmp', status: 'running' as const,

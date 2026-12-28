@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { seed } from './fixtures';
 const evidence = process.env.DESKTOP_EVIDENCE_DIR ?? 'test-results/desktop/webnav';
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
   test(`custom form controls ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.addInitScript(() => localStorage.setItem('pockymoe.phoneDock', 'off'));

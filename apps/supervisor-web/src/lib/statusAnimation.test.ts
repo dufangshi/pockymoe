@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 
-// Request/loading-only exceptions. Persistent status indicators stay static.
+// Request/loading-only exceptions. Long-lived status marks move only through the
+// --status-motion-* properties of status-motion.css, whose rules the shared UI tests.
 // See docs/ui-principles.md §6.
 const allowed = new Map([
   ['apps/supervisor-web/src/index.css', ['product-skeleton-pulse']],
@@ -32,6 +33,9 @@ it('allows infinite animations only in the explicit request/loading list', () =>
       const name = match[1]!.trim().split(/\s+/)[0]!;
       if (!allowed.get(file)?.includes(name)) unexpected.push(`${file}: ${match[0]}`);
     }
+    // A status motion comes from the shared sheet and is never redefined or renamed elsewhere.
+    if (!file.endsWith('/status-motion.css') && /(?:--status-motion-[\w-]+|@keyframes\s+status-[\w-]+)\s*[:{]/.test(source)) unexpected.push(`${file}: redefines a status motion`);
+    for (const match of source.matchAll(/var\(--status-motion-([\w-]+)/g)) if (!['turn', 'breathe', 'flip', 'blink'].includes(match[1]!)) unexpected.push(`${file}: unknown status motion ${match[1]}`);
     if (/data-beat|installStatusBeat|STATUS_BEAT_MS/.test(source)) unexpected.push(`${file}: removed status clock`);
     if (/iterations\s*:\s*Infinity/.test(source)) unexpected.push(`${file}: perpetual Web Animation`);
   }
@@ -40,5 +44,5 @@ it('allows infinite animations only in the explicit request/loading list', () =>
 
 it('keeps request animation classes in the reviewed request-only files', () => {
   const uses = files('apps/supervisor-web/src').filter(file => /\.tsx$/.test(file) && /request-(?:spin|pulse)/.test(readFileSync(path.join(root, file), 'utf8'))).map(file => file.replace('apps/supervisor-web/src/', '')).sort();
-  expect(uses.sort()).toEqual(["components/ConnectionModelField.tsx", "components/DokploySettings.tsx", "components/PluginsSettings.tsx", "components/SideChatOpeningPane.tsx", "components/ThreadAutomationsControl.tsx", "components/WorkspaceForm.tsx", "components/git/ThreadGitPanel.tsx", "components/git/pr/review/PullRequestReview.tsx", "desktop/devices/UpdateAllDevices.tsx", "pages/RelayAccountPage.tsx", "pages/WorkspacesPage.tsx"]);
+  expect(uses.sort()).toEqual(["components/ConnectionModelField.tsx", "components/DokploySettings.tsx", "components/PluginsSettings.tsx", "components/SideChatOpeningPane.tsx", "components/SideChatsControl.tsx", "components/ThreadAutomationsControl.tsx", "components/WorkspaceForm.tsx", "components/git/ThreadGitPanel.tsx", "components/git/pr/review/PullRequestReview.tsx", "desktop/devices/UpdateAllDevices.tsx", "pages/RelayAccountPage.tsx", "pages/WorkspacesPage.tsx"]);
 });

@@ -7,7 +7,7 @@ const release = { version: '0.3.0', releaseUrl: 'https://github.com/dufangshi/po
 async function update(page: Page, status: string, error?: string) {
   await page.evaluate(state => window.dispatchEvent(new CustomEvent('desktopMock:update', { detail: state })), { ...release, status, ...(error ? { error } : {}) });
 }
-async function setup(page: Page, pack = 'classic', dark = false, width = 1440, enabled = true) {
+async function setup(page: Page, pack = 'studio', dark = false, width = 1440, enabled = true) {
   await page.setViewportSize({ width, height: 1000 });
   if (enabled) await page.addInitScript(() => { const url = new URL(location.href); url.searchParams.set('desktopMockUpdates', '1'); history.replaceState(null, '', url); });
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:18929\/\?token=/, socket => socket.onMessage(() => undefined));
@@ -26,7 +26,7 @@ async function setup(page: Page, pack = 'classic', dark = false, width = 1440, e
 const icon = (page: Page) => page.getByRole('button', { name: '更新到 0.3.0', exact: true });
 
 test('older hosts keep the client update control hidden', async ({ page }) => {
-  await setup(page, 'classic', false, 1440, false); await update(page, 'ready'); await expect(icon(page)).toHaveCount(0);
+  await setup(page, 'studio', false, 1440, false); await update(page, 'ready'); await expect(icon(page)).toHaveCount(0);
 });
 
 test('ready, installing and failure recovery preserve the icon and host argument boundary', async ({ page }) => {
@@ -42,7 +42,7 @@ test('ready, installing and failure recovery preserve the icon and host argument
   expect(await page.evaluate(() => (window as any).updateInstallCount)).toBe(2);
 });
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 390]) {
   test(`client update appearance ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     await setup(page, pack, dark, width); await update(page, 'ready'); await expect(icon(page)).toBeVisible();
     const bounds = await icon(page).boundingBox(); expect(bounds!.width).toBeCloseTo(40, 1); expect(bounds!.height).toBeCloseTo(40, 1);

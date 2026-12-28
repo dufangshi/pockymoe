@@ -534,7 +534,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.addInitScript(() => {
     if (!localStorage.getItem('remote-codex.locale')) localStorage.setItem('remote-codex.locale', 'en');
-    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'classic');
+    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'studio');
     if (!localStorage.getItem('remote-codex-theme-mode')) localStorage.setItem('remote-codex-theme-mode', 'light');
     if (!localStorage.getItem('pockymoe.workbench.inspector')) localStorage.setItem('pockymoe.workbench.inspector', 'git');
     if (!localStorage.getItem('pockymoe.phoneDock')) localStorage.setItem('pockymoe.phoneDock', 'off');
@@ -945,7 +945,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   // 5. Visual sweep across themes, modes, 560px/900px docks, and phone (Changes diffs + menus + PR view).
   scenario = 'dirty';
   const captureFullMatrix = process.env.E2E_GIT_FULL_SHOTS === '1';
-  const themes = ['classic', 'plum-pocket', 'terminal'] as const;
+  const themes = ['studio', 'terminal'] as const;
   const modes = ['light', 'dark'] as const;
   for (const theme of themes) {
     for (const mode of modes) {
@@ -957,7 +957,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
       }, { theme, mode, locale: captureFullMatrix ? 'zh-CN' : 'en' });
       await page.reload();
       await expect.poll(() => page.evaluate(() => ({
-        preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+        preset: document.documentElement.getAttribute('data-theme-preset') ?? 'studio',
         effective: document.documentElement.getAttribute('data-theme-effective'),
       }))).toEqual({ preset: theme, effective: mode });
       const dismiss = page.getByRole('button', { name: /Later|稍后/ });
@@ -980,7 +980,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
           await page.evaluate(w => localStorage.setItem('remote-codex.explorer-width', String(w)), vp.dockWidth);
           await page.reload();
           await expect.poll(() => page.evaluate(() => ({
-            preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+            preset: document.documentElement.getAttribute('data-theme-preset') ?? 'studio',
             effective: document.documentElement.getAttribute('data-theme-effective'),
           }))).toEqual({ preset: theme, effective: mode });
           const dismiss2 = page.getByRole('button', { name: /Later|稍后/ });
@@ -1268,7 +1268,7 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.addInitScript(() => {
     if (!localStorage.getItem('remote-codex.locale')) localStorage.setItem('remote-codex.locale', 'zh-CN');
-    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'classic');
+    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'studio');
     if (!localStorage.getItem('remote-codex-theme-mode')) localStorage.setItem('remote-codex-theme-mode', 'light');
     if (!localStorage.getItem('pockymoe.workbench.inspector')) localStorage.setItem('pockymoe.workbench.inspector', 'git');
     if (!localStorage.getItem('pockymoe.phoneDock')) localStorage.setItem('pockymoe.phoneDock', 'off');
@@ -1292,7 +1292,7 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await expect(dock.getByTestId('git-all-unstaged-section')).toContainText('未暂存改动（1 个文件）');
   // Healthy state has zero notice banners (0 px slot).
   await expect(dock.locator('.git-notice')).toHaveCount(0);
-  await page.screenshot({ path: `${shots}/r2-all-changes-classic-light.png` });
+  await page.screenshot({ path: `${shots}/r2-all-changes-studio-light.png` });
 
   // 2. G1-21: Details drawer shows truthful owner wording & HEAD copy.
   await dock.getByRole('button', { name: '工作目录详情' }).click();
@@ -1310,7 +1310,7 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await expect(errNotice.getByText(/non-fast-forward/)).toHaveCount(0);
   await errNotice.getByRole('button', { name: '查看详情' }).click();
   await expect(errNotice.getByText(/non-fast-forward/)).toBeVisible();
-  await page.screenshot({ path: `${shots}/r2-error-details-classic-light.png` });
+  await page.screenshot({ path: `${shots}/r2-error-details-studio-light.png` });
   await errNotice.getByRole('button', { name: '关闭提示' }).click();
   await expect(errNotice).toHaveCount(0);
   pushShouldFail = false;
@@ -1336,7 +1336,7 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await expect(dock.getByRole('button', { name: /^提交/ }).first()).toBeDisabled();
 
   // Multi-theme & light/dark visual sweep of conflicts (desktop 560px) + 2-row phone header (390px)
-  const themes = ['classic', 'plum-pocket', 'terminal'] as const;
+  const themes = ['studio', 'terminal'] as const;
   const modes = ['light', 'dark'] as const;
   for (const theme of themes) {
     for (const mode of modes) {
@@ -1348,7 +1348,7 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
       await page.setViewportSize({ width: 1440, height: 960 });
       await page.reload();
       await expect.poll(() => page.evaluate(() => ({
-        preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+        preset: document.documentElement.getAttribute('data-theme-preset') ?? 'studio',
         effective: document.documentElement.getAttribute('data-theme-effective'),
       }))).toEqual({ preset: theme, effective: mode });
       await expect(dock.getByTestId('git-notice-conflicts')).toBeVisible();
@@ -1384,9 +1384,9 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
     }
   }
 
-  // Return to desktop classic light and test Abort merge dialog -> POST /git/abort
+  // Return to desktop Studio light and test Abort merge dialog -> POST /git/abort
   await page.evaluate(() => {
-    localStorage.setItem('pockymoe-theme-preset', 'classic');
+    localStorage.setItem('pockymoe-theme-preset', 'studio');
     localStorage.setItem('remote-codex-theme-mode', 'light');
   });
   await page.setViewportSize({ width: 1440, height: 960 });
@@ -1405,7 +1405,7 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await expect(offlineNotice).toBeVisible();
   await expect(dock.getByRole('textbox', { name: '提交说明' })).toBeDisabled();
   await expect(dock.getByRole('button', { name: '更多 Git 操作' })).toHaveCount(0);
-  await page.screenshot({ path: `${shots}/r2-offline-classic-light.png` });
+  await page.screenshot({ path: `${shots}/r2-offline-studio-light.png` });
 
   modeState = 'allChanges';
   await offlineNotice.getByRole('button', { name: '重试连接' }).click();
@@ -1683,7 +1683,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.addInitScript(() => {
     if (!localStorage.getItem('remote-codex.locale')) localStorage.setItem('remote-codex.locale', 'zh-CN');
-    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'classic');
+    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'studio');
     if (!localStorage.getItem('remote-codex-theme-mode')) localStorage.setItem('remote-codex-theme-mode', 'light');
     if (!localStorage.getItem('pockymoe.workbench.inspector')) localStorage.setItem('pockymoe.workbench.inspector', 'git');
     if (!localStorage.getItem('pockymoe.phoneDock')) localStorage.setItem('pockymoe.phoneDock', 'off');
@@ -1757,7 +1757,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   const hideBtnBox = (await commitNotice.getByRole('button', { name: '收起详情' }).boundingBox())!;
   const copyDetailsBox = (await commitNotice.getByRole('button', { name: '复制详情' }).boundingBox())!;
   expect(Math.abs(hideBtnBox.y - copyDetailsBox.y)).toBeLessThanOrEqual(6);
-  await page.screenshot({ path: `${shots}/r3-hook-details-classic-light-560.png` });
+  await page.screenshot({ path: `${shots}/r3-hook-details-studio-light-560.png` });
   await commitNotice.getByRole('button', { name: '关闭提示' }).click();
   commitShouldHookFail = false;
 
@@ -1821,10 +1821,9 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   await page.getByRole('alertdialog').or(page.getByRole('dialog')).first().getByRole('button', { name: '仍然标记' }).click();
   await expect.poll(() => stageRequests).toBe(1);
 
-  // 5. Multi-theme sweep (Classic light, Plum Pocket light, Terminal dark) at 560px dock & 390px phone + G2-14 Terminal square corners
+  // 5. Multi-theme sweep (Studio light, Terminal dark) at 560px dock & 390px phone + G2-14 Terminal square corners
   const themeCases = [
-    { theme: 'classic', mode: 'light' },
-    { theme: 'plum-pocket', mode: 'light' },
+    { theme: 'studio', mode: 'light' },
     { theme: 'terminal', mode: 'dark' },
   ] as const;
 
@@ -1839,7 +1838,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.reload();
     await expect.poll(() => page.evaluate(() => ({
-      preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+      preset: document.documentElement.getAttribute('data-theme-preset') ?? 'studio',
       effective: document.documentElement.getAttribute('data-theme-effective'),
     }))).toEqual({ preset: theme, effective: mode });
     await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
@@ -1875,7 +1874,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
     }
   }
 
-  // Conflicts screenshot in Classic light & Terminal dark (560px + 390px)
+  // Conflicts screenshot in Studio light & Terminal dark (560px + 390px)
   panelMode = 'conflicts';
   for (const { theme, mode } of themeCases) {
     await page.evaluate(({ theme, mode }) => {
@@ -1939,7 +1938,7 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
 
   await page.addInitScript(() => {
     if (!localStorage.getItem('remote-codex.locale')) localStorage.setItem('remote-codex.locale', 'zh-CN');
-    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'classic');
+    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'studio');
     if (!localStorage.getItem('remote-codex-theme-mode')) localStorage.setItem('remote-codex-theme-mode', 'light');
     if (!localStorage.getItem('pockymoe.workbench.inspector')) localStorage.setItem('pockymoe.workbench.inspector', 'git');
     if (!localStorage.getItem('pockymoe.phoneDock')) localStorage.setItem('pockymoe.phoneDock', 'off');
@@ -1953,7 +1952,7 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
     await page.locator('.pm-tour-welcome').getByRole('button', { name: /^(Later|稍后)$/ }).click();
   });
 
-  const applyTheme = async (theme: 'classic' | 'plum-pocket' | 'terminal', mode: 'light' | 'dark') => {
+  const applyTheme = async (theme: 'studio' | 'terminal', mode: 'light' | 'dark') => {
     await page.evaluate(({ theme, mode }) => {
       localStorage.setItem('pockymoe-theme-preset', theme);
       localStorage.setItem('remote-codex-theme-mode', mode);
@@ -1961,7 +1960,7 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
     }, { theme, mode });
     await page.reload();
     await expect.poll(() => page.evaluate(() => ({
-      preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+      preset: document.documentElement.getAttribute('data-theme-preset') ?? 'studio',
       effective: document.documentElement.getAttribute('data-theme-effective'),
     }))).toEqual({ preset: theme, effective: mode });
   };
@@ -1984,8 +1983,8 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
   await expect(realMenu.getByText('secret-repo')).toHaveCount(0);
   await expect(realMenu.locator('.thread-git-context-badge', { hasText: '工作区' })).toHaveCount(0);
 
-  // Screenshot untouched thread menu (desktop + phone in Classic light & Terminal dark)
-  await page.screenshot({ path: `${wsShots}/untouched-classic-light-1440.png` });
+  // Screenshot untouched thread menu (desktop + phone in Studio light & Terminal dark)
+  await page.screenshot({ path: `${wsShots}/untouched-studio-light-1440.png` });
   await page.keyboard.press('Escape');
   await expect(realMenu).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1995,7 +1994,7 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
   const realPhoneTriggerBox = (await dock.getByTestId('git-repo-trigger').boundingBox())!;
   const realPhoneMenuBox = (await realMenu.boundingBox())!;
   expect(Math.abs(realPhoneMenuBox.y - (realPhoneTriggerBox.y + realPhoneTriggerBox.height + 4))).toBeLessThanOrEqual(8);
-  await page.screenshot({ path: `${wsShots}/untouched-classic-light-390.png` });
+  await page.screenshot({ path: `${wsShots}/untouched-studio-light-390.png` });
 
   // Switch to beta and verify REAL Supervisor serves beta's diff (`src/app.ts`).
   await page.keyboard.press('Escape');
@@ -2005,11 +2004,11 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
   await expect(dock.getByTestId('git-repo-trigger')).toContainText('beta');
   await expect(dock.locator('.thread-git-file-item').first()).toContainText('app.ts');
 
-  await applyTheme('plum-pocket', 'dark');
+  await applyTheme('studio', 'dark');
   await expect(dock.getByTestId('git-repo-trigger')).toBeVisible();
   await dock.getByTestId('git-repo-trigger').click();
   await expect(page.getByRole('menu', { name: '切换仓库' })).toBeVisible();
-  await page.screenshot({ path: `${wsShots}/untouched-plum-pocket-dark-1440.png` });
+  await page.screenshot({ path: `${wsShots}/untouched-studio-dark-1440.png` });
 
   await applyTheme('terminal', 'dark');
   await expect(dock.getByTestId('git-repo-trigger')).toBeVisible();
@@ -2223,7 +2222,7 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
   scenario = 'repoWorkspace';
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(`/threads/${scenarioThreadId}`);
-  await applyTheme('classic', 'light');
+  await applyTheme('studio', 'light');
   await expect(dock.getByTestId('git-repo-trigger')).toContainText('remoteCodex');
   await dock.getByTestId('git-repo-trigger').click();
   const repoWsMenu = page.getByRole('menu', { name: '切换仓库' });
@@ -2231,20 +2230,18 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
   await expect(repoWsMenu.getByText('此工作区中的仓库')).toBeVisible();
   await expect(repoWsMenu.getByText('此线程还在这些仓库里工作过')).toBeVisible();
   await expect(repoWsMenu.getByTestId('git-workspace-not-repo-note')).toHaveCount(0);
-  await page.screenshot({ path: `${wsShots}/repo-ws-classic-light-1440.png` });
+  await page.screenshot({ path: `${wsShots}/repo-ws-studio-light-1440.png` });
 
   await applyTheme('terminal', 'dark');
   await dock.getByTestId('git-repo-trigger').click();
   await expect(page.getByRole('menu', { name: '切换仓库' })).toBeVisible();
   await page.screenshot({ path: `${wsShots}/repo-ws-terminal-dark-1440.png` });
 
-  // Scenario 2: Workspace = folder of repos with one deleted (`reverse`) across ALL 6 theme x mode combos at 1440 & 390
+  // Scenario 2: Workspace = folder of repos with one deleted (`reverse`) across all 4 theme x mode combos at 1440 & 390
   scenario = 'folderWithDeleted';
-  const allThemes: Array<{ theme: 'classic' | 'plum-pocket' | 'terminal'; mode: 'light' | 'dark' }> = [
-    { theme: 'classic', mode: 'light' },
-    { theme: 'classic', mode: 'dark' },
-    { theme: 'plum-pocket', mode: 'light' },
-    { theme: 'plum-pocket', mode: 'dark' },
+  const allThemes: Array<{ theme: 'studio' | 'terminal'; mode: 'light' | 'dark' }> = [
+    { theme: 'studio', mode: 'light' },
+    { theme: 'studio', mode: 'dark' },
     { theme: 'terminal', mode: 'light' },
     { theme: 'terminal', mode: 'dark' },
   ];

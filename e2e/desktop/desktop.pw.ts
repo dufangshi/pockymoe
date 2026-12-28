@@ -25,7 +25,7 @@ function seeded(count: number): DesktopIndex {
   const activity = Object.fromEntries(devices.map(device => [device.id, { since: iso(86400000), hours: 24, threads: threads.filter(thread => thread.deviceId === device.id).map((thread, i) => ({ threadId: thread.id, turns: 4 + i * 2, activeMs: i < 4 ? 1200000 - i * 180000 : 0, totalMs: 3600000 + i * 60000, hourlyMs: Array.from({ length: 24 }, (_, hour) => hour % 4 === i % 4 ? 900000 : 0), lastPrompt: '检查线程地图的加载、导航与交互，确保所有主题下都清晰稳定。', tokenUsage: { totalTokens: 12000, inputTokens: 8000, cachedInputTokens: 2000, outputTokens: 4000, reasoningOutputTokens: 1000 }, priceEstimate: { currency: 'USD' as const, totalUsd: .36, inputUsd: .12, cachedInputUsd: .02, cacheWriteInputUsd: 0, outputUsd: .22 } })) }]));
   return { accountId: account.id, devices, workspaces, threads, activity, extras: {}, hydrated: true, refreshing: false, error: null, pulseKeys: [] };
 }
-async function setup(page: Page, count = 12, pack = 'classic', dark = false, locale = 'zh-CN', family = false, offline = false) {
+async function setup(page: Page, count = 12, pack = 'studio', dark = false, locale = 'zh-CN', family = false, offline = false) {
   const state = seeded(count), sockets = new Map<string, WebSocketRoute>();
   if (offline) state.devices[2]!.connected = false;
   if (family) {
@@ -107,7 +107,7 @@ test('elapsed clocks share one visible timer and catch up after the desktop gate
     window.clearInterval = id => { active.delete(id!); stop(id); };
     Object.assign(window, { elapsedIntervals: active });
   });
-  await setup(page, 150, 'classic', false, 'en');
+  await setup(page, 150, 'studio', false, 'en');
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   const intervals = () => page.evaluate(() => (window as unknown as { elapsedIntervals: Set<number> }).elapsedIntervals.size);
   await expect.poll(intervals).toBe(1);
@@ -153,7 +153,7 @@ test('warm index, live tile/sidebar updates, approval and revealInMap', async ({
   await expect(page.locator('[data-map-id="thread:device-1:t-2"]')).toHaveAttribute('data-pulse', /waiting|done/);
 });
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 900]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) for (const width of [1440, 900]) {
   test(`map screenshots ${pack} ${dark ? 'dark' : 'light'} ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 });
     for (const count of process.env.DESKTOP_SCREEN_COUNT === '12' ? [12] : [12, 150, 600]) {
@@ -186,7 +186,7 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
 
 
 test('desktop language follows navigator and saved preference, updates live, and formats long clocks', async ({ page }) => {
-  await setup(page, 12, 'classic', false, 'auto');
+  await setup(page, 12, 'studio', false, 'auto');
   expect(await page.evaluate(() => navigator.language)).toMatch(/^en/);
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   const activity = page.locator('.desktop-map-scene .desktop-activity');
@@ -222,7 +222,7 @@ test('desktop language follows navigator and saved preference, updates live, and
 
 
 test('running activity family opens the root, expands independently and keeps its root menu and chevron stable', async ({ page }) => {
-  const backend = await setup(page, 24, 'classic', false, 'zh-CN', true);
+  const backend = await setup(page, 24, 'studio', false, 'zh-CN', true);
   const running = page.locator('.desktop-map-scene [data-activity-group="running"]');
   const row = running.locator('.desktop-activity-family-row[data-activity-key="device-0:t-3"]');
   const toggle = row.locator('.desktop-activity-family-toggle'), link = row.locator('a');
@@ -251,7 +251,7 @@ test('running activity family opens the root, expands independently and keeps it
   await expect(page).toHaveURL(/\/devices\/device-0\/threads\/t-3/);
 });
 
-for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) {
+for (const pack of ['studio', 'terminal']) for (const dark of [false, true]) {
   test(`activity family appearance ${pack} ${dark ? 'dark' : 'light'}`, async ({ page }) => {
     await setup(page, 24, pack, dark, 'zh-CN', true);
     const activity = page.locator('.desktop-map-scene .desktop-activity');

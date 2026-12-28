@@ -33,7 +33,7 @@ test('rail stays aligned and free of stray icons in real Electron and a wide bro
   await expect(page.locator('.desktop-map-scene:not([hidden]) .matter-rail')).toBeVisible();await inspect(page,`rail-${phase}-electron-devices`);await assertClearRail(page);
   const go=(path:string)=>app!.evaluate((_e,path)=>{void (globalThis as any).__pockymoeDesktopTest.windows.dispatch({type:'navigate',path});},path);
   const positions: Record<string,unknown> = {};
-  for (const pack of ['classic','plum-pocket','terminal']) for (const mode of ['light','dark']) {
+  for (const pack of ['studio', 'terminal']) for (const mode of ['light','dark']) {
    await page.evaluate(({pack,mode})=>{localStorage.setItem('pockymoe-theme-preset',pack);localStorage.setItem('remote-codex-theme-mode',mode);},{pack,mode});
    await page.reload();
    let reference: unknown;
