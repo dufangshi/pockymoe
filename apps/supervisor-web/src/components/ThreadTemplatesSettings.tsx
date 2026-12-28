@@ -119,9 +119,9 @@ export function ThreadTemplatesSettings({ deviceId }: { deviceId: string | null 
         <button className={secondary} disabled={busy || !local.data} onClick={() => edit('new')}>
           <Plus size={16} />{text('templateAdd')}
         </button>
-        <button className={icon} disabled={busy || local.refreshing} aria-label={text('templateRefresh')} title={text('templateRefresh')}
+        <button className={icon} disabled={busy || local.refreshing} aria-busy={local.refreshing} aria-label={text('templateRefresh')} title={text('templateRefresh')}
           onClick={() => { setNotice(''); setError(''); void local.reload(); if (deviceId) void devices.reload(); if (active) void remote.reload(); }}>
-          <RefreshCw size={16} className={local.refreshing ? 'animate-spin' : ''} />
+          <RefreshCw size={16} />
         </button>
         {notice && <span role="status" className={muted}>{notice}</span>}
         {Boolean(local.error) && <ErrorMark message={String(local.error)} onRetry={() => void local.reload()} />}
