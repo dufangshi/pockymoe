@@ -103,10 +103,14 @@ impl Supervisor {
     }
 
     pub async fn observe_execution(&self, id: &str) -> Result<()> {
-        // Serialize with turn admission and completion. A late observation must
-        // never overwrite a newer turn, even when it targets the same session.
-        let live = self.live.lock().await;
-        let Some(owned) = live.get(id) else {
+        let Some(turn_id) = self
+            .live
+            .lock()
+            .await
+            .get(id)
+            .filter(|turn| !turn.cancel.is_cancelled())
+            .map(|turn| turn.turn_id.clone())
+        else {
             return Ok(());
         };
         let thread = self.get_thread(id)?;
@@ -119,6 +123,17 @@ impl Supervisor {
         )
         .await
         .unwrap_or(ExecutionState::Unknown);
+        let live = self.live.lock().await;
+        let Some(owned) = live
+            .get(id)
+            .filter(|turn| turn.turn_id == turn_id && !turn.cancel.is_cancelled())
+        else {
+            return Ok(());
+        };
+        let current = self.get_thread(id)?;
+        if current.provider_session_id != thread.provider_session_id {
+            return Ok(());
+        }
         let status = match observed {
             ExecutionState::Running { turn_id } if turn_id == owned.turn_id => "running",
             ExecutionState::Unknown => "recovering",
@@ -134,16 +149,21 @@ impl Supervisor {
         let error = (status == "recovering").then_some(
             "Backend status is unconfirmed. Messages are saved and will wait for reconnection.",
         );
-        if thread.status == status {
+        if current.status == status {
             return Ok(());
         }
-        self.db.with(|conn| {
+        let changed = self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
-            tx.execute("UPDATE thread_turns SET status=?1,error=?2,completed_at=NULL WHERE id=?3 AND thread_id=?4", params![turn_status,error,owned.turn_id,id])?;
+            if tx.execute("UPDATE thread_turns SET status=?1,error=?2 WHERE id=?3 AND thread_id=?4 AND status IN ('inProgress','recovering') AND completed_at IS NULL", params![turn_status,error,owned.turn_id,id])? == 0 {
+                return Ok(false);
+            }
             tx.execute("UPDATE threads SET status=?1,last_error=?2,updated_at=?3 WHERE id=?4",params![status,error,now_rfc3339(),id])?;
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })?;
+        if !changed {
+            return Ok(());
+        }
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
             thread_id: id.into(),
@@ -209,26 +229,33 @@ impl Supervisor {
         let Some(session) = thread.provider_session_id.as_deref() else {
             return Ok(());
         };
-        if self
-            .runtime(thread.provider)?
-            .execution_state(session)
-            .await
-            != ExecutionState::Idle
+        let turn_id = self.interruptible_turn_id(id)?;
+        drop(live);
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.runtime(thread.provider)?.execution_state(session),
+        )
+        .await
+        .ok()
+            != Some(ExecutionState::Idle)
         {
             return Ok(());
         }
-        self.reconcile_stale_turns(Some(id), true)?;
-        // The old turn remains interrupted, but the current connection has now
-        // been verified. Do not keep asking the user to reconnect successfully.
-        self.db.with(|conn| {
-            conn.execute("UPDATE threads SET last_error=NULL WHERE id=?1", [id])?;
-            Ok(())
-        })?;
+        let live = self.live.lock().await;
+        let current = self.get_thread(id)?;
+        if live.contains_key(id)
+            || current.status != "recovering"
+            || current.provider_session_id != thread.provider_session_id
+            || self.interruptible_turn_id(id)? != turn_id
+            || self.reconcile_stale_turns(Some(id), true)? == 0
+        {
+            return Ok(());
+        }
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
             thread_id: id.into(),
             timestamp: now_rfc3339(),
-            payload: json!({"status":"interrupted","lastError":null}),
+            payload: json!({"status":"interrupted","turnId":turn_id,"lastError":null}),
         });
         Ok(())
     }

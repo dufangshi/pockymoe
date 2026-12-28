@@ -3795,14 +3795,7 @@ impl AgentRuntime for AcpRuntime {
                 timestamp: now_rfc3339(),
                 payload: json!({ "turnId": input.turn_id, "activeSubagents": [] }),
             });
-            for item in &items {
-                bus.emit(ThreadEventEnvelope {
-                    event_type: pockymoe_protocol::ThreadEventType::ThreadItemCompleted,
-                    thread_id: input.thread_id.clone(),
-                    timestamp: now_rfc3339(),
-                    payload: json!({ "turnId": input.turn_id, "item": item }),
-                });
-            }
+            bus.emit_final_items(&input.thread_id, &input.turn_id, &mut items);
             bus.emit(ThreadEventEnvelope {
                 event_type: pockymoe_protocol::ThreadEventType::ThreadTurnCompleted,
                 thread_id: input.thread_id,

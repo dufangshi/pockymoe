@@ -1280,7 +1280,7 @@ impl AgentRuntime for ClaudeRuntime {
                 item.status = Some(status.into());
             }
         }
-        crate::native::turn_events::finished(&bus, &input, &outcome, interrupted, Some(&items));
+        crate::native::turn_events::finished(&bus, &input, &outcome, interrupted, Some(&mut items));
         outcome?;
         Ok(items)
     }

@@ -195,7 +195,13 @@ impl Supervisor {
         } else {
             json!({"removed":[],"remainingCount":self.queued(thread)?.len()})
         };
-        let was_running = before.status == "running" || before.active_turn_id.is_some();
+        let target = if before.status == "recovering" {
+            self.interruptible_turn_id(thread)?
+        } else {
+            before.active_turn_id
+        };
+        let was_running =
+            target.is_some() || before.status == "running" || before.status == "recovering";
         if was_running {
             tracing::info!(
                 thread,
@@ -203,7 +209,7 @@ impl Supervisor {
                 reason = reason.unwrap_or(""),
                 "Thread stopped through the CLI"
             );
-            if let Some(turn) = &before.active_turn_id {
+            if let Some(turn) = &target {
                 // The delegate's outcome names who stopped it and why.
                 let mut by = json!({"by": if only_from.is_some() { "thread" } else { "owner" }, "at": pockymoe_protocol::now_rfc3339()});
                 if let Some(caller) = only_from {
@@ -214,22 +220,26 @@ impl Supervisor {
                 }
                 self.record_interrupt(turn, by)?;
             }
-            self.interrupt(thread).await?;
+            self.request_interrupt(thread, target.as_deref()).await?;
         }
         let after = self.get_thread(thread)?;
+        let pending = target.is_some() && self.interruptible_turn_id(thread)? == target;
         let queue = self.queued(thread)?;
         let remaining = queue.len();
         let paused = queue.iter().filter(|m| m.delivery == "paused").count();
         Ok(json!({
             "threadId": thread,
-            "stopped": was_running,
-            "stoppedTurnId": before.active_turn_id.filter(|_| was_running),
+            "stopped": was_running && !pending,
+            "stopPending": pending,
+            "stoppedTurnId": target.filter(|_| !pending),
             "status": after.status,
             "removed": cleared["removed"],
             "queuedCount": remaining,
             "reason": reason,
             // What the caller most needs to know next.
-            "next": if remaining > 0 && paused == remaining {
+            "next": if pending {
+                "Stop requested. Wait for the current turn to finish before sending another task."
+            } else if remaining > 0 && paused == remaining {
                 "What remains in the queue is a person's and stays paused until they send it on. New messages run normally."
             } else if remaining > 0 {
                 "Messages remain in the queue and run next, in order. Inspect them with `pockymoe thread queue`."

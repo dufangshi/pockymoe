@@ -106,11 +106,13 @@ queued behind that delegate's turn. Steering (`thread send --delivery steer`) st
 the first tool; these are for when the delegate does not turn, or corrections are
 only piling up in its queue.
 
-- `thread stop ID [--reason TEXT] [--clear-queue]` interrupts the running turn, the
+- `thread stop ID [--reason TEXT] [--clear-queue]` interrupts a running turn or
+  one whose backend status is still being confirmed, the
   same way the Stop button does. With `--clear-queue` the caller's waiting messages
   are withdrawn first. The receipt has `stopped`, `stoppedTurnId`, `status`,
-  `removed`, `queuedCount` and a `next` hint. A thread that is not running is left
-  alone (`stopped: false`).
+  `removed`, `queuedCount` and a `next` hint. If cancellation is still underway,
+  `stopPending` is true and `stopped` is false. Wait for the outcome before
+  sending another task. An idle thread is left alone (`stopped: false`).
 - `thread queue ID` lists the waiting messages, oldest first: `messageId`, `state`
   (`queued`, `paused`, `held`, `steered` or `resume`; `paused` is a person's message
   behind a task that was stopped or failed, and waits for them), `fromThreadId`, `mine`, `createdAt`

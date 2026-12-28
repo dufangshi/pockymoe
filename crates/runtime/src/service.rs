@@ -659,6 +659,36 @@ impl Supervisor {
                 .await;
             }
         });
+        let archive = supervisor.clone();
+        self.bus
+            .set_history_archive(Arc::new(move |thread, turn, items| {
+                let supervisor = archive
+                    .upgrade()
+                    .ok_or_else(|| anyhow!("supervisor closed"))?;
+                let now = now_rfc3339();
+                for batch in items.chunks(32) {
+                    let stored = batch
+                        .iter()
+                        .map(|item| StoredItem::encode(serde_json::to_string(item)?))
+                        .collect::<Result<Vec<_>>>()?;
+                    supervisor.db.with(|conn| {
+                        let tx = conn.unchecked_transaction()?;
+                        for (item, encoded) in batch.iter().zip(&stored) {
+                            HistoryWrite::Final.save_encoded(
+                                &tx,
+                                thread,
+                                turn,
+                                &item.id,
+                                encoded,
+                                (item.created_at.as_deref().unwrap_or(&now), &now),
+                            )?;
+                        }
+                        tx.commit()?;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            }));
         self.bus.set_persister(Arc::new(move |event| {
             let Some(supervisor) = supervisor.upgrade() else {
                 return Ok(());
@@ -1148,14 +1178,14 @@ impl Supervisor {
                 }
                 tx.execute(
                     "UPDATE thread_turns
-                     SET status=?4, error=COALESCE(error, ?1),
+                     SET status=?4, error=CASE WHEN ?4='interrupted' THEN NULL ELSE COALESCE(error, ?1) END,
                          completed_at=CASE WHEN ?4='interrupted' THEN COALESCE(completed_at, ?2) ELSE NULL END
                      WHERE thread_id=?3 AND status IN ('inProgress','recovering')",
                     params![RESTART_INTERRUPTED_ERROR, now, thread_id, turn_status],
                 )?;
                 tx.execute(
                     "UPDATE threads
-                     SET status=?4, last_error=?1, updated_at=?2,
+                     SET status=?4, last_error=CASE WHEN ?4='interrupted' THEN NULL ELSE ?1 END, updated_at=?2,
                          last_turn_completed_at=CASE WHEN ?4='interrupted' THEN ?2 ELSE last_turn_completed_at END
                      WHERE id=?3",
                     params![RESTART_INTERRUPTED_ERROR, now, thread_id, turn_status],
@@ -2856,7 +2886,9 @@ impl Supervisor {
         narration: bool,
     ) -> Result<ThreadDetailDto> {
         self.sync_claude_scheduled_history(id).await?;
-        self.observe_execution(id).await?;
+        if !summary_only {
+            self.observe_execution(id).await?;
+        }
         let thread = self.get_thread(id)?;
         let workspace = self.get_workspace(&thread.workspace_id)?;
         let (mut turns, total) = if summary_only {
@@ -3093,6 +3125,42 @@ impl Supervisor {
         Ok(items)
     }
 
+    fn read_turn_tail(
+        conn: &Connection,
+        thread: &str,
+        turn: &mut ThreadTurnDto,
+        limit: usize,
+    ) -> Result<()> {
+        let mut headers = conn.prepare_cached(
+            "SELECT rowid, json_extract(item_json, '$.kind') = 'userMessage'
+             FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let mut read = conn.prepare_cached(
+            "SELECT item_json, detail_zstd FROM thread_history_items WHERE rowid=?1",
+        )?;
+        let mut rows = headers.query(params![thread, turn.id])?;
+        let mut remaining = limit;
+        let mut skipped = 0u32;
+        while let Some(row) = rows.next()? {
+            let prompt = row.get::<_, Option<bool>>(1)?.unwrap_or(false);
+            if !prompt && remaining == 0 {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            let stored = read.query_row([row.get::<_, i64>(0)?], StoredItem::read)?;
+            if let Some(item) = stored.item()? {
+                if !prompt {
+                    remaining -= 1;
+                }
+                turn.items.push(item);
+            }
+        }
+        turn.items.reverse();
+        turn.earlier_item_count = (skipped > 0).then_some(skipped);
+        peer_work::annotate(conn, thread, &turn.id, &mut turn.items, true)
+    }
+
     async fn load_turn_summaries(
         &self,
         thread_id: &str,
@@ -3115,12 +3183,19 @@ impl Supervisor {
                 )?;
                 let mut page = Vec::with_capacity(turns.len());
                 for mut turn in turns {
-                    let (items, total_item_count, activity) = Self::load_turn_conversation(
-                        conn,
-                        &thread_id,
-                        &turn.id,
-                        turn.status == "inProgress",
-                    )?;
+                    let running = matches!(turn.status.as_str(), "inProgress" | "recovering");
+                    let limit = if normalize_imported {
+                        None
+                    } else if running {
+                        Some(crate::history::RUNNING_TURN_SUMMARY_TAIL_ITEMS)
+                    } else if turn.status == "interrupted" {
+                        Some(crate::history::TURN_EVENT_TAIL)
+                    } else {
+                        None
+                    };
+                    let (items, mut rows) =
+                        Self::load_turn_conversation(conn, &thread_id, &turn.id, limit)?;
+                    let total_item_count = rows.len();
                     let conversation_item_count = items.len();
                     turn.items = items;
                     if normalize_imported {
@@ -3128,7 +3203,10 @@ impl Supervisor {
                     }
                     let removed_item_count =
                         conversation_item_count.saturating_sub(turn.items.len());
-                    let mut summarized = if turn.status == "inProgress" {
+                    let bounded = running
+                        || (turn.status == "interrupted"
+                            && total_item_count > crate::history::TURN_EVENT_TAIL);
+                    let mut summarized = if bounded {
                         crate::history::summarize_running_turn(
                             turn,
                             crate::history::RUNNING_TURN_SUMMARY_TAIL_ITEMS,
@@ -3142,7 +3220,26 @@ impl Supervisor {
                     if deferred > 0 {
                         summarized.has_deferred_items = Some(true);
                         summarized.deferred_item_count = Some(deferred as u32);
-                        summarized.activity = Some(activity);
+                        if bounded {
+                            let visible: HashSet<_> = summarized
+                                .items
+                                .iter()
+                                .map(|item| item.id.as_str())
+                                .collect();
+                            for row in &mut rows {
+                                row.anchor &= visible.contains(row.item_id.as_str());
+                            }
+                        }
+                        if running {
+                            rows.retain(|row| {
+                                row.kind.as_deref() != Some("fileChange")
+                                    || !matches!(
+                                        row.status.as_str(),
+                                        "running" | "inprogress" | "pending"
+                                    )
+                            });
+                        }
+                        summarized.activity = Some(Value::Object(turn_activity(&rows)));
                     }
                     page.push(summarized);
                 }
@@ -3155,8 +3252,8 @@ impl Supervisor {
         conn: &Connection,
         thread_id: &str,
         turn_id: &str,
-        working: bool,
-    ) -> Result<(Vec<ThreadHistoryItemDto>, usize, Value)> {
+        tail: Option<usize>,
+    ) -> Result<(Vec<ThreadHistoryItemDto>, Vec<ActivityRow>)> {
         // One ordered pass over the turn: the item total and what a folded
         // summary reports (docs/architecture.md, History payloads).
         let mut stmt = conn.prepare_cached(
@@ -3175,15 +3272,18 @@ impl Supervisor {
                     OR json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
                  THEN item_json END
              FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2
-             ORDER BY created_at ASC, rowid ASC",
+             ORDER BY created_at DESC, rowid DESC",
         )?;
         let mut rows = Vec::new();
         let mut items = Vec::new();
+        let mut remaining = tail.unwrap_or(usize::MAX);
         let mut cursor = stmt.query(params![thread_id, turn_id])?;
         while let Some(row) = cursor.next()? {
+            let kind = row.get::<_, Option<String>>(1)?;
+            let prompt = kind.as_deref() == Some("userMessage");
             rows.push(ActivityRow {
                 item_id: row.get(0)?,
-                kind: row.get(1)?,
+                kind,
                 status: row.get(2)?,
                 anchor: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
                 paths: row.get(4)?,
@@ -3193,25 +3293,23 @@ impl Supervisor {
                 started_at: row.get(8)?,
                 ended_at: row.get(9)?,
             });
-            if let Some(raw) = row.get::<_, Option<String>>(10)? {
-                if let Ok(item) = serde_json::from_str::<ThreadHistoryItemDto>(&raw) {
+            if !prompt && remaining == 0 {
+                continue;
+            }
+            if let rusqlite::types::ValueRef::Text(raw) = row.get_ref(10)? {
+                if let Ok(item) = serde_json::from_slice::<ThreadHistoryItemDto>(raw) {
+                    if !prompt {
+                        remaining -= 1;
+                    }
                     items.push(item);
                 }
             }
         }
         drop(cursor);
-        let total_item_count = rows.len();
-        // An edit that is still open in a working turn may wait for an approval:
-        // it has not changed its file yet.
-        if working {
-            rows.retain(|row| {
-                row.kind.as_deref() != Some("fileChange")
-                    || !matches!(row.status.as_str(), "running" | "inprogress" | "pending")
-            });
-        }
-        let activity = turn_activity(&rows);
+        rows.reverse();
+        items.reverse();
         peer_work::annotate(conn, thread_id, turn_id, &mut items, false)?;
-        Ok((items, total_item_count, Value::Object(activity)))
+        Ok((items, rows))
     }
 
     fn load_turns_meta(&self, thread_id: &str) -> Result<Vec<ThreadTurnDto>> {
@@ -3289,6 +3387,9 @@ impl Supervisor {
         tail: Option<usize>,
     ) -> Result<ThreadTurnDto> {
         let catalog = self.model_pricing();
+        let thread = self.get_thread(id)?;
+        let imported = thread.source == "local_codex_import";
+        let tail = tail.filter(|limit| *limit > 0);
         let thread_id = id.to_owned();
         let turn_id = turn_id.to_owned();
         let mut turn = self.db.read_snapshot(HistoryRead::Full, move |conn| {
@@ -3299,21 +3400,22 @@ impl Supervisor {
             )
             .optional()?
             .ok_or_else(|| anyhow!("turn not found"))?;
-            turn.items = Self::read_items_for_turn(conn, &thread_id, &turn_id)?;
+            if let Some(limit) = tail.filter(|_| !imported) {
+                Self::read_turn_tail(conn, &thread_id, &mut turn, limit)?;
+            } else {
+                turn.items = Self::read_items_for_turn(conn, &thread_id, &turn_id)?;
+            }
             Ok(turn)
         }).await?;
-        let thread = self.get_thread(id)?;
-        if thread.source == "local_codex_import" {
+        if imported {
             normalize_imported_turns(std::slice::from_mut(&mut turn));
         }
         self.hydrate_missing_harness_usage(&thread, std::slice::from_mut(&mut turn))
             .await?;
         self.hydrate_legacy_claude_reply_phases(&thread, std::slice::from_mut(&mut turn))
             .await;
-        if let Some(max_tail) = tail.filter(|n| *n > 0) {
+        if let Some(max_tail) = tail.filter(|_| imported) {
             turn = crate::history::slice_turn_tail(turn, max_tail);
-        } else {
-            turn.earlier_item_count = None;
         }
         turn.has_deferred_items = Some(false);
         turn.deferred_item_count = Some(0);
@@ -3757,21 +3859,14 @@ impl Supervisor {
             .as_ref()
             .err()
             .is_some_and(|err| err.is::<crate::actor::ExecutionUncertain>());
-        match result {
+        let persisted = match result {
             Ok(items) => {
                 let status = if interrupted {
                     "interrupted"
                 } else {
                     "completed"
                 };
-                self.persist_turn_result(
-                    &thread.id,
-                    &turn_id,
-                    status,
-                    None,
-                    &items,
-                    &completed_at,
-                )?;
+                self.persist_turn_result(&thread.id, &turn_id, status, None, &items, &completed_at)
             }
             Err(err) => {
                 let error = err.to_string();
@@ -3792,11 +3887,12 @@ impl Supervisor {
                     },
                     &[],
                     &completed_at,
-                )?;
+                )
             }
-        }
+        };
         live.remove(&thread.id);
         drop(live);
+        persisted?;
         let thread_status = if interrupted {
             "interrupted"
         } else if uncertain {
@@ -4261,8 +4357,29 @@ impl Supervisor {
     }
 
     pub async fn interrupt(&self, thread_id: &str) -> Result<ThreadDetailDto> {
+        self.request_interrupt(thread_id, None).await?;
+        self.get_thread_detail_view(thread_id, Some(3), true).await
+    }
+
+    pub(crate) fn interruptible_turn_id(&self, thread_id: &str) -> Result<Option<String>> {
+        self.db.with(|conn| Ok(conn.query_row(
+            "SELECT id FROM thread_turns WHERE thread_id=?1 AND status IN ('inProgress','recovering') ORDER BY ordinal DESC LIMIT 1",
+            [thread_id], |row| row.get(0),
+        ).optional()?))
+    }
+
+    pub async fn request_interrupt(&self, thread_id: &str, expected: Option<&str>) -> Result<()> {
         // Serialize user stops with the update's snapshot and cancellation.
         let live_turns = self.live.lock().await;
+        let interrupted_turn_id = self.interruptible_turn_id(thread_id)?;
+        if expected.is_some_and(|target| {
+            interrupted_turn_id.as_deref() != Some(target)
+                || live_turns
+                    .get(thread_id)
+                    .is_some_and(|live| live.turn_id != target)
+        }) {
+            return Ok(());
+        }
         // An explicit user stop cancels an update's automatic continuation too.
         self.db.with(|conn| {
             conn.execute(
@@ -4272,7 +4389,6 @@ impl Supervisor {
             Ok(())
         })?;
         self.pause_thread_prompt_automations(thread_id, "userStop")?;
-        let interrupted_turn_id = self.active_turn_id(thread_id)?;
         if let Some(turn) = &interrupted_turn_id {
             // A delegate's coordinator reads who stopped it (`outcome.by`);
             // `thread stop` records itself first, and the first record wins.
@@ -4295,35 +4411,42 @@ impl Supervisor {
                     queue_pause::pause(conn, thread_id, turn, queue_pause::STOPPED, &now_rfc3339())
                 })?;
             }
-            if let Ok(thread) = self.get_thread(thread_id) {
+            if let (Some(turn), Ok(thread)) = (&interrupted_turn_id, self.get_thread(thread_id)) {
                 if let Some(session) = thread.provider_session_id {
-                    let _ = self
-                        .runtime(thread.provider)?
-                        .interrupt(&session, thread.active_turn_id.as_deref().unwrap_or(""))
-                        .await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        self.runtime(thread.provider)?.interrupt(&session, turn),
+                    )
+                    .await;
                 }
             }
 
+            let live = self.live.lock().await;
+            if live.contains_key(thread_id)
+                || self.interruptible_turn_id(thread_id)? != interrupted_turn_id
+            {
+                return Ok(());
+            }
             let reconciled = self.reconcile_stale_turns(Some(thread_id), true)?;
             if reconciled > 0 {
                 self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
                     event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
                     thread_id: thread_id.into(),
                     timestamp: now_rfc3339(),
-                    payload: json!({ "status": "interrupted" }),
+                    payload: json!({ "status": "interrupted", "turnId": interrupted_turn_id, "lastError": null }),
                 });
             }
-            return self.get_thread_detail_view(thread_id, Some(3), true).await;
+            return Ok(());
         }
         for _ in 0..100 {
-            if self.active_turn_id(thread_id)? != interrupted_turn_id {
+            if self.interruptible_turn_id(thread_id)? != interrupted_turn_id {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // The live turn owns cancellation and queue draining. Do not reconcile
         // a slow cancellation (or its newly started continuation) as stale.
-        self.get_thread_detail_view(thread_id, Some(3), true).await
+        Ok(())
     }
 
     pub fn rename_thread(&self, id: &str, title: &str) -> Result<ThreadDto> {

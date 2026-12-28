@@ -103,14 +103,18 @@ The Web sends it when Settings → Preferences → Thread timeline auto-collapse
 off: completed turns then show the agent's narration with each stretch of work as
 a folded run, and opening a run loads the turn detail.
 
-For an `inProgress` turn, `?view=summary` keeps prompts, native wait/task notices
-and at most the latest 12 `agentMessage` items (`history::summarize_running_turn`),
-counting earlier omitted items in `deferredItemCount` while preserving full
-`activity` counts. `GET /api/threads/{id}/turns/{turnId}/detail` reads only the
-requested turn's metadata row and accepts an optional `tail=N` query parameter
-(`history::slice_turn_tail`) that returns all `userMessage` items plus the latest
-`N` non-prompt items and sets `earlierItemCount` so the Web can render a long
-running turn's latest steps immediately and fetch earlier steps on demand.
+Summary reads use the execution observer's saved state instead of waiting on a
+new backend probe. For `inProgress` and `recovering` turns, and interrupted turns
+with more than 30 items, the summary keeps all prompts plus the latest 12
+conversation items (including native wait/task notices). `deferredItemCount`
+counts the rest. Activity totals cover all work, with segments grouped around
+the visible messages. When a turn ends, older items are archived in batches
+before broadcasting only the last 30 final item updates and the outcome.
+
+`GET /api/threads/{id}/turns/{turnId}/detail?tail=N` returns all `userMessage`
+items and the latest `N` non-prompt items, with `earlierItemCount` for loading
+the rest on demand. The reader skips decompression of older details. Local Codex
+imports are normalized before slicing. Without `tail` the full turn is available.
 
 Clients that send `compact=1` on those three endpoints get compact items
 (`history::compact_turn`):

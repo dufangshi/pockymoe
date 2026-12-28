@@ -444,6 +444,54 @@ async fn broken_dsh(dir: &Path, status: &str) -> (Arc<Supervisor>, String) {
 }
 
 #[tokio::test]
+async fn long_turn_finalization_archives_the_prefix_and_delivers_stop_without_lag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, id) = broken_dsh(dir.path(), "recovering").await;
+    let turn = supervisor.interruptible_turn_id(&id).unwrap().unwrap();
+    let bus = supervisor.bus.for_turn(&id, &turn);
+    let mut events = bus.subscribe();
+    let mut items = (0..2800)
+        .map(|index| {
+            serde_json::from_value(json!({
+                "id":format!("item-{index}"), "text":format!("step {index}"), "status":"completed",
+                "kind":if index % 10 == 0 { "agentMessage" } else { "commandExecution" },
+                "createdAt":"2026-12-28T12:00:00Z"
+            }))
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    bus.emit_final_items(&id, &turn, &mut items);
+    bus.emit(ThreadEventEnvelope {
+        thread_id: id.clone(),
+        timestamp: now_rfc3339(),
+        event_type: "thread.turn.completed".into(),
+        payload: json!({"turnId":turn,"status":"interrupted"}),
+    });
+    for index in 2770..2800 {
+        assert_eq!(
+            events.try_recv().unwrap().payload["item"]["id"],
+            format!("item-{index}")
+        );
+    }
+    assert_eq!(events.try_recv().unwrap().payload["status"], "interrupted");
+    let summary = supervisor
+        .get_thread_detail_page_with(&id, Some(1), None, true, true)
+        .await
+        .unwrap();
+    assert_eq!(summary.thread.status, "interrupted");
+    assert!(summary.turns[0].items.len() <= 13);
+    assert!(summary.turns[0].deferred_item_count.unwrap() > 2700);
+    let full = supervisor.get_thread_turn_detail(&id, &turn).await.unwrap();
+    assert_eq!(
+        full.items
+            .iter()
+            .filter(|item| item.id.starts_with("item-"))
+            .count(),
+        2800
+    );
+}
+
+#[tokio::test]
 async fn dsh_model_switch_verifies_idle_and_delivers_waiting_input_once() {
     let dir = tempfile::tempdir().unwrap();
     let (supervisor, id) = broken_dsh(dir.path(), "recovering").await;

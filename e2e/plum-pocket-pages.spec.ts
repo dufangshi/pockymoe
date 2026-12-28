@@ -69,7 +69,7 @@ test('Plum Pocket outer pages show one title, no help paragraphs and unwrapped b
 
 // The phone top bar holds the device monitor and every tool without overlap or
 // overflow, in Plum (44px-tall slots) and in Classic, down to 320px.
-for (const [preset, width] of [['plum-pocket', 360], ['plum-pocket', 320], ['classic', 360], ['classic', 320]] as const) test(`phone top bar keeps the device monitor and fits ${width}px (${preset})`, async ({ page, request }, testInfo) => {
+for (const [preset, width] of [['plum-pocket', 360], ['plum-pocket', 320], ['classic', 360], ['classic', 320], ['terminal', 430]] as const) test(`phone top bar keeps the device monitor and fits ${width}px (${preset})`, async ({ page, request }, testInfo) => {
   test.skip(testInfo.project.name !== 'mobile-chromium', 'Phone top bar');
   await page.setViewportSize({ width, height: 780 });
   const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, `plum-${randomUUID()}`);
@@ -148,7 +148,7 @@ for (const [preset, width] of [['plum-pocket', 360], ['plum-pocket', 320], ['cla
   const search = topbar.getByRole('button', { name: 'Search thread' });
   const box = (await search.boundingBox())!;
   expect(await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('.matter-search-trigger') !== null, [box.x + box.width / 2, box.y + box.height / 2])).toBe(true);
-  if (preset === 'plum-pocket') {
+  if (preset === 'plum-pocket' || preset === 'terminal') {
     // Worst case: a thread tool panel and the connection badge add two slots.
     // The other slots and the meter shrink; settings and notifications stay whole.
     await topbar.evaluate((header) => {
@@ -156,6 +156,20 @@ for (const [preset, width] of [['plum-pocket', 360], ['plum-pocket', 320], ['cla
       const explorer = end.querySelector('button[aria-label="Toggle Explorer"]')!;
       explorer.before(explorer.cloneNode(true), explorer.cloneNode(true));
     });
+    if (preset === 'terminal') {
+      for (const phoneWidth of [402, 471, width]) {
+        await page.setViewportSize({ width: phoneWidth, height: 780 });
+        const trigger = (await search.boundingBox())!;
+        const meter = (await monitor.boundingBox())!;
+        expect(meter.x).toBeGreaterThanOrEqual(trigger.x + trigger.width - 0.5);
+        expect(await topbar.evaluate(header => header.scrollWidth <= header.clientWidth)).toBe(true);
+        await search.tap();
+        const field = topbar.locator('.workbench-search-field input');
+        await expect(field).toBeVisible();
+        await field.press('Escape');
+        await expect(search).toBeVisible();
+      }
+    }
     for (const name of ['Open settings', 'Notifications', 'Toggle shortcuts sidebar']) {
       const pinned = (await topbar.getByRole('button', { name, exact: true }).first().boundingBox())!;
       expect(pinned.x, name).toBeGreaterThanOrEqual(0);

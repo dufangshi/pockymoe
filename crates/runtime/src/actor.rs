@@ -112,6 +112,7 @@ pub struct TurnRunning;
 pub struct EventBus {
     tx: broadcast::Sender<ThreadEventEnvelope>,
     persister: Arc<RwLock<Option<Arc<EventPersister>>>>,
+    archive: Arc<RwLock<Option<Arc<HistoryArchive>>>>,
     scope: Option<Arc<EventScope>>,
     stream: Arc<std::sync::Mutex<StreamCoalescer>>,
 }
@@ -164,6 +165,7 @@ struct EventScope {
 }
 
 type EventPersister = dyn Fn(&mut ThreadEventEnvelope) -> Result<()> + Send + Sync;
+type HistoryArchive = dyn Fn(&str, &str, &[ThreadHistoryItemDto]) -> Result<()> + Send + Sync;
 
 impl EventBus {
     pub fn new() -> Self {
@@ -171,6 +173,7 @@ impl EventBus {
         Self {
             tx,
             persister: Arc::new(RwLock::new(None)),
+            archive: Default::default(),
             scope: None,
             stream: Default::default(),
         }
@@ -344,6 +347,49 @@ impl EventBus {
 
     pub(crate) fn set_persister(&self, persister: Arc<EventPersister>) {
         *self.persister.write().unwrap() = Some(persister);
+    }
+
+    pub(crate) fn set_history_archive(&self, archive: Arc<HistoryArchive>) {
+        *self.archive.write().unwrap() = Some(archive);
+    }
+
+    pub(crate) fn emit_final_items(
+        &self,
+        thread: &str,
+        turn: &str,
+        items: &mut Vec<ThreadHistoryItemDto>,
+    ) {
+        let earlier = items.len().saturating_sub(crate::history::TURN_EVENT_TAIL);
+        if earlier > 0
+            && self.scope.as_ref().is_some_and(|scope| {
+                scope.thread_id == thread
+                    && scope.turn_id == turn
+                    && scope.open.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        {
+            let archive = self.archive.read().unwrap().clone();
+            if let Some(archive) = archive {
+                for event in self.take_pending(|key| key.0 == thread) {
+                    self.deliver(event);
+                }
+                match archive(thread, turn, &items[..earlier]) {
+                    Ok(()) => {
+                        items.drain(..earlier);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "falling back to individual final history events")
+                    }
+                }
+            }
+        }
+        for item in items {
+            self.emit(ThreadEventEnvelope {
+                event_type: pockymoe_protocol::ThreadEventType::ThreadItemCompleted,
+                thread_id: thread.into(),
+                timestamp: pockymoe_protocol::now_rfc3339(),
+                payload: serde_json::json!({"turnId":turn, "item":item}),
+            });
+        }
     }
 }
 

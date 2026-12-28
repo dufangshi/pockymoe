@@ -194,6 +194,7 @@ import {
   appendLiveAgentDeltaToItems,
   appendLatestTurns,
   applyLiveItemTimestampsToTurns,
+  applyTurnSettlement,
   createClientRequestId,
   findMaterializedOptimisticTurn,
   findTurnWithUserMessage,
@@ -273,7 +274,7 @@ const CAPABILITY_EVENT_TYPES = new Set([
 const isPendingSteerUpdate = (event: ThreadEventEnvelope) =>
   event.type === 'thread.updated' && event.payload.reason === 'pending_steer_updated';
 const threadIsActive = (detail: ThreadDetailDto | null) =>
-  Boolean(detail && (detail.thread.activeTurnId != null || detail.thread.status === 'running'));
+  Boolean(detail && (detail.thread.activeTurnId != null || detail.thread.status === 'running' || detail.thread.status === 'recovering'));
 const SOCKET_CONNECTING = 0;
 
 const SOCKET_OPEN = 1;
@@ -2743,17 +2744,9 @@ export function ThreadDetailPage() {
         event.type === 'thread.request.created' ||
         event.type === 'thread.request.resolved'
       ) {
-        // The active turn ended: the thread is idle now, not once the summary that
-        // follows arrives. A prompt sent in between starts a turn instead of
-        // steering into (or queueing behind) a turn that is over.
-        if ((event.type === 'thread.turn.completed' || event.type === 'thread.turn.failed')
-          && typeof event.payload.turnId === 'string'
-          && detailRef.current?.thread.activeTurnId === event.payload.turnId) {
-          const ended = event.payload.turnId;
-          const settle = <T extends { thread: ThreadDetailDto['thread'] }>(current: T): T =>
-            current.thread.activeTurnId === ended ? { ...current, thread: { ...current.thread, status: 'idle', activeTurnId: null } } : current;
-          detailRef.current = settle(detailRef.current);
-          setDetail(current => current ? settle(current) : current);
+        if (event.type === 'thread.turn.completed' || event.type === 'thread.turn.failed' || event.type === 'thread.updated') {
+          if (detailRef.current) detailRef.current = applyTurnSettlement(detailRef.current, event);
+          setDetail(current => current ? applyTurnSettlement(current, event) : current);
         }
         if (event.type === 'thread.updated' && ['children_changed','child_deleted'].includes(String(event.payload.reason))) {
           void loadPageContext({seedThread:detailRef.current?.thread ?? null});
@@ -2843,10 +2836,8 @@ export function ThreadDetailPage() {
             );
           }
         }
-        if (
-          event.type === 'thread.turn.completed' ||
-          event.type === 'thread.turn.failed'
-        ) {
+        if ((event.type === 'thread.turn.completed' || (event.type === 'thread.turn.failed' && !event.payload.willRetry))
+          && (!detailRef.current?.thread.activeTurnId || detailRef.current.thread.activeTurnId === event.payload.turnId)) {
           // The Supervisor follows a turn end with thread.updated once it has
           // persisted the turn. Read the summary anyway if none follows.
           const endedAt = Date.now();
@@ -2871,23 +2862,6 @@ export function ThreadDetailPage() {
                 : event.type === 'thread.turn.failed'
                   ? translate("workbench.unableToCompleteTheTurn")
                   : null;
-            setDetail((current) =>
-              current
-                ? {
-                    ...current,
-                    turns: current.turns.map((turn) =>
-                      turn.id === eventTurnId
-                        ? {
-                            ...turn,
-                            status: terminalStatus,
-                            completedAt: terminalStatus === 'recovering' ? null : event.timestamp,
-                            error: terminalError,
-                          }
-                        : turn,
-                    ),
-                  }
-                : current,
-            );
             setOptimisticTurn((current) =>
               current &&
               (current.serverTurnId === eventTurnId || current.id === eventTurnId)
@@ -5058,7 +5032,7 @@ export function ThreadDetailPage() {
         onSelect={(turns, turnId, itemId, query) => {
           setDetail(current => current ? { ...current, turns: insertThreadTurns(current.turns.map(turn => {
             const full = turns.find(t => t.id === turn.id);
-            return full && turn.status !== 'inProgress' ? full : turn;
+            return full && full.status === turn.status && turn.status !== 'inProgress' ? full : turn;
           }), turns) } : current);
           showConversation.current();
           setSearchTarget({ turnId, itemId, key: Date.now(), ...(query ? { query } : {}) });
