@@ -49,10 +49,11 @@ test('a live delivery stays with its turn after interruption and reload', async 
     const item = await publish(1, 'card');
     expect(item.turnId).toBeTruthy();
     await expect(turn).toHaveAttribute('data-turn-id', item.turnId);
-    await expect(turn.locator('.delivery-name')).toHaveText('design.html');
+    await expect(turn.locator('.delivery-name')).toContainText('design.html');
     await expect(page.locator('.artifact-view')).toHaveCount(0);
     await publish(2);
-    await expect(turn.locator('.delivery-row')).toHaveCount(2);
+    await expect(turn.locator('.delivery-history')).toHaveText('2 updates');
+    await expect(turn.locator('.delivery-row')).toHaveCount(1);
     if (isMobile) {
       await expect(page.locator('.artifact-view')).toHaveCount(0);
       await turn.locator('.delivery-name').first().click();
@@ -64,7 +65,8 @@ test('a live delivery stays with its turn after interruption and reload', async 
   await expect(turn).toHaveAttribute('data-settled-turn', 'true');
   await page.getByTestId('workbench-close-files').click();
   await page.reload();
-  await expect(turn.locator('.delivery-row')).toHaveCount(2);
+  await expect(turn.locator('.delivery-history')).toHaveText('2 updates');
+  await expect(turn.locator('.delivery-row')).toHaveCount(1);
   await expect(page.locator('.artifact-view')).toHaveCount(0);
 });
 
@@ -76,14 +78,16 @@ test('new deliveries respect the reader, refresh one file, and retain earlier sn
   const { api, thread, publish, filename } = await deliveryFixture(page, request);
   await publish(0);
   await page.goto(`/${thread}`);
+  // One file keeps one row; publishing it again counts up on that row.
   const cards = page.locator('.delivery-row');
+  const updates = page.locator('.delivery-history');
   const frame = page.locator('.artifact-document iframe:visible');
   await expect(cards).toHaveCount(1);
   await expect(frame).toHaveCount(0);
   const editor = page.getByTestId('chat-composer').getByRole('textbox').first();
   await editor.fill('unsent');
   const first = await publish(1, 'canvas');
-  await expect(cards).toHaveCount(2);
+  await expect(updates).toHaveText('2 updates');
   if (isMobile) {
     await expect(frame).toHaveCount(0);
     await expect(editor).toContainText('unsent');
@@ -98,10 +102,14 @@ test('new deliveries respect the reader, refresh one file, and retain earlier sn
   await expect(page.locator('.artifact-view')).toContainText('390 × 844');
   await page.getByTestId('workbench-close-files').click();
   await publish(3, 'preview');
-  await expect(cards).toHaveCount(4);
+  await expect(updates).toHaveText('4 updates');
+  await expect(cards).toHaveCount(1);
   await expect(frame).toHaveCount(0);
   await expect(editor).toContainText('unsent');
-  await cards.nth(2).getByRole('button', { name: 'Compare versions' }).click();
+  await updates.click();
+  const earlier = page.getByRole('group', { name: 'Earlier versions' }).getByRole('button');
+  await expect(earlier).toHaveCount(3);
+  await earlier.nth(1).click();
   await expect(page.locator('.delivery-pair iframe').first()).toHaveAttribute('srcdoc', /Version 1/);
   await expect(page.locator('.delivery-pair iframe').last()).toHaveAttribute('srcdoc', /Version 3/);
   await page.getByRole('button', { name: 'Restore this version' }).click();
@@ -124,7 +132,10 @@ test('new deliveries respect the reader, refresh one file, and retain earlier sn
   await expect(editor).toContainText('1. Box');
   await expect(editor).toContainText('2. Arrow');
   await expect(editor.locator('[data-segment-type=attachment]')).toHaveCount(1);
-  if (isMobile) await cards.first().getByRole('button', { name: 'Canvas' }).click();
+  if (isMobile) {
+    await cards.first().getByRole('button', { name: /More actions/ }).click();
+    await page.getByRole('menuitem', { name: 'Canvas' }).click();
+  }
   await action('Inspect HTML').click();
   const text = dock.getByRole('textbox', { name: 'Edit text' });
   await expect(text).toHaveValue('Version 1');
@@ -135,7 +146,7 @@ test('new deliveries respect the reader, refresh one file, and retain earlier sn
   await expect(save).toBeEnabled();
   expect(await readFile(filename, 'utf8')).toContain('Version 1');
   await publish(4, 'canvas');
-  await expect(cards).toHaveCount(5);
+  await expect(updates).toHaveText('5 updates');
   await expect(save).toBeEnabled();
   await save.click();
   await expect(page.getByTestId('workspace-document-conflict')).toBeVisible();
