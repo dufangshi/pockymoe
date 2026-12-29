@@ -13,9 +13,9 @@ recognizable by shape alone, menus, windows and copy behave the same, and text
 stays aligned on the shared baseline in the pack's fonts.
 
 Marks for work in progress move; every other status is static. The shared UI owns
-the four motions (`--status-motion-turn`, `-breathe`, `-flip` and `-blink`,
+the five motions (`--status-motion-turn`, `-breathe`, `-wave`, `-flip` and `-blink`,
 [ui-principles](ui-principles.md) §6). A pack that redraws a mark keeps its
-motion or picks another of the four, as Terminal does with its blinking cursor
+motion or picks another of the five, as Terminal does with its blinking cursor
 block; it defines no status keyframes of its own and never animates a shadow, a
 colour or a size, which would repaint on every frame. Only bounded, short
 request/loading indicators use the explicit `request-spin` and
