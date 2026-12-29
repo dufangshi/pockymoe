@@ -13,6 +13,7 @@ mod transport;
 pub(crate) use permissions::{judged as judged_refusal, refusal_reason};
 
 use crate::actor::*;
+use crate::upstreams::thread_sources;
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use pockymoe_protocol::*;
@@ -93,7 +94,8 @@ impl Session {
     }
     /// Claude's `auto` mode works with this model, as far as Claude has said.
     fn reviews(&self, model: Option<&str>) -> bool {
-        self.auto_unavailable.lock().unwrap().is_none() && offers_auto(&self.auto_models, model)
+        self.auto_unavailable.lock().unwrap().is_none()
+            && offers_auto(&self.auto_models, model.map(thread_sources::wire))
     }
     /// The mode Claude should be in now.
     fn desired_mode(&self, settings: &SessionSettings) -> String {
@@ -205,7 +207,7 @@ impl ClaudeRuntime {
         let clean = self
             .upstream_directory
             .as_ref()
-            .is_some_and(|dir| crate::upstreams::native::oauth_selected(dir, "claude"));
+            .is_some_and(|dir| crate::upstreams::native::native_session_oauth(dir, "claude"));
         let mut args: Vec<String> = [
             "-p",
             "--input-format",
@@ -234,7 +236,7 @@ impl ClaudeRuntime {
             .as_ref()
             .filter(|m| !m.is_empty() && m.as_str() != "default")
         {
-            args.extend(["--model".into(), model.clone()]);
+            args.extend(["--model".into(), thread_sources::wire(model).into()]);
         }
         if let Some(effort) = &settings.effort {
             args.extend(["--effort".into(), effort.clone()]);
@@ -294,7 +296,15 @@ impl ClaudeRuntime {
             "conflict: Claude session already loaded"
         );
         let (args, configured_mcp, clean) = self.launch_args(id, &settings, resume, fork_at)?;
-        let process = Process::spawn(&self.command, cwd, &args, clean).await?;
+        let process = Process::spawn(
+            &self.command,
+            cwd,
+            &args,
+            clean,
+            self.upstream_directory.as_deref(),
+            settings.model.as_deref(),
+        )
+        .await?;
         let init = match process.request(json!({"subtype":"initialize","hooks":{},"sdkMcpServers":[],"agents":{},"forwardSubagentText":false,"askWhenAutoModeCannotCheck":true})).await {
             Ok(init) => init,
             Err(e) => { process.stop().await; return Err(e); }
@@ -506,6 +516,9 @@ impl ClaudeRuntime {
     /// Claude's own model list: a loaded session's, or a short probe session's.
     async fn native_models(&self, cwd: Option<&str>) -> Result<Vec<ModelOptionDto>> {
         for session in self.sessions.lock().await.values() {
+            if thread_sources::source(session.model.lock().unwrap().as_deref()).is_some() {
+                continue;
+            }
             if session.process.alive.load(Ordering::SeqCst) && !session.models.is_empty() {
                 return Ok(session.models.clone());
             }
@@ -1136,8 +1149,13 @@ impl AgentRuntime for ClaudeRuntime {
         let mut current = s.settings.lock().await;
         if let Some(model) = &settings.model {
             if current.model.as_ref() != Some(model) {
+                ensure!(
+                    thread_sources::source(current.model.as_deref())
+                        == thread_sources::source(Some(model)),
+                    "Reload the session before changing upstreams"
+                );
                 s.process
-                    .request(json!({"subtype":"set_model","model":model}))
+                    .request(json!({"subtype":"set_model","model":thread_sources::wire(model)}))
                     .await?;
                 current.model = Some(model.clone());
                 *s.model.lock().unwrap() = Some(model.clone());

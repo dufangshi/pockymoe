@@ -1,8 +1,9 @@
 # Switching a thread's harness
 
 Changing a thread's agent is picking a model of another agent in the composer's
-model picker ([Model and reasoning effort](model-settings.md)); there is no
-separate step. Choose the agent on the picker's rail, or search, and its models
+model picker ([Model and reasoning effort](model-settings.md)). If the rail
+shows upstreams, use **Switch harness** beside search to show agents instead.
+Choose the agent on the picker's rail, or search, and its models
 are listed. A short note above the foot says what moves with it: "Hands over N
 turns · ≈T tokens", or "Resumes its session · N new turns" when the agent was used
 in this thread before, with **Preview** (the exact text; its Git state reads as a short summary there,

@@ -98,6 +98,8 @@ struct Connections {
     backup_bindings: BTreeMap<String, Option<Binding>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     routes: BTreeMap<String, Connection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    thread_sources: BTreeMap<String, BTreeMap<String, String>>,
     /// Connections the owner lets this device's agents call (`agent_proxy`).
     /// Kept beside the connections, not in them: it is this device's decision,
     /// is never synchronized, and older versions can still read the file.
@@ -110,12 +112,10 @@ impl Connections {
             .bindings
             .values()
             .chain(self.backup_bindings.values().flatten())
-            .flat_map(|binding| {
-                binding
-                    .sources
-                    .iter()
-                    .map(|(id, revision)| format!("{id}/{revision}"))
-            })
+            .map(|binding| &binding.sources)
+            .chain(self.thread_sources.values())
+            .flatten()
+            .map(|(id, revision)| format!("{id}/{revision}"))
             .collect();
         self.routes.retain(|key, _| used.contains(key));
     }
@@ -508,7 +508,7 @@ pub fn migrate(dir: &Path) -> Result<()> {
 pub fn list(dir: &Path) -> Result<Value> {
     let s = read(dir)?;
     Ok(
-        json!({"connections":s.connections.iter().map(|c| s.summary(c)).collect::<Vec<_>>(),"bindings":effective_bindings(dir,&s)?}),
+        json!({"connections":s.connections.iter().map(|c| s.summary(c)).collect::<Vec<_>>(),"bindings":effective_bindings(dir,&s)?,"threadSources":s.thread_sources}),
     )
 }
 /// The id of the first saved model connection in a `list` result.
@@ -729,9 +729,12 @@ pub fn with_agent_access(dir: &Path) -> Result<Vec<(Connection, bool)>> {
 }
 pub fn remove(dir: &Path, id: &str) -> Result<()> {
     let mut s = read(dir)?;
-    if effective_bindings(dir, &s)?
+    if s.thread_sources
         .values()
-        .any(|v| v.connection_id == id || v.sources.contains_key(id))
+        .any(|sources| sources.contains_key(id))
+        || effective_bindings(dir, &s)?
+            .values()
+            .any(|v| v.connection_id == id || v.sources.contains_key(id))
     {
         bail!("Connection is in use by a harness");
     }
@@ -741,6 +744,102 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
 }
 pub fn binding(dir: &Path, harness: &str) -> Result<Option<Binding>> {
     Ok(effective_bindings(dir, &read(dir)?)?.remove(harness))
+}
+
+pub fn set_thread_sources(
+    dir: &Path,
+    harness: &str,
+    previous: &BTreeMap<String, String>,
+    sources: BTreeMap<String, String>,
+) -> Result<()> {
+    ensure!(
+        matches!(harness, "codex" | "claude") && sources.len() <= 17,
+        "Unsupported thread sources"
+    );
+    let mut store = read(dir)?;
+    ensure!(
+        store
+            .thread_sources
+            .get(harness)
+            .cloned()
+            .unwrap_or_default()
+            == *previous,
+        "Thread sources edit conflict: reload before saving"
+    );
+    for (id, revision) in &sources {
+        let key = format!("{id}/{revision}");
+        if previous.get(id) == Some(revision) && store.routes.contains_key(&key) {
+            continue;
+        }
+        let connection = store
+            .connections
+            .iter()
+            .find(|connection| connection.id == *id && connection.revision == *revision)
+            .context("Connection edit conflict: reload before saving")?;
+        connection.validate_application(harness)?;
+        thread_sources::selection(connection, harness)?;
+        store.routes.insert(key, connection.clone());
+    }
+    store.thread_sources.insert(harness.into(), sources);
+    store.prune_routes();
+    write(dir, &store)
+}
+
+pub(crate) fn has_thread_sources(dir: &Path, harness: &str) -> bool {
+    read(dir).is_ok_and(|store| {
+        store
+            .thread_sources
+            .get(harness)
+            .is_some_and(|sources| !sources.is_empty())
+    })
+}
+
+pub(super) fn thread_connections(dir: &Path, harness: &str) -> Result<Vec<Connection>> {
+    let mut store = read(dir)?;
+    store
+        .thread_sources
+        .get(harness)
+        .into_iter()
+        .flatten()
+        .map(|(id, revision)| {
+            store
+                .routes
+                .remove(&format!("{id}/{revision}"))
+                .context("Missing thread source revision")
+        })
+        .collect()
+}
+
+pub(super) fn thread_connection(dir: &Path, harness: &str, id: &str) -> Result<Connection> {
+    let mut store = read(dir)?;
+    let revision = store
+        .thread_sources
+        .get(harness)
+        .and_then(|sources| sources.get(id))
+        .context("Thread source unavailable; choose another upstream")?;
+    store
+        .routes
+        .remove(&format!("{id}/{revision}"))
+        .context("Missing thread source revision")
+}
+
+pub fn source_names(dir: &Path, harness: &str) -> Result<BTreeMap<String, String>> {
+    let store = read(dir)?;
+    let mut names = BTreeMap::new();
+    for (prefix, sources) in [
+        ("", store.thread_sources.get(harness)),
+        (
+            "group:",
+            store.bindings.get(harness).map(|binding| &binding.sources),
+        ),
+    ] {
+        for (id, revision) in sources.into_iter().flatten() {
+            if let Some(source) = store.routes.get(&format!("{id}/{revision}")) {
+                names.insert(format!("{prefix}{id}"), source.name.clone());
+            }
+        }
+    }
+    Ok(names)
 }
 pub(crate) fn dsh_launch_patch(dir: &Path, root: &Path) -> Option<Value> {
     let store = read(dir).ok()?;
@@ -1433,6 +1532,96 @@ mod tests {
     fn saved(dir: &Path, protocol: &str) -> Connection {
         let v = upsert(dir, fixture(protocol)).unwrap();
         get(dir, v["id"].as_str().unwrap()).unwrap()
+    }
+    #[tokio::test]
+    async fn thread_sources_pin_revisions_and_revoke_each_process_without_applying() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::RuntimeConfig::from_env().unwrap();
+        config.database_url = temp.path().join("test.sqlite");
+        config.workspace_root = temp.path().into();
+        config.relay_server_url = None;
+        config.relay_agent_token = None;
+        let dir = directory(&config.database_url);
+        let db = crate::Database::open(&config.database_url).unwrap();
+        let supervisor = crate::Supervisor::new(config, db, vec![]);
+        supervisor.configure_cli("http://127.0.0.1:1234".into());
+        let registry = &supervisor.interaction.model_routes;
+        let mut first = saved(&dir, "openai_responses");
+        let second = saved(&dir, "openai_responses");
+        let sources = BTreeMap::from([
+            (first.id.clone(), first.revision.clone()),
+            (second.id.clone(), second.revision.clone()),
+        ]);
+        let empty = BTreeMap::new();
+        assert!(set_thread_sources(&dir, "claude", &empty, sources.clone()).is_err());
+        assert!(set_thread_sources(&dir, "deepseek", &empty, sources.clone()).is_err());
+        set_thread_sources(&dir, "codex", &empty, sources.clone()).unwrap();
+        assert!(set_thread_sources(&dir, "codex", &empty, empty.clone()).is_err());
+        assert!(remove(&dir, &first.id).is_err());
+        let summary = list(&dir).unwrap();
+        assert_eq!(summary["bindings"], json!({}));
+        assert!(!summary.to_string().contains(&first.api_key));
+        let mut models = Vec::new();
+        thread_sources::append_models(&dir, "codex", &json!({}), &mut models).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_ne!(models[0].model, models[1].model);
+        let selected = format!("pmthread-{}-{}", first.id, first.model);
+        assert_eq!(thread_sources::wire(&selected), first.model);
+        assert!(thread_sources::resolve(&dir, "codex", &format!("{selected}-forged")).is_err());
+        let original = first.api_key.clone();
+        first.api_key = "next-fixture-key".into();
+        let updated = upsert(&dir, first.clone()).unwrap();
+        supervisor
+            .with_cli_context("thread", async {
+                let open = || {
+                    thread_sources::launch(Some(&dir), "codex", Some(&selected))
+                        .unwrap()
+                        .unwrap()
+                };
+                let launch = open();
+                let another = open();
+                assert!(launch.token != another.token);
+                let token = launch.token.clone();
+                assert!(registry.authorized(&dir, "claude", &token).is_err());
+                assert_eq!(
+                    registry
+                        .authorized(&dir, "codex", &token)
+                        .unwrap()
+                        .0
+                        .api_key,
+                    original
+                );
+                drop(launch);
+                assert!(registry.authorized(&dir, "codex", &token).is_err());
+                let revised = BTreeMap::from([(
+                    first.id.clone(),
+                    updated["revision"].as_str().unwrap().to_owned(),
+                )]);
+                set_thread_sources(&dir, "codex", &sources, revised.clone()).unwrap();
+                assert!(registry.authorized(&dir, "codex", &another.token).is_err());
+                let new_launch = open();
+                assert_eq!(
+                    registry
+                        .authorized(&dir, "codex", &new_launch.token)
+                        .unwrap()
+                        .0
+                        .api_key,
+                    first.api_key
+                );
+                set_thread_sources(&dir, "codex", &revised, empty.clone()).unwrap();
+                assert!(registry
+                    .authorized(&dir, "codex", &new_launch.token)
+                    .is_err());
+                assert!(thread_sources::launch(Some(&dir), "codex", Some(&selected)).is_err());
+                registry.retain_sources(&dir, "codex", &empty);
+                set_thread_sources(&dir, "codex", &empty, revised.clone()).unwrap();
+                assert!(registry
+                    .authorized(&dir, "codex", &new_launch.token)
+                    .is_err());
+                set_thread_sources(&dir, "codex", &revised, empty.clone()).unwrap();
+            })
+            .await;
+        assert!(read(&dir).unwrap().routes.is_empty());
     }
     #[test]
     fn group_pins_credentials_and_restores_the_previous_profile() {

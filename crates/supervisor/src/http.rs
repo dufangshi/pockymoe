@@ -354,6 +354,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
                     post(crate::connections::activate_native),
                 )
                 .route(
+                    "/api/management/connections/thread-sources/{harness}",
+                    put(crate::connections::thread_sources),
+                )
+                .route(
                     "/api/management/connections/{id}/apply",
                     post(crate::connections::apply),
                 )
@@ -1603,13 +1607,28 @@ async fn agent_models(
     Path(provider): Path<String>,
     Query(query): Query<AgentQuery>,
     State(state): State<AppState>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
 ) -> Result<Json<Value>, ApiErr> {
     let provider = parse_provider(&provider)?;
     let models = state
         .list_models(provider, query.agent_id.as_deref(), query.cwd.as_deref())
         .await
         .map_err(map_err)?;
-    Ok(Json(serde_json::to_value(models).unwrap_or(json!([]))))
+    let harness = query
+        .agent_id
+        .as_deref()
+        .unwrap_or(if provider == Provider::Acp {
+            "codex"
+        } else {
+            provider.as_str()
+        });
+    Ok(model_options(
+        &state,
+        harness,
+        models,
+        principal.is_none_or(|user| user.0.is_owner()),
+        None,
+    ))
 }
 
 async fn agent_harness(
@@ -2128,6 +2147,15 @@ async fn start_thread(
     principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
     Json(body): Json<CreateThreadInput>,
 ) -> Result<Json<Value>, ApiErr> {
+    if body.model.starts_with("pmthread-")
+        && principal.as_ref().is_some_and(|user| !user.0.is_owner())
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the owner can choose a thread upstream",
+        ));
+    }
     // A subthread takes its parent's profile, so only the owner names a parent
     // here; a recipient could otherwise start one in someone else's profile.
     if body.parent_thread_id.is_some() && principal.as_ref().is_some_and(|p| !p.0.is_owner()) {
@@ -2576,8 +2604,28 @@ struct SettingsBody {
 async fn thread_settings(
     Path(id): Path<String>,
     State(state): State<AppState>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
     Json(body): Json<SettingsBody>,
 ) -> Result<Json<Value>, ApiErr> {
+    if principal.is_some_and(|user| !user.0.is_owner())
+        && body.model.is_some()
+        && (body
+            .model
+            .as_deref()
+            .is_some_and(|model| model.starts_with("pmthread-"))
+            || state
+                .get_thread(&id)
+                .map_err(map_err)?
+                .model
+                .as_deref()
+                .is_some_and(|model| model.starts_with("pmthread-")))
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the owner can choose a thread upstream",
+        ));
+    }
     Ok(Json(
         serde_json::to_value(
             state
@@ -2855,6 +2903,7 @@ async fn thread_disconnect(
 async fn thread_models(
     Path(id): Path<String>,
     State(state): State<AppState>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
 ) -> Result<Json<Value>, ApiErr> {
     let thread = state.get_thread(&id).map_err(map_err)?;
     let workspace = state.get_workspace(&thread.workspace_id).map_err(map_err)?;
@@ -2867,10 +2916,61 @@ async fn thread_models(
         )
         .await
         .map_err(map_err)?;
+    let owner =
+        !principal.is_some_and(|user| !user.0.is_owner()) && thread.profile_user_id.is_none();
     if thread.agent_id.as_deref() == Some("deepseek") {
         pockymoe_runtime::acp::visible_deepseek_models(&mut models, thread.model.as_deref());
     }
-    Ok(Json(serde_json::to_value(models).unwrap()))
+    Ok(model_options(
+        &state,
+        thread
+            .agent_key()
+            .as_deref()
+            .unwrap_or(thread.provider.as_str()),
+        models,
+        owner,
+        thread.model.as_deref(),
+    ))
+}
+
+fn model_options(
+    state: &Supervisor,
+    harness: &str,
+    mut models: Vec<pockymoe_protocol::ModelOptionDto>,
+    owner: bool,
+    current: Option<&str>,
+) -> Json<Value> {
+    use pockymoe_runtime::upstreams;
+    if !owner {
+        models.retain(|option| {
+            !option.model.starts_with("pmthread-") || Some(option.model.as_str()) == current
+        });
+    }
+    let mut result = serde_json::to_value(models).unwrap();
+    if owner && matches!(harness, "codex" | "claude") {
+        let root = upstreams::directory(&state.config.database_url);
+        let names = upstreams::connections::source_names(&root, harness).unwrap_or_default();
+        let oauth = upstreams::native::live_oauth(&root, harness, &state.upstream_home(harness));
+        let default_name = upstreams::active_profile(&root, harness)
+            .ok()
+            .flatten()
+            .map(|profile| profile.name);
+        if names.is_empty() && default_name.is_none() && !oauth {
+            return Json(result);
+        }
+        for option in result.as_array_mut().into_iter().flatten() {
+            let model = option["model"].as_str().unwrap_or_default();
+            option["upstream"] = if let Some((id, _)) = upstreams::thread_sources::route(model) {
+                json!({"id":id,"kind":"connection","name":names.get(id)})
+            } else if let Some((id, _)) = upstreams::policy::route(model) {
+                let key = format!("group:{id}");
+                json!({"id":key,"kind":"group","name":names.get(&key)})
+            } else {
+                json!({"id":"device","kind":if oauth {"oauth"} else {"device"},"name":default_name.as_ref().filter(|name| !names.values().any(|value| value == *name))})
+            };
+        }
+    }
+    Json(result)
 }
 
 async fn thread_watches(

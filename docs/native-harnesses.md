@@ -2,20 +2,19 @@
 
 Codex and Claude run natively by default: Pockymoe speaks Codex's
 `codex app-server` JSON-RPC and Claude Code's SDK stream directly. Their ACP
-adapters (codex-acp, claude-agent-acp) stay available under the ACP agent, next
-to the other ACP agents. Both protocols use the harness's own session store
+adapters (codex-acp, claude-agent-acp) remain available to existing threads,
+personal profiles and explicit API clients. Both protocols use the harness's own session store
 (Codex rollouts, Claude JSONL) and the same `codex::` / `claude::` session IDs.
 
 ## Choosing a protocol
 
 A thread's protocol is chosen when it is created and pinned on the thread:
 `harnessProtocol` (`native` or `acp`) beside `agentId` (`codex`, `claude`); it is
-absent for ACP-only agents. In the new-thread form, Codex and Claude are native;
-**ACP agent** reveals ACP Codex, ACP Claude and the other ACP agents, and threads
-on an adapter are labelled "ACP · Codex" / "ACP · Claude Code". The form then
-offers only this list: the single-agent backends a device may also enable
-(OpenAI Codex, Claude Agent, OpenCode) are the same agents, and their existing
-threads keep working.
+absent for ACP-only agents. The owner's new-thread form and harness rail hide
+duplicate ACP choices when native entries exist. An existing adapter thread
+keeps its current entry, labelled "ACP · Codex" / "ACP · Claude Code".
+Personal profiles still use adapters. Other ACP agents are unchanged.
+Only native owner sessions support [thread upstreams](upstream-connections.md#thread-upstreams).
 
 Clients name the choice with an agent key: `codex` and `claude` run natively,
 `acp:codex` and `acp:claude` use the adapters, any other id is an ACP agent. No
@@ -32,7 +31,7 @@ carry `harnessProtocol` too.
 
 The protocol stays with the thread across reloads, Supervisor restarts and
 forks. A loaded session keeps its runtime until it is released; an unloaded one
-follows the protocol its thread recorded. The harness switch picker moves a
+follows the protocol its thread recorded. An explicit protocol switch moves a
 thread between Codex and ACP Codex (or Claude and ACP Claude) without a handoff:
 both read the same store, so the thread keeps its session, history and settings,
 and the transcript records the change. Switching to another agent hands off
@@ -41,7 +40,7 @@ history as before ([harness-switching.md](harness-switching.md)).
 Threads created before threads recorded a protocol run natively from their next
 load. The native runtimes passed the promotion gate below, including ACP →
 native → ACP on one session, so these conversations continue with their full
-history; switch one to ACP Codex or ACP Claude to keep it on the adapter.
+history.
 
 There is no device-wide protocol setting: a device default would make "Codex"
 mean a different runtime per device and for delegates, the CLI and MCP clients.
@@ -51,8 +50,7 @@ leftover `harness-protocols.json` beside the database is ignored.
 The direct Codex backend supports thread start/resume/fork, rollback, streaming
 turns, image inputs, model and effort selection, plan mode, steering, interrupt,
 approval requests and explicit compaction. Its Rust process transport uses the
-same execution-context and process-cleanup implementation as ACP. Create the
-thread under the ACP agent when a feature is only available there.
+same execution-context and process-cleanup implementation as ACP.
 
 ## Importing and refreshing local history
 

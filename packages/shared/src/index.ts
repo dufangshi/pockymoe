@@ -771,6 +771,7 @@ export interface AgentBackendManagementSchemaDto {
 }
 
 export interface ModelOptionDto {
+  upstream?: { id: string; kind: 'oauth' | 'device' | 'connection' | 'group'; name?: string | null };
   id: string;
   model: string;
   displayName: string;

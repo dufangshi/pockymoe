@@ -3,6 +3,7 @@ import type { ModelOptionDto, ThreadDto } from '@pockymoe/shared';
 import { agentDisplayName, threadAgentKey, type ComposerModelPickerSource, type HandoffSummary } from '@pockymoe/thread-ui';
 import { deviceRequest, interruptThread } from '../lib/api';
 import { modelFactsOf, useModelPricing } from './useModelFacts';
+import { primaryHarnesses } from './threadAgentLabel';
 
 /** How long a listed agent's models are reused before the picker asks again. */
 const MODELS_FRESH_MS = 60_000;
@@ -57,11 +58,8 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
   const canFork = Boolean(onForked);
 
   const threadId = thread?.id;
-  // The thread's agent key (`acp:codex` for ACP Codex; `claude` for a legacy
-  // Claude-provider thread), so the picker marks the entry it runs on and offers
-  // the other protocol of the same agent.
   const currentAgentId = switchable && thread ? threadAgentKey(thread) : null;
-  const agentKey = knownAgents
+  const agentKey = primaryHarnesses(knownAgents, currentAgentId)
     .filter((entry) => entry.acpAgent?.availability === 'ready' || entry.model === currentAgentId)
     .map((entry) => `${entry.model}\u0000${agentDisplayName(entry.model, entry.displayName)}`)
     .join('\u0001');
@@ -73,7 +71,8 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
       const [id, name] = entry.split('\u0000') as [string, string];
       return { id, name: name || id };
     }) : [];
-    if (!threadId || !currentAgentId || agents.length < 2) return { facts };
+    if (!threadId || !currentAgentId || (agents.length < 2 && !['codex', 'claude'].includes(currentAgentId))) return { facts };
+    if (!agents.some(({ id }) => id === currentAgentId)) agents.unshift({ id: currentAgentId, name: agentDisplayName(currentAgentId) });
     const base = `api/threads/${encodeURIComponent(threadId)}/harness`;
     const loadModels = (agentId: string) => {
       const key = `${deviceId ?? 'local'}\u0000${agentId}`;
@@ -103,7 +102,10 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
             // Release waits for the interrupted turn to settle before the harness changes.
             await deviceRequest(deviceId, `api/threads/${encodeURIComponent(threadId)}/release`, { method: 'POST', body: JSON.stringify({ interrupt: true }) });
           }
-          const switched = await deviceRequest<ThreadDto>(deviceId, `${base}/switch`, {
+          const switched = agentId === currentAgentId ? await deviceRequest<ThreadDto>(deviceId, `api/threads/${encodeURIComponent(threadId)}/settings`, {
+            method: 'PATCH',
+            body: JSON.stringify({ model, reasoningEffort }),
+          }) : await deviceRequest<ThreadDto>(deviceId, `${base}/switch`, {
             method: 'POST',
             body: JSON.stringify(target(agentId, model, reasoningEffort)),
           });

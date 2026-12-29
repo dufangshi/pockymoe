@@ -5,7 +5,10 @@ use std::borrow::Cow;
 /// DSH uses an ACP provider/model tuple as its selectable ID. Reporting and
 /// shared metadata use the model component; never change the selectable ID.
 pub fn model_id(raw: &str) -> Cow<'_, str> {
-    if let Some(rest) = raw.strip_prefix("pmroute-") {
+    if let Some(rest) = raw
+        .strip_prefix("pmroute-")
+        .or_else(|| raw.strip_prefix("pmthread-"))
+    {
         if let Some(id) = rest.get(36..).and_then(|tail| tail.strip_prefix('-')) {
             return Cow::Borrowed(id);
         }
@@ -367,6 +370,14 @@ pub fn apply_overrides(catalog: &mut Value, overrides: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thread_and_group_sources_share_model_rates() {
+        for prefix in ["pmthread", "pmroute"] {
+            let routed = format!("{prefix}-332d488f-e81e-4dff-a521-128965010789-gpt-5.4");
+            assert_eq!(model_id(&routed), "gpt-5.4");
+        }
+    }
+
     #[test]
     fn dsh_tuple_and_effort_suffix_match_reference_model_without_corrupting_exact_ids() {
         let mut catalog = json!({"models":{

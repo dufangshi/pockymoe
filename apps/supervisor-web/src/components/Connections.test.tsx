@@ -103,6 +103,49 @@ beforeEach(() => {
   vi.mocked(request).mockReset();
 });
 
+it('saves several sources beside native sign-in without applying to the device', async () => {
+  server(({ method }) => method === 'GET' ? catalog([local(), local({ id: 'lab', name: 'Lab', revision: 'r2' })], {
+    threadSources: { codex: { work: 'r1' } },
+    native: { codex: { available: true, active: true, kind: 'oauth' } },
+  }) : { ok: true });
+  renderPage();
+  const row = within(await harnessRow('Codex'));
+  const tiles = within(row.getByRole('group', { name: 'Thread upstreams' }));
+  expect(tiles.getByText('Account sign-in')).toBeVisible();
+  expect(tiles.queryByRole('button', { name: /Remove Account sign-in/ })).toBeNull();
+  expect(tiles.getByRole('button', { name: 'Remove Work API from thread upstreams' })).toBeVisible();
+  expect(tiles.getByRole('button', { name: 'Save upstreams' })).toBeDisabled();
+  changeControl(tiles.getByRole('combobox', { name: 'Add upstream' }), { target: { value: 'lab' } });
+  expect(tiles.getByText('Lab')).toBeVisible();
+  expect(tiles.queryByRole('combobox')).toBeNull();
+  fireEvent.click(row.getByRole('button', { name: 'Save upstreams' }));
+  await waitFor(() => expect(calls.filter((call) => call.method !== 'GET')).toEqual([
+    expect.objectContaining({ method: 'PUT', path: expect.stringMatching(/thread-sources\/codex$/), body: { previous: { work: 'r1' }, sources: { work: 'r1', lab: 'r2' } } }),
+  ]));
+});
+
+it('removes only a thread tile and preserves the pinned revision on undo', async () => {
+  server(({ method }) => method === 'GET' ? catalog([local({ revision: 'r2' }), local({ id: 'empty', name: 'Empty', model: '' })], {
+    threadSources: { codex: { work: 'r1' } },
+  }) : { ok: true });
+  renderPage();
+  const row = within(await harnessRow('Codex'));
+  const remove = () => fireEvent.click(row.getByRole('button', { name: 'Remove Work API from thread upstreams' }));
+  const add = () => row.getByRole('combobox', { name: 'Add upstream' });
+  const save = row.getByRole('button', { name: 'Save upstreams' });
+  expect(selectOption(add(), { name: 'Empty' })).toBeDisabled();
+  remove();
+  expect(save).toBeEnabled();
+  changeControl(add(), { target: { value: 'work' } });
+  expect(save).toBeDisabled();
+  expect(row.getByRole('button', { name: 'Use latest revision' })).toBeVisible();
+  remove();
+  fireEvent.click(save);
+  await waitFor(() => expect(calls.filter((call) => call.method !== 'GET')).toEqual([
+    expect.objectContaining({ method: 'PUT', path: expect.stringMatching(/thread-sources\/codex$/), body: { previous: { work: 'r1' }, sources: {} } }),
+  ]));
+});
+
 it('previews inherited DSH settings on reapply without writing an image override', async () => {
   const model = 'deepseek-v4.1-flash-1214';
   const dshDefaults = { [model]: { acceptsImages: true, efforts: ['low', 'high', 'max'] } };
