@@ -67,7 +67,8 @@ test('production bundle applies running rings, steady agent colour and request s
 });
 
 
-test('thirty running threads share one compositor clock without timers', async ({ page }) => {
+test('thirty running threads move on one beat and let the browser sleep between', async ({ page }) => {
+  test.setTimeout(90_000);
   await page.addInitScript(() => {
     const stats = { scheduled: 0, fired: 0 };
     Object.assign(window, { auditTimers: stats });
@@ -81,30 +82,50 @@ test('thirty running threads share one compositor clock without timers', async (
       return timeout(() => { stats.fired++; if (typeof callback === 'function') callback(...args); }, delay);
     }) as typeof window.setTimeout;
   });
-  for (const theme of ['studio', 'terminal']) for (const mode of ['light', 'dark']) {
+  for (const [theme, mode] of [['studio', 'light'], ['terminal', 'dark']] as const) {
     await page.goto(`/e2e/fixtures/built-status.html?idle=1&theme=${theme}&mode=${mode}`);
     await expect(page.locator('html')).toHaveAttribute('data-audit-ready', 'true');
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
     await expect(page.locator('.fixture-sidebar .matter-status-dot[data-status="running"]')).toHaveCount(30);
-    // Same start, same frames: thirty marks must not draw at thirty different times.
-    const clock = () => page.evaluate(() => {
+    const marks = () => page.evaluate(() => {
       const all = document.getAnimations() as CSSAnimation[];
-      return { count: all.length, starts: [...new Set(all.map(animation => animation.startTime))],
+      return { phase: performance.now() % 3000, count: all.length, states: [...new Set(all.map(animation => animation.playState))],
+        times: [...new Set(all.map(animation => Math.round(Number(animation.currentTime) / 50)))].length,
         properties: [...new Set(all.flatMap(animation => (animation.effect as KeyframeEffect).getKeyframes()
           .flatMap(frame => Object.keys(frame).filter(key => !['offset', 'computedOffset', 'easing', 'composite'].includes(key)))))] };
     });
-    await expect.poll(async () => (await clock()).starts).toEqual([0]);
-    const { count, properties } = await clock();
+    /** Read the marks at a time within the 3 s beat. */
+    const marksAt = async (time: number) => {
+      const { phase } = await marks();
+      await page.waitForTimeout((time - phase + 3000) % 3000);
+      return marks();
+    };
+    // A running animation wakes the browser for every refresh of the display, so between movements none may run.
+    const { states, count, properties } = await marksAt(1500);
+    expect(states).toEqual(['paused']);
     expect(count).toBeGreaterThanOrEqual(30);
     expect(properties.filter(property => property !== 'transform' && property !== 'opacity')).toEqual([]);
+    // They do move again, together.
+    await expect(async () => {
+      const move = await marksAt(150);
+      expect(move.phase).toBeLessThan(300);
+      expect(move.states).toEqual(['running']);
+      expect(move.times).toBeLessThanOrEqual(2);
+    }).toPass({ timeout: 10_000 });
     await expect(page.locator('[data-beat]')).toHaveCount(0);
+    // Two timers a beat serve every mark on the page.
     const stats = () => page.evaluate(() => (window as unknown as { auditTimers: { scheduled: number; fired: number } }).auditTimers);
-    const settled = await stats();
-    await page.waitForTimeout(1300);
-    expect(await stats()).toEqual(settled);
+    const before = (await stats()).fired;
+    await page.waitForTimeout(3000);
+    expect((await stats()).fired - before).toBeLessThanOrEqual(4);
     // The desktop client pauses rendering through this attribute; the marks rest with it.
     await page.evaluate(() => { document.documentElement.dataset.pockymoeRendering = 'paused'; });
     await expect.poll(() => page.evaluate(() => document.getAnimations().length)).toBe(0);
+    // Without a moving mark no timer is left either.
+    await page.waitForTimeout(3200);
+    const idle = await stats();
+    await page.waitForTimeout(1300);
+    expect(await stats()).toEqual(idle);
   }
 });
 

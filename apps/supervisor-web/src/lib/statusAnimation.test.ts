@@ -35,7 +35,7 @@ it('allows infinite animations only in the explicit request/loading list', () =>
     }
     // A status motion comes from the shared sheet and is never redefined or renamed elsewhere.
     if (!file.endsWith('/status-motion.css') && /(?:--status-motion-[\w-]+|@keyframes\s+status-[\w-]+)\s*[:{]/.test(source)) unexpected.push(`${file}: redefines a status motion`);
-    for (const match of source.matchAll(/var\(--status-motion-([\w-]+)/g)) if (!['turn', 'breathe', 'flip', 'blink'].includes(match[1]!)) unexpected.push(`${file}: unknown status motion ${match[1]}`);
+    for (const match of source.matchAll(/var\(--status-motion-([\w-]+)/g)) if (!['turn', 'breathe', 'wave', 'flip', 'blink'].includes(match[1]!)) unexpected.push(`${file}: unknown status motion ${match[1]}`);
     if (/data-beat|installStatusBeat|STATUS_BEAT_MS/.test(source)) unexpected.push(`${file}: removed status clock`);
     if (/iterations\s*:\s*Infinity/.test(source)) unexpected.push(`${file}: perpetual Web Animation`);
   }
