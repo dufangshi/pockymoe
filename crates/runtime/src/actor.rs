@@ -723,6 +723,12 @@ pub trait AgentRuntime: Send + Sync {
         allow: bool,
         answer: Option<&str>,
     ) -> Result<()>;
+    /// The owner allows what the harness's automatic review refused: `review` is
+    /// the `extra.autoReview` of the refused row. The action then runs once
+    /// without another refusal when the agent tries it again.
+    async fn allow_refused(&self, _session_id: &str, _review: &serde_json::Value) -> Result<()> {
+        anyhow::bail!("this harness cannot run an action its automatic review refused")
+    }
     async fn pending_requests(&self, _thread_id: &str) -> Vec<ThreadActionRequestDto> {
         Vec::new()
     }

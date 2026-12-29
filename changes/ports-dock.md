@@ -1,1 +1,0 @@
-Changed: **Port mappings** opens beside the thread from the computer toolbar or from More actions on a phone. The badge counts enabled mappings. On older devices the panel explains how to enable health checks and guest links and takes you to the device update settings.

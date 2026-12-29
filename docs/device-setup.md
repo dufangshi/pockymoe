@@ -397,10 +397,11 @@ section links fall back to the first section. The composer's model key selects
 model and effort. Model menu → Harness settings retains harness plugins and the
 DSH panel, including on Treer scoped surfaces. New threads get full access. The
 composer's permission key changes that at any time, also during a turn, and the
-new-thread form can start one thread with **Ask first**; neither choice becomes a
-default. Over the API, creation takes `approvalMode` (`yolo` or `guarded`) and
-`PATCH /api/threads/{id}/settings` takes `sandboxMode` (`danger-full-access`,
-`workspace-write` or `read-only`). For Claude full access is its
+new-thread form can start one thread with **Ask first**, or with
+[**Auto-approve**](auto-approval.md) where the agent supports it; neither choice
+becomes a default. Over the API, creation takes `approvalMode` (`yolo`, `auto` or
+`guarded`) and `PATCH /api/threads/{id}/settings` takes `sandboxMode`
+(`danger-full-access`, `workspace-write` or `read-only`) or `approvalMode: "auto"`. For Claude full access is its
 `bypassPermissions` mode, not its own `auto` default; where Claude does not offer
 bypass (root without a sandbox, or disabled in its settings), the thread keeps
 Claude's mode and Pockymoe still approves each request. The thread menu has no

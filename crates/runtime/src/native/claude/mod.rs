@@ -10,6 +10,8 @@ mod replay_tests;
 mod tests;
 mod transport;
 
+pub(crate) use permissions::{judged as judged_refusal, refusal_reason};
+
 use crate::actor::*;
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
@@ -34,6 +36,8 @@ struct Session {
     raw: String,
     cwd: String,
     settings: Mutex<SessionSettings>,
+    /// The settings' model, readable without waiting for a settings change.
+    model: std::sync::Mutex<Option<String>>,
     operation: Mutex<()>,
     active: Mutex<Option<(String, String)>>,
     /// Session-level CLI state (tasks, idle bookends), fed every frame.
@@ -49,8 +53,15 @@ struct Session {
     /// Claude's current permission mode as the CLI last reported or accepted
     /// it; a plan approval moves it without us, so each turn re-asserts ours.
     mode: std::sync::Mutex<String>,
-    /// The account offers Claude's `auto` mode.
-    auto_mode: bool,
+    /// The models Claude's `auto` mode works with, by every name Claude gives them.
+    auto_models: Vec<String>,
+    /// Claude refused `auto` for the current model, or cannot check actions in
+    /// this session; it then asks the owner (never a wider mode).
+    auto_unavailable: std::sync::Mutex<Option<String>>,
+    /// Ask the owner for the rest of the turn: a check ended without a verdict.
+    asking: AtomicBool,
+    /// Actions the owner allowed after the check refused them.
+    grants: crate::auto_review::Grants,
     /// A mode the owner chose on a card for this session (Claude's suggested
     /// "allow all edits", or a plan approval's mode); kept until the product
     /// policy changes, so the next turn does not undo the owner's choice.
@@ -80,20 +91,46 @@ impl Session {
             }
         }
     }
-    /// Put Claude in the product policy's mode if it drifted.
-    async fn assert_mode(&self, settings: &SessionSettings) -> Result<()> {
+    /// Claude's `auto` mode works with this model, as far as Claude has said.
+    fn reviews(&self, model: Option<&str>) -> bool {
+        self.auto_unavailable.lock().unwrap().is_none() && offers_auto(&self.auto_models, model)
+    }
+    /// The mode Claude should be in now.
+    fn desired_mode(&self, settings: &SessionSettings) -> String {
         let product = permission_mode(settings);
-        let owner = self.owner_mode.lock().unwrap().clone();
-        let desired = match owner {
+        let mode = match self.owner_mode.lock().unwrap().clone() {
             Some(mode) if product == "default" => mode,
             _ => product.to_owned(),
         };
+        if mode == AUTO
+            && (self.asking.load(Ordering::SeqCst)
+                || !self.grants.is_empty()
+                || !self.reviews(settings.model.as_deref()))
+        {
+            return "default".into();
+        }
+        mode
+    }
+    /// Put Claude in the product policy's mode if it drifted.
+    async fn assert_mode(&self, settings: &SessionSettings) -> Result<()> {
+        let desired = self.desired_mode(settings);
         if *self.mode.lock().unwrap() == desired {
             return Ok(());
         }
-        self.process
+        let set = self
+            .process
             .request(json!({"subtype":"set_permission_mode","mode":desired}))
-            .await?;
+            .await;
+        if let (AUTO, Err(error)) = (desired.as_str(), &set) {
+            // Claude will not check this model's actions: ask the owner.
+            *self.auto_unavailable.lock().unwrap() = Some(error.to_string());
+            self.process
+                .request(json!({"subtype":"set_permission_mode","mode":"default"}))
+                .await?;
+            *self.mode.lock().unwrap() = "default".into();
+            return Ok(());
+        }
+        set?;
         *self.mode.lock().unwrap() = desired;
         Ok(())
     }
@@ -119,6 +156,8 @@ pub struct ClaudeRuntime {
     upstream_directory: Option<PathBuf>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     pending: Mutex<HashMap<String, Permission>>,
+    /// Automatic checks that ended without a verdict, for the owner to decide.
+    unchecked: crate::auto_review::Cards,
     lifecycle: broadcast::Sender<SessionLifecycle>,
     /// The latest slash commands and account features Claude reported, for
     /// capabilities and the toolbox before a session is loaded.
@@ -129,6 +168,7 @@ pub struct ClaudeRuntime {
 struct Features {
     commands: Vec<crate::acp::NegotiatedCommand>,
     fast: bool,
+    auto_models: Vec<String>,
 }
 impl ClaudeRuntime {
     pub fn new(acp: SharedRuntime, command: String, upstream_directory: Option<PathBuf>) -> Self {
@@ -138,6 +178,7 @@ impl ClaudeRuntime {
             upstream_directory,
             sessions: Default::default(),
             pending: Default::default(),
+            unchecked: Default::default(),
             lifecycle: broadcast::channel(128).0,
             features: Default::default(),
             inspection: Default::default(),
@@ -187,7 +228,7 @@ impl ClaudeRuntime {
         if can_bypass {
             args.push("--allow-dangerously-skip-permissions".into());
         }
-        args.extend(["--permission-mode".into(), permission_mode(settings).into()]);
+        args.extend(["--permission-mode".into(), launch_mode(settings).into()]);
         if let Some(model) = settings
             .model
             .as_ref()
@@ -254,23 +295,22 @@ impl ClaudeRuntime {
         );
         let (args, configured_mcp, clean) = self.launch_args(id, &settings, resume, fork_at)?;
         let process = Process::spawn(&self.command, cwd, &args, clean).await?;
-        let init = match process.request(json!({"subtype":"initialize","hooks":{},"sdkMcpServers":[],"agents":{},"forwardSubagentText":false})).await {
+        let init = match process.request(json!({"subtype":"initialize","hooks":{},"sdkMcpServers":[],"agents":{},"forwardSubagentText":false,"askWhenAutoModeCannotCheck":true})).await {
             Ok(init) => init,
             Err(e) => { process.stop().await; return Err(e); }
         };
         let spawned_mode = init["current_permission_mode"]
             .as_str()
-            .unwrap_or(permission_mode(&settings))
+            .unwrap_or(launch_mode(&settings))
             .to_owned();
-        let auto_mode = init["models"]
-            .as_array()
-            .is_some_and(|models| models.iter().any(|m| m["supportsAutoMode"] == true));
+        let auto_models = auto_models(&init["models"]);
         let commands = crate::acp::parse_commands(&init["commands"]);
         *self.features.lock().unwrap() = Features {
             commands: commands.clone(),
             fast: init["models"]
                 .as_array()
                 .is_some_and(|models| models.iter().any(|m| m["supportsFastMode"] == true)),
+            auto_models: auto_models.clone(),
         };
         let intent = load_intent();
         let now = chrono::Utc::now();
@@ -307,6 +347,7 @@ impl ClaudeRuntime {
                 process,
                 raw: raw_id(id)?.into(),
                 cwd: cwd.into(),
+                model: std::sync::Mutex::new(settings.model.clone()),
                 settings: Mutex::new(settings),
                 operation: Mutex::new(()),
                 active: Mutex::new(None),
@@ -315,7 +356,10 @@ impl ClaudeRuntime {
                 interrupting: AtomicBool::new(false),
                 window: Default::default(),
                 mode: std::sync::Mutex::new(spawned_mode),
-                auto_mode,
+                auto_models,
+                auto_unavailable: Default::default(),
+                asking: AtomicBool::new(false),
+                grants: Default::default(),
                 owner_mode: Default::default(),
                 commands: std::sync::Mutex::new(commands.clone()),
                 fast: Default::default(),
@@ -573,6 +617,69 @@ impl ClaudeRuntime {
         });
         Ok(())
     }
+    /// Claude's check refused a call without asking anyone. Judged too risky, it
+    /// stays refused and the row says why; without a verdict the owner decides,
+    /// and is asked for the rest of the turn.
+    async fn refused(
+        &self,
+        s: &Arc<Session>,
+        input: &StartTurnInput,
+        bus: &EventBus,
+        mapper: &mut mapping::Mapper,
+        refused: permissions::Refused,
+    ) {
+        let row = mapper
+            .inner
+            .auto_review(&refused.item, refused.record.clone(), None);
+        crate::acp::runtime::emit_mapped(bus, &input.thread_id, &input.turn_id, row, input.hidden);
+        if refused.judged {
+            return;
+        }
+        let turned_off = {
+            let mut owner = s.owner_mode.lock().unwrap();
+            let auto = owner.as_deref() == Some(AUTO);
+            if auto {
+                owner.take();
+            }
+            auto
+        };
+        s.asking.store(true, Ordering::SeqCst);
+        let settings = s.settings.lock().await.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.assert_mode(&settings)).await;
+        if turned_off {
+            // Auto was chosen on a plan's card, for this session only.
+            let notice = mapper.notice(
+                "warning",
+                "Auto mode is off: Claude will ask you",
+                "Claude's automatic check gave no verdict, so this session asks you again.",
+            );
+            crate::acp::runtime::emit_mapped(
+                bus,
+                &input.thread_id,
+                &input.turn_id,
+                notice,
+                input.hidden,
+            );
+        }
+        if input.hidden {
+            return;
+        }
+        let session = input.provider_session_id.as_str();
+        self.unchecked.replaced(session, &refused.action);
+        self.unchecked.open(
+            session,
+            &input.thread_id,
+            refused.action,
+            crate::auto_review::request(
+                &input.turn_id,
+                &refused.item,
+                &refused.title,
+                refused.operation,
+                refused.record["reason"].as_str(),
+            ),
+            bus,
+        );
+    }
     async fn control(
         &self,
         session_id: &str,
@@ -598,7 +705,8 @@ impl ClaudeRuntime {
         let tool = request["tool_name"].as_str().unwrap_or("Tool");
         let settings = session.settings.lock().await.clone();
         let id = format!("claude-native:{}", uuid::Uuid::new_v4());
-        let choices = permissions::choices(tool, request, session.auto_mode);
+        let auto = session.reviews(settings.model.as_deref());
+        let choices = permissions::choices(tool, request, auto);
         let ask = tool == "AskUserQuestion";
         let (title, description, questions) = if ask {
             (
@@ -666,6 +774,15 @@ impl ClaudeRuntime {
         if policy(&settings).auto_approve() && !interactive {
             return self.resolve(permission, true, None).await;
         }
+        if !interactive {
+            let action = permissions::action(tool, &request["input"]);
+            self.unchecked.replaced(session_id, &action);
+            // The owner allowed exactly this after an automatic refusal.
+            if session.grants.take(&action) {
+                self.resolve(permission, true, None).await?;
+                return session.assert_mode(&settings).await;
+            }
+        }
         self.pending.lock().await.insert(id, permission);
         bus.emit(ThreadEventEnvelope {
             event_type: "thread.request.created".into(),
@@ -698,18 +815,49 @@ fn policy(settings: &SessionSettings) -> crate::acp::ProductSessionPolicy {
 /// Claude's permission mode for the product policy. Full access wins over
 /// plan; plan and read-only refuse writes. Guarded work runs in Claude's
 /// `default` mode: everything Claude's own rules do not allow asks the owner
-/// through `can_use_tool`. Claude's `auto` mode would let its classifier answer
-/// instead, and when the classifier has no verdict Claude refuses the call
-/// without asking anyone ("Claude Code doesn't ask for approval in its place").
+/// through `can_use_tool`. Automatic approval runs in Claude's `auto` mode, whose
+/// classifier answers instead (docs/auto-approval.md).
 fn permission_mode(settings: &SessionSettings) -> &'static str {
     let policy = policy(settings);
     if policy.allows_writes_outside_workspace() {
         "bypassPermissions"
     } else if policy.rejects_writes() {
         "plan"
+    } else if policy.auto_review() {
+        AUTO
     } else {
         "default"
     }
+}
+/// The mode a process starts in. `auto` is set afterwards, once Claude has said
+/// whether the model has it.
+fn launch_mode(settings: &SessionSettings) -> &'static str {
+    match permission_mode(settings) {
+        AUTO => "default",
+        mode => mode,
+    }
+}
+/// Claude's notice that `auto` cannot check anything through this connection.
+const NO_SERVER_CHECK: &str = "auto_mode_no_server_check";
+/// Claude's mode in which its classifier answers approvals.
+const AUTO: &str = "auto";
+
+/// Every name of the models that have `auto`: the option's value and the model
+/// it stands for.
+fn auto_models(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["supportsAutoMode"] == true)
+        .flat_map(|model| [model["value"].as_str(), model["resolvedModel"].as_str()])
+        .flatten()
+        .map(str::to_owned)
+        .collect()
+}
+fn offers_auto(models: &[String], model: Option<&str>) -> bool {
+    let model = model.filter(|m| !m.is_empty()).unwrap_or("default");
+    models.iter().any(|name| name == model)
 }
 fn parse_models(value: &Value) -> Vec<ModelOptionDto> {
     value
@@ -744,6 +892,7 @@ fn parse_models(value: &Value) -> Vec<ModelOptionDto> {
                     .map(|e| e.reasoning_effort.clone()),
                 input: vec![],
                 context_window: None,
+                auto_approval: Some(m["supportsAutoMode"] == true),
                 selection_kind: None,
                 acp_agent: None,
             })
@@ -823,12 +972,30 @@ impl AgentRuntime for ClaudeRuntime {
     async fn list_agents(&self) -> Result<Vec<ModelOptionDto>> {
         self.acp.list_agents().await
     }
+    /// A session Claude refused its automatic check offers it with no model.
+    async fn session_models(
+        &self,
+        agent_id: Option<&str>,
+        session_id: &str,
+        cwd: Option<&str>,
+    ) -> Result<Vec<ModelOptionDto>> {
+        let mut models = self.list_models(agent_id, cwd).await?;
+        let refused = self
+            .session(session_id)
+            .await
+            .is_ok_and(|s| s.auto_unavailable.lock().unwrap().is_some());
+        for model in models.iter_mut().filter(|_| refused) {
+            model.auto_approval = Some(false);
+        }
+        Ok(models)
+    }
     async fn list_models(
         &self,
         _agent_id: Option<&str>,
         cwd: Option<&str>,
     ) -> Result<Vec<ModelOptionDto>> {
         let native = self.native_models(cwd).await?;
+        let auto = self.features.lock().unwrap().auto_models.clone();
         // A saved upstream connection names the models, as on ACP; Claude's own
         // list supplies efforts for the ones it knows.
         if let Some(directory) = self.upstream_directory.clone() {
@@ -839,7 +1006,15 @@ impl AgentRuntime for ClaudeRuntime {
             {
                 return Ok(models
                     .iter()
-                    .map(|m| m.option(&profile, native.iter().find(|n| n.model == m.id)))
+                    .map(|m| {
+                        let mut option =
+                            m.option(&profile, native.iter().find(|n| n.model == m.id));
+                        // Claude's own list may name the same model another way.
+                        if option.auto_approval.is_none() && offers_auto(&auto, Some(&m.id)) {
+                            option.auto_approval = Some(true);
+                        }
+                        option
+                    })
                     .collect());
             }
         }
@@ -860,10 +1035,15 @@ impl AgentRuntime for ClaudeRuntime {
             .ok()
             .and_then(|sessions| sessions.get(session_id).cloned());
         match session {
-            Some(s) => caps(
-                &s.commands.lock().unwrap(),
-                self.features.lock().unwrap().fast,
-            ),
+            Some(s) => {
+                let mut caps = caps(
+                    &s.commands.lock().unwrap(),
+                    self.features.lock().unwrap().fast,
+                );
+                let model = s.model.lock().unwrap().clone();
+                caps.controls.auto_approval = s.reviews(model.as_deref());
+                caps
+            }
             None => self.negotiated_caps(agent),
         }
     }
@@ -960,6 +1140,9 @@ impl AgentRuntime for ClaudeRuntime {
                     .request(json!({"subtype":"set_model","model":model}))
                     .await?;
                 current.model = Some(model.clone());
+                *s.model.lock().unwrap() = Some(model.clone());
+                // Another model may have what the last one did not.
+                s.auto_unavailable.lock().unwrap().take();
             }
         }
         if let Some(effort) = &settings.effort {
@@ -1018,6 +1201,7 @@ impl AgentRuntime for ClaudeRuntime {
             s.process.alive.load(Ordering::SeqCst),
             "Claude process exited; resume the session before sending again"
         );
+        s.asking.store(false, Ordering::SeqCst);
         self.apply_session_settings(
             &input.provider_session_id,
             SessionSettings {
@@ -1076,13 +1260,37 @@ impl AgentRuntime for ClaudeRuntime {
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         *s.sink.lock().unwrap() = Some(tx);
         let mut waiting_shown = false;
+        let settings = s.settings.lock().await.clone();
+        if permission_mode(&settings) == AUTO && !s.reviews(settings.model.as_deref()) {
+            let notice = mapper.notice(
+                "warning",
+                "Automatic approval is not available",
+                "Claude cannot check actions itself with this model, so it asks you.",
+            );
+            crate::acp::runtime::emit_mapped(
+                &bus,
+                &input.thread_id,
+                &input.turn_id,
+                notice,
+                input.hidden,
+            );
+        }
+        // Claude is done, but a check without a verdict still waits for the owner.
+        let mut held = false;
         let outcome: Result<bool> = async {
             s.process.write(json!({"type":"user","uuid":prompt_id,"session_id":s.raw,"parent_tool_use_id":null,"message":{"role":"user","content":blocks}})).await?;
             if !input.hidden { s.context_delivered.store(true,Ordering::SeqCst); }
             let mut stopping: Option<tokio::time::Instant> = None;
             loop {
                 let message = tokio::select! {
-                    _ = cancel.cancelled(), if stopping.is_none() => {
+                    _ = cancel.cancelled(), if stopping.is_none() && held => return Ok(true),
+                    _ = self.unchecked.answered(&input.provider_session_id), if held => {
+                        // An allowed action's message may already run again.
+                        if s.completion.lock().unwrap().complete() { return Ok(false); }
+                        held = false;
+                        continue;
+                    }
+                    _ = cancel.cancelled(), if stopping.is_none() && !held => {
                         // Stop the turn, keep the process: Claude settles the
                         // interrupted prompt with a result and returns to idle.
                         s.interrupting.store(true, Ordering::SeqCst);
@@ -1131,14 +1339,10 @@ impl AgentRuntime for ClaudeRuntime {
                         }
                     }
                 }
-                if message["type"]=="system" && message["subtype"]=="permission_denied" && message["decision_reason_type"]=="classifier" && *s.mode.lock().unwrap()=="auto" {
-                    // Auto mode refused a call without asking anyone (no verdict, or
-                    // judged unsafe). The owner chose auto on a card; from here on the
-                    // owner is asked again, so Claude neither fails silently nor loops.
-                    s.owner_mode.lock().unwrap().take();
-                    let settings = s.settings.lock().await.clone();
-                    let _ = tokio::time::timeout(Duration::from_secs(10), s.assert_mode(&settings)).await;
-                    crate::acp::runtime::emit_mapped(&bus,&input.thread_id,&input.turn_id,mapper.notice("warning","Auto mode is off: Claude will ask you","Claude's automatic check refused a call without a verdict, so this session asks you again."),input.hidden);
+                if message["type"]=="system" && message["subtype"]=="informational" && message.to_string().contains(NO_SERVER_CHECK) {
+                    // Every action asks the owner in this session: say so once
+                    // and stop offering the mode here.
+                    *s.auto_unavailable.lock().unwrap() = message["content"].as_str().map(str::to_owned).or(Some(String::new()));
                 }
                 if message["type"]=="rate_limit_event" {
                     // Live plan allowance from the API response itself; ACP drops it.
@@ -1155,7 +1359,12 @@ impl AgentRuntime for ClaudeRuntime {
                 }
                 mapper.set_bills(reader.as_ref().is_none_or(|r| !r.bills()));
                 if s.interrupting.load(Ordering::SeqCst) { mapper.set_stopping(); }
+                let refused = (message["type"]=="system" && message["subtype"]=="permission_denied" && message["decision_reason_type"]=="classifier")
+                    .then(|| permissions::refused(&input.turn_id, &message, mapper.call(message["tool_use_id"].as_str().unwrap_or("")))).flatten();
                 for mapped in mapper.apply(&message) { if let Some(agents)=&mapped.active_subagents { *s.subagents.lock().await=agents.clone(); } crate::acp::runtime::emit_mapped(&bus,&input.thread_id,&input.turn_id,mapped,input.hidden); }
+                if let Some(refused) = refused {
+                    self.refused(&s, &input, &bus, &mut mapper, refused).await;
+                }
                 let (complete, waiting, error) = {
                     let c = s.completion.lock().unwrap();
                     (c.complete(), c.waiting(), c.error().cloned())
@@ -1169,7 +1378,10 @@ impl AgentRuntime for ClaudeRuntime {
                 if complete {
                     if s.interrupting.load(Ordering::SeqCst) { return Ok(true); }
                     if let Some(error) = error { return Err(TurnResultError(result_error(&error)).into()); }
-                    return Ok(false);
+                    if !self.unchecked.waiting(&input.provider_session_id) { return Ok(false); }
+                    held = true;
+                } else {
+                    held = false;
                 }
             }
         }.await;
@@ -1191,6 +1403,8 @@ impl AgentRuntime for ClaudeRuntime {
             s.process.stop().await;
         }
         *s.active.lock().await = None;
+        self.unchecked.close_session(&input.provider_session_id);
+        s.grants.expire(&input.turn_id);
         s.subagents.lock().await.clear();
         let mut pending = self.pending.lock().await;
         let ids: Vec<_> = pending
@@ -1340,7 +1554,23 @@ impl AgentRuntime for ClaudeRuntime {
             })
             .unwrap_or(ExecutionState::Idle)
     }
+    async fn allow_refused(&self, id: &str, review: &Value) -> Result<()> {
+        let s = self.session(id).await?;
+        let action = review["allow"]["action"]
+            .as_str()
+            .context("This refusal cannot be overruled")?;
+        let turn = s.active.lock().await.as_ref().map(|(_, turn)| turn.clone());
+        s.grants.add(action.into(), turn);
+        // Claude's check would refuse it again: until the agent has run it,
+        // actions ask the owner, and this one is answered by their permission.
+        let settings = s.settings.lock().await.clone();
+        s.assert_mode(&settings).await
+    }
     async fn respond_permission(&self, id: &str, allow: bool, answer: Option<&str>) -> Result<()> {
+        // Allowing it is `allow_refused`; either answer takes the card away.
+        if self.unchecked.close(id) {
+            return Ok(());
+        }
         let p = self
             .pending
             .lock()
@@ -1356,6 +1586,7 @@ impl AgentRuntime for ClaudeRuntime {
             .values()
             .filter(|p| p.thread == thread)
             .map(|p| p.dto.clone())
+            .chain(self.unchecked.of_thread(thread))
             .collect()
     }
     async fn loaded_sessions(&self) -> Vec<LoadedSession> {

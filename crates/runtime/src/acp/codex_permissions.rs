@@ -19,7 +19,7 @@ pub(crate) fn native_policy(policy: &ProductSessionPolicy) -> Value {
     };
     json!({"sandbox":sandbox,"sandboxPolicy":sandbox_policy,
         "approvalPolicy":if policy.auto_approve() {"never"} else {"on-request"},
-        "approvalsReviewer":"user"})
+        "approvalsReviewer":if policy.auto_review() {"auto_review"} else {"user"}})
 }
 
 pub(crate) struct PermissionBridge {

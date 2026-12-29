@@ -1,0 +1,21 @@
+{"_dir": "in", "type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}}
+{"type": "control_response", "response": {"subtype": "success", "request_id": "init", "response": {"commands": [], "current_permission_mode": "default", "models": [{"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "supportedEffortLevels": ["low"], "supportsAutoMode": true}, {"value": "old", "resolvedModel": "claude-old", "displayName": "Old"}]}}}
+{"_dir": "in", "type": "user", "uuid": "p1", "message": {"role": "user", "content": [{"type": "text", "text": "go"}]}}
+{"type": "system", "subtype": "session_state_changed", "state": "running"}
+{"type": "assistant", "uuid": "a1", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make", "description": "Do it"}}], "usage": {"input_tokens": 5, "output_tokens": 2}}}
+{"type": "system", "subtype": "permission_denied", "tool_name": "Bash", "tool_use_id": "t1", "decision_reason_type": "classifier", "decision_reason": "Auto mode could not evaluate this action and is blocking it for safety", "message": "Auto mode could not evaluate this action and is blocking it for safety. This is not a judgment that the action is unsafe."}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Auto mode could not evaluate this action and is blocking it for safety. This is not a judgment that the action is unsafe."}]}}
+{"_dir": "in", "type": "control_request", "request_id": "ask", "request": {"subtype": "set_permission_mode"}}
+{"type": "control_response", "response": {"subtype": "success", "request_id": "ask", "response": {"mode": "default"}}}
+{"type": "assistant", "uuid": "a2", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "No verdict."}], "usage": {"input_tokens": 5, "output_tokens": 2}}}
+{"type": "result", "subtype": "success", "is_error": true, "user_message_uuids": ["p1"], "modelUsage": {}, "errors": ["Auto mode could not check some actions Claude tried, so they did not run: Bash. To run them, try again or use another permission mode. [auto_mode_unchecked]"]}
+{"type": "system", "subtype": "session_state_changed", "state": "idle"}
+{"_dir": "in", "type": "user", "uuid": "p2", "message": {"role": "user", "content": [{"type": "text", "text": "go"}]}}
+{"type": "system", "subtype": "session_state_changed", "state": "running"}
+{"type": "assistant", "uuid": "a3", "message": {"id": "m3", "model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "make", "description": "Do it"}}], "usage": {"input_tokens": 5, "output_tokens": 2}}}
+{"type": "control_request", "request_id": "c3", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash", "input": {"command": "make", "description": "Again"}, "tool_use_id": "t3"}}
+{"_dir": "in", "type": "control_response", "response": {"subtype": "success", "request_id": "c3", "response": {}}}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t3", "content": "done"}]}}
+{"type": "assistant", "uuid": "a4", "message": {"id": "m4", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "Done."}], "usage": {"input_tokens": 5, "output_tokens": 2}}}
+{"type": "result", "subtype": "success", "is_error": false, "user_message_uuids": ["p2"], "modelUsage": {}}
+{"type": "system", "subtype": "session_state_changed", "state": "idle"}

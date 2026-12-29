@@ -454,6 +454,7 @@ impl HarnessAdapter for GeminiAdapter {
                     default_reasoning_effort: None,
                     input: vec![],
                     context_window: None,
+                    auto_approval: None,
                     selection_kind: Some("model".into()),
                     acp_agent: None,
                 })
@@ -619,6 +620,7 @@ fn cursor_model(model: &Value, index: usize) -> Option<ModelOptionDto> {
         default_reasoning_effort,
         input: vec![],
         context_window: None,
+        auto_approval: None,
         selection_kind: Some("model".into()),
         acp_agent: None,
     })

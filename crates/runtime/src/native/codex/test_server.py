@@ -5,6 +5,7 @@ def done():
     send({'method':'item/agentMessage/delta','params':{'threadId':'shared','itemId':'message','delta':'Hello'}})
     send({'method':'turn/completed','params':{'threadId':'shared','turn':{'id':'native-turn','status':'completed'}}})
 approval='command'
+reviewer=None
 startup_burst=False
 for line in sys.stdin:
     v=json.loads(line); m=v.get('method'); p=v.get('params',{}); result={}
@@ -34,6 +35,12 @@ for line in sys.stdin:
     if m=='review/start':
         assert p['target']=={'type':'baseBranch','branch':'main'} and p['delivery']=='inline', p
         result={'turn':{'id':'native-turn'},'reviewThreadId':'shared'}
+    if m=='experimentalFeature/list': result={'data':[{'name':'guardian_approval','enabled':True}],'nextCursor':None}
+    if m=='configRequirements/read': result={'requirements':None}
+    if m in ('thread/settings/update','turn/start','turn/settings/update') and 'approvalsReviewer' in p: reviewer=p['approvalsReviewer']
+    if m=='thread/approveGuardianDeniedAction':
+        assert p['event']['action']['source']=='unified_exec' and p['event']['risk_level']=='high', p
+        approved=True
     if m=='mcpServerStatus/list':
         result={'data':[{'name':'docs','runtimeStatus':'connected','authStatus':'unsupported','tools':{'search':{}}}],'nextCursor':None}
     send({'id':v['id'],'result':result})
@@ -50,6 +57,22 @@ for line in sys.stdin:
             send({'method':'item/agentMessage/delta','params':{'threadId':'shared','itemId':'impl','delta':'Implemented'}})
             send({'method':'turn/completed','params':{'threadId':'shared','turn':{'id':'native-turn','status':'completed'}}})
             continue
+        if text.startswith('review '):
+            # The reviewer looks at one escalated command.
+            kind=text.split()[1]
+            assert reviewer==('user' if kind=='granted' else 'auto_review'), (text, reviewer)
+            action={'type':'command','source':'unifiedExec','command':"/bin/bash -lc 'make'",'cwd':'/w'}
+            item={'id':'c1','type':'commandExecution','command':action['command'],'cwd':'/w','status':'inProgress','commandActions':[]}
+            send({'method':'item/started','params':{'threadId':'shared','item':item}})
+            if kind=='granted':
+                send({'id':900,'method':'item/commandExecution/requestApproval','params':{'threadId':'shared','itemId':'c1','command':action['command'],'cwd':'/w'}})
+                continue
+            review={'approved':{'status':'approved','riskLevel':'low','rationale':'Harmless.'},'denied':{'status':'denied','riskLevel':'high','rationale':'Too risky.'},
+                    'noverdict':{'status':'denied','riskLevel':None,'rationale':'Automatic approval review failed: no answer'}}[kind]
+            send({'method':'item/autoApprovalReview/completed','params':{'threadId':'shared','turnId':'native-turn','reviewId':'r1','targetItemId':'c1','startedAtMs':1,'completedAtMs':2,'decisionSource':'agent','review':review,'action':action}})
+            send({'method':'guardianWarning','params':{'threadId':'shared','message':'Automatic approval review approved: Harmless.'}})
+            send({'method':'item/completed','params':{'threadId':'shared','item':{**item,'status':'completed' if kind=='approved' else 'declined'}}})
+            done(); continue
         if text=='approval':send({'id':900,'method':'item/commandExecution/requestApproval','params':{'threadId':'shared','command':'echo hello','reason':'test'}})
         elif text=='approval-permissions':
             approval='permissions'
@@ -88,7 +111,7 @@ for line in sys.stdin:
         send({'method':'item/completed','params':{'threadId':'shared','item':{'id':'rv','type':'exitedReviewMode','review':'No issues found.'}}})
         send({'method':'turn/completed','params':{'threadId':'shared','turn':{'id':'native-turn','status':'completed'}}})
     if m=='turn/settings/update':
-        assert p['turnId']=='native-turn' and p['model']=='live-model' and 'effort' not in p, p
+        assert 'approvalsReviewer' in p or p['turnId']=='native-turn' and p.get('model')=='live-model' and 'effort' not in p, p
     if m=='turn/steer': done()
     if m=='turn/interrupt':
         assert p['turnId']=='native-turn'

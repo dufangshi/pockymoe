@@ -103,6 +103,7 @@ impl DiscoveredModel {
             default_reasoning_effort: default,
             input: self.input.clone(),
             context_window: self.context_window,
+            auto_approval: fallback.and_then(|m| m.auto_approval),
             selection_kind: Some("model".into()),
             acp_agent: None,
         }

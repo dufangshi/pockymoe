@@ -112,7 +112,8 @@ session, allow commands with the same prefix from now on, allow or block a
 network host, decline and continue, or decline and stop the turn; permission
 requests can be granted for the turn, for the turn with strict review, or for
 the session. Guarded escalations always ask the user (the approval reviewer is
-the user, never Codex's own reviewer). A request has no time limit: its card
+the user); only the [automatic approval](auto-approval.md) mode uses Codex's own
+reviewer. A request has no time limit: its card
 closes when Codex settles the request itself or the turn ends, and a later answer
 gets `409`. Refusing can carry words (`{"allow": false, "message": "…"}` to
 `POST /api/threads/{id}/requests/{requestId}/respond`, offered where the request
@@ -138,7 +139,7 @@ filesystem and process APIs Pockymoe provides itself).
 
 On ACP, Codex keeps the same product guarantees: guarded selects codex-acp's
 `workspace-write` mode (the user reviews escalations; its `agent` mode is Codex's
-Auto review), Plan Mode sets codex-acp's `collaboration_mode` option, and when
+Auto review, used by [automatic approval](auto-approval.md)), Plan Mode sets codex-acp's `collaboration_mode` option, and when
 codex-acp leaves Plan Mode after an approved plan the thread follows it. The
 Codex bridge refuses codex-acp's ephemeral title threads, so ACP spends no model
 requests the transcript does not show (Pockymoe keeps its own titles).
@@ -225,11 +226,13 @@ reads and questions. Guarded work runs in Claude's `default` mode, on both
 protocols: whatever Claude's own permission rules do not allow asks the owner.
 Claude's `auto` mode is not used for guarded, because its classifier answers in
 the owner's place and, when it has no verdict, Claude refuses the call without
-asking anyone, which left plan approvals looping. Plan runs in `plan` and full
+asking anyone, which left plan approvals looping. It is used by
+[automatic approval](auto-approval.md), which asks the owner when there is no
+verdict. Plan runs in `plan` and full
 access in `bypassPermissions`. A session mode the owner picks on a card (allow
 all edits, or a plan approval's mode, including auto) stays for later turns
-until the product policy changes; if Claude's auto mode then refuses a call
-without asking, the session returns to asking the owner and says so. Approving
+until the product policy changes; if Claude's auto mode then has no verdict on a
+call, the session returns to asking the owner and says so. Approving
 a plan leaves the product's plan mode (`thread.collaboration.updated`), as native
 Codex and DSH do, so the next turn does not plan again.
 

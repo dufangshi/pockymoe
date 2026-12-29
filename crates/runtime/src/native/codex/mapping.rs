@@ -84,6 +84,13 @@ pub fn apply(mapper: &mut TurnMapper, event: &Value) -> Vec<MappedUpdate> {
                 .unwrap_or("Codex warning"),
             None,
         ),
+        "guardianWarning" => {
+            let message = p["message"].as_str().unwrap_or("").trim();
+            if message.is_empty() || super::reviews::repeats_a_review(message) {
+                return vec![];
+            }
+            notice("warning", message, None)
+        }
         "model/rerouted" => notice(
             "info",
             "Model rerouted",
@@ -204,7 +211,7 @@ pub fn apply(mapper: &mut TurnMapper, event: &Value) -> Vec<MappedUpdate> {
                 } else {
                     vec![]
                 };
-                json!({"sessionUpdate":if method.ends_with("completed"){"tool_call_update"}else{"tool_call"},"toolCallId":item["id"],"kind":tool,"name":item["tool"].as_str().unwrap_or(kind),"title":title,"status":if item["status"]=="failed" || item["success"]==false{"failed"}else if method.ends_with("completed"){"completed"}else{"in_progress"},"rawInput":item,"rawOutput":if kind=="commandExecution"{if method.ends_with("completed"){json!({"formatted_output":item["aggregatedOutput"],"exit_code":item["exitCode"]})}else{Value::Null}}else{item.clone()},"content":content})
+                json!({"sessionUpdate":if method.ends_with("completed"){"tool_call_update"}else{"tool_call"},"toolCallId":item["id"],"kind":tool,"name":item["tool"].as_str().unwrap_or(kind),"title":title,"status":status(item, method.ends_with("completed")),"rawInput":item,"rawOutput":if kind=="commandExecution"{if method.ends_with("completed"){json!({"formatted_output":item["aggregatedOutput"],"exit_code":item["exitCode"]})}else{Value::Null}}else{item.clone()},"content":content})
             }
         }
         "error" => {
@@ -305,7 +312,9 @@ fn command_report(item: &Value, completed: bool) -> Value {
             json!({"kind":"search","title":title})
         }
         _ => {
-            let mut terminal = json!({"kind":"execute","title":strip_shell_prefix(command),
+            // A command that never ran keeps its wrapper in the parsed action.
+            let command = strip_shell_prefix(command);
+            let mut terminal = json!({"kind":"execute","title":command,
                 "rawInput":{"command":command,"cwd":item["cwd"]},
                 "content":[{"type":"terminal","terminalId":item["id"]}]});
             if completed {
@@ -332,7 +341,7 @@ fn command_report(item: &Value, completed: bool) -> Value {
 }
 
 /// `bash -lc 'cmd'` → `cmd`, as codex-acp's `stripShellPrefix`.
-pub(super) fn strip_shell_prefix(command: &str) -> String {
+pub(crate) fn strip_shell_prefix(command: &str) -> String {
     let mut rest = command;
     let program_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
     let program = &rest[..program_end];
@@ -384,7 +393,8 @@ pub(super) fn strip_shell_prefix(command: &str) -> String {
 }
 
 fn status(item: &Value, completed: bool) -> &'static str {
-    if item["status"] == "failed" || item["success"] == false {
+    // `declined`: the owner or the automatic review refused it, so it never ran.
+    if item["status"] == "failed" || item["status"] == "declined" || item["success"] == false {
         "failed"
     } else if completed {
         "completed"
@@ -728,6 +738,14 @@ mod tests {
         assert_eq!(
             (run.kind.as_str(), run.text.as_str()),
             ("commandExecution", "sleep 30")
+        );
+        // Refused before it ran, as Codex 0.178 reports it.
+        let refused = row(
+            json!({"id":"d","type":"commandExecution","command":"/bin/bash -lc 'cp a b'","commandActions":[{"type":"unknown","command":"/bin/bash -lc 'cp a b'"}],"aggregatedOutput":null,"exitCode":null,"status":"declined","source":"agent"}),
+        );
+        assert_eq!(
+            (refused.text.as_str(), refused.status.as_deref()),
+            ("cp a b", Some("failed"))
         );
     }
 

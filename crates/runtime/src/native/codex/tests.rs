@@ -544,3 +544,84 @@ async fn codex_warnings_reach_the_native_transcript() {
     );
     r.release_session(&id).await.unwrap();
 }
+
+fn auto(id: &str, prompt: &str) -> StartTurnInput {
+    StartTurnInput {
+        approval_mode: Some("auto".into()),
+        sandbox_mode: Some("workspace-write".into()),
+        ..turn(id, prompt)
+    }
+}
+#[tokio::test]
+async fn automatic_reviews_mark_the_row_and_can_be_overruled() {
+    let (_dir, r) = runtime();
+    let id = r.start_session(input()).await.unwrap().provider_session_id;
+    let caps = r.session_negotiated_caps(Some("codex"), &id);
+    assert!(caps.controls.auto_approval);
+    let run = |prompt: &'static str| {
+        r.start_turn(auto(&id, prompt), EventBus::new(), CancellationToken::new())
+    };
+    let row = |items: Vec<ThreadHistoryItemDto>| {
+        // The reviewer's own warnings repeat the row and stay out.
+        assert!(!items.iter().any(|i| i.text.contains("Automatic approval")));
+        items.into_iter().find(|i| i.id == "c1").unwrap()
+    };
+    let approved = row(run("review approved").await.unwrap());
+    assert_eq!(approved.extra["autoReview"]["status"], "approved");
+    let denied = row(run("review denied").await.unwrap());
+    let review = &denied.extra["autoReview"];
+    assert_eq!(review["status"], "denied");
+    assert_eq!(review["reason"], "Too risky.");
+    r.allow_refused(&id, review).await.unwrap();
+    // Codex's own reviewer stays in charge of the retry.
+    run("review approved").await.unwrap();
+}
+#[tokio::test]
+async fn a_review_without_a_verdict_waits_for_the_owner() {
+    let (_dir, r) = runtime();
+    let id = r.start_session(input()).await.unwrap().provider_session_id;
+    let bus = EventBus::new();
+    let running = tokio::spawn({
+        let (r, id, bus) = (r.clone(), id.clone(), bus.clone());
+        async move {
+            r.start_turn(auto(&id, "review noverdict"), bus, CancellationToken::new())
+                .await
+        }
+    });
+    let card = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(card) = r.pending_requests("thread").await.pop() {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(card.title, "make");
+    assert_eq!(card.id, "review:turn:c1");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!running.is_finished(), "the turn waits for the owner");
+    let review = json!({"allow":{"action":reviews::command_action(&json!({"command":"/bin/bash -lc 'make'","cwd":"/w"}))}});
+    r.allow_refused(&id, &review).await.unwrap();
+    r.respond_permission(&card.id, true, None).await.unwrap();
+    let items = running.await.unwrap().unwrap();
+    let row = items.iter().find(|i| i.id == "c1").unwrap();
+    assert_eq!(row.extra["autoReview"]["status"], "unchecked");
+    // The next turn asks the owner, and the allowed command answers itself.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        r.start_turn(
+            auto(&id, "review granted"),
+            bus.clone(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the granted command must not ask again")
+    .unwrap();
+    // One use: the turn after that is reviewed automatically again.
+    r.start_turn(auto(&id, "review approved"), bus, CancellationToken::new())
+        .await
+        .unwrap();
+}

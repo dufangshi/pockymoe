@@ -50,6 +50,7 @@ import {
 } from '../lib/openingThread';
 import { useThreadDirectory } from './useThreadDirectory';
 import { useScopedState } from './useScopedState';
+import { settingsError, takeAutoApprovalNote } from '../lib/autoApproval';
 import { useOptimisticAttachmentPreviews } from './useOptimisticAttachmentPreviews';
 import { getInitialThreadFollowTail, ImageFallbackProvider, ImageRecoveryProvider, ImageDiagnosisProvider } from '@pockymoe/thread-ui';
 import { diagnoseChatImage } from '../lib/chatImageDiagnosis';
@@ -843,6 +844,9 @@ export function ThreadDetailPage() {
   const [deletingThread, setDeletingThread] = useState<ThreadDto | null>(null);
   const [deletingThreadBusy, setDeletingThreadBusy] = useState(false);
   const [error, setError] = useScopedState<string | null>(routeKey, null);
+  // The agent stopped reviewing approvals itself, so the thread asks first.
+  const [autoApprovalEnded, setAutoApprovalEnded] = useScopedState(routeKey, false);
+  useEffect(() => { if (takeAutoApprovalNote(id)) setAutoApprovalEnded(true); }, [id, setAutoApprovalEnded]);
   // The last send got no answer, so it may have arrived. Sending the same text
   // again carries the same id, which the Supervisor accepts only once.
   const [sendUnconfirmed, setSendUnconfirmed] = useScopedState(routeKey, false);
@@ -2564,6 +2568,7 @@ export function ThreadDetailPage() {
         quickAskRef.current.onEvent(event);
         return;
       }
+      if (event.type === 'thread.updated' && event.payload.autoApprovalUnavailable) setAutoApprovalEnded(true);
       if (CAPABILITY_EVENT_TYPES.has(event.type) && !isPendingSteerUpdate(event)) {
         capabilityRefreshRef.current.request();
       }
@@ -3895,6 +3900,7 @@ export function ThreadDetailPage() {
     fastMode?: boolean;
     collaborationMode?: ThreadDto['collaborationMode'];
     sandboxMode?: ThreadDto['sandboxMode'];
+    approvalMode?: ThreadDto['approvalMode'];
   }) {
     if (!detail) {
       return;
@@ -3916,7 +3922,9 @@ export function ThreadDetailPage() {
         sandboxMode: input.sandboxMode,
         approvalMode: input.sandboxMode === 'danger-full-access' ? 'yolo' as const : 'guarded' as const,
       } : {}),
+      ...(input.approvalMode === 'auto' ? { sandboxMode: 'workspace-write' as const, approvalMode: input.approvalMode } : {}),
     };
+    if (input.sandboxMode || input.approvalMode) setAutoApprovalEnded(false);
     const optimisticThread = {
       ...detail.thread,
       ...mergedPendingThreadSettings,
@@ -3953,6 +3961,7 @@ export function ThreadDetailPage() {
           ? { collaborationMode: input.collaborationMode }
           : {}),
         ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}),
+        ...(input.approvalMode ? { approvalMode: input.approvalMode } : {}),
       });
       pendingThreadSettingsRef.current = null;
       detailRef.current = previousDetail
@@ -3982,11 +3991,7 @@ export function ThreadDetailPage() {
           entry.id === previousDetail.thread.id ? previousDetail.thread : entry,
         ),
       );
-      setError(
-        caught instanceof Error
-          ? caught.message
-          : translate("workbench.unableToUpdateThreadSettings"),
-      );
+      setError(settingsError(caught, translate("workbench.unableToUpdateThreadSettings")));
     } finally {
       setSettingsBusy(false);
     }
@@ -4549,7 +4554,8 @@ export function ThreadDetailPage() {
         shellAvailable: terminalAvailable,
         disabled: Boolean(promptDisabledReason),
         sendUnavailableReason,
-        notice: promptDisabledReason ? null : profileComposer.notice,
+        notice: promptDisabledReason ? null
+          : autoApprovalEnded && permissionModeOf(detail.thread) === 'ask' ? translate('chat.autoApprovalUnavailable') : profileComposer.notice,
         ...(promptDisabledReason
           ? { disabledPlaceholder: promptDisabledReason }
           : {}),

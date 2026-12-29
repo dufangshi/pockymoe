@@ -228,6 +228,77 @@ pub(super) fn description(request: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// An action's identity across two calls.
+pub(super) fn action(tool: &str, input: &Value) -> String {
+    crate::auto_review::action(tool, &crate::auto_review::without_remarks(input))
+}
+
+/// A call Claude's automatic check refused.
+pub(super) struct Refused {
+    pub item: String,
+    pub title: String,
+    pub operation: &'static str,
+    pub action: String,
+    pub record: Value,
+    /// The check judged it; otherwise it gave no verdict.
+    pub judged: bool,
+}
+
+const NO_VERDICT: &str = "Auto mode could not evaluate this action and is blocking it for safety";
+
+/// Whether Claude's refusal is a judgement of its automatic check.
+pub(crate) fn judged(message: &str) -> bool {
+    message.contains("was denied by the") && message.contains("classifier")
+}
+
+/// Claude's reason in the words worth showing. Its general sentence for "no
+/// verdict" is left out: the row and the card already say that.
+pub(crate) fn refusal_reason(reason: &str, judged: bool) -> &str {
+    let reason = reason.trim();
+    if judged {
+        return reason.trim_start_matches('[').trim_end_matches(']');
+    }
+    reason
+        .strip_suffix("— run with --debug for details")
+        .unwrap_or(reason)
+        .trim()
+        .trim_start_matches(NO_VERDICT)
+}
+
+/// What a `permission_denied` frame of the classifier says about `call`, the
+/// tool and input it refused.
+pub(super) fn refused(turn: &str, frame: &Value, call: Option<(String, Value)>) -> Option<Refused> {
+    let item = frame["tool_use_id"].as_str()?.to_owned();
+    let (tool, input) = call?;
+    // Only Claude's own words for a judgement count as one. Everything else
+    // (no answer, no way to check, a wording not known here) is the owner's.
+    let message = frame["message"].as_str().unwrap_or("");
+    let reason = frame["decision_reason"].as_str().unwrap_or("").trim();
+    let judged = judged(message);
+    let reason = refusal_reason(reason, judged);
+    let request = json!({ "input": input });
+    let action = action(&tool, &input);
+    let mut record = crate::auto_review::record(
+        if judged {
+            crate::auto_review::DENIED
+        } else {
+            crate::auto_review::UNCHECKED
+        },
+        Some(reason),
+        None,
+    );
+    record["requestId"] = json!(crate::auto_review::request_id(turn, &item));
+    record["allow"] = json!({ "action": action });
+    Some(Refused {
+        title: summary(&tool, &request, ""),
+        operation: operation(&tool),
+        item,
+        action,
+        record,
+        judged,
+    })
+}
+
 fn truncate(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         text.to_owned()

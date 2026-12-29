@@ -28,6 +28,15 @@ impl ProductSessionPolicy {
             || matches!(self.sandbox_mode.as_deref(), Some("danger-full-access"))
     }
 
+    /// The harness's own reviewer answers approvals instead of the owner. Plan
+    /// Mode and read-only refuse what a reviewer would be asked about, and full
+    /// access asks nobody.
+    pub fn auto_review(&self) -> bool {
+        self.approval_mode.as_deref() == Some(crate::auto_review::MODE)
+            && !self.allows_writes_outside_workspace()
+            && !self.rejects_writes()
+    }
+
     pub fn allows_writes_outside_workspace(&self) -> bool {
         matches!(self.sandbox_mode.as_deref(), Some("danger-full-access"))
             || self.sandbox_mode.is_none() && self.approval_mode.as_deref() == Some("yolo")

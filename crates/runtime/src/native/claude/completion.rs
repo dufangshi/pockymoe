@@ -40,6 +40,11 @@ impl Completion {
     }
 
     pub fn add_prompt(&mut self, prompt: &str) {
+        // Claude was done and the turn only waited for the owner
+        // (`auto_review::Cards`): this prompt starts it again.
+        if self.complete() {
+            self.result = false;
+        }
         self.prompts.insert(prompt.into());
         self.steers.insert(prompt.into());
     }
@@ -74,11 +79,11 @@ impl Completion {
                 // A steer sent with priority "now" can end the cycle it
                 // interrupted with an error-shaped result; the steer's own
                 // result decides the turn (as claude-agent-acp's steer lane).
-                let preempted = message["is_error"] == true && !self.steers.is_empty();
+                let preempted = failed(message) && !self.steers.is_empty();
                 if ours && !preempted {
-                    if !self.result && message["is_error"] == true {
+                    if !self.result && failed(message) {
                         self.error = Some(message.clone());
-                    } else if message["is_error"] != true {
+                    } else if !failed(message) {
                         // A later successful answer (the steer's) clears an error.
                         self.error = None;
                     }
@@ -191,4 +196,20 @@ fn terminal(message: &Value) -> bool {
             .or_else(|| message["patch"]["status"].as_str()),
         Some("completed" | "failed" | "stopped" | "killed" | "cancelled")
     )
+}
+
+/// A result that says the turn failed. Claude also flags a finished turn when
+/// its own check gave no verdict on an action; the owner is asked about that
+/// one (`refused`), so the turn is not a failure.
+fn failed(result: &Value) -> bool {
+    let only_unchecked = result["subtype"] == "success"
+        && result["errors"].as_array().is_some_and(|errors| {
+            !errors.is_empty()
+                && errors.iter().all(|error| {
+                    error
+                        .as_str()
+                        .is_some_and(|e| e.contains("[auto_mode_unchecked]"))
+                })
+        });
+    result["is_error"] == true && !only_unchecked
 }

@@ -1039,6 +1039,8 @@ pub(crate) fn map_err(e: anyhow::Error) -> ApiErr {
             refusal.code,
             refusal.message.clone(),
         )
+    } else if let Some(reason) = message.strip_prefix("unsupported_auto_approval: ") {
+        err(StatusCode::BAD_REQUEST, "unsupported_auto_approval", reason)
     } else if message.contains("database disk image is malformed")
         || message.contains("SQLITE_CORRUPT")
     {
@@ -2568,6 +2570,7 @@ struct SettingsBody {
     fast_mode: Option<bool>,
     collaboration_mode: Option<String>,
     sandbox_mode: Option<String>,
+    approval_mode: Option<String>,
 }
 
 async fn thread_settings(
@@ -2585,6 +2588,7 @@ async fn thread_settings(
                     body.fast_mode,
                     body.collaboration_mode,
                     body.sandbox_mode,
+                    body.approval_mode,
                 )
                 .await
                 .map_err(map_err)?,
