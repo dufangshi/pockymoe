@@ -9,3 +9,5 @@ Fixed: A list could keep showing a thread as running although the device already
 Changed: On the Devices page every number says what it counts, and the counts
   follow the devices as things happen instead of once a minute.
 Fixed: The running ring on a phone's Devices page was nearly invisible in dark mode.
+Changed: **Running icons move smoothly.** Rings turn steadily instead of taking a
+  step every three seconds. Nothing moves while the page is hidden.
