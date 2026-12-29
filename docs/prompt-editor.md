@@ -1,9 +1,11 @@
 # The prompt editor and keyboards
 
-The prompt is a `contenteditable="plaintext-only"` element
-(`composer/ComposerPromptEditor.tsx` in the shared UI), not a `textarea`,
-because attachments and quotes sit in the text as tiles. The browser and the
-keyboard own its content while someone types; React state follows it.
+On iPhone and iPad the prompt is an uncontrolled native `textarea`. The
+keyboard edits one string with native selection offsets. Quote, photo and file
+markers keep their positions in it; their interactive previews sit above the
+field. On other platforms a `contenteditable="plaintext-only"` element retains
+inline tiles. Both use the same draft, selection, history and submission flow
+(`composer/ComposerPromptEditor.tsx` in the shared UI).
 
 ## Rules
 
@@ -40,19 +42,24 @@ place: the rough text stays and the tidied text is added again.
 
 ## Overlapping dictation edits
 
-A keyboard can announce a candidate, delete backwards, then insert that stale
-candidate just before the complete replacement. `guardPromptRewrites` tracks
-the actual deleted span separately from the boundary that protects earlier
-text and tiles. A rewrite may stop in the middle of a sentence.
+On iOS a text keydown may arrive before a batch of backspaces, but the
+corresponding insertion can arrive *after* them. Applying the deletes immediately
+would remove earlier text instead of the not-yet-inserted characters. A plain
+textarea alone cannot reorder those operations.
 
-The final key must restore the deleted text and account for the candidate.
-Allow inserted line breaks and a final sentence mark. For a clause of at least
-four characters, allow a leading comma or Chinese full stop to change, spaces
-between Han and Latin letters, and removal of one `那个`, `嗯` or `呃` with
-at least two matching characters on either side. These comparisons never
-modify the final text. Wait for all its input events, then verify the exact
-prefix, candidate, replacement, suffix and caret before removing just the
-candidate. Ordinary repeated text and paste do not start this sequence.
+`guardNativePrompt` accounts for each cancelable backward delete against the
+outstanding keys at that caret, last character first (one grapheme per delete).
+Only remaining deletes reach existing text, down to the insertion or attachment
+boundary. A fully backspaced key's matching insertion is canceled. For a partly
+backspaced key, only the requested range of that input is removed before React
+reads it, after checking the event and native selection. No subsequent sentence
+is compared with the draft. An unexpected input, selection, navigation, paste,
+composition, external draft write or focus change invalidates the pending edit.
+Ambiguous or missing keyboard events are not evidence that words should be lost.
+
+`guardPromptRewrites` protects the inline editor's insertion and attachment
+boundaries during a deletion batch. Neither editor guesses which version of a
+sentence the writer intended from punctuation, spacing or word similarity.
 
 ## Lists and history while typing
 
@@ -92,7 +99,7 @@ positions (`composer/inputTrace.ts`). The copied report is one event per line.
 ## Tests
 
 The maintained tests are the unit tests beside the hooks (`useComposerPromptDomSync.test.tsx`,
-`inputTrace.test.ts`, `useComposerDraft` and `useCompactComposer` tests). A
+`nativePrompt.test.ts`, `inputTrace.test.ts`, `useComposerDraft` and `useCompactComposer` tests). A
 keyboard's sequence can be replayed in Chromium through the DevTools protocol
 (`Input.imeSetComposition` with a replacement range, `Input.insertText`), and in
 WebKit with the editing commands a keyboard ends up calling

@@ -69,7 +69,7 @@ pub(super) fn dsh_defaults(connection: &Connection) -> BTreeMap<String, ModelOve
             shared.efforts = agreed(edits.filter_map(|edit| edit.efforts.as_ref())).map(|levels| {
                 levels
                     .iter()
-                    .filter(|level| *level != "ultra")
+                    .filter(|level| !matches!(level.as_str(), "ultra" | "persistent"))
                     .cloned()
                     .collect()
             });
@@ -134,7 +134,9 @@ impl ModelPolicy {
             }
             if let Some(levels) = &edit.efforts {
                 ensure!(
-                    levels.len() <= 8
+                    levels.len() <= 9
+                        && (harness == "codex"
+                            || !levels.iter().any(|level| level == "persistent"))
                         && levels.iter().collect::<BTreeSet<_>>().len() == levels.len()
                         && levels
                             .iter()
@@ -496,6 +498,32 @@ mod tests {
         policy.overrides.clear();
         policy.default_model = "missing".into();
         assert!(policy.validate("codex").is_err());
+    }
+
+    #[test]
+    fn persistent_reaches_only_the_selected_codex_model() {
+        let mut policy = selection();
+        let edit = policy.overrides.get_mut("m1").unwrap();
+        edit.efforts = Some(
+            "none minimal low medium high xhigh max ultra persistent"
+                .split_whitespace()
+                .map(str::to_string)
+                .collect(),
+        );
+        edit.default_effort = Some("persistent".into());
+        policy.validate("codex").unwrap();
+        assert!(policy.validate("deepseek").is_err());
+        let source: Connection = serde_json::from_value(json!({"name":"Example","protocol":"openai_responses","baseUrl":"https://example.invalid"})).unwrap();
+        let mut models = policy.resolve(&source, &json!({}));
+        let bundled = json!({"models":[{"slug":"m1","visibility":"list"}]});
+        let catalog = codex_catalog(&mut models, &bundled).unwrap();
+        let selected = &catalog["models"][0];
+        assert_eq!(selected["default_reasoning_level"], "persistent");
+        assert_eq!(
+            selected["supported_reasoning_levels"][8]["effort"],
+            "persistent"
+        );
+        assert!(catalog["models"][1]["supported_reasoning_levels"].is_null());
     }
 
     #[test]
