@@ -27,6 +27,7 @@ const effortLevels = [
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ];
 export const harnessLabels: Record<string, string> = {
   codex: 'Codex',
@@ -53,7 +54,8 @@ function ReasoningLevels({
   const levels = edit?.efforts;
   const choices = effortLevels.filter(
     (level) =>
-      level !== 'ultra' || harness === 'codex' || levels?.includes(level),
+      harness === 'codex' ||
+      (level !== 'persistent' && (level !== 'ultra' || levels?.includes(level))),
   );
   function setLevels(efforts: string[] | undefined) {
     const current = edit?.defaultEffort;

@@ -43,6 +43,10 @@ Clearing the last check returns to **Auto**, which uses discovered or native
 capabilities. **Unsupported** explicitly disables the list. A checked `none`
 offers an off setting alongside other levels. The harness controls how it
 sends each level. For example, Codex can send `max` for an `ultra` turn.
+Codex's `persistent` is a long-running effort, not a request to start a goal.
+It can spend considerably more time and tokens. Select it only with a compatible
+Codex installation and model. Automatic discovery does not add this level to
+models that don't advertise it.
 Check the levels and default in the apply preview before switching.
 
 Expanded rows show reference input and output prices per million tokens for
@@ -54,7 +58,7 @@ same connection, even under automatic discovery. Each field is independent.
 DSH's own selections take priority, followed by a saved connection-wide image
 setting and then matching overrides from other harnesses. Conflicting overrides
 leave the field on automatic discovery. Lists, context windows and defaults stay
-separate. OpenAI-compatible DSH routes omit `ultra` and use the provider's
+separate. OpenAI-compatible DSH routes omit `ultra` and `persistent` and use the provider's
 default until a thread selects a level. The Messages route uses native levels.
 On older Supervisors set these fields under **Models → DSH** directly.
 

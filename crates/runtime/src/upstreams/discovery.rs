@@ -81,7 +81,7 @@ pub(super) fn enrich_models(models: &mut Vec<DiscoveredModel>, selected: &str, c
 
 impl DiscoveredModel {
     pub fn option(&self, profile: &Profile, fallback: Option<&ModelOptionDto>) -> ModelOptionDto {
-        let (efforts, default) = match &self.reasoning {
+        let (mut efforts, mut default) = match &self.reasoning {
             Some(cap) => (cap.efforts.clone(), cap.default.clone()),
             None => fallback
                 .map(|m| {
@@ -92,6 +92,10 @@ impl DiscoveredModel {
                 })
                 .unwrap_or_default(),
         };
+        if profile.harness != "codex" {
+            efforts.retain(|entry| entry.reasoning_effort != "persistent");
+            default = default.filter(|level| level != "persistent");
+        }
         ModelOptionDto {
             id: self.id.clone(),
             model: self.id.clone(),
@@ -114,7 +118,7 @@ pub fn normalize_effort(value: &str) -> Option<String> {
     let value = value.trim().to_ascii_lowercase().replace([' ', '-'], "_");
     match value.as_str() {
         "none" | "off" => Some("none".into()),
-        "minimal" | "low" | "medium" | "high" | "max" | "ultra" => Some(value),
+        "minimal" | "low" | "medium" | "high" | "max" | "ultra" | "persistent" => Some(value),
         "xhigh" | "extra_high" => Some("xhigh".into()),
         _ => None,
     }
@@ -282,6 +286,8 @@ fn reasoning_capabilities(row: &Value) -> Option<ReasoningCapabilities> {
             .as_str()
             .or_else(|| entry.get("value").and_then(Value::as_str))
             .or_else(|| entry.get("id").and_then(Value::as_str))
+            .or_else(|| entry.get("effort").and_then(Value::as_str))
+            .or_else(|| entry.get("reasoningEffort").and_then(Value::as_str))
             .and_then(normalize_effort)
         else {
             continue;
@@ -501,6 +507,25 @@ pub async fn discover_models(p: &Profile) -> Result<Value> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn codex_catalog_and_app_server_efforts_agree() {
+        for model in [
+            json!({"supported_reasoning_levels":[{"effort":"ultra"},{"effort":"persistent"}],"default_reasoning_level":"ultra"}),
+            json!({"supportedReasoningEfforts":[{"reasoningEffort":"ultra"},{"reasoningEffort":"persistent"}],"defaultReasoningEffort":"ultra"}),
+        ] {
+            let levels = reasoning_capabilities(&model).unwrap();
+            assert_eq!(levels.default.as_deref(), Some("ultra"));
+            assert_eq!(levels.efforts.len(), 2);
+            assert_eq!(levels.efforts[1].reasoning_effort, "persistent");
+            let discovered = DiscoveredModel {
+                reasoning: Some(levels),
+                ..Default::default()
+            };
+            let other = discovered.option(&super::super::tests::fixture("grok"), None);
+            assert_eq!(other.supported_reasoning_efforts.len(), 1);
+        }
+    }
 
     #[test]
     fn reasoning_metadata_is_validated_and_authoritative_per_model() {

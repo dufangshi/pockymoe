@@ -35,7 +35,7 @@ pub fn billing_usage(update: &Value) -> Option<Value> {
 use super::adapter::{HarnessProjection, SessionSettingOp};
 
 pub fn normalize_acp_effort(value: Option<&str>) -> Option<String> {
-    crate::upstreams::normalize_effort(value?)
+    crate::upstreams::normalize_effort(value?).filter(|effort| effort != "persistent")
 }
 
 pub fn project_session(response: &Value) -> Option<HarnessProjection> {

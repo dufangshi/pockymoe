@@ -338,6 +338,9 @@ fn prepare_grok_models_at(
             table.remove("supports_reasoning_effort");
             let mut options = toml_edit::Array::new();
             for effort in &cap.efforts {
+                if effort.reasoning_effort == "persistent" {
+                    continue;
+                }
                 let mut entry = toml_edit::InlineTable::new();
                 entry.insert("value", effort.reasoning_effort.clone().into());
                 entry.insert("label", effort.description.clone().into());
@@ -346,10 +349,10 @@ fn prepare_grok_models_at(
                 }
                 options.push(entry);
             }
-            table.insert("reasoning_efforts", value(options));
-            if cap.efforts.is_empty() {
+            if options.is_empty() {
                 table.insert("supports_reasoning_effort", value(false));
             }
+            table.insert("reasoning_efforts", value(options));
         }
     }
     // Retain the union of original entries before writing, including across
