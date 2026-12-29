@@ -128,7 +128,8 @@ function agentKeyForThread(thread: GitGraphThread): string | undefined {
 }
 
 function threadStatusToMark(status: string): string | null {
-  if (status === 'running' || status === 'recovering') return 'running';
+  if (status === 'recovering') return 'unknown';
+  if (status === 'running') return 'running';
   if (status === 'failed' || status === 'system_error') return 'failed';
   if (status === 'interrupted') return 'interrupted';
   return null;

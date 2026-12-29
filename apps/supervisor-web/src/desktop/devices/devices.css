@@ -13,7 +13,7 @@
 .pd-header-actions [role="status"] { font-size: 10px; color: var(--theme-fg-muted); }
 .pd-page-header :is(button,a), .pd-page-header .pd-segment { -webkit-app-region: no-drag; }
 .pd-page .pd-device-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 6px; }
-.pd-page .pd-device-card { min-width: 0; height: 92px; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-panel); }
+.pd-page .pd-device-card { min-width: 0; min-height: 92px; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-panel); }
 .pd-page .pd-device-card.is-offline { background: color-mix(in oklch, var(--theme-fg) 2%, var(--theme-panel)); }
 .pd-card-heading { display: flex; align-items: center; gap: 6px; height: 20px; }
 .pd-device-title { flex: 1; min-width: 0; text-decoration: none; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -23,7 +23,7 @@
 .pd-page .pd-icon-button { display: inline-grid; place-items: center; width: 22px; height: 22px; flex: none; background: transparent; color: var(--theme-fg-muted); border: 0; border-radius: var(--pd-radius); padding: 0; }
 .pd-page .pd-update-badge { border: 0; display: flex; gap: 2px; align-items: center; font-size: 9px; color: var(--status-warning-fg); background: color-mix(in oklch, var(--status-warning-fg) 10%, transparent); border-radius: 3px; padding: 0 3px; white-space: nowrap; }
 .pd-page .pd-update-required { color: var(--status-warning-fg); }
-.pd-card-readings { display: flex; align-items: center; justify-content: space-between; gap: 6px; height: 27px; }
+.pd-card-readings { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0 6px; min-height: 27px; }
 .pd-page .pd-counts { display: flex; gap: 8px; align-items: center; white-space: nowrap; min-width: 0; color: var(--theme-fg-muted); }
 .pd-counts > span { display: inline-flex; align-items: center; gap: 3px; }
 .pd-counts .status-mark { width: 9px; height: 9px; }
@@ -34,6 +34,8 @@
 .pd-page .pd-monitor .device-monitor-button b { font-size: 9px; }
 .pd-card-bottom { display: flex; gap: 6px; align-items: center; height: 24px; }
 .pd-card-bottom .pd-today { margin-left: auto; display: inline-flex; gap: 3px; align-items: center; color: var(--theme-fg-muted); font-size: 10px; white-space: nowrap; }
+.pd-sparkline-range { flex: none; color: var(--theme-fg-muted); font-size: 10px; white-space: nowrap; }
+.pd-card-bottom .pd-sparkline { flex: 0 1 140px; min-width: 40px; }
 .pd-today b { color: var(--theme-fg); font-weight: 500; }
 .pd-card-bottom .pd-sparkline { height: 22px; max-width: 140px; }
 .pd-card-bottom .pd-sparkline svg { height: 22px; }
@@ -316,7 +318,7 @@
   .pd-page .pd-monitor .device-monitor-button { display: flex; flex-wrap: wrap; column-gap: 12px; }
   .pd-page .pd-monitor .device-monitor-button b { font-size: 11px; }
   .pd-card-bottom { height: 32px; }
-  .pd-card-bottom .pd-today { font-size: 12px; }
+  .pd-card-bottom .pd-today, .pd-sparkline-range { font-size: 12px; }
 }
 
 /* Part 0 — loading progress, skeleton shapes, cached-refresh dimming, and empty range state. */

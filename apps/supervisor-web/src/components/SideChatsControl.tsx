@@ -212,7 +212,7 @@ export function SideChatsControl({
                   data-side-chat-delete={thread.id}
                   aria-label={`${t('workbench.sideChatDelete')}: ${thread.title}`}
                   title={t('workbench.sideChatDelete')}
-                  disabled={deleting === thread.id || status === 'running' || status === 'waiting'}
+                  disabled={deleting === thread.id || thread.status === 'running' || thread.status === 'recovering'}
                   onClick={() => void remove(thread)}
                 >
                   {deleting === thread.id ? <Loader2 size={15} className="request-spin" /> : <Trash2 size={15} />}
@@ -248,7 +248,7 @@ export function SideChatsControl({
 }
 
 function sideChatStatus(thread: ThreadDto) {
-  if (thread.status === 'running' || thread.status === 'recovering') return thread.pendingRequest?.count ? 'waiting' : 'running';
+  if (thread.status === 'running' || thread.status === 'recovering') return thread.pendingRequest?.count ? 'waiting' : thread.status === 'recovering' ? 'unknown' : 'running';
   if (thread.status === 'failed' || thread.status === 'interrupted') return thread.status;
   return 'idle';
 }

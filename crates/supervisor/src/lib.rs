@@ -76,6 +76,7 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
     auth::validate_config(&state.config)?;
     state.spawn_live_item_persister();
     state.spawn_execution_observer();
+    state.spawn_lost_turn_confirmation();
     state.spawn_harness_release();
     state.spawn_storage_retention();
     state.spawn_thread_deletions();

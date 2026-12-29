@@ -2033,12 +2033,12 @@ fn summarize_origin_bounds_with_catalog_state(
     efficiency_rows.sort_by(|a, b| b.1.turns.cmp(&a.1.turns).then_with(|| a.0.cmp(&b.0)));
 
     let active: u64 = c.query_row(
-        "SELECT count(*) FROM threads WHERE status IN ('running','recovering') AND closed_at IS NULL",
+        "SELECT count(*) FROM threads WHERE status='running' AND closed_at IS NULL",
         [],
         |r| r.get(0),
     )?;
     let running: u64 = c.query_row(
-        "SELECT count(*) FROM all_turn_accounting tt JOIN threads t ON t.id=tt.thread_id WHERE tt.history_copy_of IS NULL AND tt.status IN ('inProgress','recovering') AND t.status IN ('running','recovering')",
+        "SELECT count(*) FROM all_turn_accounting tt JOIN threads t ON t.id=tt.thread_id WHERE tt.history_copy_of IS NULL AND tt.status='inProgress' AND t.status='running'",
         [],
         |r| r.get(0),
     )?;
@@ -2568,6 +2568,17 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|m| m["model"] == "unpriced" && m["costUsd"].is_null()));
+            conn.execute(
+                "UPDATE threads SET status='recovering' WHERE status='running'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE thread_turns SET status='recovering' WHERE status='inProgress'",
+                [],
+            )?;
+            let recovering = summarize(conn, "today", "UTC", now, crate::usage::pricing())?;
+            assert_eq!(recovering["activeThreads"], 0);
+            assert_eq!(recovering["runningTurns"], 0);
             Ok(())
         })
     }

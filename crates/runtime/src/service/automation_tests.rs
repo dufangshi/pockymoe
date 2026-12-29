@@ -153,6 +153,22 @@ async fn wait_command(s: &Supervisor, t: &str, run: &str) -> Value {
 }
 
 #[tokio::test]
+async fn recovering_turn_does_not_advance_the_previous_completion() {
+    let (_dir, state, thread) = setup().await;
+    turn(&state, &thread, "lost", "inProgress");
+    state.db.set_kv("turn-guardian:lost", "process").unwrap();
+    finish(&state, &thread, "lost", "recovering");
+    let pending = state.get_thread(&thread).unwrap();
+    assert_eq!(pending.status, "recovering");
+    assert!(pending.last_turn_completed_at.is_none());
+    assert!(state.db.get_kv("turn-guardian:lost").unwrap().is_some());
+    finish(&state, &thread, "lost", "interrupted");
+    let settled = state.get_thread(&thread).unwrap();
+    assert!(settled.last_turn_completed_at.is_some());
+    assert!(state.db.get_kv("turn-guardian:lost").unwrap().is_none());
+}
+
+#[tokio::test]
 async fn automation_busy_two_and_half_periods_coalesces_until_whole_turn_ends() {
     let (_dir, s, t) = setup().await;
     turn(&s, &t, "user-turn", "inProgress");

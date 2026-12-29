@@ -215,6 +215,21 @@ pub fn prune_receipts(directory: &Path) -> Result<usize> {
 }
 
 impl HostProcessContext {
+    pub(crate) fn confirmed_exit(&self, id: &str) -> Result<bool> {
+        if !self.directory.exists() {
+            return Ok(false);
+        }
+        private_directory(&self.directory)?;
+        let path = receipt_file(&self.directory, id)?;
+        Ok(read_receipt(&path)?.is_some_and(|receipt| {
+            receipt.id == id
+                && receipt.thread_id == self.thread_id
+                && receipt.pid.is_some()
+                && receipt.start.is_some()
+                && receipt.stopped
+        }))
+    }
+
     fn prepare(&self, id: &str) -> Result<PathBuf> {
         private_directory(&self.directory)?;
         let path = receipt_file(&self.directory, id)?;
