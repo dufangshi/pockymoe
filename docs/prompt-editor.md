@@ -40,10 +40,16 @@ place: the rough text stays and the tidied text is added again.
 
 ## Overlapping dictation edits
 
-A keyboard can announce a candidate, delete backwards, then insert that stale
-candidate just before the complete replacement. `guardPromptRewrites` tracks
-the actual deleted span separately from the boundary that protects earlier
-text and tiles. A rewrite may stop in the middle of a sentence.
+A keyboard can announce one or more candidates, delete backwards, then insert
+both a rough and a revised clause before the complete replacement. The editor
+tracks the actual deleted span separately from the boundary that protects
+earlier text and tiles. A rewrite may stop in the middle of a sentence.
+
+`guardPromptRewrites` keeps up to eight announced keys for this overlap. It
+consumes their text in order, even if an input event covers part of a key or
+several keys at once. It checks the DOM and caret once all announced text has
+arrived, not at a temporary line break in the middle of a WebKit edit. A
+pointer action, composition, paste, unannounced text or timeout ends the edit.
 
 The final key must restore the deleted text and account for the candidate.
 Allow inserted line breaks and a final sentence mark. For a clause of at least
@@ -51,8 +57,15 @@ four characters, allow a leading comma or Chinese full stop to change, spaces
 between Han and Latin letters, and removal of one `那个`, `嗯` or `呃` with
 at least two matching characters on either side. These comparisons never
 modify the final text. Wait for all its input events, then verify the exact
-prefix, candidate, replacement, suffix and caret before removing just the
-candidate. Ordinary repeated text and paste do not start this sequence.
+prefix, candidates, replacement, suffix and caret before removing just the
+candidates. Ordinary repeated text and paste do not start this sequence.
+
+When the final key accounts for the latest clause rather than the concatenation
+of all candidates, it must restore the deleted text and reproduce that clause
+in full after spacing and punctuation normalization. Each earlier revision must
+agree with it, or share its last eight characters with each opening containing
+the other's first two characters before that ending. This check is limited to
+the interrupted keyboard events; it never scans the existing draft.
 
 ## Lists and history while typing
 
