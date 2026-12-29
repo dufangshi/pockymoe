@@ -1,4 +1,4 @@
-import { type PromptEditor, measureSelectionOffset, serializeEditorPrompt, snapshotEditorSelection } from '../../../../pockymoe-thread-ui/packages/thread-ui/src/components/composer/contentEditablePrompt';
+import { type PromptEditor, measureSelectionOffset, serializeEditorPrompt, snapshotEditorSelection } from '@pockymoe/thread-ui';
 import { TOUR_DEVICE_ID, TOUR_MAIN_THREAD, onTourRoute } from '../lib/tourSandbox/tourDevice';
 
 if (location.pathname === '/' || location.pathname === '/input-debug-preview.html') {
@@ -43,7 +43,7 @@ async function flush() {
   }
 }
 
-const selector = '.thread-graph-composer-shell [role="textbox"]:is([contenteditable], textarea)';
+const selector = '.thread-graph-composer-shell [role="textbox"][contenteditable]';
 const previous = new WeakMap<PromptEditor, string>();
 const editors = new Map<PromptEditor, MutationObserver>();
 let nextEditorId = 0;
@@ -112,11 +112,6 @@ function capture(event: Event) {
     detail.keyCode = event.keyCode;
   }
   snapshot(editor, event.type, detail);
-  if (editor instanceof HTMLTextAreaElement && event.type === 'input') {
-    queueMicrotask(() => {
-      if (previous.get(editor) !== editor.value) snapshot(editor, 'after-input');
-    });
-  }
 }
 
 document.addEventListener('beforeinput', event => {

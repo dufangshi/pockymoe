@@ -18,35 +18,87 @@ async function openComposer(page: Page, request: APIRequestContext) {
   await page.goto(`/threads/${id}`);
   const editor = page.getByRole('textbox', { name: 'Prompt', exact: true });
   await expect(editor).toBeEditable();
-  const native = await editor.evaluate(element => element instanceof HTMLTextAreaElement);
-  if (!native) await expect(editor).toHaveAttribute('contenteditable', 'plaintext-only');
-  const tiles = editor.locator('xpath=..').locator('[data-segment-type="attachment"]');
-  const read = () => editor.evaluate(element => element instanceof HTMLTextAreaElement ? element.value : element.innerText);
-  return { editor, base, id, absPath, tiles, read, native };
+  await expect(editor).toHaveAttribute('contenteditable', 'plaintext-only');
+  const tiles = editor.locator('[data-segment-type="attachment"]');
+  const read = () => editor.evaluate(element => element.innerText);
+  return { editor, base, id, absPath, tiles, read };
 }
+
+test('an inline photo stays between the words, not in a separate tray or a text label', async ({ page, request }) => {
+  const { editor, tiles, read } = await openComposer(page, request);
+  await editor.focus();
+  await page.keyboard.insertText('左边右边');
+  await editor.press('ArrowLeft');
+  await editor.press('ArrowLeft');
+  await page.locator('input[type=file][accept]').setInputFiles({
+    name: 'sky.png', mimeType: 'image/png', buffer: await readFile('apps/supervisor-web/public/favicon-32x32.png'),
+  });
+  await expect(tiles.locator('img')).toBeVisible();
+  expect(await read()).not.toContain('[PHOTO ');
+  const position = await tiles.evaluate(tile => {
+    const line = tile.closest('[role="textbox"]');
+    if (!line) return null;
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    range.setEndBefore(tile);
+    const before = range.getBoundingClientRect();
+    range.selectNodeContents(line);
+    range.setStartAfter(tile);
+    const after = range.getBoundingClientRect();
+    const box = tile.getBoundingClientRect();
+    return {
+      between: before.right <= box.left + 1 && box.right <= after.left + 1,
+      aligned: Math.max(before.top, box.top, after.top) < Math.min(before.bottom, box.bottom, after.bottom),
+    };
+  });
+  expect(position).toEqual({ between: true, aligned: true });
+  await tiles.click();
+  await expect(page.locator('.attachment-card')).toContainText('sky.png');
+});
 
 test('iOS orders delayed dictation inserts before their backspaces', async ({ page, request }) => {
   test.skip(test.info().project.name !== 'mobile-webkit', 'iOS keyboard ordering');
   const { editor } = await openComposer(page, request);
   await editor.fill('保留前文');
   const result = await editor.evaluate(element => {
-    if (!(element instanceof HTMLTextAreaElement)) throw new Error('Expected a native prompt');
+    if (!element.isContentEditable) throw new Error('Expected an editable prompt');
     const key = (key: string, type = 'keydown') => element.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true }));
     const before = (inputType: string, data: string | null = null) => element.dispatchEvent(new InputEvent('beforeinput', { inputType, data, cancelable: true, bubbles: true }));
     const insert = (text: string) => { if (before('insertText', text)) document.execCommand('insertText', false, text); };
-    element.setSelectionRange(element.value.length, element.value.length);
+    getSelection()!.collapse(element, element.childNodes.length);
     insert('前句');
     key('未落笔');
     key('Backspace');
     for (let index = 0; index < 5; index++) if (before('deleteContentBackward')) document.execCommand('delete');
-    const boundary = element.value;
+    const boundary = element.innerText;
     insert('未落笔');
     key('未落笔', 'keyup');
     key('Backspace', 'keyup');
     insert('全新表述');
-    return { boundary, final: element.value };
+    return { boundary, final: element.innerText };
   });
   expect(result).toEqual({ boundary: '保留前文', final: '保留前文全新表述' });
+});
+
+test('dictation can retract one queued key delivered in two input events without deleting intended repetition', async ({ page, request }) => {
+  const { editor, read } = await openComposer(page, request);
+  await editor.focus();
+  await page.keyboard.insertText('正文。');
+  await editor.evaluate(async field => {
+    const key = (key: string, type = 'keydown') => field.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true }));
+    const before = (inputType: string, data: string | null = null) => field.dispatchEvent(new InputEvent('beforeinput', { inputType, data, cancelable: true, bubbles: true }));
+    const interim = '听写片段';
+    key(interim);
+    key('Backspace');
+    for (const _letter of interim) if (before('deleteContentBackward')) document.execCommand('delete');
+    await new Promise(requestAnimationFrame);
+    for (const chunk of ['听写', '片段']) if (before('insertText', chunk)) document.execCommand('insertText', false, chunk);
+    key(interim, 'keyup');
+    key('Backspace', 'keyup');
+  });
+  await page.keyboard.insertText('很好。');
+  await page.keyboard.insertText('很好。');
+  expect(await read()).toBe('正文。很好。很好。');
 });
 
 test('a scrolled prompt stays steady between frames of a last-line edit', async ({ page, request }) => {
@@ -57,10 +109,8 @@ test('a scrolled prompt stays steady between frames of a last-line edit', async 
   const offsets = await editor.evaluate(async element => {
     const frame = () => new Promise(requestAnimationFrame);
     const text = document.createTextNode(element.innerText);
-    if (!(element instanceof HTMLTextAreaElement)) element.replaceChildren(text);
-    const selectEnd = () => element instanceof HTMLTextAreaElement
-      ? element.setSelectionRange(element.value.length, element.value.length)
-      : getSelection()!.collapse(text, text.length);
+    element.replaceChildren(text);
+    const selectEnd = () => getSelection()!.collapse(text, text.length);
     selectEnd();
     await frame();
     element.scrollTop = element.scrollHeight;
@@ -70,8 +120,7 @@ test('a scrolled prompt stays steady between frames of a last-line edit', async 
       const edit = { inputType: 'insertCompositionText', bubbles: true, isComposing: true, data: candidate };
       element.dispatchEvent(new CompositionEvent('compositionupdate', edit));
       element.dispatchEvent(new InputEvent('beforeinput', edit));
-      if (element instanceof HTMLTextAreaElement) element.setRangeText('', element.value.lastIndexOf('\n') + 1, element.value.length);
-      else text.deleteData(text.data.lastIndexOf('\n'), text.length);
+      text.deleteData(text.data.lastIndexOf('\n'), text.length);
       selectEnd();
       if (candidate === '中') {
         element.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, inputType: 'deleteCompositionText' }));
@@ -79,8 +128,7 @@ test('a scrolled prompt stays steady between frames of a last-line edit', async 
       await frame();
       await frame();
       samples.push(element.scrollTop);
-      if (element instanceof HTMLTextAreaElement) element.setRangeText(candidate);
-      else text.appendData('\n' + candidate);
+      text.appendData('\n' + candidate);
       selectEnd();
       element.dispatchEvent(new InputEvent('input', edit));
       await frame();
@@ -108,8 +156,7 @@ test('a last-line paste after a photo keeps the prompt at the caret through late
   await expect(editor.locator('xpath=ancestor::form')).toHaveAttribute('data-composer-layout', 'expanded');
   await editor.fill('较长的中文输入内容\n'.repeat(16) + '末行');
   await editor.evaluate(element => {
-    if (element instanceof HTMLTextAreaElement) element.setSelectionRange(element.value.length, element.value.length);
-    else getSelection()!.collapse(element, element.childNodes.length);
+    getSelection()!.collapse(element, element.childNodes.length);
     element.scrollTop = element.scrollHeight;
   });
   await page.locator('input[type=file][accept]').setInputFiles({
@@ -176,7 +223,7 @@ test('an empty photo keeps the draft until the user replaces it', async ({ page,
 });
 
 test('plain-text composition and dictation replacements preserve inline attachment order and native text nodes', async ({ page, request }) => {
-  const { editor, base, id, tiles, read, native } = await openComposer(page, request);
+  const { editor, base, id, tiles, read } = await openComposer(page, request);
   await page.clock.install();
   await editor.fill('前文');
   await editor.press('End');
@@ -188,15 +235,9 @@ test('plain-text composition and dictation replacements preserve inline attachme
     // Some dictation engines wrap their provisional replacement in a span.
     span.style.color = 'inherit';
     const text = document.createTextNode('初稿 后文');
-    if (element instanceof HTMLTextAreaElement) {
-      const start = element.value.length;
-      element.setRangeText(text.data, start, start);
-      element.setSelectionRange(start + 2, start + 2);
-    } else {
-      span.append(text); element.append(span);
-      (window as Window & { dictationText?: Text }).dictationText = text;
-      window.getSelection()!.setPosition(text, 2);
-    }
+    span.append(text); element.append(span);
+    (window as Window & { dictationText?: Text }).dictationText = text;
+    window.getSelection()!.setPosition(text, 2);
     element.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
     element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', data: '初稿', isComposing: true }));
   });
@@ -207,22 +248,20 @@ test('plain-text composition and dictation replacements preserve inline attachme
   await expect.poll(read).toContain('初稿 后文');
   for (const phrase of ['听写第一版', '听写修正完成']) {
     await editor.evaluate((element, phrase) => {
-      if (element instanceof HTMLTextAreaElement) {
-        element.setRangeText(phrase, element.value.lastIndexOf(']') + 1, element.selectionStart, 'end');
-      } else {
-        const text = (window as Window & { dictationText?: Text }).dictationText!;
-        expectLiveNode(text, element);
-        text.data = `${phrase} 后文`;
-        window.getSelection()!.setPosition(text, phrase.length);
-      }
+      const text = (window as Window & { dictationText?: Text }).dictationText!;
+      if (!element.contains(text)) throw new Error('Native dictation node was replaced');
+      text.data = `${phrase} 后文`;
+      window.getSelection()!.setPosition(text, phrase.length);
       element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: phrase }));
-      function expectLiveNode(text: Text, editor: Element) { if (!editor.contains(text)) throw new Error('Native dictation node was replaced'); }
     }, phrase);
     await expect.poll(read).toContain(`${phrase} 后文`);
     // Wait for the parent draft persistence echo, the old race boundary.
     await page.clock.runFor(250);
-    if (native) expect(await editor.evaluate(element => element instanceof HTMLTextAreaElement && element.value.slice(element.selectionEnd))).toBe(' 后文');
-    else await expect.poll(() => editor.evaluate(element => element.contains((window as Window & { dictationText?: Text }).dictationText!))).toBe(true);
+    expect(await editor.evaluate(element => {
+      const text = (window as Window & { dictationText?: Text }).dictationText!;
+      const caret = window.getSelection()!;
+      return element.contains(text) && caret.focusNode === text ? text.data.slice(caret.focusOffset) : null;
+    })).toBe(' 后文');
   }
   await page.keyboard.insertText('追加');
   await expect.poll(read).toContain('听写修正完成追加 后文');
