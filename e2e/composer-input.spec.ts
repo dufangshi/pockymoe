@@ -56,6 +56,37 @@ test('an inline photo stays between the words, not in a separate tray or a text 
   await expect(page.locator('.attachment-card')).toContainText('sky.png');
 });
 
+test('dictation can revise a suffix then retract the full streamed sentence', async ({ page, request }) => {
+  const { editor, read } = await openComposer(page, request);
+  await editor.focus();
+  await editor.evaluate(field => {
+    const key = (type: string, key: string, keyCode: number) =>
+      field.dispatchEvent(new KeyboardEvent(type, { key, keyCode, bubbles: true }));
+    const edit = (data: string | null) => {
+      const inputType = data === null ? 'deleteContentBackward' : 'insertText';
+      if (field.dispatchEvent(new InputEvent('beforeinput', { inputType, data, cancelable: true, bubbles: true }))) {
+        document.execCommand(data === null ? 'delete' : 'insertText', false, data ?? '');
+      }
+    };
+    const insert = (text: string) => {
+      key('keydown', text, 229);
+      edit(text);
+      key('keyup', text, 229);
+    };
+    const retract = (text: string) => {
+      key('keydown', 'Backspace', 8);
+      for (let index = 0; index < text.length; index++) edit(null);
+      key('keyup', 'Backspace', 8);
+    };
+    for (const character of '再试一次，对吧') insert(character);
+    retract('，对吧');
+    insert('对吧？');
+    retract('再试一次对吧？');
+    insert('再试一次，对吧？');
+  });
+  expect(await read()).toBe('再试一次，对吧？');
+});
+
 test('iOS orders delayed dictation inserts before their backspaces', async ({ page, request }) => {
   test.skip(test.info().project.name !== 'mobile-webkit', 'iOS keyboard ordering');
   const { editor } = await openComposer(page, request);
