@@ -1,4 +1,4 @@
-import { measureSelectionOffset, serializeEditorPrompt, snapshotEditorSelection } from '../../../../pockymoe-thread-ui/packages/thread-ui/src/components/composer/contentEditablePrompt';
+import { type PromptEditor, measureSelectionOffset, serializeEditorPrompt, snapshotEditorSelection } from '../../../../pockymoe-thread-ui/packages/thread-ui/src/components/composer/contentEditablePrompt';
 import { TOUR_DEVICE_ID, TOUR_MAIN_THREAD, onTourRoute } from '../lib/tourSandbox/tourDevice';
 
 if (location.pathname === '/' || location.pathname === '/input-debug-preview.html') {
@@ -43,11 +43,11 @@ async function flush() {
   }
 }
 
-const selector = '.thread-graph-composer-shell [role="textbox"][contenteditable]';
-const previous = new WeakMap<HTMLDivElement, string>();
-const editors = new Map<HTMLDivElement, MutationObserver>();
+const selector = '.thread-graph-composer-shell [role="textbox"]:is([contenteditable], textarea)';
+const previous = new WeakMap<PromptEditor, string>();
+const editors = new Map<PromptEditor, MutationObserver>();
 let nextEditorId = 0;
-const editorIds = new WeakMap<HTMLDivElement, number>();
+const editorIds = new WeakMap<PromptEditor, number>();
 
 function change(previous: string, current: string) {
   if (previous === current) return null;
@@ -62,7 +62,7 @@ function change(previous: string, current: string) {
   return { start, removed: previous.slice(start, end), inserted: current.slice(start, nextEnd) };
 }
 
-function snapshot(editor: HTMLDivElement, event: string, detail: Record<string, unknown> = {}) {
+function snapshot(editor: PromptEditor, event: string, detail: Record<string, unknown> = {}) {
   const content = serializeEditorPrompt(editor);
   const previousContent = previous.get(editor) ?? '';
   previous.set(editor, content);
@@ -73,10 +73,11 @@ function snapshot(editor: HTMLDivElement, event: string, detail: Record<string, 
   });
 }
 
-function observe(editor: HTMLDivElement) {
+function observe(editor: PromptEditor) {
   if (editors.has(editor)) return;
   editorIds.set(editor, ++nextEditorId);
   snapshot(editor, 'attach', {
+    control: editor.localName,
     theme: document.documentElement.dataset.themePreset, mode: document.documentElement.dataset.themeEffective,
     width: innerWidth, height: innerHeight, embedded: window.self !== window.top, userAgent: navigator.userAgent,
   });
@@ -90,7 +91,7 @@ function observe(editor: HTMLDivElement) {
 function capture(event: Event) {
   if (!onTourRoute()) return;
   const target = event.type === 'selectionchange' ? document.activeElement : event.target;
-  const editor = target instanceof Element ? target.closest<HTMLDivElement>(selector) : null;
+  const editor = target instanceof Element ? target.closest<PromptEditor>(selector) : null;
   if (!editor) return;
   observe(editor);
   const detail: Record<string, unknown> = { trusted: event.isTrusted };
@@ -104,18 +105,28 @@ function capture(event: Event) {
       end: measureSelectionOffset(editor, range.endContainer, range.endOffset),
     }));
   } else if (event instanceof CompositionEvent) detail.data = event.data;
-  else if (event instanceof KeyboardEvent) detail.key = event.key;
+  else if (event instanceof KeyboardEvent) {
+    detail.key = event.key;
+    detail.code = event.code;
+    detail.isComposing = event.isComposing;
+    detail.keyCode = event.keyCode;
+  }
   snapshot(editor, event.type, detail);
+  if (editor instanceof HTMLTextAreaElement && event.type === 'input') {
+    queueMicrotask(() => {
+      if (previous.get(editor) !== editor.value) snapshot(editor, 'after-input');
+    });
+  }
 }
 
 document.addEventListener('beforeinput', event => {
   if (!event.defaultPrevented || !onTourRoute()) return;
-  const editor = event.target instanceof Element ? event.target.closest<HTMLDivElement>(selector) : null;
+  const editor = event.target instanceof Element ? event.target.closest<PromptEditor>(selector) : null;
   if (editor) snapshot(editor, 'prevented', { inputType: event.inputType });
 });
 
 for (const name of ['beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend', 'selectionchange',
-  'keydown', 'keyup', 'focus', 'blur', 'paste', 'cut', 'drop', 'pointerdown', 'pointerup']) {
+  'keydown', 'keyup', 'focus', 'blur', 'paste', 'cut', 'drop', 'pointerdown', 'pointerup', 'prompt-sync']) {
   document.addEventListener(name, capture, { capture: true, passive: true });
 }
 
@@ -128,7 +139,7 @@ function sample() {
     snapshot(editor, 'detach');
   }
   if (!onTourRoute()) return;
-  document.querySelectorAll<HTMLDivElement>(selector).forEach(observe);
+  document.querySelectorAll<PromptEditor>(selector).forEach(observe);
   const drafts = sessionStorage.getItem('pockymoe.threadDrafts.v1');
   if (drafts !== lastDrafts) {
     lastDrafts = drafts;

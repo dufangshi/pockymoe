@@ -131,7 +131,7 @@ export function useSideChat({
     latest.current.focusReference();
     if (pending.quote && scope.insert(pending.quote)) return;
     requestAnimationFrame(() => {
-      document.querySelector<HTMLElement>('[data-testid="reference-pane"] [role="textbox"][contenteditable]')?.focus({ preventScroll: true });
+      document.querySelector<HTMLElement>('[data-testid="reference-pane"] [role="textbox"]:is(textarea, [contenteditable])')?.focus({ preventScroll: true });
     });
   }, [referenceId]);
 

@@ -1,1 +1,1 @@
-Fixed: When a voice keyboard revises a phrase more than once, the prompt editor can now replace both temporary versions instead of leaving them in front of the final sentence.
+Changed: On iPhone and iPad the prompt uses a native text field, with quote and attachment previews above it. A backspace that arrives ahead of a pending dictation insert is applied to that insert first. The editor no longer removes similar-looking sentences.

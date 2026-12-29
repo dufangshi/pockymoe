@@ -175,13 +175,16 @@ it('saves filtered model overrides separately and pins every source on apply', a
   const toggle = (name: string) =>
     fireEvent.click(levels.getByRole('checkbox', { name }));
   toggle('xhigh');
+  toggle('persistent');
   toggle('low');
   const effort = levels.getByRole('combobox');
   expect(selectOptions(effort).map((option) => option.dataset.value)).toEqual([
     '',
     'low',
     'xhigh',
+    'persistent',
   ]);
+  toggle('persistent');
   changeControl(effort, { target: { value: 'xhigh' } });
   toggle('xhigh');
   expect(effort).toHaveTextContent('Auto (low)');
