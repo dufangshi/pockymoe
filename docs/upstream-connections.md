@@ -23,8 +23,10 @@ access as the connection test. The desktop pet uses it for spoken summaries.
 ## Thread upstreams
 
 In **Settings → Upstreams → Use in harnesses**, find Codex or Claude Code.
-Under **Thread upstreams**, check compatible local connections and choose
-**Save upstreams**. Do not use **Apply** for this. Each harness accepts up to
+Under **Thread upstreams**, choose **Add upstream** and pick a compatible
+local connection. Use **×** on a tile to remove it from the list without
+deleting the connection. The locked sign-in follows the device default.
+Choose **Save upstreams**, not **Apply**, to commit the list. Each harness accepts up to
 17 connections: Responses for Codex, Messages for Claude Code. Each uses its
 own model selection (up to 200 models), or its saved default and discovered
 IDs. If discovery returns too many models, save a smaller selection first.
@@ -36,7 +38,9 @@ default to use both. Restoring the default changes local harness configuration;
 saving the thread list or picking a thread model does not.
 
 Open the thread's model picker. Choose an upstream on the left, then a model
-on the right. Only the model pick commits the change. Two threads can use the
+on the right. Long names keep their beginning and end on the rail. Choose
+one to see its full name above the models without switching the thread.
+Only the model pick commits the change. Two threads can use the
 same model ID on different connections. **The next request sends conversation
 history and tool context to the selected upstream.** There is no automatic
 fallback or protocol conversion. Changing connections reloads only that

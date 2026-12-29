@@ -15,7 +15,9 @@ test('thread upstream rail stays vertical and only a model pick changes the sour
   const result = await (await request.post(`${api}/api/threads/start`, { data: { workspaceId: workspace.id, provider: 'acp', agentId: 'codex', model: 'gpt-5.4' } })).json();
   const thread = result.thread ?? result;
   const agentIds = ['codex', 'claude', 'acp:codex', 'acp:claude', 'deepseek', 'opencode', 'gemini', 'grok', 'cursor', 'copilot'];
-  const sources = ['North', 'South', 'A-long-connection-name-for-layout-checks', ...Array.from({ length: 12 }, (_, index) => `Lab ${index + 1}`)];
+  const longName = '研发平台统一模型服务网关华东01';
+  const englishName = 'EngineeringProductionModelGateway-us-02';
+  const sources = ['North', 'South', longName, englishName, ...Array.from({ length: 11 }, (_, index) => `Lab ${index + 1}`)];
   const ids = sources.map(() => randomUUID());
   const models = ['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex'].map((model, index) => ({
     id: model, model, displayName: model, isDefault: !index, description: '', hidden: false, contextWindow: 400000,
@@ -57,6 +59,15 @@ test('thread upstream rail stays vertical and only a model pick changes the sour
     await expect(rail).toHaveCSS('touch-action', 'pan-y');
     expect(await rail.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight > element.clientHeight)).toBe(true);
     const capture = (name: string) => page.locator('.model-picker').screenshot({ path: `${shots}/${info.project.name}-${variant}-${name}.png`, scale: 'css' });
+    for (const [name, suffix] of [[englishName, 'us-02'], [longName, '华东01']] as const) {
+      const source = rail.getByTitle(name);
+      await expect(source.locator('.model-picker-source-name > span:last-child')).toHaveText(suffix);
+      await source.click();
+      const heading = page.locator('.model-picker-head-name');
+      await expect(heading).toHaveText(name);
+      expect(await heading.evaluate(element => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight)).toBe(true);
+      expect(await rail.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    }
     if (shots) await capture('picker');
     await page.locator('.model-picker-swap').click();
     await expect(rail.locator('button')).toHaveCount(agentIds.length - 2);
@@ -67,14 +78,18 @@ test('thread upstream rail stays vertical and only a model pick changes the sour
     expect(patches.length).toBe(start);
     await page.locator('.model-picker-row').click();
     await expect.poll(() => patches.slice(start)).toEqual([choices[1]!.model]);
-    if (shots) {
-      await page.goto('/workspaces');
-      await page.getByRole('button', { name: 'Open Navigation' }).click();
-      await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await page.getByRole('tab', { name: 'Upstreams', exact: true }).click();
-      const row = page.getByRole('listitem', { name: 'Codex', exact: true });
-      await row.getByRole('checkbox', { name: 'South' }).check();
-      await row.screenshot({ path: `${shots}/${info.project.name}-${variant}-settings.png`, scale: 'css' });
-    }
+    await page.goto('/workspaces');
+    await page.getByRole('button', { name: 'Open Navigation' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('tab', { name: 'Upstreams', exact: true }).click();
+    const row = page.getByRole('listitem', { name: 'Codex', exact: true });
+    await row.getByRole('combobox', { name: 'Add upstream' }).click();
+    await page.getByRole('option', { name: longName }).click();
+    const remove = row.getByRole('button', { name: `Remove ${longName} from thread upstreams` });
+    await expect(remove).toBeVisible();
+    expect(await row.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    if (shots) await row.screenshot({ path: `${shots}/${info.project.name}-${variant}-settings.png`, scale: 'css' });
+    await remove.click();
+    await expect(row.getByRole('button', { name: 'Save upstreams' })).toBeDisabled();
   }
 });

@@ -3,6 +3,9 @@ import { useI18n } from '@pockymoe/thread-ui/i18n';
 const messages = {
   deviceDefault: ['本机默认', 'Device default'],
   threadSources: ['线程可选上游', 'Thread upstreams'],
+  threadSourceAdd: ['添加上游', 'Add upstream'],
+  threadSourceRemove: ['从线程可选上游中移除「{name}」', 'Remove {name} from thread upstreams'],
+  threadSourceLimit: ['最多可添加 17 个上游', 'Up to 17 upstreams'],
   threadSourceHint: ['在模型菜单里按线程选择。切换后，对话历史将发给所选上游，不改变本机默认。', 'Choose in each thread’s model menu. Its history goes to the selected upstream without changing the device default.'],
   threadSourceMissing: ['请先选择模型', 'Select models first'],
   threadSourceUpdate: ['使用新版本', 'Use latest revision'],

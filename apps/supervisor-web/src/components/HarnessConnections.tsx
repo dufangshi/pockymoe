@@ -1,6 +1,6 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Select, ErrorMark } from '@pockymoe/thread-ui';
-import { Settings2 } from 'lucide-react';
+import { LockKeyhole, Plus, Settings2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
   connectionErrorMessage,
@@ -429,10 +429,14 @@ function ThreadSources({ apiRoot, harness, available, previous, oauth, onRestore
   const [error, setError] = useState('');
   const replacing = Object.keys(previous).some((id) => selected[id] !== previous[id]);
   const changed = replacing || Object.keys(selected).length !== Object.keys(previous).length;
-  const choose = (connection: ConnectionSummary, enabled: boolean) => {
+  const remaining = available.filter((connection) => !selected[connection.id]);
+  const hasModels = (connection: ConnectionSummary) => Boolean(
+    connection.modelPolicies?.[harness]?.modelIds.length || connection.catalog?.models.length || connection.model,
+  );
+  const choose = (id: string, revision?: string) => {
     const next = { ...selected };
-    if (enabled) next[connection.id] = connection.revision;
-    else delete next[connection.id];
+    if (revision) next[id] = revision;
+    else delete next[id];
     setSelected(next);
     setError('');
   };
@@ -458,35 +462,45 @@ function ThreadSources({ apiRoot, harness, available, previous, oauth, onRestore
           <button type="button" className={button} onClick={onRestore}>{translate('settings.connNativeOAuth')}</button>
         </div>
       )}
-      <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+      <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 text-xs">
         {oauth === 'active' && (
-          <label className="flex min-h-9 items-center gap-2">
-            <input type="checkbox" checked disabled />{translate('settings.connNativeOAuth')}
-          </label>
+          <span className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-hover)] px-2.5 font-medium text-[var(--theme-fg-soft)] sm:min-h-8">
+            <LockKeyhole size={13} aria-hidden />{translate('settings.connNativeOAuth')}
+          </span>
         )}
-        {available.map((connection) => {
-          const revision = selected[connection.id];
-          const ready = !!(connection.modelPolicies?.[harness]?.modelIds.length || connection.catalog?.models.length || connection.model);
+        {available.filter((connection) => selected[connection.id]).map((connection) => {
+          const remove = text('threadSourceRemove', { name: connection.name });
           return (
-            <div key={connection.id} className="flex min-w-0 max-w-full items-center gap-2">
-              <label className="flex min-h-9 min-w-0 items-center gap-2">
-                <input type="checkbox" checked={!!revision} disabled={!revision && (!ready || Object.keys(selected).length >= 17)} onChange={(event) => choose(connection, event.target.checked)} />
-                <span className="truncate" title={connection.name}>{connection.name}</span>
-              </label>
-              {!ready && <span className="text-[var(--theme-fg-muted)]">{text('threadSourceMissing')}</span>}
-              {ready && revision && revision !== connection.revision && (
-                <button type="button" className={button} onClick={() => choose(connection, true)}>{text('threadSourceUpdate')}</button>
+            <div key={connection.id} className="inline-flex min-w-0 max-w-full items-center rounded-lg bg-[var(--theme-accent-soft)] pl-2.5 font-medium text-[var(--theme-accent-strong)] ring-1 ring-inset ring-[var(--theme-accent-border)]">
+              <span className="min-w-0 py-1.5 [overflow-wrap:anywhere]">{connection.name}</span>
+              {hasModels(connection) && selected[connection.id] !== connection.revision && (
+                <button type="button" className="min-h-10 shrink-0 px-2 underline underline-offset-2 sm:min-h-8" onClick={() => choose(connection.id, connection.revision)}>{text('threadSourceUpdate')}</button>
               )}
+              <button type="button" className="inline-grid size-10 shrink-0 place-items-center rounded-lg hover:bg-[var(--theme-hover)] active:bg-[var(--theme-hover)] sm:size-8" title={remove} aria-label={remove} onClick={() => choose(connection.id)}>
+                <X size={14} aria-hidden />
+              </button>
             </div>
           );
         })}
+        {remaining.length > 0 && (Object.keys(selected).length < 17 ? (
+          <Select
+            aria-label={text('threadSourceAdd')}
+            className="!border-dashed !text-xs"
+            value=""
+            placeholder={<span className="flex items-center gap-1"><Plus size={14} aria-hidden />{text('threadSourceAdd')}</span>}
+            options={remaining.map((connection) => ({
+              value: connection.id,
+              label: connection.name,
+              ...(!previous[connection.id] && !hasModels(connection) && { disabled: true, disabledReason: text('threadSourceMissing') }),
+            }))}
+            onValueChange={(id) => choose(id, previous[id] ?? remaining.find((connection) => connection.id === id)?.revision)}
+          />
+        ) : <span className="text-[var(--theme-fg-muted)]">{text('threadSourceLimit')}</span>)}
         {!available.length && !oauth && <span>{translate('settings.connHarnessNoneCompatible')}</span>}
-        {changed && (
-          <div className="ml-auto flex items-center gap-1">
-            {error && <ErrorMark message={error} onRetry={() => void save()} />}
-            <button type="button" className={button} onClick={() => void save()}>{text('threadSourceSave')}</button>
-          </div>
-        )}
+        {available.length > 0 && <div className="ml-auto flex items-center gap-1">
+          {error && <ErrorMark message={error} onRetry={() => void save()} />}
+          <button type="button" className="relay-button-primary sm:!min-h-8 !px-2.5 !text-xs" disabled={!changed} onClick={() => void save()}>{text('threadSourceSave')}</button>
+        </div>}
       </div>
       {replacing && <p className="text-[11px] leading-4 text-[var(--theme-fg-muted)]">{text('threadSourceRevoke')}</p>}
     </fieldset>
