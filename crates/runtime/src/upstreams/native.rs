@@ -991,8 +991,20 @@ fn activate_with(
 // An internal launch directive, consumed before exec and never inherited by the
 // child. It carries only a harness ID, never credentials.
 pub(crate) const CLEAN_OAUTH_ENV: &str = "POCKYMOE_NATIVE_OAUTH_ENV";
+pub fn live_oauth(dir: &Path, harness: &str, root: &Path) -> bool {
+    load(dir).is_ok_and(|store| !store.active.contains_key(harness))
+        && capture(harness, root).is_ok_and(|state| {
+            state.kind == "oauth" && usable(harness, root, &state).unwrap_or(false)
+        })
+}
+
 pub(crate) fn oauth_selected(dir: &Path, harness: &str) -> bool {
     oauth_selected_at(dir, harness, &home(harness))
+}
+pub(crate) fn native_session_oauth(dir: &Path, harness: &str) -> bool {
+    oauth_selected(dir, harness)
+        || (connections::has_thread_sources(dir, harness)
+            && live_oauth(dir, harness, &home(harness)))
 }
 fn oauth_selected_at(dir: &Path, harness: &str, root: &Path) -> bool {
     load(dir).ok().is_some_and(|s| {

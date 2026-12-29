@@ -38,6 +38,7 @@ pub(crate) mod thread_summary;
 mod turn_selection;
 mod update;
 mod usage_limit;
+use crate::upstreams::thread_sources;
 mod watches;
 mod workspace_opens;
 
@@ -45,7 +46,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use pockymoe_protocol::{
     now_rfc3339, truncate_title, AgentBackendDto, AgentCapabilitySnapshotDto, CreateThreadInput,
     CreateWorkspaceInput, ImportThreadCandidateDto, ImportThreadInput, ModelOptionDto, Provider,
@@ -2099,6 +2100,17 @@ impl Supervisor {
         let runtime_agent = agent_id
             .as_deref()
             .map(|agent| pockymoe_protocol::agent_key(agent, harness_protocol));
+        if input.model.starts_with("pmthread-") {
+            ensure!(
+                profile.is_none() && harness_protocol == Some("native"),
+                "Thread sources require a native owner session"
+            );
+            thread_sources::resolve(
+                &crate::upstreams::directory(&self.config.database_url),
+                agent_id.as_deref().unwrap_or(provider.as_str()),
+                &input.model,
+            )?;
+        }
         let input = CreateThreadInput { agent_id, ..input };
         let _maintenance = self
             .maintenance_gate
@@ -3565,6 +3577,13 @@ impl Supervisor {
             bail!("conflict: Reconnect to confirm backend state before starting another turn");
         }
         let thread = current;
+        if let Some(requested) = model.as_deref() {
+            ensure!(
+                thread_sources::source(Some(requested))
+                    == thread_sources::source(thread.model.as_deref()),
+                "conflict: Change the thread upstream before sending"
+            );
+        }
         let provider = thread.provider;
         let _maintenance = self
             .maintenance_gate
@@ -4512,6 +4531,46 @@ impl Supervisor {
             (Some(approval.to_string()), Some(sandbox))
         });
         let initial = self.get_thread(id)?;
+        let changing_source = model.is_some()
+            && thread_sources::source(initial.model.as_deref())
+                != thread_sources::source(model.as_deref());
+        if let Some(target) = model
+            .as_deref()
+            .filter(|name| name.starts_with("pmthread-"))
+        {
+            ensure!(
+                initial.profile_user_id.is_none()
+                    && initial.harness_protocol.as_deref() == Some("native"),
+                "Thread sources require a native owner session"
+            );
+            thread_sources::resolve(
+                &crate::upstreams::directory(&self.config.database_url),
+                Self::thread_harness_id(&initial),
+                target,
+            )?;
+        }
+        let source_guard = if changing_source {
+            ensure!(
+                fast.is_none() && collab.is_none() && approval.is_none() && sandbox.is_none(),
+                "Change upstream separately from permissions and modes"
+            );
+            self.ensure_not_updating()?;
+            let guard = self
+                .claim(
+                    std::slice::from_ref(&initial.id),
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .context("conflict: Stop the thread before changing upstream")?;
+            ensure!(
+                !self.live.lock().await.contains_key(id)
+                    && !matches!(initial.status.as_str(), "running" | "recovering"),
+                "conflict: Stop the thread before changing upstream"
+            );
+            Some(guard)
+        } else {
+            None
+        };
         let recovery = if model.as_deref().is_some_and(|name| !name.trim().is_empty())
             && Self::dsh_needs_recovery(&initial)
             && !self.live.lock().await.contains_key(id)
@@ -4533,13 +4592,29 @@ impl Supervisor {
         } else {
             None
         };
-        let harness = if recovery.is_none() {
+        let harness = if recovery.is_none() && source_guard.is_none() {
             Some(self.hold_harness(id).await)
         } else {
             None
         };
         let mut thread = self.get_thread(id)?;
         self.ensure_thread_profile(&thread)?;
+        ensure!(
+            thread.agent_key() == initial.agent_key()
+                && thread_sources::source(thread.model.as_deref())
+                    == thread_sources::source(initial.model.as_deref()),
+            "conflict: Thread changed during switch; retry"
+        );
+        if changing_source {
+            if let Some(session) = thread.provider_session_id.as_deref() {
+                let released = self
+                    .runtime(thread.provider)?
+                    .release_loaded(session, crate::actor::ReleaseScope::Session, None)
+                    .await?;
+                self.forget_released(&released);
+                thread = self.get_thread(id)?;
+            }
+        }
         let recover = recovery.is_some() && Self::dsh_needs_recovery(&thread);
         let permission_changed = sandbox.is_some();
         if recover && thread.status == "recovering" {
@@ -4560,7 +4635,13 @@ impl Supervisor {
                 .await?,
             );
         }
-        if let Some(session) = thread.provider_session_id.as_deref() {
+        if let Some(session) = thread.provider_session_id.as_deref().filter(|session| {
+            !changing_source
+                && (thread.harness_protocol.as_deref() != Some("native")
+                    || self
+                        .runtime(thread.provider)
+                        .is_ok_and(|runtime| runtime.session_loaded(session)))
+        }) {
             let runtime = self.runtime(thread.provider)?;
             if fast == Some(true)
                 && !runtime
@@ -4662,7 +4743,15 @@ impl Supervisor {
             // The new model may not review approvals.
             self.settle_auto_approval(id).await?;
         }
-        drop((recovery, harness));
+        drop((recovery, harness, source_guard));
+        if changing_source {
+            self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
+                event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
+                thread_id: id.into(),
+                timestamp: now_rfc3339(),
+                payload: json!({"reason":"upstream_changed"}),
+            });
+        }
         if recover {
             self.dispatch_inbox(id.to_owned());
         }
@@ -5467,11 +5556,31 @@ impl Supervisor {
         cwd: Option<&str>,
     ) -> Result<Vec<ModelOptionDto>> {
         let runtime = self.runtime(provider)?;
-        let models = match session_id {
-            Some(session_id) => runtime.session_models(agent_id, session_id, cwd).await?,
-            None => runtime.list_models(agent_id, cwd).await?,
+        let discovered = match session_id {
+            Some(session_id) => runtime.session_models(agent_id, session_id, cwd).await,
+            None => runtime.list_models(agent_id, cwd).await,
         };
-        self.prepare_models(provider, agent_id, models)
+        let key = agent_id.unwrap_or(if provider == Provider::Acp {
+            "codex"
+        } else {
+            provider.as_str()
+        });
+        let include_sources =
+            matches!(key, "codex" | "claude") && crate::interaction::launch_profile().is_none();
+        let models = match discovered {
+            Ok(models) => models,
+            Err(_)
+                if include_sources
+                    && crate::upstreams::connections::has_thread_sources(
+                        &crate::upstreams::directory(&self.config.database_url),
+                        key,
+                    ) =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
+        self.prepare_models(provider, agent_id, models, include_sources)
     }
 
     fn prepare_models(
@@ -5479,6 +5588,7 @@ impl Supervisor {
         provider: Provider,
         agent_id: Option<&str>,
         mut models: Vec<ModelOptionDto>,
+        include_sources: bool,
     ) -> Result<Vec<ModelOptionDto>> {
         // Relay-owned LiteLLM metadata supplies stable names and per-model
         // effort choices when a harness only exposes opaque model ids.
@@ -5533,6 +5643,14 @@ impl Supervisor {
                         .collect();
                 }
             }
+        }
+        if include_sources {
+            thread_sources::append_models(
+                &crate::upstreams::directory(&self.config.database_url),
+                key,
+                &self.model_pricing(),
+                &mut models,
+            )?;
         }
         let mut names: Value = self
             .db
@@ -5625,7 +5743,7 @@ impl Supervisor {
             .await?;
         if catalog["models"].is_array() {
             let models = serde_json::from_value(catalog["models"].take())?;
-            catalog["models"] = json!(self.prepare_models(provider, agent_id, models)?);
+            catalog["models"] = json!(self.prepare_models(provider, agent_id, models, false)?);
         }
         Ok(catalog)
     }

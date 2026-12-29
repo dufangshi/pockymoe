@@ -1,6 +1,16 @@
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 
 const messages = {
+  deviceDefault: ['本机默认', 'Device default'],
+  threadSources: ['线程可选上游', 'Thread upstreams'],
+  threadSourceHint: ['在模型菜单里按线程选择。切换后，对话历史将发给所选上游，不改变本机默认。', 'Choose in each thread’s model menu. Its history goes to the selected upstream without changing the device default.'],
+  threadSourceMissing: ['请先选择模型', 'Select models first'],
+  threadSourceUpdate: ['使用新版本', 'Use latest revision'],
+  threadSourceSave: ['保存上游列表', 'Save upstreams'],
+  threadSourceSaved: ['已保存，在线程的模型菜单中选择上游。', 'Saved. Choose an upstream in the thread’s model menu.'],
+  threadSourceError: ['无法保存上游列表', 'Could not save upstreams'],
+  threadSourceRestore: ['恢复原生登录作为本机默认，就能和下方上游一起使用。', 'Restore native sign-in as the device default to use it alongside these upstreams.'],
+  threadSourceRevoke: ['移除或更新后，正在使用旧版本的会话需要重新加载或另选上游。', 'Sessions using a removed or replaced revision must reload or choose a different upstream.'],
   unsupported: ['不支持', 'Unsupported'],
   levels: ['推理档位', 'Reasoning levels'],
   auto: ['自动', 'Auto'],

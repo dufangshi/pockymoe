@@ -27,7 +27,15 @@ impl ClaudeRuntime {
         let (mut args, _, clean) = self.launch_args(&fork, &settings, Some(parent), Some(None))?;
         args.extend(["--no-session-persistence", "--max-turns", "1"].map(String::from));
         let started = std::time::Instant::now();
-        let process = Process::spawn(&self.command, cwd, &args, clean).await?;
+        let process = Process::spawn(
+            &self.command,
+            cwd,
+            &args,
+            clean,
+            self.upstream_directory.as_deref(),
+            settings.model.as_deref(),
+        )
+        .await?;
         tracing::debug!(
             spawn_ms = started.elapsed().as_millis() as u64,
             "quick ask: Claude process started"

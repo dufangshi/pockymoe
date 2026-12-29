@@ -192,14 +192,14 @@ it('lists native Codex and Claude first and the ACP agents under a heading', asy
   await waitFor(() => expect(api.models).toHaveBeenCalledWith('acp', expect.objectContaining({ agentId: 'codex' })));
   fireEvent.click(picker);
   const list = await screen.findByRole('listbox');
-  expect(within(list).getAllByRole('option').map(option => option.querySelector('.new-thread-option-name')?.textContent)).toEqual(['Codex', 'Claude Code', 'ACP · Codex', 'ACP · Claude Code', 'OpenCode']);
+  expect(within(list).getAllByRole('option').map(option => option.querySelector('.new-thread-option-name')?.textContent)).toEqual(['Codex', 'Claude Code', 'OpenCode']);
   expect(within(list).getAllByRole('presentation').map(heading => heading.textContent)).toEqual(['ACP agent']);
-  fireEvent.click(within(list).getByRole('option', { name: 'ACP · Claude Code' }));
-  await waitFor(() => expect(api.models).toHaveBeenCalledWith('acp', expect.objectContaining({ agentId: 'acp:claude' })));
+  fireEvent.click(within(list).getByRole('option', { name: 'Claude Code' }));
+  await waitFor(() => expect(api.models).toHaveBeenCalledWith('acp', expect.objectContaining({ agentId: 'claude' })));
   const create = screen.getByRole('button', { name: /New thread/i });
   await waitFor(() => expect(create).toBeEnabled()); fireEvent.click(create);
   await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
-  expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ provider: 'acp', agentId: 'acp:claude' }));
+  expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ provider: 'acp', agentId: 'claude' }));
 });
 it('offers only the agent list when the single-agent backends are the same agents', async () => {
   // The default device enables OpenAI Codex, Claude Agent and OpenCode beside ACP.
@@ -231,8 +231,8 @@ it('creates native Codex by default and says why a native agent without its CLI 
   expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'codex' }));
   expect(api.install).not.toHaveBeenCalled();
 });
-it('asks to install the adapter only for an ACP variant', async () => {
-  protocolAgents('ready', 'adapter_missing');
+it('still asks to install an adapter on an ACP-only device', async () => {
+  api.agents.mockResolvedValue([acpEntry('acp:codex', 'Codex', 'adapter_missing', 'codex'), acpEntry('opencode', 'OpenCode')]);
   mount();
   await choose('Agent', /ACP · Codex/);
   expect(await notice()).toHaveTextContent('ACP · Codex still needs its adapter.');

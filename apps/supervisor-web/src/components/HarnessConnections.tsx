@@ -45,10 +45,6 @@ export function isInstalled(h: InventoryHarness) {
   );
 }
 
-/**
- * Where saved connections are used. Each managed harness picks one compatible local
- * connection and applies it explicitly; nothing here creates or edits connections.
- */
 export function HarnessConnections({
   apiRoot,
   store,
@@ -146,6 +142,9 @@ function HarnessRow({
     window.dispatchEvent(new Event('model-catalog-updated'));
   };
   const { catalog, reload } = store;
+  const text = useModelText();
+  const threadSources = catalog?.threadSources && ['codex', 'claude'].includes(harness.id)
+    ? catalog.threadSources[harness.id] ?? {} : null;
   const installed = isInstalled(harness);
   const binding = catalog?.bindings[harness.id];
   const local = (catalog?.connections ?? []).filter((c) => c.local);
@@ -243,7 +242,7 @@ function HarnessRow({
             title={current}
             data-testid="harness-current"
           >
-            {current}
+            {threadSources ? `${text('deviceDefault')} · ` : ''}{current}
           </p>
         </div>
         <div className="flex min-w-0 flex-1 basis-60 items-center gap-1.5 sm:ml-auto sm:max-w-md">
@@ -329,6 +328,18 @@ function HarnessRow({
           </button>
         </div>
       </div>
+      {threadSources && (
+        <ThreadSources
+          key={JSON.stringify([apiRoot, harness.id, threadSources])}
+          apiRoot={apiRoot}
+          harness={harness.id}
+          available={local.filter((connection) => compatible.includes(connection) || threadSources[connection.id])}
+          previous={threadSources}
+          oauth={nativeOption?.kind === 'oauth' ? (nativeActive ? 'active' : 'restore') : null}
+          onRestore={() => setApplyingNative(true)}
+          onSaved={() => { onApplied(text('threadSourceSaved')); void reload(); }}
+        />
+      )}
       {notice && (
         <p
           role="status"
@@ -400,6 +411,85 @@ function HarnessRow({
         />
       )}
     </li>
+  );
+}
+
+function ThreadSources({ apiRoot, harness, available, previous, oauth, onRestore, onSaved }: {
+  apiRoot: string;
+  harness: string;
+  available: ConnectionSummary[];
+  previous: Record<string, string>;
+  oauth: 'active' | 'restore' | null;
+  onRestore: () => void;
+  onSaved: () => void;
+}) {
+  const text = useModelText();
+  const [selected, setSelected] = useState(previous);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const replacing = Object.keys(previous).some((id) => selected[id] !== previous[id]);
+  const changed = replacing || Object.keys(selected).length !== Object.keys(previous).length;
+  const choose = (connection: ConnectionSummary, enabled: boolean) => {
+    const next = { ...selected };
+    if (enabled) next[connection.id] = connection.revision;
+    else delete next[connection.id];
+    setSelected(next);
+    setError('');
+  };
+  const save = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      await connectionsApi(apiRoot).setThreadSources(harness, previous, selected);
+      onSaved();
+    } catch (cause) {
+      setError(connectionErrorMessage(cause, text('threadSourceError')));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <fieldset className="mt-3 min-w-0 border-t border-[var(--theme-border)] pt-2" disabled={saving}>
+      <legend className="pr-2 text-xs font-medium">{text('threadSources')}</legend>
+      <p className="text-[11px] leading-4 text-[var(--theme-fg-muted)]">{text('threadSourceHint')}</p>
+      {oauth === 'restore' && (
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+          <span>{text('threadSourceRestore')}</span>
+          <button type="button" className={button} onClick={onRestore}>{translate('settings.connNativeOAuth')}</button>
+        </div>
+      )}
+      <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+        {oauth === 'active' && (
+          <label className="flex min-h-9 items-center gap-2">
+            <input type="checkbox" checked disabled />{translate('settings.connNativeOAuth')}
+          </label>
+        )}
+        {available.map((connection) => {
+          const revision = selected[connection.id];
+          const ready = !!(connection.modelPolicies?.[harness]?.modelIds.length || connection.catalog?.models.length || connection.model);
+          return (
+            <div key={connection.id} className="flex min-w-0 max-w-full items-center gap-2">
+              <label className="flex min-h-9 min-w-0 items-center gap-2">
+                <input type="checkbox" checked={!!revision} disabled={!revision && (!ready || Object.keys(selected).length >= 17)} onChange={(event) => choose(connection, event.target.checked)} />
+                <span className="truncate" title={connection.name}>{connection.name}</span>
+              </label>
+              {!ready && <span className="text-[var(--theme-fg-muted)]">{text('threadSourceMissing')}</span>}
+              {ready && revision && revision !== connection.revision && (
+                <button type="button" className={button} onClick={() => choose(connection, true)}>{text('threadSourceUpdate')}</button>
+              )}
+            </div>
+          );
+        })}
+        {!available.length && !oauth && <span>{translate('settings.connHarnessNoneCompatible')}</span>}
+        {changed && (
+          <div className="ml-auto flex items-center gap-1">
+            {error && <ErrorMark message={error} onRetry={() => void save()} />}
+            <button type="button" className={button} onClick={() => void save()}>{text('threadSourceSave')}</button>
+          </div>
+        )}
+      </div>
+      {replacing && <p className="text-[11px] leading-4 text-[var(--theme-fg-muted)]">{text('threadSourceRevoke')}</p>}
+    </fieldset>
   );
 }
 

@@ -85,6 +85,29 @@ pub(crate) async fn no_store(
     );
     r
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadSources {
+    previous: std::collections::BTreeMap<String, String>,
+    sources: std::collections::BTreeMap<String, String>,
+}
+
+pub async fn thread_sources(
+    State(state): State<Arc<Supervisor>>,
+    Path(harness): Path<String>,
+    Json(input): Json<ThreadSources>,
+) -> Result<Json<Value>, Failure> {
+    let _guard = state.upstream_gate.lock().await;
+    let directory = dir(&state);
+    saved::set_thread_sources(&directory, &harness, &input.previous, input.sources.clone())
+        .map_err(failure)?;
+    state
+        .interaction
+        .model_routes
+        .retain_sources(&directory, &harness, &input.sources);
+    Ok(Json(json!({"ok":true})))
+}
+
 pub async fn list(State(s): State<Arc<Supervisor>>) -> Result<Json<Value>, Failure> {
     let mut result = {
         let _g = s.upstream_gate.lock().await;

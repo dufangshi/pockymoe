@@ -110,6 +110,7 @@ pub struct InteractionState {
     pub(crate) host_messaging:
         std::sync::RwLock<Option<Arc<dyn crate::host_messaging::HostMessaging>>>,
     pub context: std::sync::RwLock<Option<CliContext>>,
+    pub model_routes: crate::upstreams::thread_sources::Registry,
     thread_tokens: std::sync::RwLock<std::collections::HashMap<String, String>>,
     started: AtomicBool,
     paused_threads: std::sync::RwLock<HashSet<String>>,
@@ -191,6 +192,7 @@ impl Supervisor {
 
     pub async fn with_cli_context<T>(&self, thread_id: &str, future: impl Future<Output = T>) -> T {
         let context = self.interaction.context.read().unwrap().clone();
+        let routing_url = context.as_ref().map(|context| context.url.clone());
         let mut env = context
             .map(|c| {
                 let token = self.cli_thread_token(thread_id);
@@ -238,7 +240,10 @@ impl Supervisor {
             });
         crate::execution::host_process::scope(
             host,
-            PROFILE.scope(profile, CLI_ENV.scope(env, future)),
+            self.interaction.model_routes.scope(
+                routing_url,
+                PROFILE.scope(profile, CLI_ENV.scope(env, future)),
+            ),
         )
         .await
     }
@@ -287,7 +292,17 @@ impl Supervisor {
             Some(thread) => self.thread_launch_profile(thread)?,
             None => None,
         };
-        PROFILE.scope(profile, future).await
+        let url = self
+            .interaction
+            .context
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|context| context.url.clone());
+        self.interaction
+            .model_routes
+            .scope(url, PROFILE.scope(profile, future))
+            .await
     }
 
     /// Pins a thread being created to `profile` until its row records it.

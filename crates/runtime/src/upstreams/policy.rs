@@ -99,7 +99,8 @@ impl ModelPolicy {
                 !id.is_empty()
                     && id.len() <= 200
                     && !id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-                    && !id.starts_with("pmroute-"),
+                    && !id.starts_with("pmroute-")
+                    && !id.starts_with("pmthread-"),
                 "Invalid model identifier"
             );
         }
@@ -156,7 +157,7 @@ impl ModelPolicy {
         Ok(())
     }
 
-    fn resolve(&self, connection: &Connection, pricing: &Value) -> Vec<DiscoveredModel> {
+    pub(super) fn resolve(&self, connection: &Connection, pricing: &Value) -> Vec<DiscoveredModel> {
         let mut models: Vec<_> = self
             .model_ids
             .iter()

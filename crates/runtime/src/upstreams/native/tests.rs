@@ -151,12 +151,16 @@ fn oauth_roundtrips_across_multiple_apis_and_restart_preserve_latest_user_config
         let initial = inventory_one(&dir, h, &root);
         assert_eq!(initial["kind"], "oauth");
         assert_eq!(initial["active"], true);
+        if matches!(h, "codex" | "claude") {
+            assert!(live_oauth(&dir, h, &root));
+        }
         assert_eq!(inventory_one(&dir, h, &root), initial);
         for model in ["native-model", "second-api"] {
             api(&dir, h, &root, model);
             let managed = inventory_one(&dir, h, &root);
             assert_eq!(managed["available"], true, "{h}");
             assert_eq!(managed["active"], false);
+            assert!(!live_oauth(&dir, h, &root));
         }
         match h {
             "claude" => {
@@ -184,6 +188,9 @@ fn oauth_roundtrips_across_multiple_apis_and_restart_preserve_latest_user_config
         let restored = inventory_one(&dir, h, &root);
         assert_eq!(restored["available"], true, "{h}");
         assert_eq!(restored["active"], true);
+        if matches!(h, "codex" | "claude") {
+            assert!(live_oauth(&dir, h, &root));
+        }
         let path = if matches!(h, "claude" | "gemini") {
             "settings.json"
         } else {

@@ -419,20 +419,35 @@ pub(crate) async fn harness(
                 .and_then(|value| value.to_str().ok())
         })
         .unwrap_or("");
-    if !token.starts_with("pmg_") || token.len() != 68 {
+    if !(token.starts_with("pmg_") || token.starts_with("pmt_")) || token.len() != 68 {
         return denied();
     }
     let root = dir(&state);
     let gate = state.upstream_gate.lock().await;
-    let Ok(Some(profile)) = upstreams::active_profile(&root, &harness) else {
-        return denied();
+    let (profile, source) = if token.starts_with("pmt_") {
+        let Ok((connection, models)) = state
+            .interaction
+            .model_routes
+            .authorized(&root, &harness, token)
+        else {
+            return denied();
+        };
+        if method == Method::GET && path == "v1/models" {
+            return Json(json!({"object":"list","data":models.iter().map(|id|json!({"id":id,"display_name":id,"object":"model"})).collect::<Vec<_>>() })).into_response();
+        }
+        (None, Some((connection, models)))
+    } else {
+        let Ok(Some(profile)) = upstreams::active_profile(&root, &harness) else {
+            return denied();
+        };
+        if !bool::from(profile.api_key.as_bytes().ct_eq(token.as_bytes())) {
+            return denied();
+        }
+        if method == Method::GET && path == "v1/models" {
+            return Json(json!({"object":"list","data":profile.models.iter().map(|model|json!({"id":model.id,"display_name":model.name,"object":"model","context_window":model.context_window})).collect::<Vec<_>>() })).into_response();
+        }
+        (Some(profile), None)
     };
-    if !bool::from(profile.api_key.as_bytes().ct_eq(token.as_bytes())) {
-        return denied();
-    }
-    if method == Method::GET && path == "v1/models" {
-        return Json(json!({"object":"list","data":profile.models.iter().map(|model|json!({"id":model.id,"display_name":model.name,"object":"model","context_window":model.context_window})).collect::<Vec<_>>() })).into_response();
-    }
     if method != Method::POST
         || !matches!(
             (harness.as_str(), path.as_str()),
@@ -458,8 +473,13 @@ pub(crate) async fn harness(
     let Some(model) = payload["model"].as_str() else {
         return denied();
     };
-    let Ok(found) = saved::applied_route(&root, &profile, model) else {
-        return denied();
+    let found = match (profile, source) {
+        (_, Some((connection, models))) if models.iter().any(|name| name == model) => connection,
+        (Some(profile), _) => match saved::applied_route(&root, &profile, model) {
+            Ok(found) => found,
+            Err(_) => return denied(),
+        },
+        _ => return denied(),
     };
     drop(gate);
     let wire = upstreams::policy::wire_id(model).to_owned();

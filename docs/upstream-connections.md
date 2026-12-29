@@ -1,15 +1,16 @@
 # Upstream connections
 
-An API connection is saved independently of its consumers. Harnesses apply a
-connection explicitly; plugins select a saved local connection without applying
-it to a harness. Settings, harness pages, and plugin settings share one connection
+An API connection is saved independently of its consumers. Native Codex and
+Claude Code can use different connections in different threads. Applying a
+device default and selecting a connection for a plugin are separate actions.
+Settings, harness pages, and plugin settings share one connection
 form. Saving, model discovery, connection testing, and synchronization never write
 harness configuration or restart a harness.
 
 In Settings > Upstreams, manage saved connections first. Adding a connection
-does not require selecting or installing a harness. Harness use is a separate
-step: choose a harness and a compatible saved connection, then explicitly apply
-it. Plugins select from the same saved connections in their own settings.
+does not require selecting or installing a harness. To change the device default,
+choose a harness and a compatible saved connection, then explicitly apply it.
+Plugins select from the same saved connections in their own settings.
 Connection tests request only a brief answer but allow 1,024 output tokens for
 models that use part of that budget for reasoning. Incomplete responses still
 fail the test.
@@ -18,6 +19,40 @@ fail the test.
 saved connection and returns only `{"text","model"}`. It takes `system`, `user` and
 an optional `model`, in any of the connection's protocols, with the same owner-only
 access as the connection test. The desktop pet uses it for spoken summaries.
+
+## Thread upstreams
+
+In **Settings → Upstreams → Use in harnesses**, find Codex or Claude Code.
+Under **Thread upstreams**, check compatible local connections and choose
+**Save upstreams**. Do not use **Apply** for this. Each harness accepts up to
+17 connections: Responses for Codex, Messages for Claude Code. Each uses its
+own model selection (up to 200 models), or its saved default and discovered
+IDs. If discovery returns too many models, save a smaller selection first.
+
+An active native OAuth login appears as **Native sign-in**. If a previously
+applied API connection replaced the native login, first enable that connection
+as a thread choice. Then restore the preserved native sign-in as the device
+default to use both. Restoring the default changes local harness configuration;
+saving the thread list or picking a thread model does not.
+
+Open the thread's model picker. Choose an upstream on the left, then a model
+on the right. Only the model pick commits the change. Two threads can use the
+same model ID on different connections. **The next request sends conversation
+history and tool context to the selected upstream.** There is no automatic
+fallback or protocol conversion. Changing connections reloads only that
+thread's session. Codex forks its native session with history when crossing
+between the device provider and a thread connection; the Pockymoe thread stays
+the same. Switching between two thread connections keeps the Codex session ID.
+
+The device owner manages this list independently of personal profiles, ACP
+adapters, and agent access. `PUT /api/management/connections/thread-sources/{harness}`
+accepts `previous` and `sources`, each a map of connection IDs to revisions.
+The picker stores a source-qualified model ID. A process receives a short-lived
+local credential, not the saved API key. The Supervisor checks the harness,
+enabled revision and model before forwarding the original model ID. Editing a
+connection does not change a pinned revision: choose **Use latest revision**
+and save to adopt it. Removing or replacing a revision revokes its process
+credentials. Reload affected sessions or select another upstream to continue.
 
 ## Selecting models
 
@@ -77,7 +112,7 @@ and models. Applying updates the harness configuration and restarts its idle
 sessions. A running task blocks application. The latest harness backup restores
 the previous files and applied selection. The saved connection remains editable.
 
-### Multiple sources
+### Multiple sources in a device default
 
 For Codex (Responses) and Claude (Messages), select models on two compatible
 local connections. In the primary connection's apply dialog, include the other

@@ -37,7 +37,7 @@ export function useModelPricing(deviceId: string | null | undefined, enabled: bo
 
 /** The context window and prices a model picker writes beside a model. */
 export function modelFactsOf(catalog: ModelPricingCatalog | null, model: ModelOptionDto & { contextWindow?: number }): ModelFacts | null {
-  const wireModel = normalizeModelName(model.model).replace(/^pmroute-[\da-f-]{36}-/, '');
+  const wireModel = normalizeModelName(model.model).replace(/^pm(?:route|thread)-[\da-f-]{36}-/, '');
   const rates = catalog ? modelFactsFromCatalog(catalog, { ...model, model: wireModel }) : null;
   return model.contextWindow ? { ...rates, contextWindow: model.contextWindow } : rates;
 }

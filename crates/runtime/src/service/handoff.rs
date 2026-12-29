@@ -388,6 +388,21 @@ impl Supervisor {
         };
         let before = self.get_thread(id)?;
         self.ensure_thread_profile(&before)?;
+        if let Some(model) = target
+            .model
+            .as_deref()
+            .filter(|name| name.starts_with("pmthread-"))
+        {
+            ensure!(
+                before.profile_user_id.is_none() && protocol.as_deref() == Some("native"),
+                "Thread sources require a native owner session"
+            );
+            thread_sources::resolve(
+                &crate::upstreams::directory(&self.config.database_url),
+                agent,
+                model,
+            )?;
+        }
         if before.provider == target.provider
             && before.agent_id.as_deref() == Some(agent)
             && before.harness_protocol != protocol

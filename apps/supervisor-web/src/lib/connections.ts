@@ -98,6 +98,7 @@ export type HarnessBinding = {
 };
 
 export type ConnectionCatalog = {
+  threadSources?: Record<string, Record<string, string>>;
   modelPoliciesSupported?: boolean;
   routeUsage?: Record<string, RouteUsage>;
   connections: ConnectionSummary[];
@@ -182,6 +183,7 @@ export function connectionsApi(apiRoot: string) {
         throw Error(translate('settings.connUpdateSupervisor'));
       return {
         connections: value.connections,
+        ...(value.threadSources ? { threadSources: value.threadSources } : {}),
         modelPoliciesSupported: !!value.modelPoliciesSupported,
         routeUsage: value.routeUsage ?? {},
         bindings: value.bindings ?? {},
@@ -195,6 +197,10 @@ export function connectionsApi(apiRoot: string) {
           : {}),
       } satisfies ConnectionCatalog;
     },
+    setThreadSources: (harness: string, previous: Record<string, string>, sources: Record<string, string>) =>
+      request<unknown>(`${base}/thread-sources/${encodeURIComponent(harness)}`, {
+        method: 'PUT', body: JSON.stringify({ previous, sources }),
+      }),
     save: (draft: ConnectionDraft) => post<ConnectionSummary>('', draft),
     remove: (id: string) =>
       request<unknown>(`${base}/${encodeURIComponent(id)}`, {

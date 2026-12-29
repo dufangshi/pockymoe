@@ -20,6 +20,7 @@ mod model_meta;
 pub mod native;
 pub mod policy;
 mod provider_config;
+pub mod thread_sources;
 mod write_engine;
 pub use discovery::{discover_models, discovery_profile, DiscoveryInput};
 pub(crate) use discovery::{normalize_effort, DiscoveredModel};

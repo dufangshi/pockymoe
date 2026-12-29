@@ -103,6 +103,22 @@ beforeEach(() => {
   vi.mocked(request).mockReset();
 });
 
+it('saves several sources beside native sign-in without applying to the device', async () => {
+  server(({ method }) => method === 'GET' ? catalog([local(), local({ id: 'lab', name: 'Lab', revision: 'r2' })], {
+    threadSources: { codex: { work: 'r1' } },
+    native: { codex: { available: true, active: true, kind: 'oauth' } },
+  }) : { ok: true });
+  renderPage();
+  const row = within(await harnessRow('Codex'));
+  expect(row.getByRole('checkbox', { name: 'Work API' })).toBeChecked();
+  expect(row.getByRole('checkbox', { name: 'Account sign-in' })).toBeChecked();
+  fireEvent.click(row.getByRole('checkbox', { name: 'Lab' }));
+  fireEvent.click(row.getByRole('button', { name: 'Save upstreams' }));
+  await waitFor(() => expect(calls.filter((call) => call.method !== 'GET')).toEqual([
+    expect.objectContaining({ method: 'PUT', path: expect.stringMatching(/thread-sources\/codex$/), body: { previous: { work: 'r1' }, sources: { work: 'r1', lab: 'r2' } } }),
+  ]));
+});
+
 it('previews inherited DSH settings on reapply without writing an image override', async () => {
   const model = 'deepseek-v4.1-flash-1214';
   const dshDefaults = { [model]: { acceptsImages: true, efforts: ['low', 'high', 'max'] } };
