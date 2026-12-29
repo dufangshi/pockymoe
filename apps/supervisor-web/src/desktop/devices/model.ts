@@ -244,8 +244,9 @@ export function calendarDays(range: StatsRange, timeZone: string, now = new Date
 }
 export function deviceCounts(index: DesktopIndex, deviceId: string) {
   const threads = index.threads.filter(t => t.deviceId === deviceId);
+  const open = threads.filter(t => !t.closedAt);
   const conversation = (thread: typeof threads[number]) => thread.rootThreadId || thread.parentThreadId || thread.id;
-  return { running: new Set(threads.filter(running).map(conversation)).size, attention: new Set(threads.filter(t => t.requests.length > 0).map(conversation)).size,
+  return { running: new Set(open.filter(running).map(conversation)).size, attention: new Set(open.filter(t => t.requests.length > 0).map(conversation)).size,
     workspaces: index.workspaces.filter(w => w.deviceId === deviceId).length, threads: new Set(threads.map(conversation)).size };
 }
 /** The index only knows the latest turn per thread. Never present it as full history. */
@@ -282,7 +283,7 @@ export function partialSummary(index: DesktopIndex, deviceId: string, range: Sta
     const ended = thread.lastTurnCompletedAt && Date.parse(thread.lastTurnCompletedAt) >= +start;
     if (ended && (thread.status === 'failed' || thread.status === 'system_error')) { failed++; day.failed++; }
     else if (ended && thread.status === 'interrupted') interrupted++;
-    else if (ended && !running(thread)) completed++;
+    else if (ended && !running(thread) && thread.status !== 'recovering') completed++;
     const row = workspaces.get(thread.workspaceId) ?? { workspaceId: thread.workspaceId, label: index.workspaces.find(w => w.deviceId === deviceId && w.id === thread.workspaceId)?.label ?? translate('desktopDevices.workspace'), turns: 0, tokens: 0, costUsd: null, lastActivityAt: thread.lastTurnStartedAt! };
     row.turns++; row.lastActivityAt = (row.lastActivityAt ?? '') > thread.updatedAt ? row.lastActivityAt : thread.updatedAt;
     workspaces.set(row.workspaceId, row);

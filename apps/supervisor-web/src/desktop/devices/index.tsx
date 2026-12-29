@@ -7,7 +7,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { ArrowLeft, ArrowRight, CheckCircle2, Monitor, RefreshCw, Timer } from 'lucide-react';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Select, SettingsPanels, useVisibleClock } from '@pockymoe/thread-ui';
-import { useDesktopSelector, useDesktopStore, useVisitedDevice, type DesktopDevice } from '../data';
+import { useDesktopSelector, useDesktopStore, useFocusedDevices, useVisitedDevice, type DesktopDevice } from '../data';
 import { DeviceManagement, DeviceStatusLine } from '../../components/DeviceManagement';
 import { DeviceStateMark } from '../../components/DeviceStateMark';
 import { deviceSettingsSections } from '../../components/AppShellSettingsDialog';
@@ -96,6 +96,8 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const [updateAllOpen, setUpdateAllOpen] = useState(false);
   // Rename, share, isolation and removal open here, over this page (issue #114).
   const management = useDeviceActionHost({ onRemoved: removed, onRenamed: () => setNameSaved(true), onClosed: () => { setIsolationRevision(value => value + 1); void store.refresh(); } });
+  // Every card says what runs on its device now: the page stays live like the map.
+  useFocusedDevices(store, selected ? [] : index.devices.filter(device => device.connected).map(device => device.id));
   const devices = useMemo(() => [...index.devices].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name)), [index.devices]);
   const batchDevices = useMemo<BatchDeviceInput[]>(() => {
     const owned: BatchDeviceInput[] = devices.map(device => ({

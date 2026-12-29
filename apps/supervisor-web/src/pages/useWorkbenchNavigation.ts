@@ -53,7 +53,8 @@ export const detailActivity = (detail: Pick<ThreadDetailDto, 'thread' | 'pending
  */
 export function workbenchThreadStatus(activity: ThreadActivity | undefined, readCompletedAt?: string | null, firstSeenCompletedAt?: string) {
   if (!activity) return 'unknown';
-  if (['running', 'inProgress', 'recovering'].includes(activity.status)) return activity.pendingRequest?.count || activity.requests?.length ? 'waiting' : 'running';
+  // `recovering`: the device lost the turn and is still finding out how it ended.
+  if (['running', 'inProgress', 'recovering'].includes(activity.status)) return activity.pendingRequest?.count || activity.requests?.length ? 'waiting' : activity.status === 'recovering' ? 'unknown' : 'running';
   if (['failed', 'error', 'system_error'].includes(activity.status)) return 'failed';
   if (['unknown', 'not_loaded'].includes(activity.status)) return 'unknown';
   if (activity.status === 'interrupted') return 'interrupted';

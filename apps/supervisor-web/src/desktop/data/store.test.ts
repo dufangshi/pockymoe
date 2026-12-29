@@ -100,6 +100,43 @@ describe('desktop cached index', () => {
     expect(current).not.toBe(previous);
     store.stop();
   });
+  describe('a thread the device reports stopped', () => {
+    const answer = (get: ReturnType<typeof setup>['get'], row: ThreadDto) => get.mockImplementation(async (_device: string, path: string) =>
+      path.startsWith('api/threads?') ? [row] : path.startsWith('api/threads/') ? { thread: row, turns: [], pendingRequests: [] } as unknown as ThreadDetailDto : [] as never);
+    const at = (second: number) => `2026-11-01T00:00:0${second}Z`;
+    const running = (store: DesktopIndexStore) => store.applyEvent('a', { type: 'thread.turn.started', threadId: 'same', timestamp: at(5), payload: { turnId: 'turn' } });
+    const status = (store: DesktopIndexStore) => store.getSnapshot().threads.find(row => row.key === 'a:same')!.status;
+    it('replaces a row whose last event is later than the stored time', async () => {
+      const { store, get } = setup(); await store.refresh(); running(store);
+      answer(get, thread('same', { status: 'interrupted', updatedAt: at(2) }));
+      await store.refreshDevice('a');
+      expect(status(store)).toBe('interrupted'); store.stop();
+    });
+    it('keeps what an event said while the list was being read', async () => {
+      const { store, get } = setup(); await store.refresh();
+      answer(get, thread('same', { status: 'idle', updatedAt: at(2) }));
+      const read = store.refreshDevice('a'); running(store); await read;
+      expect(status(store)).toBe('running'); store.stop();
+    });
+    it('hears the stop after an approval was withdrawn, and reads the list for an event older than its row', async () => {
+      const { store, get } = setup(); await store.refresh(); running(store);
+      store.applyEvent('a', { type: 'thread.request.resolved', threadId: 'same', timestamp: at(7), payload: { requestId: 'input' } } as ThreadEventEnvelope);
+      store.applyEvent('a', { type: 'thread.updated', threadId: 'same', timestamp: at(6), payload: { status: 'interrupted', turnId: 'turn' } });
+      expect(status(store)).toBe('interrupted');
+      vi.useFakeTimers(); get.mockClear();
+      store.applyEvent('a', { type: 'thread.updated', threadId: 'same', timestamp: at(1), payload: { status: 'idle' } });
+      expect(status(store)).toBe('interrupted');
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(get.mock.calls.some(([, path]) => path.startsWith('api/threads?'))).toBe(true); store.stop();
+    });
+  });
+  it('does not mark a lost backend response as a newly completed turn', async () => {
+    const { store } = setup(); await store.refresh();
+    const completed = store.getSnapshot().threads[0]!.lastTurnCompletedAt;
+    store.applyEvent('a', { type: 'thread.turn.completed', threadId: 'same', timestamp: '2026-11-01T00:00:00Z', payload: { turnId: 'turn', status: 'recovering', error: 'Connection lost' } });
+    expect(store.getSnapshot().threads[0]).toMatchObject({ status: 'recovering', activeTurnId: null, lastTurnCompletedAt: completed });
+    store.stop();
+  });
   it('preserves a warm tree during revalidation', async () => {
     const { store } = setup(); await store.refresh();
     const sizes: number[] = []; store.subscribe(() => sizes.push(store.getSnapshot().threads.length)); await store.refresh();

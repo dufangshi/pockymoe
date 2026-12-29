@@ -17,9 +17,9 @@ it('says since when an offline device was seen, and shows no counts it never rea
   const card = screen.getByRole('article', { name: 'Linux Server' });
   expect(card).toHaveTextContent('Offline · 3 hours ago');
   // A zero would claim the device has no threads: the figures are unknown.
-  expect(card.querySelectorAll('.pd-counts b')).toHaveLength(4);
+  expect(card.querySelectorAll('.pd-counts b')).toHaveLength(3);
   for (const figure of Array.from(card.querySelectorAll('.pd-counts b'))) expect(figure).toHaveTextContent('—');
-  expect(card.querySelectorAll('.pd-counts [data-status="unknown"]')).toHaveLength(2);
+  expect(card.querySelectorAll('.pd-counts [data-status="unknown"]')).toHaveLength(1);
 });
 
 it('keeps the counts it read before the device went offline, and plain "Offline" without a last-seen time', () => {

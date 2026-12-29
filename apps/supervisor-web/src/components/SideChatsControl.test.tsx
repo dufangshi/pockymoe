@@ -28,6 +28,15 @@ describe('SideChatsControl', () => {
     expect(screen.queryByTestId('side-chats-menu')).toBeNull();
   });
 
+  it('keeps unconfirmed chats protected without claiming they are running', async () => {
+    const recovering = { ...rows[1]!, status: 'recovering' as const };
+    render(<SideChatsControl count={1} activeId={null} load={() => Promise.resolve([recovering])} onAsk={vi.fn()} onOpen={vi.fn()} onDelete={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('side-chats-trigger'));
+    const menu = await screen.findByTestId('side-chats-menu');
+    expect((await within(menu).findByRole('img')).getAttribute('data-status')).toBe('unknown');
+    expect(menu.querySelector<HTMLButtonElement>('[data-side-chat-delete="s2"]')?.disabled).toBe(true);
+  });
+
   it('confirms before deleting one', async () => {
     const onDelete = vi.fn(() => Promise.resolve());
     render(<SideChatsControl count={1} activeId={null} load={() => Promise.resolve(rows.slice(0, 1))} onAsk={vi.fn()} onOpen={vi.fn()} onDelete={onDelete} />);

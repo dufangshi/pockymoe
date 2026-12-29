@@ -1,7 +1,7 @@
 import { renderHook, act } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ThreadDto } from '@pockymoe/shared';
-import { useThreadTabStatus } from './useThreadTabStatus';
+import { tabState, useThreadTabStatus } from './useThreadTabStatus';
 const favicon = () =>
   decodeURIComponent(
     document.querySelector<HTMLLinkElement>('link[type="image/svg+xml"]')!.href,
@@ -9,6 +9,11 @@ const favicon = () =>
 afterEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
+});
+it('does not show an unconfirmed turn as running or as a previous unread completion', () => {
+  expect(tabState('recovering', 100, 0)).toBe('unknown');
+  expect(tabState('recovering', 100, 0, true)).toBe('waiting');
+  expect(tabState('interrupted', 100, 0)).toBe('interrupted');
 });
 it('keeps a background completion unread across reload, then marks it read on focus; running wins', () => {
   window.history.replaceState({}, '', '/threads/thread-a');

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { aggregate, age, calendarDays, compact, categoryColor, deviceCounts, duration, isUnsupported, lifetimeActivity, money, newerVersion, partialSummary, supportsStats, type StatsSummary } from './model';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import type { DesktopIndex, DesktopThread } from '../data/types';
+import { buildActivityItems } from '../data/activity';
 
 beforeEach(() => setLocale('zh-CN', false));
 afterEach(() => setLocale('en', false));
@@ -55,7 +56,15 @@ describe('desktop device statistics', () => {
     expect(newerVersion('development', '0.12.60')).toBe(false);
   });
   it('computes counts from the device-scoped index including pending input', () => {
-    expect(deviceCounts(index([thread({ status: 'recovering' }), thread({ id: 'input', requests: [{ id: 'r', kind: 'input', summary: 'Choose', createdAt: now.toISOString() }] }), thread({ deviceId: 'other' })]), 'd')).toEqual({ running: 1, attention: 1, workspaces: 1, threads: 2 });
+    expect(deviceCounts(index([thread({ status: 'recovering' }), thread({ id: 'input', requests: [{ id: 'r', kind: 'input', summary: 'Choose', createdAt: now.toISOString() }] }), thread({ deviceId: 'other' })]), 'd')).toEqual({ running: 0, attention: 1, workspaces: 1, threads: 2 });
+  });
+  it('does not count a closed thread as running', () => {
+    expect(deviceCounts(index([thread({ status: 'running', closedAt: now.toISOString() })]), 'd')).toMatchObject({ running: 0, threads: 1 });
+  });
+  it('excludes unconfirmed turns from both activity and completions despite an earlier unread turn', () => {
+    const snapshot = index([thread({ status: 'recovering', lastTurnCompletedAt: now.toISOString() })]);
+    expect(buildActivityItems(snapshot, +now)).toEqual([]);
+    expect(partialSummary(snapshot, 'd', 'today', 'UTC', now)).toMatchObject({ activeThreads: 0, runningTurns: 0, totals: { completed: 0 } });
   });
   it('counts conversations once when their agent threads also run', () => {
     expect(deviceCounts(index([thread({ status: 'running' }), thread({ id: 'child', rootThreadId: 't', parentThreadId: 't', status: 'running' })]), 'd')).toMatchObject({ running: 1, threads: 1 });

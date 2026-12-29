@@ -27,7 +27,7 @@ Supervisor decides when to release (`service/harness_release.rs`).
 | `turn` | A prompt submitted while the thread was idle, a goal |
 | `queue` | A prompt that waited behind a turn, or came from another thread or the CLI |
 | `automation` | An automation run |
-| `resume` | Resume/Connect, recovery of a turn interrupted by a Supervisor update |
+| `resume` | Resume/Connect, recovery of a turn interrupted by a Supervisor update, confirming a lost turn ([execution state](execution-reliability.md)) |
 | `fork` | Loading the source of a fork; a Claude/Grok fork served by its source's process |
 | `other` | Anything outside these paths |
 
