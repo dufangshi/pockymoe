@@ -20,8 +20,14 @@ opened from the model key (a popover on desktop, a bottom sheet on phones):
   level when the drag ends.
 - On phones, the thread's permission modes below the effort, the same rows as the
   permission menu in the toolbar.
-- For the thread's owner, a rail of the device's ready agents on the left, the
-  current one first and marked with a dot; ←/→ move between agents. Picking a
+- For native Codex and Claude Code with [thread upstreams](upstream-connections.md#thread-upstreams),
+  the left rail opens on the current upstream, marked with a dot. Browsing
+  another upstream only filters the list. Picking its model changes the thread;
+  a running session that needs to reconnect offers **Stop and switch** first.
+  The button beside search toggles **Switch harness** / **Switch upstream**.
+  The rail scrolls vertically; ←/→ move between entries.
+- The harness rail lists ready agents for the thread's owner, the
+  current one first and marked with a dot. Picking a
   model of another agent moves the thread to it (see
   [Switching harnesses](harness-switching.md)). Typing in the search lists
   matching models of every agent, grouped by agent.

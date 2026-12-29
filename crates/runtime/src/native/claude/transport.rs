@@ -1,4 +1,5 @@
 //! The Agent SDK's stream-json protocol, without an SDK or Node intermediary.
+use crate::upstreams::thread_sources;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -26,6 +27,7 @@ pub(super) const SDK_ENV: [(&str, &str); 2] = [
 
 type Waiters = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 pub(super) struct Process {
+    _source: Option<(thread_sources::Launch, tempfile::NamedTempFile)>,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     waiters: Waiters,
@@ -41,6 +43,8 @@ impl Process {
         cwd: &str,
         args: &[String],
         clean_oauth: bool,
+        directory: Option<&std::path::Path>,
+        model: Option<&str>,
     ) -> Result<Arc<Self>> {
         let parsed = crate::acp::rpc::parse_spawn_command(command)?;
         let mut cmd = Command::new(parsed.program);
@@ -55,10 +59,41 @@ impl Process {
         #[cfg(unix)]
         cmd.process_group(0);
         crate::child_process::hide_tokio(&mut cmd);
-        if clean_oauth {
+        let launch = thread_sources::launch(directory, "claude", model)?;
+        if clean_oauth || launch.is_some() {
             crate::acp::rpc::clear_native_oauth_environment(&mut cmd, "claude");
         }
-        cmd.envs(crate::upstreams::launch_environment("claude"));
+        let source = if let Some(launch) = launch {
+            let name = model.map(thread_sources::wire).unwrap_or_default();
+            let env = [
+                ("ANTHROPIC_BASE_URL", launch.url.as_str()),
+                ("ANTHROPIC_AUTH_TOKEN", launch.token.as_str()),
+                ("ANTHROPIC_API_KEY", ""),
+                ("ANTHROPIC_CUSTOM_HEADERS", ""),
+                ("CLAUDE_CODE_OAUTH_TOKEN", ""),
+                ("ANTHROPIC_MODEL", name),
+                ("CLAUDE_CODE_USE_BEDROCK", "0"),
+                ("CLAUDE_CODE_USE_VERTEX", "0"),
+                ("CLAUDE_CODE_USE_FOUNDRY", "0"),
+                ("ANTHROPIC_DEFAULT_HAIKU_MODEL", name),
+                ("ANTHROPIC_DEFAULT_SONNET_MODEL", name),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL", name),
+                (
+                    "CLAUDE_CODE_SUBAGENT_MODEL",
+                    launch.rules.subagent_model.as_deref().unwrap_or(name),
+                ),
+            ];
+            let mut settings = tempfile::Builder::new().suffix(".json").tempfile()?;
+            serde_json::to_writer(
+                &mut settings,
+                &json!({"env":env.into_iter().collect::<std::collections::BTreeMap<_,_>>(),"apiKeyHelper":""}),
+            )?;
+            cmd.envs(env).arg("--settings").arg(settings.path());
+            Some((launch, settings))
+        } else {
+            cmd.envs(crate::upstreams::launch_environment("claude"));
+            None
+        };
         for key in crate::child_process::inherited_host_identity() {
             cmd.env_remove(key);
         }
@@ -70,13 +105,14 @@ impl Process {
         let id = uuid::Uuid::new_v4().to_string();
         let child = crate::execution::host_process::spawn(&mut cmd, &id, true, false).await?;
         let guard = crate::execution::host_process::enabled_context();
-        Self::attach(child, id, guard)
+        Self::attach(child, id, guard, source)
     }
 
     fn attach(
         mut child: Child,
         id: String,
         host_guard: Option<crate::execution::host_process::HostProcessContext>,
+        source: Option<(thread_sources::Launch, tempfile::NamedTempFile)>,
     ) -> Result<Arc<Self>> {
         let pid = child.id();
         let stdin = child.stdin.take().context("Claude stdin missing")?;
@@ -124,6 +160,7 @@ impl Process {
             pending.lock().await.clear();
         });
         Ok(Arc::new(Self {
+            _source: source,
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
             waiters,

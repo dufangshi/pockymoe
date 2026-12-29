@@ -235,7 +235,7 @@ export function ConnectionModels({
   const canAdd =
     !!manualId &&
     !/\s/.test(manualId) &&
-    !manualId.startsWith('pmroute-') &&
+    !/^pm(?:route|thread)-/.test(manualId) &&
     new TextEncoder().encode(manualId).length <= 200 &&
     !selected.includes(manualId) &&
     selected.length < 200;

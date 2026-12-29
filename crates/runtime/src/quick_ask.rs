@@ -105,6 +105,18 @@ pub fn model_and_upstream(
 ) -> (Option<String>, Option<String>) {
     let model = model.filter(|m| !m.is_empty() && *m != "default");
     let harness = agent.map(|agent| agent.strip_prefix("acp:").unwrap_or(agent));
+    if let (Some(harness), Some(model)) = (
+        harness,
+        model.filter(|name| crate::upstreams::thread_sources::route(name).is_some()),
+    ) {
+        let upstream = crate::upstreams::thread_sources::resolve(directory, harness, model)
+            .ok()
+            .map(|connection| connection.name);
+        return (
+            Some(crate::upstreams::thread_sources::wire(model).into()),
+            upstream,
+        );
+    }
     if let Some((provider, name)) = model.and_then(crate::acp::deepseek_route) {
         let upstream = match provider.strip_prefix("remote-codex-") {
             Some(id) => crate::upstreams::profile_name(directory, id),

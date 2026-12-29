@@ -30,6 +30,18 @@ beforeEach(() => {
 });
 
 describe('useModelPickerSource', () => {
+  it('hides duplicate adapters and changes a stopped thread upstream without a harness handoff', async () => {
+    const onSwitched = vi.fn();
+    const { result } = renderHook(() => useModelPickerSource({
+      thread, deviceId: 'desk', cwd: '/w', agentOptions: [...agents, agent('acp:codex', 'Codex', 'ready'), agent('acp:claude', 'Claude', 'ready')], canSwitch: true, onSwitched,
+    }));
+    const switching = result.current!.switching!;
+    expect(switching.agents.map((entry) => entry.id)).toEqual(['codex', 'claude']);
+    await switching.switchTo({ agentId: 'codex', model: 'routed', reasoningEffort: 'high', stop: true });
+    expect(api.interruptThread).toHaveBeenCalledOnce();
+    expect(api.deviceRequest).toHaveBeenCalledWith('desk', 'api/threads/thread/settings', { method: 'PATCH', body: JSON.stringify({ model: 'routed', reasoningEffort: 'high' }) });
+    expect(onSwitched).toHaveBeenCalledOnce();
+  });
   it('offers nothing to a reader who cannot switch', async () => {
     const { result } = renderHook(() => useModelPickerSource({
       thread, deviceId: 'device-2', cwd: '/w', agentOptions: agents, canSwitch: false, onSwitched: vi.fn(),

@@ -11,6 +11,7 @@ mod wire;
 use crate::{
     acp::{rpc::AcpProcess, ProductSessionPolicy, TurnMapper},
     actor::*,
+    upstreams::thread_sources,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -26,6 +27,7 @@ use std::{
 use tokio::sync::{broadcast, Mutex};
 use tokio_util::sync::CancellationToken;
 struct Session {
+    _source: Option<thread_sources::Launch>,
     process: Arc<AcpProcess>,
     updates: Mutex<Notifications>,
     requests: Mutex<tokio::sync::mpsc::Receiver<(i64, String, Value)>>,
@@ -134,16 +136,22 @@ impl CodexRuntime {
     async fn spawn(
         &self,
         cwd: &str,
+        source: Option<&thread_sources::Launch>,
     ) -> Result<(
         Arc<AcpProcess>,
         Notifications,
         tokio::sync::mpsc::Receiver<(i64, String, Value)>,
     )> {
-        let mut env = if crate::upstreams::native::oauth_selected(&self.upstreams, "codex") {
+        let mut env = if source.is_some()
+            || crate::upstreams::native::native_session_oauth(&self.upstreams, "codex")
+        {
             vec![(crate::upstreams::native::CLEAN_OAUTH_ENV, "codex".into())]
         } else {
             vec![]
         };
+        if let Some(source) = source {
+            env.push(("POCKYMOE_MODEL_TOKEN", source.token.clone()));
+        }
         let command = self
             .command
             .clone()
@@ -209,10 +217,22 @@ impl CodexRuntime {
         cwd: &str,
         settings: SessionSettings,
     ) -> Result<StartSessionResult> {
-        let (process, mut updates, requests) = self.spawn(cwd).await?;
+        const SLOT: &str = "pockymoe_thread";
+        let source =
+            thread_sources::launch(Some(&self.upstreams), "codex", settings.model.as_deref())?;
+        let (process, mut updates, requests) = self.spawn(cwd, source.as_ref()).await?;
         let auto_review = self.reviews_approvals(&process, &mut updates).await;
         let policy = policy(&settings);
-        let mut params = json!({"cwd":cwd,"model":settings.model,"approvalPolicy":policy["approvalPolicy"],"sandbox":policy["sandbox"],"persistExtendedHistory":true});
+        let model = settings.model.as_deref().map(thread_sources::wire);
+        let mut params = json!({"cwd":cwd,"model":model,"approvalPolicy":policy["approvalPolicy"],"sandbox":policy["sandbox"],"persistExtendedHistory":true});
+        if let Some(route) = &source {
+            params["modelProvider"] = json!(SLOT);
+            params["config"] = json!({
+                "model_providers": {(SLOT): {"name":"Pockymoe", "base_url":format!("{}/v1",route.url), "wire_api":"responses", "requires_openai_auth":false, "env_key":"POCKYMOE_MODEL_TOKEN"}},
+                "review_model": route.rules.review_model.as_deref().or(model),
+                "agents.default_subagent_model": route.rules.subagent_model.as_deref().or(model)
+            });
+        }
         if auto_review {
             params[reviews::FIELD] = policy[reviews::FIELD].clone();
         }
@@ -221,6 +241,24 @@ impl CodexRuntime {
             // Resume and fork only need metadata. Codex retains the history
             // in its own store, and a full response can exceed the frame limit.
             params["excludeTurns"] = json!(true);
+        }
+        let mut method = method;
+        if method == "thread/resume" {
+            let info = updates
+                .request(
+                    &process,
+                    "thread/read",
+                    json!({"threadId":raw,"includeTurns":false}),
+                )
+                .await;
+            if let Ok(info) = info {
+                if info["thread"]["modelProvider"]
+                    .as_str()
+                    .is_some_and(|previous| (previous == SLOT) != source.is_some())
+                {
+                    method = "thread/fork";
+                }
+            }
         }
         let response = match updates.request(&process, method, params).await {
             Ok(v) => v,
@@ -232,6 +270,10 @@ impl CodexRuntime {
         if method == "thread/resume" && response["thread"]["id"].as_str() != raw {
             let _ = process.shutdown().await;
             anyhow::bail!("Codex resumed a different thread");
+        }
+        if source.is_some() && response["modelProvider"] != SLOT {
+            let _ = process.shutdown().await;
+            bail!("Codex did not select the requested thread upstream");
         }
         let raw = response["thread"]["id"]
             .as_str()
@@ -269,6 +311,7 @@ impl CodexRuntime {
         self.sessions.write().unwrap().insert(
             id.clone(),
             Arc::new(Session {
+                _source: source,
                 process,
                 updates: Mutex::new(updates),
                 requests: Mutex::new(requests),
@@ -288,10 +331,14 @@ impl CodexRuntime {
         );
         Ok(StartSessionResult {
             provider_session_id: id,
-            model: response["model"]
-                .as_str()
-                .map(str::to_owned)
-                .or(settings.model),
+            model: if thread_sources::source(settings.model.as_deref()).is_some() {
+                settings.model
+            } else {
+                response["model"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or(settings.model)
+            },
             reasoning_effort: settings.effort,
         })
     }
@@ -408,7 +455,7 @@ impl AgentRuntime for CodexRuntime {
         _agent: Option<&str>,
         cwd: Option<&str>,
     ) -> Result<Vec<ModelOptionDto>> {
-        let (process, mut updates, _requests) = self.spawn(cwd.unwrap_or(".")).await?;
+        let (process, mut updates, _requests) = self.spawn(cwd.unwrap_or("."), None).await?;
         let result=async {
             let auto_review=self.reviews_approvals(&process, &mut updates).await;
             let mut models=vec![]; let mut cursor=Value::Null;
@@ -516,12 +563,13 @@ impl AgentRuntime for CodexRuntime {
             &input.images,
         )?;
         let content:Vec<Value>=blocks.into_iter().map(|v|match v["type"].as_str(){Some("image")=>json!({"type":"image","url":format!("data:{};base64,{}",v["mimeType"].as_str().unwrap_or("image/png"),v["data"].as_str().unwrap_or(""))}),Some("text")=>json!({"type":"text","text":v["text"]}),_=>json!({"type":"text","text":format!("{}",v["uri"].as_str().unwrap_or(""))})}).collect();
-        let mut params = json!({"threadId":native_raw(&input.provider_session_id),"input":content,"model":settings.model,"effort":settings.effort,"approvalPolicy":policy["approvalPolicy"],"sandboxPolicy":policy["sandboxPolicy"]});
+        let model = settings.model.as_deref().map(thread_sources::wire);
+        let mut params = json!({"threadId":native_raw(&input.provider_session_id),"input":content,"model":model,"effort":settings.effort,"approvalPolicy":policy["approvalPolicy"],"sandboxPolicy":policy["sandboxPolicy"]});
         if session.auto_review {
             params[reviews::FIELD] = session.reviewer(&policy);
         }
         if let Some(mode) = &settings.collaboration_mode {
-            params["collaborationMode"] = json!({"mode":mode,"settings":{"model":settings.model,"reasoning_effort":settings.effort,"developer_instructions":null}});
+            params["collaborationMode"] = json!({"mode":mode,"settings":{"model":model,"reasoning_effort":settings.effort,"developer_instructions":null}});
         }
         // The rollout reader also accounts for requests made by Codex subagents,
         // which are absent from the parent's app-server token counter.
@@ -808,6 +856,12 @@ impl AgentRuntime for CodexRuntime {
         );
         let merged = {
             let mut current = s.settings.write().unwrap();
+            if settings.model.is_some()
+                && thread_sources::source(current.model.as_deref())
+                    != thread_sources::source(settings.model.as_deref())
+            {
+                bail!("Reload the session before changing upstreams");
+            }
             macro_rules! merge {($($key:ident),*)=>{$(if settings.$key.is_some(){current.$key=settings.$key;})*}}
             merge!(
                 model,
@@ -825,7 +879,8 @@ impl AgentRuntime for CodexRuntime {
         } else {
             Value::Null
         };
-        let mut update = json!({"threadId":native_raw(id),"model":merged.model,"effort":merged.effort,"sandboxPolicy":policy["sandboxPolicy"],"approvalPolicy":policy["approvalPolicy"],"serviceTier":tier});
+        let model = merged.model.as_deref().map(thread_sources::wire);
+        let mut update = json!({"threadId":native_raw(id),"model":model,"effort":merged.effort,"sandboxPolicy":policy["sandboxPolicy"],"approvalPolicy":policy["approvalPolicy"],"serviceTier":tier});
         if s.auto_review {
             update[reviews::FIELD] = s.reviewer(&policy);
         }
@@ -836,7 +891,7 @@ impl AgentRuntime for CodexRuntime {
         if let Some(turn) = live {
             let mut change = json!({"threadId":native_raw(id),"turnId":turn});
             if model_changed {
-                change["model"] = json!(merged.model);
+                change["model"] = json!(model);
             }
             if effort_changed {
                 change["effort"] = json!(merged.effort);
@@ -1381,9 +1436,10 @@ impl CodexRuntime {
         );
         let settings = session.settings.read().unwrap().clone();
         let policy = policy(&settings);
+        let model = settings.model.as_deref().map(thread_sources::wire);
         let mut params = json!({"threadId":native_raw(&input.provider_session_id),"input":[{"type":"text","text":plan_review::PROMPT}],
-            "model":settings.model,"effort":settings.effort,"approvalPolicy":policy["approvalPolicy"],"sandboxPolicy":policy["sandboxPolicy"],
-            "collaborationMode":{"mode":"default","settings":{"model":settings.model,"reasoning_effort":settings.effort,"developer_instructions":null}}});
+            "model":model,"effort":settings.effort,"approvalPolicy":policy["approvalPolicy"],"sandboxPolicy":policy["sandboxPolicy"],
+            "collaborationMode":{"mode":"default","settings":{"model":model,"reasoning_effort":settings.effort,"developer_instructions":null}}});
         if session.auto_review {
             params[reviews::FIELD] = session.reviewer(&policy);
         }

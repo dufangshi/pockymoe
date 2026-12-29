@@ -6,6 +6,7 @@ import type { FormEvent, ReactNode } from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { mySetupHref } from '../../lib/devicesRoute';
 import { seedThreadDraft } from '../useThreadDrafts';
+import { primaryHarnesses } from '../threadAgentLabel';
 import { Link } from 'react-router-dom';
 import { Folder, GitBranch, Plus, TriangleAlert } from 'lucide-react';
 
@@ -90,9 +91,6 @@ class RunModeNotApplied extends Error {
   }
 }
 
-/* Runtimes that list `harnessProtocol` run Codex and Claude natively by default: the
-   list has them first and the ACP agents (ACP Codex and Claude among them) under an
-   "ACP agent" heading. Older runtimes list every agent flat. */
 const isNativeEntry = (entry: ModelOptionDto) => entry.acpAgent?.harnessProtocol === 'native';
 
 /** Harnesses that keep their sign-in in the device's shared keyring cannot run with a person's own sign-ins (docs/device-profiles.md#launching). */
@@ -217,7 +215,7 @@ export function ThreadCreateForm({
   // Who reads the form is known: until then the harness list is not drawn,
   // so a holder never sees harnesses they cannot use, or the owner's sign-in hints.
   const [accessKnown, setAccessKnown] = useState(false);
-  const agentOptions = useMemo(() => (profileHolder ? allAgentOptions.filter(profileHarnessShown) : allAgentOptions), [allAgentOptions, profileHolder]);
+  const agentOptions = useMemo(() => (profileHolder ? allAgentOptions.filter(profileHarnessShown) : primaryHarnesses(allAgentOptions)), [allAgentOptions, profileHolder]);
   const [models, setModels] = useState<ModelOptionDto[]>([]);
   const [modelsRead, setModelsRead] = useState(false);
   const [provider, setProvider] = useState<AgentBackendIdDto>(defaultBackend);
@@ -305,7 +303,7 @@ export function ThreadCreateForm({
   const pricing = useModelPricing(routeDeviceId, signInOwner);
   // A hidden harness never stays chosen: pick the first one the holder may use.
   useEffect(() => {
-    if (!profileHolder || !agentId || agentOptions.some((entry) => entry.model === agentId)) return;
+    if (!agentId || (!profileHolder && !agentOptions.length) || agentOptions.some((entry) => entry.model === agentId)) return;
     setAgentId(pickAgent(agentOptions)?.model ?? '');
   }, [profileHolder, agentOptions, agentId]);
   const alive = useRef(true);
