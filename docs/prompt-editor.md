@@ -37,8 +37,12 @@ input. A selection change, composition, navigation, blur or external edit can
 invalidate it. There is no comparison of successive sentences to decide which
 words to keep. An intentional repetition remains a repetition.
 
-The controller bounds a batch of backward deletes at the recent insertion
-or attachment boundary. At a card, the first delete arms the card and a
+The controller bounds a batch of backward deletes at the start of the continuous
+edit or an attachment boundary, not at the last character delivered. Adjacent
+insertions and partial retractions keep the same start so a keyboard can revise
+a suffix and then replace the entire utterance. If a text key is still awaiting
+delivery when backspace starts, surplus deletes after retracting the pending
+key can reach only the last delivered chunk. At a card, the first delete arms the card and a
 continuing burst does not remove it. A separate deliberate delete, explicit
 selection or the card's remove action can remove it. A browser edit that
 loses an unselected card is reconciled against the previous document.
