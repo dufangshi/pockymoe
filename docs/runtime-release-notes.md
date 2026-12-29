@@ -1,27 +1,26 @@
-Automatic approval; tidier delivered-file cards; status icons move again, cheaply; Studio and Terminal are the two themes.
+Inline prompt cards and steadier dictation, per-thread upstreams, and accurate running statuses
 
 **New**
 
-- **Auto-approve.** A permission between Full access and Ask first: the agent's own reviewer approves what looks safe and stops what looks risky. It is listed for agents and models that support it: Codex, and Claude except on older models. New threads still start with full access.
-- A command the reviewer stopped shows why, with Allow anyway to run it once. When the reviewer reaches no verdict, you are asked as usual.
+- Choose **Persistent** after Ultra for long-running Codex work when the model offers it. Codex model overrides in Settings → Upstreams also support `persistent`.
+- **Thread upstreams.** Add or remove connection tiles in Settings → Upstreams and choose a model per native Codex or Claude Code thread, alongside native sign-in, without changing the device default.
 
 **Changed**
 
-- **Delivered files take one line each.** A file delivered several times in one turn keeps a single row that says how many times it was updated and opens its earlier versions. On a phone the actions moved into the ⋯ menu, and a long list of files folds.
-- The new-thread window starts with the title. The prompt box is gone; you write the first message in the thread itself.
-- A question asked from a PR review into a new thread waits in that thread's message box for you to send.
-- **Port mappings** opens beside the thread from the computer toolbar or from More actions on a phone. The badge counts enabled mappings. On older devices the panel explains how to enable health checks and guest links and takes you to the device update settings.
-- **Running and loading icons move again.** The running ring turns a step at a time, marks for agents at work breathe, the waiting hourglass turns over now and then, and Terminal's block cursor blinks. They all move together for a moment and then rest, so thirty running threads cost a page a few percent of one processor core. They stop when the page is hidden and when the system asks for reduced motion.
-- **Two themes instead of four.** Settings offers Studio, now the default, and Terminal. A browser that used Classic or Plum Pocket shows Studio. Both are kept as theme files in the repository's `themes/archive/` folder: use Import… in Settings → Preferences → Appearance to bring one back. They no longer get updates.
+- On iPhone and iPad a backspace that arrives ahead of a pending dictation insert is applied to that insert first. The editor no longer removes similar-looking sentences.
+- Photos, files and quotes appear as clickable cards between the words of a prompt on phones, tablets and desktop. Undo and redo restore them in place.
+- On the Devices page every number says what it counts, and the counts follow the devices as things happen instead of once a minute.
+- **Running icons move smoothly.** Rings turn steadily instead of taking a step every three seconds. Nothing moves while the page is hidden.
+- The model picker puts upstreams first and keeps **Switch harness** beside search. Native Codex and Claude Code no longer have duplicate ACP choices in the owner's pickers. Existing ACP threads keep working.
 
 **Fixed**
 
-- A Codex command that was refused is marked as not completed.
-- Voice input could leave a partial duplicate when the keyboard polished only the last part of a prompt, especially with mixed Chinese and English text.
-- Some loading icons, such as opening or deleting a side chat, never turned.
-
-**Known limits**
-
-- Claude through ACP does not report what its reviewer approved, and offers Auto-approve only once the thread is open.
+- Pasting multiple lines after a photo keeps the final line visible on iOS.
+- Dictation could leave a partial copy when a keyboard retracted words before delivering them in pieces. Editing a candidate on the last line could make a long prompt jump.
+- A task that stopped when its device restarted, or when its agent process went away, stayed "running" in lists until somebody opened the thread. The device now finds out by itself within seconds and shows it as interrupted.
+- A device card could count threads as running that were closed or whose outcome was unknown. Such a thread shows a dashed ring and is not counted.
+- A list could keep showing a thread as running although the device already reported it stopped.
+- The running ring on a phone's Devices page was nearly invisible in dark mode.
+- The model picker's side rail scrolls vertically without drifting sideways. Long upstream names keep both ends visible, with the full name above the models.
 
 Update a device from Settings → Check/Update.
