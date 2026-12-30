@@ -5,6 +5,8 @@ pub(crate) mod control;
 pub(crate) mod coordination;
 pub(crate) mod inbox;
 mod isolation;
+#[cfg(target_os = "linux")]
+mod memory;
 mod peer;
 mod tasks;
 mod transcript;
@@ -443,6 +445,7 @@ impl Supervisor {
             agent,
             ask,
             plugin,
+            system,
         } = mode;
         let host_hook = consult_host
             .then(|| self.interaction.host_messaging.read().unwrap().clone())
@@ -776,6 +779,9 @@ impl Supervisor {
                 if peer_prompt {
                     tx.execute("INSERT INTO kv(key,value) VALUES(?1,'peer')",
                         [format!("cli:prompt-origin:{pending_id}")])?;
+                } else if system {
+                    tx.execute("INSERT INTO kv(key,value) VALUES(?1,'system')",
+                        [format!("cli:prompt-origin:{pending_id}")])?;
                 } else if plugin.is_some() {
                     // Not the owner's own words: the plugin wrote this prompt.
                     tx.execute("INSERT INTO kv(key,value) VALUES(?1,'automation')",
@@ -886,6 +892,7 @@ impl Supervisor {
 /// How a send was made, beyond its input.
 #[derive(Default)]
 pub(super) struct SendMode {
+    system: bool,
     remote: Option<RemoteSender>,
     /// Route through a host's messaging (Treer) when one is installed.
     consult_host: bool,
