@@ -424,9 +424,13 @@ and authorizing the new version. The relay can withhold or misrepresent director
 metadata, but cannot replace certified device identities or authorize an export.
 
 Removing a local copy withdraws that device's advertisement and leaves other
-copies intact. Connections referenced by a harness, Content Quality or the Plane plugin
-cannot be removed until those references are changed. Removing copies does not revoke a
-provider-issued API key. Local-only operation works without a relay or account;
+copies intact. Applied harnesses, enabled thread sources and enabled plugins
+protect their connections. A plugin conflict names Content Quality (including
+an enabled override in an open thread) or Plane (including the bridge's write
+connection). Disabling a plugin on the device releases its references. Its
+saved selection stays in place, so select a replacement before using it again
+if you deleted that connection. Removing copies does not revoke a
+provider-issued API key. Local-only operation works without a relay or account and
 only cross-device discovery and synchronization require the relay.
 
 ## HTTP interface
