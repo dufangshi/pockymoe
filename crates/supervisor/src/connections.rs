@@ -288,17 +288,14 @@ pub async fn remove(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Failure> {
     let _g = s.upstream_gate.lock().await;
-    let plugin = s
-        .plugin_settings("pockymoe.content-quality")
-        .map_err(failure)?;
-    if plugin.values["connectionId"] == id {
-        return Err(failure("Connection is in use by Content Quality"));
-    }
-    let plane = s
-        .plugin_settings(pockymoe_runtime::plugins::plane::PLANE_PLUGIN_ID)
-        .map_err(failure)?;
-    if plane.values["connectionId"] == id {
-        return Err(failure("Connection is in use by the Plane plugin"));
+    if let Some(plugin) = s.plugin_using_connection(&id).map_err(failure)? {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "plugin_connection_in_use",
+                "message": format!("The {plugin} plugin uses this connection. Change its connection or disable the plugin before deleting it.")
+            })),
+        ));
     }
     saved::remove(&dir(&s), &id).map_err(failure)?;
     announce(&s);

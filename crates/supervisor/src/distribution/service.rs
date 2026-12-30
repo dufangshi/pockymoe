@@ -104,7 +104,7 @@ pub fn definition(manager: &str, installed: &Installed, config: &Path) -> String
         // Interactive shells from Web terminals ignore SIGTERM; without a short
         // stop timeout systemd waits 90s before killing them, and the device
         // stays offline for the whole update restart.
-        format!("[Unit]\nDescription=Pockymoe Supervisor\nAfter=network-online.target\n[Service]\nType=simple\nExecStart={}\nWorkingDirectory=%h\nEnvironment={}\nEnvironment=POCKYMOE_MANAGED_SERVICE=systemd-user\nRestart=always\nRestartSec=5\nTimeoutStopSec=15\nUnsetEnvironment=POCKYMOE_ENROLL_SECRET POCKYMOE_ENROLL\n[Install]\nWantedBy=default.target\n", args.iter().map(|a| unit(a)).collect::<Vec<_>>().join(" "), environment_value(&format!("PATH={path}")))
+        format!("[Unit]\nDescription=Pockymoe Supervisor\nAfter=network-online.target\n[Service]\nType=simple\nExecStart={}\nWorkingDirectory=%h\nEnvironment={}\nEnvironment=POCKYMOE_MANAGED_SERVICE=systemd-user\nOOMPolicy=continue\nDelegate=memory\nRestart=always\nRestartSec=5\nTimeoutStopSec=15\nUnsetEnvironment=POCKYMOE_ENROLL_SECRET POCKYMOE_ENROLL\n[Install]\nWantedBy=default.target\n", args.iter().map(|a| unit(a)).collect::<Vec<_>>().join(" "), environment_value(&format!("PATH={path}")))
     }
 }
 pub fn log_path(config: &Path) -> PathBuf {
@@ -704,6 +704,7 @@ mod tests {
             &installed,
             Path::new("/User $Name/cfg.json"),
         );
+        assert!(linux.contains("\nOOMPolicy=continue\nDelegate=memory\n"));
         assert!(linux.contains("WorkingDirectory=%h\n"));
         assert!(linux.contains("$$Name/100%%"));
         assert!(!linux.contains("--token"));

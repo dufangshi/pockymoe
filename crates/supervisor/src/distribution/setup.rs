@@ -990,6 +990,10 @@ pub async fn run_device_with_host_mode(
             std::env::set_var("POCKYMOE_WEB_DIST_DIR", installed.web_dist);
         }
     }
+    #[cfg(target_os = "linux")]
+    if std::env::var("POCKYMOE_MANAGED_SERVICE").as_deref() == Ok("systemd-user") {
+        pockymoe_runtime::execution::host_process::memory::separate_supervisor();
+    }
     let state = pockymoe_runtime::boot().await?;
     crate::serve(state).await
 }

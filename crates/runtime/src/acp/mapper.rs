@@ -43,6 +43,7 @@ pub struct TurnMapper {
     compactions: Vec<ThreadHistoryItemDto>,
     native_notices: Vec<ThreadHistoryItemDto>,
     active_wait: Option<usize>,
+    explicit_wait: Option<usize>,
     seen_notices: HashSet<String>,
     subagents: HashMap<String, ThreadSubagentDto>,
     stream: Option<LiveStream>,
@@ -85,6 +86,7 @@ impl TurnMapper {
             compactions: Vec::new(),
             native_notices: Vec::new(),
             active_wait: None,
+            explicit_wait: None,
             seen_notices: HashSet::new(),
             subagents: HashMap::new(),
             stream: None,
@@ -289,6 +291,40 @@ impl TurnMapper {
                 ..Default::default()
             };
         }
+        let (index, update) = self.start_background_wait(count);
+        self.active_wait = Some(index);
+        update
+    }
+
+    /// An explicit root status owns this wait. Late ACP chunks for the previous
+    /// reply must not clear it before the root actually wakes.
+    pub fn background_status(&mut self, waiting: usize) -> MappedUpdate {
+        if let Some(index) = self.explicit_wait {
+            let notice = &mut self.native_notices[index];
+            if waiting == 0 {
+                self.explicit_wait = None;
+                notice.status = Some("completed".into());
+            } else if notice.extra["backgroundTaskCount"] == waiting {
+                return MappedUpdate::default();
+            } else {
+                notice
+                    .extra
+                    .insert("backgroundTaskCount".into(), serde_json::json!(waiting));
+            }
+            return MappedUpdate {
+                items: vec![notice.clone()],
+                ..Default::default()
+            };
+        }
+        if waiting == 0 {
+            return MappedUpdate::default();
+        }
+        let (index, update) = self.start_background_wait(waiting);
+        self.explicit_wait = Some(index);
+        update
+    }
+
+    fn start_background_wait(&mut self, count: usize) -> (usize, MappedUpdate) {
         self.close_text_segments();
         let mut notice = item(
             format!("{}:native-wait:{}", self.turn_id, self.native_notices.len()),
@@ -308,12 +344,15 @@ impl TurnMapper {
             "waitingStartedAt".into(),
             serde_json::json!(notice.created_at),
         );
-        self.active_wait = Some(self.native_notices.len());
+        let index = self.native_notices.len();
         self.native_notices.push(notice.clone());
-        MappedUpdate {
-            items: vec![notice],
-            ..Default::default()
-        }
+        (
+            index,
+            MappedUpdate {
+                items: vec![notice],
+                ..Default::default()
+            },
+        )
     }
 
     pub fn native_task_notification(&mut self, message: &Value) -> MappedUpdate {
@@ -1826,6 +1865,28 @@ fn goal_from_update(update: &Value) -> Option<Option<GoalState>> {
 mod background_wait_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn explicit_wait_survives_late_output_and_tracks_each_wait_episode() {
+        let mut mapper = TurnMapper::new("turn");
+        let first = mapper.background_status(2).items.remove(0);
+        let late = mapper.apply(&json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Earlier reply."}}));
+        assert!(late.items.iter().all(|item| item.id != first.id));
+        assert!(mapper.background_status(2).items.is_empty());
+        let fewer = mapper.background_status(1).items.remove(0);
+        assert_eq!(fewer.id, first.id);
+        assert_eq!(fewer.extra["backgroundTaskCount"], 1);
+        let resumed = mapper.background_status(0).items.remove(0);
+        assert_eq!(resumed.id, first.id);
+        assert_eq!(resumed.status.as_deref(), Some("completed"));
+        let again = mapper.background_status(1).items.remove(0);
+        assert_ne!(again.id, first.id);
+        assert!(mapper
+            .finish(true)
+            .iter()
+            .any(|item| item.id == again.id && item.status.as_deref() == Some("interrupted")));
+    }
+
     #[test]
     fn wake_reuses_wait_anchor_and_followup_segments_stay_in_order() {
         let mut mapper = TurnMapper::new("turn");

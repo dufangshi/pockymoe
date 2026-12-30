@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use pockymoe_protocol::{AgentProviderCapabilitiesDto, ModelOptionDto};
+use pockymoe_protocol::{AgentProviderCapabilitiesDto, ModelOptionDto, ThreadSubagentDto};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -477,6 +477,36 @@ impl Launch {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) struct Activity {
+    pub running: bool,
+    pub root_running: bool,
+    pub agents: Vec<ThreadSubagentDto>,
+}
+
+impl Activity {
+    pub fn parse(message: &Value) -> Option<Self> {
+        let running =
+            message["running"]
+                .as_bool()
+                .or_else(|| match message["status"].as_str()? {
+                    "running" => Some(true),
+                    "idle" => Some(false),
+                    _ => None,
+                })?;
+        let root_running = message["rootRunning"].as_bool().unwrap_or(running);
+        let agents = message
+            .get("activeSubagents")
+            .and_then(|rows| serde_json::from_value(rows.clone()).ok())
+            .unwrap_or_default();
+        Some(Self {
+            running,
+            root_running,
+            agents,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum BridgeEvent {
     Stream {
         session_id: String,
@@ -487,7 +517,7 @@ pub(super) enum BridgeEvent {
     },
     Status {
         session_id: String,
-        status: String,
+        activity: Activity,
     },
     Projection {
         session_id: String,
@@ -538,7 +568,7 @@ impl BridgeEvent {
             },
             "status" => Self::Status {
                 session_id: session_id()?,
-                status: text("status")?,
+                activity: Activity::parse(message)?,
             },
             "projection" => Self::Projection {
                 session_id: session_id()?,
@@ -783,11 +813,14 @@ impl Bridge {
         result
     }
 
-    pub async fn steer(&self, session_id: &str, prompt: &str) -> Result<()> {
+    pub async fn steer(&self, session_id: &str, turn_id: &str, prompt: &str) -> Result<()> {
         let result = self
-            .call("steer", json!({"sessionId":session_id,"prompt":prompt}))
+            .call(
+                "steer",
+                json!({"sessionId":session_id,"turnId":turn_id,"prompt":prompt}),
+            )
             .await?;
-        if result["outcome"] == "injected" {
+        if matches!(result["outcome"].as_str(), Some("injected" | "awakened")) {
             return Ok(());
         }
         bail!("conflict: DSH did not confirm steering delivery: {result}")
@@ -1483,7 +1516,7 @@ pub(super) fn goal_state(value: &Value) -> Option<crate::actor::GoalState> {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn steering_is_acknowledged_only_after_native_injection() {
+    async fn steering_requires_confirmation_of_injection_or_wake() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let launch = Launch {
@@ -1501,6 +1534,7 @@ mod tests {
             let mut reader = BufReader::new(read);
             for outcome in [
                 json!({"outcome":"injected"}),
+                json!({"outcome":"awakened"}),
                 json!({"outcome":"promptRequired","reason":"noRunningTurn"}),
                 json!({"outcome":"queued"}),
             ] {
@@ -1510,7 +1544,7 @@ mod tests {
                 assert_eq!(call["method"], "steer");
                 assert_eq!(
                     call["params"],
-                    json!({"sessionId":"session","prompt":"correction"})
+                    json!({"sessionId":"session","turnId":"turn","prompt":"correction"})
                 );
                 write
                     .write_all(
@@ -1521,21 +1555,22 @@ mod tests {
             }
         });
         let (bridge, _) = launch.connect().await.unwrap();
-        bridge.steer("session", "correction").await.unwrap();
+        bridge.steer("session", "turn", "correction").await.unwrap();
+        bridge.steer("session", "turn", "correction").await.unwrap();
         assert!(bridge
-            .steer("session", "correction")
+            .steer("session", "turn", "correction")
             .await
             .unwrap_err()
             .to_string()
             .contains("noRunningTurn"));
         assert!(bridge
-            .steer("session", "correction")
+            .steer("session", "turn", "correction")
             .await
             .unwrap_err()
             .to_string()
             .contains("queued"));
         native.await.unwrap();
-        assert!(bridge.steer("session", "correction").await.is_err());
+        assert!(bridge.steer("session", "turn", "correction").await.is_err());
     }
 
     #[test]
@@ -2016,7 +2051,11 @@ mod tests {
             BridgeEvent::parse(&json!({"event":"status","sessionId":"s","status":"running"})),
             Some(BridgeEvent::Status {
                 session_id: "s".into(),
-                status: "running".into()
+                activity: Activity {
+                    running: true,
+                    root_running: true,
+                    agents: vec![]
+                }
             })
         );
         assert_eq!(

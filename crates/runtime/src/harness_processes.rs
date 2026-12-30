@@ -29,6 +29,55 @@ pub(crate) struct ProcessSample {
 }
 
 impl ProcessSample {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn thread_memory(
+        threshold: u64,
+        owner: impl Fn(&str, u32, u64) -> Option<String>,
+    ) -> HashMap<String, u64> {
+        let sample = Self::from_entries(std::process::id(), platform::table(), platform::METRIC);
+        let mut trees: HashMap<String, Vec<u32>> = HashMap::new();
+        for &pid in sample
+            .children
+            .get(&sample.supervisor_pid)
+            .into_iter()
+            .flatten()
+        {
+            let Some((_, Some(start))) = sample.key(pid) else {
+                continue;
+            };
+            let args = platform::argv(pid);
+            if args.get(1).is_some_and(|arg| arg == "host-guardian") {
+                if let Some(thread) = args.get(3).and_then(|id| owner(id, pid, start)) {
+                    trees
+                        .entry(thread)
+                        .or_default()
+                        .extend(sample.descendants(pid));
+                }
+            }
+        }
+        trees
+            .into_iter()
+            .map(|(thread, pids)| {
+                let rss = pids
+                    .iter()
+                    .filter_map(|pid| platform::statm_rss(*pid))
+                    .sum::<u64>();
+                let bytes = if rss > threshold {
+                    pids.into_iter()
+                        .filter_map(|pid| {
+                            let start = sample.key(pid)?.1?;
+                            let bytes = platform::resident(pid)?;
+                            (platform::start_time(pid) == Some(start)).then_some(bytes)
+                        })
+                        .sum()
+                } else {
+                    rss
+                };
+                (thread, bytes)
+            })
+            .collect()
+    }
+
     /// Blocking: reads the process table. Memory is read only when asked.
     pub fn collect(memory: bool) -> Self {
         let supervisor_pid = std::process::id();
@@ -386,7 +435,7 @@ mod platform {
         stat_field(&read(pid, "stat")?, 19)
     }
 
-    fn argv(pid: u32) -> Vec<String> {
+    pub(super) fn argv(pid: u32) -> Vec<String> {
         std::fs::read(format!("/proc/{pid}/cmdline"))
             .map(|raw| {
                 raw.split(|byte| *byte == 0)
@@ -420,7 +469,12 @@ mod platform {
         (field("Rss:"), field("Pss:"))
     }
 
-    fn statm_rss(pid: u32) -> Option<u64> {
+    pub(super) fn resident(pid: u32) -> Option<u64> {
+        let rollup = read(pid, "smaps_rollup").map(|text| smaps_rollup(&text));
+        memory_of(rollup.unwrap_or_default(), || statm_rss(pid)).0
+    }
+
+    pub(super) fn statm_rss(pid: u32) -> Option<u64> {
         let pages: u64 = read(pid, "statm")?
             .split_whitespace()
             .nth(1)?

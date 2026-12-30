@@ -313,6 +313,8 @@ async fn busy_harness_does_not_discard_saved_connection_and_plugin_references_bl
     assert_eq!(v["code"], "harness_busy");
     assert_eq!(saved::get(&dir(&s), &c.id).unwrap().revision, c.revision);
     drop(guard);
+    s.set_plugin_enabled("pockymoe.content-quality", true)
+        .unwrap();
     let plugin = s.plugin_settings("pockymoe.content-quality").unwrap();
     let mut values = plugin.values;
     values["connectionId"] = json!(c.id);
@@ -334,7 +336,68 @@ async fn busy_harness_does_not_discard_saved_connection_and_plugin_references_bl
     )
     .await;
     assert_eq!(status, 409);
-    assert_eq!(v["code"], "connection_in_use");
+    assert_eq!(v["code"], "plugin_connection_in_use");
+    assert!(v["message"].as_str().unwrap().contains("Content Quality"));
+    s.set_plugin_enabled("pockymoe.content-quality", false)
+        .unwrap();
+    let (status, _) = request(
+        &s,
+        Some(&p),
+        &session_key(),
+        "DELETE",
+        &format!("/api/management/connections/{}", c.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(saved::get(&dir(&s), &c.id).is_err());
+}
+#[tokio::test]
+async fn plugin_connection_checks_follow_thread_and_plane_source_settings() {
+    use pockymoe_runtime::plugins::{plane::PLANE_PLUGIN_ID, ThreadPluginOverride};
+    let fixture = crate::isolation_tests::setup().await;
+    let state = &fixture.state;
+    let thread = crate::isolation_tests::thread(state, &fixture.open).await;
+    let connection = add(state);
+    let quality = "pockymoe.content-quality";
+    state.set_plugin_enabled(quality, true).unwrap();
+    state.set_plugin_default_enabled(quality, false).unwrap();
+    let mut values = state.plugin_settings(quality).unwrap().values;
+    values["connectionId"] = json!(connection.id);
+    let mut settings = ThreadPluginOverride {
+        values: Some(values),
+        ..Default::default()
+    };
+    state
+        .save_thread_plugin_settings(&thread, quality, settings.clone())
+        .unwrap();
+    assert_eq!(state.plugin_using_connection(&connection.id).unwrap(), None);
+    settings.revision = 1;
+    settings.enabled = Some(true);
+    state
+        .save_thread_plugin_settings(&thread, quality, settings)
+        .unwrap();
+    assert_eq!(
+        state.plugin_using_connection(&connection.id).unwrap(),
+        Some("Content Quality")
+    );
+    state.set_plugin_enabled(quality, false).unwrap();
+    assert_eq!(state.plugin_using_connection(&connection.id).unwrap(), None);
+
+    let write_id = uuid::Uuid::new_v4().to_string();
+    state.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
+    let mut plane = state.plugin_settings(PLANE_PLUGIN_ID).unwrap();
+    plane.values["writeConnectionId"] = json!(write_id);
+    plane = state.save_plugin_settings(PLANE_PLUGIN_ID, plane).unwrap();
+    assert_eq!(state.plugin_using_connection(&write_id).unwrap(), None);
+    plane.values["source"] = json!("bridge");
+    state.save_plugin_settings(PLANE_PLUGIN_ID, plane).unwrap();
+    assert_eq!(
+        state.plugin_using_connection(&write_id).unwrap(),
+        Some("Plane")
+    );
+    state.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
+    assert_eq!(state.plugin_using_connection(&write_id).unwrap(), None);
 }
 #[test]
 fn catalog_merges_replicas_without_conflating_name_or_versions() {
