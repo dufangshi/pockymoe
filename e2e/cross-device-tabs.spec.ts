@@ -87,3 +87,36 @@ test('a tab on another device switches without blanking the page', async ({ brow
     await f.close();
   }
 });
+
+test('the hosted thread scrolls its history without scrolling the tab strip', async ({ browser }, info) => {
+  const f = await isolatedFixture(browser, info);
+  try {
+    const owner = await f.account('scroll-owner');
+    const device = await f.device(owner, 1);
+    const { page } = owner;
+    // Studio insets the desktop sheet at the top and bottom.
+    await page.setViewportSize({ width: 1280, height: 640 });
+    await page.goto(device.url);
+    const route = page.locator('.web-navigation-route');
+    const tabs = route.locator('.matter-tabs-row');
+    const history = route.getByTestId('thread-scroll-container');
+    await expect(tabs).toBeVisible();
+    await expect(history).toBeVisible();
+    const tabTop = () => tabs.evaluate(el => el.getBoundingClientRect().top);
+    const top = await tabTop();
+    await route.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    expect(await tabTop()).toBe(top);
+    expect(await route.evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
+
+    const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+    await prompt.fill('Check the tabs\n' + 'Line\n'.repeat(25));
+    await page.keyboard.press('Control+Enter');
+    await expect.poll(() => history.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await history.hover({ position: { x: 80, y: 100 } });
+    await page.mouse.wheel(0, -1500);
+    await expect.poll(() => history.evaluate(el => el.scrollTop)).toBe(0);
+    expect(await tabTop()).toBe(top);
+  } finally {
+    await f.close();
+  }
+});
