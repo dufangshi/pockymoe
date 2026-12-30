@@ -170,15 +170,24 @@ export function apply(ctx, config) {
     return liveList().filter(candidate => rootOf(candidate) === candidate);
   };
   const root = agent => Boolean(agent && rootOf(agent) === agent);
-  const running = (top, changedAgent, changedStatus) => {
-    const family = new Set([top]);
-    for (const candidate of liveList()) {
-      if (candidate === top || rootOf(candidate) === top) family.add(candidate);
+  const started = new WeakMap();
+  const external = new Map();
+  const activity = (top, changedAgent, changedStatus) => {
+    const running = member => (member === changedAgent ? changedStatus : member.status) === 'running';
+    const rootRunning = running(top);
+    const activeSubagents = [];
+    for (const member of liveList()) {
+      if (member === top || !running(member) || rootOf(member) !== top) continue;
+      if (!started.has(member)) started.set(member, new Date().toISOString());
+      let name;
+      try { name = ctx.get('subagents')?.namesOf?.(member)?.self; } catch { /* older or disposing agent */ }
+      activeSubagents.push({ id: String(member.id), name: name || String(member.id),
+        status: 'running', startedAt: started.get(member), isBackground: true });
     }
-    for (const member of family) {
-      if ((member === changedAgent ? changedStatus : member.status) === 'running') return true;
+    for (const run of external.values()) {
+      if (run.top === top) activeSubagents.push(run.agent);
     }
-    return false;
+    return { running: rootRunning || activeSubagents.length > 0, rootRunning, activeSubagents };
   };
   // Run modes: the native Web composition moves model tools into agent presets,
   // and ACP creates agents without one. Bind before the session is published.
@@ -240,13 +249,29 @@ export function apply(ctx, config) {
     });
   });
   let consoleServer = null;
-  const busy = new Map();
+  const busy = new WeakMap();
   const report = (top, changedAgent, changedStatus) => {
-    const status = running(top, changedAgent, changedStatus) ? 'running' : 'idle';
-    if (busy.get(top.id) === status) return;
-    busy.set(top.id, status);
-    send({ event: 'status', sessionId: String(top.id), status });
+    const { running, rootRunning, activeSubagents } = activity(top, changedAgent, changedStatus);
+    const key = JSON.stringify([rootRunning, activeSubagents]);
+    if (busy.get(top) === key) return;
+    busy.set(top, key);
+    send({ event: 'status', sessionId: String(top.id), status: running ? 'running' : 'idle',
+      rootRunning, activeSubagents });
   };
+  ctx.on('subagent/start', info => {
+    if (info.local !== false || !info.runId || !info.id) return;
+    const top = rootOf(ctx.get('agents')?.get?.(info.parentSessionId));
+    if (!top) return;
+    external.set(info.runId, { top, agent: { id: String(info.id), name: String(info.provider || info.id),
+      status: 'running', startedAt: new Date().toISOString(), isBackground: true } });
+    report(top);
+  });
+  ctx.on('subagent/end', info => {
+    const run = external.get(info.runId);
+    if (!run) return;
+    external.delete(info.runId);
+    report(run.top);
+  });
 
   const flush = attemptId => {
     const stream = streams.get(attemptId);
@@ -279,11 +304,13 @@ export function apply(ctx, config) {
     }
   });
   ctx.on('agent/status', ({ agent, status }) => {
+    if (status !== 'running') started.delete(agent);
     const top = rootOf(agent);
     if (top) report(top, agent, status);
   });
   ctx.on('agent/disposed', ({ agent }) => {
     releasePreset(agent);
+    for (const [id, run] of external) if (run.top === agent) external.delete(id);
     for (const top of roots()) if (top !== agent) report(top, agent, 'idle');
   });
   ctx.inject(['sessionProjections'], projectionCtx => {
@@ -413,17 +440,26 @@ export function apply(ctx, config) {
         const agent = liveRoot(params.sessionId);
         if (typeof agent.inject !== 'function') throw new Error('This DSH agent does not support steering');
         if (typeof params.prompt !== 'string' || !params.prompt.trim()) throw new Error('Steering requires a text prompt');
-        // No await between checking the loop and admission. inject targets the
-        // next step without wakeup, so a finishing loop cannot start a new turn.
-        if (agent.status !== 'running') return { outcome: 'promptRequired', reason: 'noRunningTurn' };
+        const watch = turnWatches.get(agent);
+        if (params.turnId != null && watch?.turnId !== params.turnId) {
+          return { outcome: 'promptRequired', reason: 'turnChanged' };
+        }
+        // DSH keeps session/prompt in flight while descendants run. Only wake
+        // that prompt's idle root, never submit a second ACP prompt.
+        const wake = agent.status === 'idle' && params.turnId != null && watch?.turnId === params.turnId
+          && activity(agent).activeSubagents.length > 0;
+        if (!wake && agent.status !== 'running') return { outcome: 'promptRequired', reason: 'noRunningTurn' };
+        if (wake && typeof agent.steer !== 'function') throw new Error('This DSH version cannot wake a waiting agent');
         try {
-          agent.inject(Object.freeze({ id: randomUUID(), role: 'user', source: Object.freeze({ kind: 'user' }),
-            content: Object.freeze([Object.freeze({ type: 'text', text: params.prompt })]) }));
+          const message = Object.freeze({ id: randomUUID(), role: 'user', source: Object.freeze({ kind: 'user' }),
+            content: Object.freeze([Object.freeze({ type: 'text', text: params.prompt })]) });
+          if (wake) agent.steer(message);
+          else agent.inject(message);
         } catch (error) {
           reportFailure(agent, null, error);
           throw error;
         }
-        return { outcome: 'injected' };
+        return { outcome: wake ? 'awakened' : 'injected' };
       }
       case 'snapshot': return snapshot(ctx, invoker);
       case 'runModes': return registeredModes(ctx);
@@ -503,7 +539,7 @@ export function apply(ctx, config) {
     }
     return {
       projections,
-      running: running(agent),
+      ...activity(agent),
       presetLocked: projector ? turnStarted(projector, agent) : true,
       commands: commands?.map(({ name, description, input }) => ({
         name, description: description ?? '', hint: input?.hint ?? null,

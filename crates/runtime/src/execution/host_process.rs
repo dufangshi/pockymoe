@@ -5,6 +5,8 @@
 //! that proof is used: it is deleted once a stop is observed, and the
 //! interaction worker sweeps stopped and never-registered ones every 10 min.
 use super::RunRequest;
+#[cfg(target_os = "linux")]
+pub mod memory;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{

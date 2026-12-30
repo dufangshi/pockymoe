@@ -8,6 +8,10 @@ support mouse hover and touch. The panel refreshes every three seconds while
 open; running children keep the toolbar count fresh even after their parent turn
 finishes. Hidden pages pause reads and refresh when visible again.
 
+DSH supplies a live list through its [bridge](dsh-adapter.md). The same
+background count and waiting indicator follow its native agents. The list
+clears as those agents finish. DSH has no historical child transcript reader.
+
 In the transcript each subagent is one row: its task, what it does now (or what it
 did), its time and its state. Operations a harness reports with `parentToolCallId`
 are drawn inside that row instead of among the main agent's own

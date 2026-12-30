@@ -620,6 +620,43 @@ impl Supervisor {
         Ok(self.plugin_descriptor(self.plugins.get(id)?.as_ref()))
     }
 
+    pub fn plugin_using_connection(&self, connection: &str) -> Result<Option<&'static str>> {
+        for (id, name) in [
+            (content_quality::PLUGIN_ID, "Content Quality"),
+            (plane::PLANE_PLUGIN_ID, "Plane"),
+        ] {
+            let plugin = self.plugins.get(id)?;
+            let enabled = self
+                .db
+                .get_kv(&format!("plugin:{id}:enabled"))?
+                .map(|value| value.parse::<bool>())
+                .transpose()?
+                .unwrap_or_else(|| plugin.enabled_by_default());
+            if !enabled {
+                continue;
+            }
+            let settings = self.plugin_settings(id)?.values;
+            let default_enabled = self.plugin_default_enabled(id);
+            let in_use = settings["connectionId"] == connection
+                || (id == plane::PLANE_PLUGIN_ID && settings["source"] == "bridge"
+                    && settings["writeConnectionId"] == connection)
+                || (id == content_quality::PLUGIN_ID && self.db.with(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM threads
+                         JOIN kv ON kv.key='thread:' || threads.id || ':plugin:' || ?1 || ':settings'
+                         WHERE threads.closed_at IS NULL AND json_extract(kv.value,'$.values.connectionId')=?2
+                         AND coalesce(json_extract(kv.value,'$.enabled'), ?3))",
+                        params![id, connection, default_enabled],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })?);
+            if in_use {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn plugin_settings(&self, id: &str) -> Result<PluginSettings> {
         let plugin = self.plugins.get(id)?;
         let saved = self.db.get_kv(&format!("plugin:{id}:settings"))?;

@@ -19,6 +19,8 @@ pub async fn run(mode: &str, args: &[String]) -> Result<()> {
     #[cfg(unix)]
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     super::host_process::await_registered(&path, id).await?;
+    #[cfg(target_os = "linux")]
+    super::host_process::memory::enter_workloads();
     let action = async {
         if mode == "run" {
             process(id, path.clone()).await
@@ -111,6 +113,8 @@ async fn execute(
     command.process_group(0);
     let mut child = command.spawn().context("host command unavailable")?;
     let pid = child.id().context("missing child pid")?;
+    #[cfg(target_os = "linux")]
+    super::host_process::memory::prefer_workload_for_oom(pid);
     #[cfg(unix)]
     if is_terminal {
         unsafe {

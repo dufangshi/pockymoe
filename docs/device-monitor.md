@@ -18,7 +18,7 @@ CPU percentages use native counter differences through `sysinfo`, shared between
 readers. First use, and reopening after a pause longer than 15 seconds, warm the
 counter for one second. `sampleWindowMs` describes the averaging interval.
 Basic readings cache for two seconds; optional hardware sensors cache for ten.
-There is no always-running collector when nobody is viewing the device.
+The dashboard collector stops when nobody is viewing the device.
 
 Memory uses native total and available physical RAM in bytes; used memory is
 total minus available, including reclaimable memory according to the OS. Swap
@@ -144,6 +144,31 @@ concurrent reader caching, the isolated HTTP endpoint, relay scope restrictions,
 and Windows/macOS/NVIDIA provider fixtures. Browser regressions cover both desktop
 and mobile (including 320px width), details, keyboard dismissal and stale samples.
 Sensor availability on real hardware remains conditional on its drivers and access.
+
+## Linux thread memory warnings
+
+The Supervisor checks Linux memory counters every three seconds even with
+the dashboard closed. When usage could cross the warning threshold, it groups
+host process trees by the thread that launched each guardian. It checks the
+guardian PID and start time against its launch receipt. A shared harness
+counts toward its launching thread. Processes outside these trees, including
+workloads launched by a separate Docker daemon, are outside this check.
+
+If a thread exceeds half of physical RAM (`MemTotal`, excluding swap), its
+agent receives the estimated usage, total and percentage. Large trees use
+proportional resident memory (PSS) where readable and RSS otherwise. A running
+agent receives a system message during its turn when the harness supports
+steering. Otherwise the warning goes to the thread inbox. Closed threads
+stay closed. Another warning requires usage to fall to 45% or below first.
+This check imposes no memory cap and stops no commands.
+
+The managed systemd user service uses `OOMPolicy=continue` so that systemd
+does not stop the service when the kernel kills a child for lack of memory.
+With cgroup v2 memory delegation the Supervisor and guarded workloads run
+in separate subgroups. Linux guardians also try to raise the launched command's
+`oom_score_adj` by 100 (at most 1000), making it a more likely target than
+the Supervisor. A system-wide shortage can still kill the Supervisor or
+develop faster than an agent can respond.
 
 ## Harness memory
 

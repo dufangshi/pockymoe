@@ -466,6 +466,10 @@ impl Supervisor {
         if self.interaction.started.swap(true, Ordering::SeqCst) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if crate::execution::host_process::is_enabled() {
+            super::memory::start(self);
+        }
         let weak = Arc::downgrade(self);
         let wake = self.interaction.wake.clone();
         let mut events = self.bus.subscribe();
@@ -567,6 +571,54 @@ mod tests {
         worker.pass(s).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         worker
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn memory_warning_steers_once_until_usage_recovers_and_mails_idle_threads() {
+        use crate::{
+            fake::{model_prompts, FixtureEventInput},
+            interaction::memory::check,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::service::automation::tests::supervisor(dir.path());
+        let target = thread(&state, None).await;
+        let other = thread(&state, None).await;
+        let event = |kind: &str| FixtureEventInput {
+            r#type: kind.into(),
+            thread_id: target.clone(),
+            text: None,
+        };
+        state.fixture_event(event("start")).await.unwrap();
+        let session = state
+            .get_thread(&target)
+            .unwrap()
+            .provider_session_id
+            .unwrap();
+        let mut warned = HashSet::new();
+        let gib = 1_u64 << 30;
+        let usage = |size: u64| HashMap::from([(target.clone(), size * gib)]);
+        check(&state, &mut warned, 60 * gib, usage(30)).await;
+        assert!(model_prompts(&session).is_empty());
+        for size in [31, 42, 29, 31] {
+            check(&state, &mut warned, 60 * gib, usage(size)).await;
+        }
+        let messages = model_prompts(&session);
+        assert_eq!(messages.len(), 1);
+        for expected in ["31.0 GiB", "60.0 GiB", "51.7%", "忽略"] {
+            assert!(messages[0].contains(expected));
+        }
+        assert_eq!(state.inbox_unread_count(&target).unwrap(), 0);
+        state.fixture_event(event("complete")).await.unwrap();
+        check(&state, &mut warned, 60 * gib, usage(27)).await;
+        check(&state, &mut warned, 60 * gib, usage(36)).await;
+        let mail = state.inbox_list(&target, &json!({})).unwrap();
+        assert!(mail["messages"][0]["preview"]
+            .as_str()
+            .unwrap()
+            .contains("36.0 GiB"));
+        assert_eq!(state.inbox_unread_count(&other).unwrap(), 0);
+        assert_eq!(state.get_thread(&target).unwrap().status, "idle");
     }
 
     fn updated(thread: &str, payload: serde_json::Value) -> ThreadEventEnvelope {

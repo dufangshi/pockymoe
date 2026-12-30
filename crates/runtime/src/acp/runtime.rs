@@ -290,6 +290,25 @@ pub struct AcpRuntime {
 }
 
 impl AcpRuntime {
+    async fn dsh_activity(
+        &self,
+        input: &StartTurnInput,
+        mapper: &mut TurnMapper,
+        bus: &EventBus,
+        activity: super::deepseek::Activity,
+    ) {
+        let waiting = if activity.root_running {
+            0
+        } else {
+            activity.agents.len()
+        };
+        let mut mapped = mapper.background_status(waiting);
+        if self.update_subagents(input, &activity.agents).await {
+            mapped.active_subagents = Some(activity.agents);
+        }
+        emit_mapped(bus, &input.thread_id, &input.turn_id, mapped, input.hidden);
+    }
+
     async fn update_subagents(&self, input: &StartTurnInput, agents: &[ThreadSubagentDto]) -> bool {
         let next = agents
             .iter()
@@ -3594,8 +3613,9 @@ impl AgentRuntime for AcpRuntime {
                             };
                             emit_mapped(&bus, &input.thread_id, &input.turn_id, mapped, input.hidden);
                         }
-                        Some(BridgeEvent::Status { session_id: sid, status }) if sid == session_id => {
-                            dsh_running = status == "running";
+                        Some(BridgeEvent::Status { session_id: sid, activity }) if sid == session_id => {
+                            dsh_running = activity.running;
+                            self.dsh_activity(&input, &mut mapper, &bus, activity).await;
                         }
                         Some(BridgeEvent::Usage { session_id: sid, report }) if sid == session_id => {
                             if let Some(usage) = adapter_usage.apply(report) {
@@ -3632,7 +3652,10 @@ impl AgentRuntime for AcpRuntime {
                             // A missed idle status must not hold the turn open.
                             if let Some(bridge) = &dsh {
                                 if let Ok(state) = bridge.call("session", json!({"sessionId": session_id})).await {
-                                    dsh_running = state["running"].as_bool().unwrap_or(false);
+                                    if let Some(activity) = super::deepseek::Activity::parse(&state) {
+                                        dsh_running = activity.running;
+                                        self.dsh_activity(&input, &mut mapper, &bus, activity).await;
+                                    }
                                     dsh_goal_active = super::deepseek::goal_state(&state["projections"]["goal"])
                                         .is_some_and(|goal| goal.status == "active");
                                 }
@@ -3746,7 +3769,11 @@ impl AgentRuntime for AcpRuntime {
                             if let Some(usage)=mapped.usage.as_ref().filter(|_|adapter_id=="codex") {
                                 super::context::native_usage(context_reader.as_ref(),usage,inspection.as_ref(),&input.provider_session_id,&input.thread_id,&bus);
                             }
-                            if let Some(subagents) = mapped.active_subagents.take() {
+                            // DSH spawn tools finish before their children. The bridge
+                            // owns the live list, including after the tool result.
+                            if dsh.is_some() {
+                                mapped.active_subagents = None;
+                            } else if let Some(subagents) = mapped.active_subagents.take() {
                                 let subagents = merge_active_subagents(subagents, claude_usage_reader.as_ref());
                                 if self.update_subagents(&input, &subagents).await {
                                     mapped.active_subagents = Some(subagents);
@@ -3826,6 +3853,18 @@ impl AgentRuntime for AcpRuntime {
             }
         };
         continuation_rx.close();
+        if dsh.is_some() && self.update_subagents(&input, &[]).await {
+            emit_mapped(
+                &bus,
+                &input.thread_id,
+                &input.turn_id,
+                MappedUpdate {
+                    active_subagents: Some(vec![]),
+                    ..Default::default()
+                },
+                input.hidden,
+            );
+        }
         self.inner.unchecked.close_session(&session_id);
         if let Some(live) = self
             .inner
@@ -4546,7 +4585,7 @@ impl AgentRuntime for AcpRuntime {
             )
         };
         if let Some(bridge) = dsh {
-            return bridge.steer(&provider_session_id, prompt).await;
+            return bridge.steer(&provider_session_id, turn_id, prompt).await;
         }
         // Steering is an extension request, not a notification. Only acknowledge
         // delivery after the harness confirms it; never silently queue a prompt.
@@ -5238,13 +5277,16 @@ fn spawn_dsh_mux(inner: Arc<Inner>, process_id: String, bridge: Arc<super::deeps
                         live.dsh_projections.insert(key, value);
                     }
                 }
-                BridgeEvent::Status { session_id, status } => {
+                BridgeEvent::Status {
+                    session_id,
+                    activity,
+                } => {
                     let mut sessions = inner.sessions.lock().await;
                     if let Some(live) = sessions
                         .values_mut()
                         .find(|live| live.process.id == process_id && live.session_id == session_id)
                     {
-                        live.dsh_running = status == "running";
+                        live.dsh_running = activity.running;
                     }
                 }
                 BridgeEvent::Question {
