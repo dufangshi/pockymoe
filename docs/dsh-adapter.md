@@ -76,7 +76,7 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
   - `settings`、`updateSetting`。
 - DSH 事件：
   - `stream`：attempt 的 start、text/reasoning delta、end，delta 按 40 ms 合并；
-  - `status`：idle/running；
+  - `status` 同时报告整棵会话树的 idle/running、主代理的 `rootRunning` 和运行中的 `activeSubagents`。主代理或子代理列表变化时都发送更新。`session` 也返回这份快照，供事件丢失时恢复；
   - `turnFailed`：已登记的根代理在 `turn/start` 后报告 `agent/error` 或以错误结束。按会话和轮次匹配，不用子代理或旧轮的错误结束当前轮；
   - `projection`：plan/goal/todos/permissions/agentPreset 的 client view，与 DSH Web 同源；
   - `question` / `question-cancelled`。
@@ -286,9 +286,14 @@ Playwright 配置在真实 DSH 运行时设置 `DSH_TELEMETRY_DISABLED=1`。真�
 
 ## 活动轮次中的消息
 
-DSH bridge 在检测到原生 agent loop 时声明 steer 能力。运行中的文本 steer
-通过该轮次 agent 的 `inject` 方法进入下一步输入，不使用 ACP 的
-`_session/steering`，也不调用会启动新轮次的 followup 或 wakeup。
-bridge 在同一次同步操作内检查运行状态并注入；轮次已结束、会话已释放或
-原生方法缺失时明确拒绝，不把失败伪装成 queue 成功。queue 仍由 Supervisor
-在当前轮次结束后启动后续轮次。
+DSH bridge 在检测到原生 agent loop 时声明 steer 能力。主代理和子代理同时工作时，
+线程显示后台机器人和数量。只剩子代理工作时，当前轮次继续，显示等待沙漏。
+子代理启动工具返回后，bridge 仍按原生代理状态跟踪子代理。外部提供方的子代理
+按 `subagent/start` 和 `subagent/end` 的运行 ID 配对。
+
+主代理运行时，文本 steer 通过 `inject` 进入下一步输入。主代理空闲但当前轮次
+仍有运行中的子代理时，bridge 调用主代理原生的 `steer` 唤醒它。两种情况
+都由同一个 Pockymoe 轮次接收后续输出，避免重复提交 ACP `session/prompt`。
+bridge 在同一次同步操作中核对会话、轮次和运行状态。整棵会话树已空闲、
+轮次已变更或原生方法缺失时明确拒绝。queue 仍由 Supervisor 在当前轮次结束后
+启动后续轮次。

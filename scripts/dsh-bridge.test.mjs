@@ -330,12 +330,101 @@ test('background subagents keep their root session busy', async () => {
     await next();
     const status = dsh.listeners.get('agent/status');
     status({ agent: dsh.agent, status: 'running' });
-    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'running' });
+    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'running', rootRunning: true, activeSubagents: [] });
     // The root goes idle while its background child still runs: still busy.
     child.status = 'running';
     status({ agent: dsh.agent, status: 'idle' });
+    const waiting = await next();
+    assert.equal(waiting.status, 'running');
+    assert.equal(waiting.rootRunning, false);
+    assert.equal(waiting.activeSubagents[0].id, child.id);
+    assert.equal(waiting.activeSubagents[0].isBackground, true);
     status({ agent: child, status: 'idle' });
-    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'idle' });
+    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'idle', rootRunning: false, activeSubagents: [] });
+  } finally { await stop(server, dsh); }
+});
+
+test('steering wakes only the watched root with live descendants and keeps its running children visible', async () => {
+  const { server, port, connection } = await supervisor();
+  const root = { id: 'parent', status: 'running' };
+  const child = { id: 'helper', status: 'idle' };
+  const other = { id: 'other', status: 'running' };
+  const agents = [root, child, other];
+  const dsh = fakeDsh({
+    agents: { list: () => agents, get: id => agents.find(agent => agent.id === id) },
+    subagents: { rootOf: agent => agent === child ? root : agent, namesOf: () => ({ self: 'reviewer' }) },
+  });
+  const delivered = [];
+  const status = (agent, status) => {
+    agent.status = status;
+    dsh.listeners.get('agent/status')({ agent, status });
+  };
+  root.inject = message => delivered.push(['inject', message.content[0].text]);
+  root.steer = message => {
+    delivered.push(['wake', message.content[0].text]);
+    status(root, 'running');
+  };
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const socket = await connection;
+    const next = lines(socket);
+    await next();
+    const send = (id, method, turnId = 'current') => socket.write(JSON.stringify({
+      id, method, params: { sessionId: root.id, turnId, prompt: 'correction' },
+    }) + '\n');
+    send(1, 'watchTurn');
+    await next();
+    status(child, 'running');
+    const concurrent = await next();
+    assert.equal(concurrent.rootRunning, true);
+    assert.equal(concurrent.activeSubagents.length, 1);
+    assert.equal(concurrent.activeSubagents[0].name, 'reviewer');
+    status(root, 'idle');
+    const wait = await next();
+    assert.equal(wait.rootRunning, false);
+    assert.deepEqual(wait.activeSubagents, concurrent.activeSubagents);
+    send(2, 'session');
+    assert.deepEqual((await next()).result.activeSubagents, wait.activeSubagents);
+    send(3, 'steer', 'previous');
+    assert.equal((await next()).result.reason, 'turnChanged');
+    send(4, 'steer');
+    assert.deepEqual(await next(), concurrent);
+    assert.equal((await next()).result.outcome, 'awakened');
+    send(5, 'steer');
+    assert.equal((await next()).result.outcome, 'injected');
+    status(child, 'idle');
+    assert.deepEqual((await next()).activeSubagents, []);
+    status(root, 'idle');
+    assert.equal((await next()).status, 'idle');
+    send(6, 'steer');
+    assert.equal((await next()).result.reason, 'noRunningTurn');
+    assert.deepEqual(delivered, [['wake', 'correction'], ['inject', 'correction']]);
+  } finally { await stop(server, dsh); }
+});
+
+test('external DSH runs stay attributed to their parent until their own end event', async () => {
+  const { server, port, connection } = await supervisor();
+  const dsh = fakeDsh();
+  dsh.agent.status = 'idle';
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const next = lines(await connection);
+    await next();
+    const start = dsh.listeners.get('subagent/start');
+    const end = dsh.listeners.get('subagent/end');
+    const child = { local: false, provider: 'external', parentSessionId: dsh.agent.id, id: 'helper', runId: 'one' };
+    start({ ...child, parentSessionId: 'unrelated', id: 'other', runId: 'unrelated' });
+    start(child);
+    assert.deepEqual((await next()).activeSubagents.map(agent => agent.id), ['helper']);
+    start({ ...child, id: 'another', runId: 'two' });
+    assert.equal((await next()).activeSubagents.length, 2);
+    end({ runId: 'stale' });
+    end(child);
+    assert.deepEqual((await next()).activeSubagents.map(agent => agent.id), ['another']);
+    end({ runId: 'two' });
+    assert.equal((await next()).status, 'idle');
   } finally { await stop(server, dsh); }
 });
 
@@ -1166,12 +1255,13 @@ test('DSH 0.2.2+ subagents.rootOf resolves root and child agents without agents.
     // Root status follows subagent activity via subagents.rootOf.
     const status = dsh.listeners.get('agent/status');
     status({ agent: rootAgent, status: 'running' });
-    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'running' });
+    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'running', rootRunning: true, activeSubagents: [] });
     childAgent.status = 'running';
     status({ agent: rootAgent, status: 'idle' });
+    assert.equal((await next()).activeSubagents[0].id, childAgent.id);
     childAgent.status = 'idle';
     status({ agent: childAgent, status: 'idle' });
-    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'idle' });
+    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'idle', rootRunning: false, activeSubagents: [] });
     // Child usage attributes to root session.
     const onEvent = dsh.listeners.get('session/event');
     const usage = { inputTokens: 12, outputTokens: 6 };

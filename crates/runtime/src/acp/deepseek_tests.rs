@@ -13,8 +13,12 @@ model = json.dumps(['fake', patch[1]['config']['model']], separators=(',', ':'))
 bridge = socket.create_connection(('127.0.0.1', config['port']))
 def emit(message):
     bridge.sendall((json.dumps(message)+'\n').encode())
-emit({'token':config['token'], 'hello':{'protocol':1}})
+emit({'token':config['token'], 'hello':{'protocol':1,'features':{'steer':True}}})
 turn = None
+children = [{'id':'review', 'name':'Reviewer','status':'running','isBackground':True}]
+def activity(root, agents):
+    emit({'event':'status','sessionId':'source','status':'running' if root or agents else 'idle',
+          'rootRunning':root,'activeSubagents':agents})
 def serve():
     global turn
     preset = 'standard'
@@ -23,6 +27,14 @@ def serve():
         if request['method'] == 'watchTurn':
             turn = request['params']['turnId']
         result = {}
+        if request['method'] == 'steer':
+            assert request['params'] == {'sessionId':'source','turnId':'background','prompt':'resume'}
+            activity(True, children)
+            emit({'event':'stream','sessionId':'source','attemptId':'wake','kind':'start'})
+            emit({'event':'stream','sessionId':'source','attemptId':'wake','kind':'text','text':'awake'})
+            activity(True, [])
+            activity(False, [])
+            result = {'outcome':'awakened'}
         if request['method'] == 'session':
             result = {'running':request['params']['sessionId'] == 'busy', 'projections':{'agentPreset':preset}}
         if request['method'] == 'selectPreset':
@@ -49,6 +61,11 @@ for raw in sys.stdin:
         text = params['prompt'][-1]['text']
         with open('submitted', 'a') as log:
             print(model, text, file=log)
+        if text == 'background':
+            activity(True, children)
+            activity(False, children)
+            print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'source','update':
+              {'sessionUpdate':'tool_call','toolCallId':'spawn','title':'subagent','status':'completed'}}}), flush=True)
         if text == 'large-tool':
             def update(body):
                 print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'source','update':body}}), flush=True)
@@ -109,6 +126,15 @@ async fn prompt(
     text: &str,
     model: &str,
 ) -> Result<Vec<ThreadHistoryItemDto>> {
+    observed_prompt(runtime, text, model, EventBus::new()).await
+}
+
+async fn observed_prompt(
+    runtime: &AcpRuntime,
+    text: &str,
+    model: &str,
+    bus: EventBus,
+) -> Result<Vec<ThreadHistoryItemDto>> {
     let input = StartTurnInput {
         provider_session_id: "deepseek::source".into(),
         prompt: text.into(),
@@ -127,10 +153,77 @@ async fn prompt(
     };
     timeout(
         Duration::from_secs(5),
-        runtime.start_turn(input, EventBus::new(), CancellationToken::new()),
+        runtime.start_turn(input, bus, CancellationToken::new()),
     )
     .await
     .expect("DSH turn never settled")
+}
+
+#[tokio::test]
+async fn background_steer_keeps_one_owner_and_updates_agent_and_wait_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AcpRuntime::bound(Provider::Acp, "deepseek", 5000);
+    let _process = load(&runtime, dir.path(), GOOD, None).await;
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    let session = "deepseek::source";
+    let turn = observed_prompt(&runtime, "background", GOOD, bus);
+    tokio::pin!(turn);
+    let wait = loop {
+        tokio::select! {
+            result = &mut turn => panic!("DSH lost the background turn: {result:?}"),
+            event = events.recv() => {
+                let event = event.unwrap();
+                let item = &event.payload["item"];
+                if item["origin"] == "nativeBackgroundWait" && item["status"] == "waiting" {
+                    assert_eq!(item["backgroundTaskCount"], 1);
+                    break item["id"].clone();
+                }
+            }
+        }
+    };
+    assert!(timeout(Duration::from_millis(350), &mut turn)
+        .await
+        .is_err());
+    let active = runtime.active_subagents(session).await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].name.as_deref(), Some("Reviewer"));
+    assert_eq!(active[0].is_background, Some(true));
+    assert!(runtime
+        .send_input(session, "previous", "resume")
+        .await
+        .is_err());
+    runtime
+        .send_input(session, "background", "resume")
+        .await
+        .unwrap();
+    let items = turn.await.unwrap();
+    assert!(items.iter().any(|item| item.text == "awake"));
+    assert!(items
+        .iter()
+        .any(|item| item.id == wait && item.status.as_deref() == Some("completed")));
+    let mut cleared = false;
+    let mut resumed = false;
+    while let Ok(event) = events.try_recv() {
+        if event.payload["item"]["id"] == wait && event.payload["item"]["status"] == "completed" {
+            resumed = true;
+        }
+        if event.event_type == "thread.output.delta" {
+            assert!(
+                resumed,
+                "the hourglass must disappear before the first reply delta"
+            );
+        }
+        if event.payload["activeSubagents"] == json!([]) {
+            cleared = true;
+        }
+    }
+    assert!(resumed && cleared);
+    assert!(runtime.active_subagents(session).await.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("submitted")).unwrap(),
+        format!("{GOOD} background\n")
+    );
 }
 
 #[tokio::test]
