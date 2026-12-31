@@ -56,7 +56,6 @@ zip.workspace = true
 zstd = { version = "0.13", default-features = false }
 tempfile = "3"
 sysinfo = { version = "=0.36.1", default-features = false, features = ["system", "component"] }
-csv = "1"
 plist = "=1.7.0"
 # Decoders for chat-photo thumbnails plus the JPEG/PNG encoders; no rayon, no
 # AVIF/TIFF/EXR, no native libraries.
@@ -64,6 +63,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+nvml-wrapper = "0.13"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread", "test-util"] }

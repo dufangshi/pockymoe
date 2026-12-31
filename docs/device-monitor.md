@@ -32,6 +32,16 @@ RAM. Containers expose OS-visible CPU/RAM plus available cgroup limits separatel
 | macOS   | Native system counters, per logical CPU | IORegistry GPU utilization; native SMC/IOHID CPU temperatures; `powermetrics` CPU/GPU watts if accessible                                                                 |
 | WSL     | Linux VM counters, per logical CPU      | WSL NVIDIA driver where supported; host power is usually unavailable                                                                   |
 
+On Linux (including WSL) and Windows, the first NVIDIA hardware sample loads
+the driver's NVML library. All readers share one session. The worker reads
+utilization, VRAM bytes and board power on demand, waits between requests and
+releases the session when the monitor is dropped. It never runs `nvidia-smi`.
+Missing sensors leave their individual readings unavailable. If the driver
+is missing or all adapters become inaccessible, sampling can open a new
+session after one minute. A driver call that takes longer than five seconds
+times out for the reader. Further attempts back off for one minute and reuse
+the same worker, so a hung driver cannot create a backlog of threads.
+
 Power is measured watts, never thermal design power or an estimate from CPU
 utilization. Package/board readings can include more than CPU/GPU compute units;
 they are not total device power and must not be added to estimate wall power.
