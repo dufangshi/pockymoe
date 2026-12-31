@@ -1,7 +1,7 @@
 use super::percent;
 use pockymoe_protocol::*;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,8 @@ pub(super) struct HardwareSnapshot {
 pub(super) struct HardwareCollector {
     cache: Option<(Instant, HardwareSnapshot)>,
     linux: super::linux::LinuxSensors,
+    #[cfg(any(target_os = "linux", windows))]
+    nvidia: super::nvidia::Collector,
 }
 
 pub(super) fn unavailable(reason: &str) -> PowerReadingDto {
@@ -108,53 +110,6 @@ pub(super) async fn command(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-fn nvidia_program() -> Option<String> {
-    which::which("nvidia-smi")
-        .ok()
-        .or_else(|| {
-            [
-                "/usr/lib/wsl/lib/nvidia-smi",
-                "C:\\Windows\\System32\\nvidia-smi.exe",
-                "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
-            ]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-        })
-        .map(|p| p.to_string_lossy().into())
-}
-
-pub(super) fn parse_nvidia(text: &str) -> Vec<GpuMetricsDto> {
-    // NVIDIA inserts spaces after delimiters, including before quoted names.
-    let normalized = text.replace(", \"", ",\"");
-    let mut csv = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .trim(csv::Trim::All)
-        .from_reader(normalized.as_bytes());
-    csv.records()
-        .filter_map(|row| {
-            let row = row.ok()?;
-            if row.len() != 6 || row[0].is_empty() {
-                return None;
-            }
-            let bytes = |s: &str| {
-                number(s)
-                    .filter(|n| *n < u64::MAX as f64 / 1_048_576.0)
-                    .map(|n| (n * 1_048_576.0) as u64)
-            };
-            Some(GpuMetricsDto {
-                id: row[0].into(),
-                name: row[1].into(),
-                usage_percent: number(&row[2]).and_then(percent),
-                used_memory_bytes: bytes(&row[3]),
-                total_memory_bytes: bytes(&row[4]),
-                power: power(number(&row[5]), "NVIDIA driver · board power"),
-                source: "nvidia-smi".into(),
-            })
-        })
-        .collect()
-}
-
 pub(super) fn energy_watts(
     previous: u64,
     current: u64,
@@ -187,22 +142,10 @@ impl HardwareCollector {
                 return sample.clone();
             }
         }
-        let nvidia = async {
-            if let Some(program) = nvidia_program() {
-                command(
-                    &program,
-                    &[
-                        "--query-gpu=uuid,name,utilization.gpu,memory.used,memory.total,power.draw",
-                        "--format=csv,noheader,nounits",
-                    ],
-                )
-                .await
-                .map(|s| parse_nvidia(&s))
-                .unwrap_or_default()
-            } else {
-                vec![]
-            }
-        };
+        #[cfg(any(target_os = "linux", windows))]
+        let nvidia = self.nvidia.sample();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let nvidia = std::future::ready(Vec::new());
         let native = async {
             tokio::time::timeout(Duration::from_secs(7), async {
                 match std::env::consts::OS {

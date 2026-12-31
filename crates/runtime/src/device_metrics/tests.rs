@@ -42,13 +42,6 @@ fn device_metrics_validate_percent_memory_and_power_units() {
 
 #[test]
 fn device_metrics_parse_gpu_provider_fixtures_without_inventing_missing_values() {
-    let gpus = hardware::parse_nvidia("GPU-a, \"NVIDIA, Test\", 73, 1024, 8192, 120.5\nGPU-b, RTX, N/A, N/A, 4096, [Not Supported]\n");
-    assert_eq!(gpus.len(), 2);
-    assert_eq!(gpus[0].name, "NVIDIA, Test");
-    assert_eq!(gpus[0].used_memory_bytes, Some(1_073_741_824));
-    assert_eq!(gpus[0].power.watts, Some(120.5));
-    assert_eq!(gpus[1].usage_percent, None);
-    assert_eq!(gpus[1].power.watts, None);
     let (cpu, temperature, windows) = hardware::parse_windows(
         r#"{"cpuPowerWatts":null,"gpus":[{"id":"luid-1","name":"GPU 0","usagePercent":45}]}"#,
     );

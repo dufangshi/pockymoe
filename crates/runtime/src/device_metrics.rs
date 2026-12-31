@@ -2,6 +2,8 @@
 //! optional sensor probes never turn unsupported/permission-denied values into zero.
 mod hardware;
 mod linux;
+#[cfg(any(target_os = "linux", windows))]
+mod nvidia;
 #[cfg(test)]
 mod tests;
 
