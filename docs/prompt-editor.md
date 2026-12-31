@@ -31,19 +31,37 @@ would damage the preceding sentence and leave the retracted text in the draft.
 
 `keyOrder.ts` tracks the order of outstanding keys, not sentences. A cancelable
 backward delete first retracts a pending grapheme issued before that backspace.
-Only matching input events consume pending characters. A keydown alone never
-inserts text. A mismatch discards the pending sequence and keeps the reported
+A text-bearing IME key (229) participates in this ordering without triggering
+shortcuts. Only matching input events consume pending characters. Space and
+nonbreaking space occupy the same position as in the serialized draft.
+A keydown alone never inserts text. A mismatch discards the pending sequence and keeps the reported
 input. A selection change, composition, navigation, blur or external edit can
 invalidate it. There is no comparison of successive sentences to decide which
 words to keep. An intentional repetition remains a repetition.
 
-The controller bounds a batch of backward deletes at the start of the continuous
-edit or an attachment boundary, not at the last character delivered. Adjacent
-insertions and partial retractions keep the same start so a keyboard can revise
-a suffix and then replace the entire utterance. If a text key is still awaiting
+The controller bounds each batch of backward deletes at the current paragraph,
+continuous edit or attachment boundary, whichever is closest. A new Backspace
+at the start of a paragraph can join lines. Holding the key or selecting a
+range also allows deliberate edits across lines. For keyboards without a
+Backspace key event, the same short gap used for card deletion separates
+bursts.
+
+Partial retractions, spelling corrections and composition at the same caret
+retain the start of the current edit. This lets a keyboard correct an English
+word in a Chinese sentence, then retract the entire provisional sentence.
+Starting a composition clears pending keys. If a text key is still awaiting
 delivery when backspace starts, surplus deletes after retracting the pending
-key can reach only the last delivered chunk. At a card, the first delete arms the card and a
-continuing burst does not remove it. A separate deliberate delete, explicit
+key can reach only the last delivered chunk.
+
+Before a native edit, the controller reads the live selection and checks the
+browser's target range. A stale typing target in an earlier paragraph cannot
+redirect a collapsed caret there. After an edit, if the caret falls into an
+earlier paragraph but the draft before the current line and after the old
+caret are intact, the controller restores the caret from the length change.
+An explicit selection or an active IME candidate stays under browser control.
+
+At a card, the first delete arms the card and a continuing burst does not
+remove it. A separate deliberate delete, explicit
 selection or the card's remove action can remove it. A browser edit that
 loses an unselected card is reconciled against the previous document.
 
