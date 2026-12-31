@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -85,6 +85,68 @@ test('dictation can revise a suffix then retract the full streamed sentence', as
     insert('再试一次，对吧？');
   });
   expect(await read()).toBe('再试一次，对吧？');
+});
+
+async function retractDictation(editor: Locator, length: number) {
+  await editor.evaluate((field, count) => {
+    const key = { key: 'Backspace', keyCode: 8, bubbles: true };
+    field.dispatchEvent(new KeyboardEvent('keydown', key));
+    for (let i = 0; i < count; i++) {
+      const init = { inputType: 'deleteContentBackward', cancelable: true, bubbles: true };
+      if (field.dispatchEvent(new InputEvent('beforeinput', init))) document.execCommand('delete');
+    }
+    field.dispatchEvent(new KeyboardEvent('keyup', key));
+  }, length);
+}
+
+test('third-paragraph dictation survives a caret reset and excess backward deletes', async ({ page, request }) => {
+  const { editor, read } = await openComposer(page, request);
+  await editor.focus();
+  for (const paragraph of ['第一段', '第二段']) {
+    await page.keyboard.insertText(paragraph);
+    await editor.press('Shift+Enter');
+  }
+  await page.keyboard.insertText('草稿');
+  // Reproduce a native retraction where the DOM changes at the end but
+  // the browser reports its new caret at the start of the editing host.
+  await editor.evaluate(field => {
+    const selection = getSelection()!;
+    const node = selection.focusNode as Text;
+    const init = { inputType: 'deleteContentBackward', bubbles: true };
+    field.dispatchEvent(new InputEvent('beforeinput', init));
+    node.deleteData(selection.focusOffset - 1, 1);
+    selection.collapse(field, 0);
+    field.dispatchEvent(new InputEvent('input', init));
+  });
+  await page.keyboard.insertText('案');
+  expect(await read()).toBe('第一段\n第二段\n草案');
+  await retractDictation(editor, 12);
+  await page.keyboard.insertText('第三段');
+  expect(await read()).toBe('第一段\n第二段\n第三段');
+});
+
+test('mixed dictation can retract a whole sentence after correcting an English word', async ({ page, request }) => {
+  const { editor, read } = await openComposer(page, request);
+  await editor.focus();
+  await page.keyboard.insertText('第一段');
+  await editor.press('Shift+Enter');
+  await page.keyboard.insertText('我发现这个 Bug');
+  await editor.evaluate(field => {
+    const selection = getSelection()!;
+    const text = selection.focusNode as Text;
+    const end = selection.focusOffset;
+    const init = { inputType: 'insertReplacementText', data: 'bug', bubbles: true };
+    field.dispatchEvent(new InputEvent('beforeinput', init));
+    text.replaceData(end - 3, 3, 'bug');
+    selection.collapse(text, end);
+    field.dispatchEvent(new InputEvent('input', init));
+  });
+  await page.keyboard.insertText(' 在中英混说时特别容易');
+  const interim = '我发现这个 bug 在中英混说时特别容易';
+  expect(await read()).toBe('第一段\n' + interim);
+  await retractDictation(editor, interim.length);
+  await page.keyboard.insertText(interim + '触发。');
+  expect(await read()).toBe('第一段\n' + interim + '触发。');
 });
 
 test('iOS orders delayed dictation inserts before their backspaces', async ({ page, request }) => {
