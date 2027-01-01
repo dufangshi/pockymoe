@@ -71,31 +71,29 @@ pub struct CreateArgs {
     /// idle thread. Put `--` before text that starts with a dash.
     #[arg(value_name = "TASK", conflicts_with_all = OLD_MESSAGE_OPTIONS)]
     pub task: Option<String>,
-    /// Named template on the target device (not the thread's name); replaces
-    /// the harness, model, effort, mode and role options.
+    /// Use a template from the target device. It supplies the run settings.
     #[arg(long, conflicts_with_all = ["agent", "model", "provider", "reasoning_effort", "run_mode", "role"])]
     pub template: Option<String>,
-    /// Address for this delegate, unique among open threads in your lineage
-    /// (`reviewer`). Every command that takes a thread id accepts it.
+    /// Unique delegate address for one thread, e.g. reviewer.
     #[arg(long)]
     pub name: Option<String>,
-    /// Harness: `codex` (default) and `claude` run natively; `acp:codex` and
-    /// `acp:claude` use their ACP adapters; other ACP agents by id (`opencode`, `gemini`, …).
+    /// Harness ID from `thread capabilities --view agents`. Defaults to codex.
+    ///
+    /// codex and claude run natively. Use acp:codex or acp:claude for ACP.
+    /// Other ACP agents use their listed ID.
     #[arg(long)]
     pub agent: Option<String>,
-    /// Model ID from `thread capabilities`; the harness's default otherwise.
+    /// Selection ID from `model list --agent ID`. Omit for the harness default.
     #[arg(long)]
     pub model: Option<String>,
-    /// Work in an isolated git worktree (sibling `REPO.worktrees/NAME`, branch
-    /// `agent/NAME`) checked out from HEAD. Merge its branch when done.
+    /// Give each delegate its own Git worktree from committed HEAD.
     #[arg(long)]
     pub worktree: bool,
     /// Create this many idle threads with the same settings.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=MAX_BATCH as i64),
         conflicts_with_all = ["task", "tasks_file"], conflicts_with_all = OLD_MESSAGE_OPTIONS)]
     pub count: Option<u32>,
-    /// JSON array of {"name", "task"}: one thread per entry, each started on
-    /// its own task; `-` reads stdin.
+    /// JSON array of tasks with optional names, one per delegate. Use `-` for stdin.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["task", "name", "title", "worktree_branch", "detach"],
         conflicts_with_all = OLD_MESSAGE_OPTIONS)]
     pub tasks_file: Option<PathBuf>,

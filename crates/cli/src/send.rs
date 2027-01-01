@@ -12,7 +12,9 @@ use std::{io::Read, path::PathBuf};
 const MAX_TEXT: usize = 256 * 1024;
 
 #[derive(Args)]
-#[command(after_long_help = r#"Examples:
+#[command(
+    override_usage = "pockymoe thread send [OPTIONS] <ID> <TEXT>",
+    after_long_help = r#"Examples:
   pockymoe thread send alice "The dataset is uploaded, for your information"
   pockymoe thread send alice --task "After this analysis, check the sample bias"
   pockymoe thread send alice --now "Use the 2026 sample; the old data is wrong"
@@ -35,21 +37,22 @@ Read `delivery` in the receipt:
   held      not resent and never run later. `steering.outcome`: notDelivered, or
             unknown (read the transcript before sending it again).
   outboxed  stored on this device only, until the other device is reachable.
-None of them proves that the agent read or followed the message."#)]
+None of them proves that the agent read or followed the message."#
+)]
 pub struct SendArgs {
     /// Thread ID or name (`parent`, `root`), DEVICE/THREAD_UUID, or project:DEVICE/THREAD.
     pub id: String,
-    /// The message; `-` reads it from stdin. Put `--` before text that starts with a dash.
+    /// Required message. Use `-` for stdin or `--` before text starting with a dash.
     #[arg(value_name = "TEXT", required_unless_present_any = ["text", "text_file"])]
     pub message: Option<String>,
     /// Queue TEXT as separate work, after its whole current turn and earlier tasks.
     #[arg(long, conflicts_with_all = ["now", "after_turn", "delivery"])]
     pub task: bool,
-    /// Correct what it is doing now: put TEXT into the running turn.
+    /// Steer a supported turn. Idle threads start work. Use --reason outside your delegates.
     ///
-    /// Needs a harness session that takes input during a turn; otherwise it is
-    /// refused and nothing is sent. It is never turned into a later task. To a
-    /// thread that is not your delegate it also needs --reason.
+    /// If the targeted turn ends or refuses input, the message stays held.
+    /// Check the receipt before retrying. A thread outside your delegates
+    /// requires --reason explaining the urgency.
     #[arg(long, conflicts_with_all = ["after_turn", "delivery"])]
     pub now: bool,
     /// Answer this message. ID must be the thread that sent it.
@@ -102,6 +105,7 @@ pub struct SendArgs {
 
 #[derive(Args)]
 #[command(
+    override_usage = "pockymoe thread ask [OPTIONS] <ID> <QUESTION>",
     after_long_help = r#"Use it when you are blocked and guessing would waste work:
   pockymoe thread ask parent "Does the sample include refunded orders?"
   pockymoe thread ask parent - < question.md
@@ -117,7 +121,7 @@ only with its --request-id, which resumes waiting for the same one."#
 pub struct AskArgs {
     /// Thread ID or name (`parent`, `root`), or DEVICE/THREAD_UUID.
     pub id: String,
-    /// What you need decided, with the options; `-` reads it from stdin.
+    /// Required question. Use `-` for stdin.
     #[arg(value_name = "QUESTION", required_unless_present_any = ["text", "text_file"])]
     pub question: Option<String>,
     /// Seconds to wait for the answer (at most 1800).
