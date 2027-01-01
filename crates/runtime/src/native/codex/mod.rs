@@ -2,6 +2,7 @@
 mod approvals;
 mod commands;
 mod mapping;
+mod notice;
 mod notifications;
 mod plan_review;
 mod quick_ask;
@@ -845,6 +846,12 @@ impl AgentRuntime for CodexRuntime {
         let turn = s.active.read().unwrap().clone().context("No active turn")?;
         s.request("turn/steer",json!({"threadId":native_raw(id),"expectedTurnId":turn,"input":[{"type":"text","text":prompt}]})).await?;
         Ok(())
+    }
+    async fn notice_slot(&self, id: &str, _turn: &str) -> Option<String> {
+        self.open_notice_slot(id).await
+    }
+    async fn insert_notice(&self, id: &str, slot: &str, text: &str) -> NoticeInsertion {
+        self.steer_notice(id, slot, text).await
     }
     async fn apply_session_settings(&self, id: &str, settings: SessionSettings) -> Result<()> {
         let s = self.session(id)?;

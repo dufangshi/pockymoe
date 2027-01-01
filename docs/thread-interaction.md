@@ -316,8 +316,10 @@ its expired replies become eligible at the next cleanup. Reminder and wake scans
 use indexes to avoid reading and parsing acknowledged history; replies are exact
 indexed lookups, including replies already acknowledged.
 
-`inbox read` and inline messages returned by `inbox wait` record `readAt` and
-cancel their reminder eligibility. Listing bounded previews does not. Reading
+`inbox read` and inline messages returned by `inbox wait` or `thread wait` record
+`readAt` and cancel their reminder eligibility, as does being listed at the start
+of a turn. A question to its asker's parent that was answered or expired is not
+reminded of. Listing bounded previews does not. Reading
 still does not acknowledge or remove messages: counts and the default list retain
 unhandled messages until explicit `ack`. Use blocking wait or an explicit delegate
 wake for required handoffs; the delayed reminder is a fallback, not a replacement.
@@ -350,7 +352,8 @@ due automations and plugin schedules, and does the periodic upkeep above.
   an announcement, an event on a thread a pending wake or ask involves (its
   caller, members, mail senders, asker or recipient), any turn's end (it can
   leave mail), an expiry or stall deadline, and every 30 seconds as recovery.
-  Each member's state is read in one read transaction.
+  Each member's state is read in one read transaction. A question for a busy parent
+  also sets the time of its next look (gathering, spacing, or 15 s).
 - **Every 30 seconds** (and at start): completion notifications left by a crash
   between a turn's end and their delivery, the Plane plugin's background task
   (turning a plugin on or off starts or stops it directly), the unread-mail
@@ -379,9 +382,32 @@ request IDs for retries; do not use this for patches or safety corrections.
 
 Inbox list/wait accepts `fromThreadIds` and `kinds` (repeatable `--from-thread` and
 `--kind` on the CLI). Filtering and `--new` exclusions happen before pagination/limits,
-so a backlog cannot hide a matching result. The start-of-turn notice prioritizes
-questions and tasks, then results, then status. Receive at natural checkpoints;
-when blocked on results, include questions in the wait to avoid mutual deadlock.
+so a backlog cannot hide a matching result. Nobody has to poll: new mail is part of
+the next turn's start (below). When blocked on results, include questions in the
+wait.
+
+## What a turn starts with
+
+`interaction/digest.rs` puts a `[remoteCodex: N unread peer messages. …]` block
+before a turn's prompt, for the harness only (it is never stored as the prompt).
+
+- **New mail, once.** It lists mail that is unacknowledged, not superseded, and was
+  neither read nor carried by a Supervisor prompt before: kind, subject, sender
+  (name and ID), message ID, the message it answers, and its text on one line. At
+  most 5 messages and 240 characters of each text, so 1,200 in all; a shortened one
+  names its `inbox read` command and the rest are counted. Order: `thread ask`
+  questions, other questions (oldest first), replies, tasks, results, status; then
+  plugin and project mail, and last questions whose asker went on.
+- **Prompted is not read.** In the transaction that lists them the messages get
+  `promptedAt`, nothing else: they stay unread and unacknowledged. If the turn
+  fails, they are given back and the next turn lists them again.
+- **What still waits.** Questions shown earlier and not yet answered or acknowledged
+  are counted in one line with up to 3 IDs.
+- **Left out.** Mail the prompt itself carries, mail a pending wake of the thread is
+  about to deliver, and questions the thread has answered. A prompt that is a
+  harness command (`/compact`) or sets a goal gets no block; the next turn has it.
+- **Other people's text.** Control and text-direction characters are removed. Of
+  project mail and plugin mail only what it is and its ID are named.
 
 ## Coordination (0.12.53)
 
@@ -389,7 +415,7 @@ Runtime migration 10 (`agent_coordination`) adds `agent_name`, `agent_role`, `wo
 
 - **Names.** `thread create --name N` stores an address unique among the open threads of one lineage (partial unique index on `root_thread_id, agent_name` where not closed). The CLI resolves a non-UUID target, and `self`/`parent`/`root`, through the `resolve` operation from the caller's lineage.
 - **Close.** `thread close` sets `closed_at`. The open-thread cap now counts `closed_at IS NULL` threads that are not failed or interrupted: a delegate whose turn finished is `idle` and keeps its slot until closed (previously nothing ever set a thread `completed`, so finished delegates held slots forever). Starting a turn clears `closed_at`; sending execution to a closed delegate checks the cap first. `--remove-worktree` runs `git worktree remove`, which refuses dirty checkouts. Closing also ends the delegate's harness process ([harness lifecycle](harness-lifecycle.md)) and with it every process the delegate started. When one of them listens on a port with an enabled web preview, `close` and `delete` are refused (409) with the port and process named, so a preview link is never left pointing at a service that was just ended; `--stop-preview-servers` (`stopPreviewServers`) proceeds, and the receipt lists them in `stoppedPreviewServers` ([port previews](port-previews.md#the-service-behind-a-mapping)). The CLI closes several targets per call and exits nonzero if any fails.
-- **Wait.** `thread wait` (`wait`) blocks server-side until the listed threads settle (no in-progress turn and no queued continuation), any one blocks - a pending approval, or a `question` it mailed that has neither an `--in-reply-to` reply in its inbox nor an acknowledgement - or stalls (below), or the timeout (default 300 s, max 1800 s) passes. It returns each thread's state, `outcome`, `consecutiveFailures` and last turn's closing message. `inboxWait` also takes `inReplyTo` (CLI `--in-reply-to`): only replies to that message. `inbox wait` (`inboxWait`) blocks until matching unacknowledged mail exists and returns it inline; `--new` excludes, by id, mail that was already waiting. Both wake on bus `thread.updated` events with a 1 s fallback tick; the CLI extends its HTTP timeout by the wait.
+- **Wait.** `thread wait` (`wait`) blocks server-side until the listed threads settle (no in-progress turn and no queued continuation), any one blocks - a pending approval, or a `question` it mailed that has neither an `--in-reply-to` reply in its inbox nor an acknowledgement - or stalls (below), or the timeout (default 300 s, max 1800 s) passes. It returns each thread's state, `outcome`, `consecutiveFailures` and last turn's closing message. A caller with an identity also gets its mail from them, so it need not open its inbox: `questions` (ID, asking thread, subject, text up to 4,000 characters, `expiresAt`, `answerCommand`; one it was shown before has `shownBefore` and `readCommand` instead of the text) and, of settled members, unread `results` (`sameAsClosingMessage` instead of a text that repeats the closing message). `thread ask` questions of its other direct children are added with `notWaitedFor`, without ending the wait for them. What it returns is marked read and prompted in one transaction. `inboxWait` also takes `inReplyTo` (CLI `--in-reply-to`): only replies to that message. `inbox wait` (`inboxWait`) blocks until matching unacknowledged mail exists and returns it inline; `--new` excludes, by id, mail that was already waiting. Both wake on bus `thread.updated` events with a 1 s fallback tick; the CLI extends its HTTP timeout by the wait.
 - **Wake.** `thread wait --wake` stores a one-shot `cli:wake:CALLER:ID` KV record (members must be the caller's descendants; at most 3 pending per caller, mail wakes included). Registering a wake on exactly the delegates of one already pending returns that wake (`alreadyRegistered: true`, now nested under the current task) instead of a second one that would report the same settle twice. The interaction worker fires it when every member settles or one blocks or stalls; the header line says which (`have settled`, `is blocked` or `is stalled`), followed by a line saying the report adds information to the delegated task rather than giving a new instruction, then each member's state, outcome and closing message. If the caller is running a turn and its harness takes steers (Claude also while it waits on a native subagent), the report is steered into that turn; if steering fails, or the caller is idle or its harness cannot steer, it is queued as a single continuation. Its prompt origin is `system`, so it is not counted as the user's speech. Until it fires, the caller's thread detail lists it in `pendingWakes` (members with name and thread status), shown above the composer's corner as a small bell counting the agent threads (a tap lists them with their state and says when the wake comes); a queued wake report names its source in the queue instead of its header. This is an immediate, receiver-requested continuation, not an automation; the delayed inbox reminder below is a separate fallback.
 - **Task board.** Tasks are numbered per lineage root. `task claim` is a single transaction guarded on `status='pending'`; dependencies (`--after`) must be completed before a claim. A null claim reports `finished` (nothing pending, or nothing in progress that could unblock what is pending) and task counts; `task claim --wait` blocks while pending work is only blocked on in-progress tasks. `task done` mails the creator the result and mails assignees of newly unblocked tasks; `--assign` mails the assignee. All mail is passive.
 - **Efforts.** `thread create --reasoning-effort E` (and a role's `effort`) must be one the model lists in discovery when it lists any. Discovery learns a model's efforts from sessions on that model, so a model can list none for a while; then the effort is accepted as given, the receipt carries `reasoningEffortUnconfirmed: true`, and the harness applies or refuses it when the session starts (a refusal fails that turn visibly). Efforts are short tokens (letters, digits, `-`, `_`). A harness model list that omits a model's efforts is filled with the efforts learned from a session on it.
@@ -458,33 +484,81 @@ stored in the KV table; there is no migration.
   the transcript, queue listings, sender parsing (`control.rs`) and summaries see
   only the sender's message.
 - **Ask.** `thread ask TARGET --subject S --text T` (`ask`) stores a passive
-  `question` from the caller (marked `ask: true`) and blocks, like `inbox wait
-  --in-reply-to`, until a reply to it arrives in the caller's inbox (default
-  600 s, max 1800 s). It returns the reply inline (`answered: true`, `reply`) and
-  marks it read, not acknowledged. On timeout it returns `questionId` and says the
-  question stays open and how to wait again. `--request-id` makes a rerun the same
-  question: the saved receipt is returned and the wait resumes. While the asker is
-  blocked, its own state is `blocked` on that question, as before.
+  `question` from the caller (marked `ask: true`) and blocks until a reply to it
+  arrives in the caller's inbox (default 600 s, max 1800 s). It returns the reply
+  inline (`answered: true`, `reply`) and marks it read, not acknowledged.
+  `--request-id` makes a rerun the same question: the saved receipt is returned and
+  the wait resumes. While the asker is blocked, its own state is `blocked` on that
+  question. How the question ends depends on who is asked (next two sections).
   Prompt delivery: an ask to an **ancestor** is recorded in `cli:ask:RECIPIENT:ID`
   (`promptDelivery: "prompt"`). The interaction worker, serialized with turn
   admission, queues it as one continuation as soon as the recipient is idle (open,
   no turn in progress, nothing queued): the usual peer header `[Pockymoe question
   from thread ID | subject]`, an `Immediate handling needed:` line saying the sender
   is blocked and how to reply, then the question, with prompt origin `peer`. The
-  question is then marked read. A busy recipient gets it at its next idle moment; it
-  is not steered, because a running ancestor either waits (its `thread wait` already
-  returns `blocked` on the question) or registered a wake on the asker, which fires
-  as `is blocked`. A recipient with a pending delegate wake covering the asker hears
-  the question only there (`promptDelivery: "wake"`): the blocked report quotes each
-  open question to the caller (up to 1,500 characters) with the command that answers
-  it, firing it drops any prompt record for those questions and marks them read
-  (so the delayed reminder does not start a turn for a question already quoted),
-  and the question never costs two turns. The record is also dropped without a turn when the question
-  is read, answered or acknowledged first, or when the recipient is closed. Limits: one unanswered
-  prompt-delivered question per asker and recipient, and 3 waiting per asker; past
-  them, and for recipients that are not ancestors or are on another device, the
-  question is ordinary passive mail (`promptDelivery: "passive"` with a
+  question is then marked read. A busy recipient gets it at its next idle moment, or,
+  when it is the asker's own parent, in its running turn (below). A recipient with a
+  pending delegate wake covering the asker hears the question only there
+  (`promptDelivery: "wake"`): the blocked report quotes each open question to the
+  caller (up to 1,500 characters) with the command that answers it, firing it drops
+  any prompt record for those questions and marks them read, and the question never
+  costs two turns. If that wake is cancelled, a question to the parent is delivered
+  the ordinary way. The record is also dropped without a turn when the question is
+  read, answered, acknowledged or expired first, or when the recipient is closed.
+  Limits: one open prompt-delivered question per asker and recipient, and 3 waiting
+  per asker; past them, and for recipients that are not ancestors or are on another
+  device, the question is ordinary passive mail (`promptDelivery: "passive"` with a
   `promptDeliveryNote`).
+- **Asking the parent ends by itself.** For a question to the asker's direct parent
+  on this device, `cli:asking:ASKER:QUESTION` records `to`, `expiresAt` (acceptance
+  plus the timeout), and once it is over `endedAt`, `outcome` and `replyId`. The
+  mail repeats `askExpiresAt`, `askEndedAt` and `askOutcome`. Records go 30 days
+  after their deadline.
+  - *Answered* only by mail with `inReplyTo` from the thread that was asked, or from
+    the owner. Another thread's reply is stored and its receipt says that it does not
+    answer. Nor does a reply sent into the asker's turn or queue, which it cannot read
+    while blocked (`askNote` in the receipt). Acknowledging does not answer either: `inbox ack` returns the question in
+    `stillAwaitingAnswer` and the asker stays blocked.
+  - *Expired* at `expiresAt`: the command returns `answered: false`, `timedOut: true`,
+    `questionId`, `questionShown` (whether a prompt or a read showed it to the
+    parent) and a `message` telling the asker to decide from what it knows and is
+    authorized to do and to continue; what needs approval still waits for approval.
+    Undelivered prompts, notices and reminders for it are dropped, and the asker no
+    longer counts as blocked. The stored deadline decides, also for a rerun.
+  - *Late*: the deadline is compared with the moment a reply is accepted, in that
+    transaction, so a reply and an expiry never both win. A reply after it is mail
+    with `lateReply: true` and no reminder, and its receipt says the same.
+  A question to anyone else has no such record. When its wait times out it stays open
+  until it is answered or acknowledged, and the command says how to wait again.
+- **No mutual waiting.** Asks that are blocked now are known in memory
+  (`interaction/waits.rs`). An ask whose target waits, directly or through others,
+  for the asker's own answer does not block: it returns `waitCycle`, the questions
+  from the target to the asker, the last with its text and `answerCommand`. Its own
+  question stays open. Only this device's asks are seen; across devices the timeout
+  ends such a wait.
+- **Notices a running parent gets.** Its direct child is blocked in `thread ask`, and
+  the parent is busy with something else (`interaction/notice.rs`). If nothing
+  covers the question yet, it is put into the parent's running turn as
+  `[Pockymoe wake: your delegates are waiting for your answer]`, with each asker,
+  the question ID, subject, text and the command that answers it. Nothing has to be
+  registered. Only a real `thread ask` counts, never a message's kind or wording.
+  - *Limits*: questions are gathered for 2 s; one notice has at most 5, each with 240
+    characters of text; notices to one thread are at least 30 s apart.
+  - *When*: the parent is open, running and may be prompted, and has no approval or
+    question for the owner open. And `AgentRuntime::notice_slot` names a place: only
+    for a harness version on which the insertion was checked with the real CLI to
+    cancel no tool, leave an open approval alone, and stay in the turn. These are
+    native Codex from 0.178.0 (`turn/steer` with the expected turn) and native Claude
+    Code from 2.1.356 (a user message with priority `next`, and only while the main
+    agent works, not while it idles beside background tasks). Supporting `steer` is
+    not enough, so ACP harnesses, DSH and Antigravity take none.
+  - *Otherwise* the question waits for the parent's next `thread wait`, the next
+    opportunity in the turn, or the turn's end.
+  - *Once*: a claim (`promptedAt`, `inserting` in the ask record) is committed before
+    the harness is written to. A certain refusal takes it back. If it is unknown
+    whether the harness took it, also after a crash in between, it is not sent again:
+    the mail gets `noticeUncertain`, and the next turn's start names it as a question
+    that may not have arrived. Exactly-once cannot be promised across a crash.
 - **One report per turn.** A delegate that mails its own `result` as its last act
   and then ends its turn would be reported twice, by that mail and by the automatic
   turn notification (`--notify-on-complete`). A notification that arrives within 60
@@ -498,10 +572,12 @@ stored in the KV table; there is no migration.
   process cannot start either, the queued work stalls as described above. A stalled
   delegate's wake line leaves out its last closing message, which belongs to an
   earlier task.
-- **Nothing to wait for.** `thread wait --wake` on delegates that have all settled
-  already registers nothing (`registered: false`): a wake would only replay their
-  last results a moment later, so the receipt carries their states now, in the turn
-  the caller is still running. `unstartedTasks` names each member holding an unread
+- **Nothing to wait for.** `thread wait --wake` registers nothing (`registered:
+  false`) when the wake would fire at once: all delegates have settled, or one
+  stalled or is blocked on something the caller was not shown. The receipt is what
+  `thread wait` returns, in the turn the caller is still running. Questions the
+  caller was shown and has not answered do not fire a wake; the receipt of a
+  registered one lists them in `unansweredQuestions`. `unstartedTasks` names each member holding an unread
   `task` from the caller in its inbox, the usual cause (the task was mailed, not
   queued), and `next` says how to resend it.
 - **Listing and cancelling wakes.** `thread wakes` (`wakes`) lists the caller's
@@ -514,8 +590,10 @@ stored in the KV table; there is no migration.
   never comes cannot hold one of the three wakes forever.
 - **Mail wake.** `inbox wait [--kind K] [--from-thread ID|DEVICE/ID] [--in-reply-to
   ID] --wake` (`inboxWake`) registers a one-shot `cli:wake:CALLER:ID` record with
-  `kind: "mail"`, the filter and the ids of matching mail already waiting (`--new`
-  semantics). It needs the caller's identity and watches only its own inbox. It
+  `kind: "mail"`, the filter and the ids of matching mail already waiting. Matching
+  mail the caller was not shown yet is not skipped: the command returns it in
+  `messages` and registers nothing (`registered: false`), in the same transaction
+  that would store the wake, so an answer that came first is not missed. It needs the caller's identity and watches only its own inbox. It
   shares the 3-wake cap with delegate wakes. The worker fires it when matching
   unacknowledged mail it has not seen arrives, from this or another device, and
   delivers it like a delegate wake (steered into a running turn that takes steers,
@@ -528,19 +606,22 @@ stored in the KV table; there is no migration.
   that predates `kind` still lists them. Delegate wakes have `kind: "threads"`. The
   composer bell counts a mail wake as one entry and lists it as "Waiting for mail
   from NAME" (or any mail, or a reply).
-- **One delivery per message.** A Supervisor-written prompt that carries a message
-  to its recipient (a delegate wake quoting a question, a mail wake previewing mail,
-  a `thread ask` prompt delivery) marks it `promptedAt` in that inbox. Such a
-  message does not fire or appear in another mail wake (old or newly registered),
-  is not quoted again by a delegate wake, is not delivered by `thread ask` and gets
-  no delayed reminder. A delegate wake whose blocked members wait only on questions
-  already carried this way is not ready on them: it waits for the member to settle,
-  stall or ask something new. Each scan fires delegate wakes before mail wakes, so
-  a question both match arrives once, quoted in full with how to answer it. The
-  turn a carried prompt starts leaves that mail out of its unread-mail notice.
+- **One channel per message.** A message reaches its recipient one way, the first of:
+  the command it is blocked in (`thread wait`, `inbox wait`, `thread ask`), a wake it
+  registered, a notice in its running turn, the start of its next turn. While such a
+  command runs, wakes and notices leave it what it will return; when it ends, they
+  look again. A `thread wait` that saw all members of a delegate wake settle drops
+  that wake. Whatever carries a message marks it `promptedAt` in that inbox; what was
+  prompted or read does not fire or appear in a mail wake, is not quoted by a
+  delegate wake, is not delivered by `thread ask` and gets no delayed reminder. A
+  delegate wake whose blocked members wait only on questions already shown is not
+  ready on them: it waits for the member to settle, stall or ask something new. Each
+  scan fires delegate wakes before mail wakes, so a question both match arrives once,
+  quoted in full with how to answer it. A report whose mail was shown another way
+  while it was written is written again.
   A queued (not yet started) wake report or ask prompt keeps a
   `cli:prompt-mail:PENDING` record of what it carries. When it would start, mail its
-  recipient handled meanwhile (acknowledged, superseded, or answered with a local
+  recipient handled meanwhile (acknowledged, superseded, expired, or answered with a local
   `--in-reply-to` reply; a reply to another device's mail counts once acknowledged)
   is cut out of its text; with none left, a report that says nothing else (a mail
   wake, an ask prompt, a delegate wake that fired only on those questions) is

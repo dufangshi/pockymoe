@@ -41,6 +41,8 @@ for line in sys.stdin:
     if m=='thread/approveGuardianDeniedAction':
         assert p['event']['action']['source']=='unified_exec' and p['event']['risk_level']=='high', p
         approved=True
+    if m=='turn/steer' and p['expectedTurnId']!='native-turn':
+        send({'id':v['id'],'error':{'code':-32600,'message':'no active turn to steer'}}); continue
     if m=='mcpServerStatus/list':
         result={'data':[{'name':'docs','runtimeStatus':'connected','authStatus':'unsupported','tools':{'search':{}}}],'nextCursor':None}
     send({'id':v['id'],'result':result})

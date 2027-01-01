@@ -607,10 +607,23 @@ impl Supervisor {
         ))
     }
 
-    /// Blocks until the threads settle (all, or any), one blocks on approval, or the
-    /// timeout passes. Lets an orchestrator stay in its turn without polling.
+    /// `wait_threads_for` nobody in particular: states only.
     pub async fn wait_threads(
         &self,
+        ids: &[String],
+        any: bool,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.wait_threads_for(None, ids, any, timeout).await
+    }
+
+    /// Blocks until the threads settle (all, or any), one blocks on approval, or the
+    /// timeout passes. Lets an orchestrator stay in its turn without polling.
+    /// `caller` also gets what these threads asked and reported to it, so it
+    /// need not look in its inbox, and no wake or notice says the same again.
+    pub async fn wait_threads_for(
+        &self,
+        caller: Option<&str>,
         ids: &[String],
         any: bool,
         timeout: Duration,
@@ -622,6 +635,8 @@ impl Supervisor {
         let started = Instant::now();
         let deadline = started + timeout;
         let mut events = self.bus.subscribe();
+        // Dropped after the caller's mail was taken below.
+        let _waiting = caller.map(|caller| self.interaction.wait_on_threads(caller, ids));
         loop {
             let mut states = Vec::new();
             for id in ids {
@@ -636,7 +651,7 @@ impl Supervisor {
                 settled == ids.len()
             };
             if done || blocked || stalled || !pause(&mut events, deadline).await {
-                return Ok(json!({
+                let mut result = json!({
                     "done": done,
                     "allSettled": settled == ids.len(),
                     "blocked": blocked,
@@ -647,13 +662,22 @@ impl Supervisor {
                     "next": if stalled {
                         super::coordination::STALLED_NEXT
                     } else if blocked {
-                        "A delegate is blocked: answer its question (reply with --in-reply-to, or acknowledge it) or resolve its approval, then wait again."
+                        "A delegate is blocked: answer its question (`questions` has its text and `answerCommand`) or resolve its approval, then wait again."
                     } else if done {
                         "Read each settled thread's closingMessage; check artifacts before acting on them. Close delegates you no longer need with `pockymoe thread close NAME`."
                     } else {
                         "Still running. Wait again, or continue other work and check `pockymoe thread tree`."
                     },
-                }));
+                });
+                if let Some(caller) = caller {
+                    for (field, mail) in self
+                        .db
+                        .with(|c| super::waits::collect(c, caller, &states))?
+                    {
+                        result[field] = mail;
+                    }
+                }
+                return Ok(result);
             }
         }
     }

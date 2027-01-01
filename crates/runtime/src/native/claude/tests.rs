@@ -28,6 +28,7 @@ for line in sys.stdin:
   if r['subtype']=='interrupt': result()
  elif v['type']=='user':
   text=v['message']['content'][0].get('text','')
+  if v.get('priority')=='next': text='read next: '+text
   if text=='crash': sys.exit(9)
   if text=='hang': continue
   if text=='approval':
@@ -192,6 +193,80 @@ async fn native_claude_interrupt_and_live_steering() {
         }
     }
     runtime.release_session(&id).await.unwrap();
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn a_notice_is_read_next_by_a_working_turn_of_a_checked_version() {
+    let (dir, old) = fake();
+    let id = start(&old, dir.path().to_str().unwrap()).await;
+    for (runtime, takes) in [
+        (old.clone(), false),
+        (
+            runtime(crate::native::notice::versioned(
+                dir.path(),
+                "2.1.356 (Claude Code)",
+                &old.command,
+            )),
+            true,
+        ),
+    ] {
+        let id = if takes {
+            start(&runtime, dir.path().to_str().unwrap()).await
+        } else {
+            id.clone()
+        };
+        assert_eq!(runtime.notice_slot(&id, "turn").await, None, "no turn");
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let (running, input) = (runtime.clone(), turn(&id, "hang"));
+        let task = tokio::spawn(async move {
+            running
+                .start_turn(input, bus, CancellationToken::new())
+                .await
+        });
+        rx.recv().await.unwrap();
+        assert_eq!(runtime.notice_slot(&id, "another").await, None);
+        let slot = runtime.notice_slot(&id, "turn").await;
+        assert_eq!(slot.as_deref(), takes.then_some("turn"));
+        if takes {
+            assert_eq!(
+                runtime.insert_notice(&id, "turn", "question").await,
+                NoticeInsertion::Inserted
+            );
+        } else {
+            runtime.interrupt(&id, "turn").await.unwrap();
+        }
+        let items = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(items.iter().any(|i| i.text == "read next: question"), takes);
+        assert!(matches!(
+            runtime.insert_notice(&id, "turn", "late").await,
+            NoticeInsertion::Refused(_)
+        ));
+        runtime.release_session(&id).await.unwrap();
+    }
+}
+#[test]
+fn a_notice_never_wakes_an_agent_that_only_waits_for_background_work() {
+    let mut turn = super::completion::Completion::default();
+    turn.begin_turn("prompt");
+    assert!(turn.add_notice("one"));
+    turn.record(&json!({"type":"system","subtype":"session_state_changed","state":"running"}));
+    turn.record(
+        &json!({"type":"system","subtype":"task_started","task_id":"t","is_backgrounded":true}),
+    );
+    turn.record(&json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":["prompt","one"]}));
+    turn.record(&json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
+    assert!(turn.waiting().is_some());
+    assert!(!turn.add_notice("two"));
+    // The task ends and Claude works on its result.
+    turn.record(
+        &json!({"type":"system","subtype":"task_notification","task_id":"t","status":"completed"}),
+    );
+    assert!(turn.add_notice("three"));
 }
 #[tokio::test]
 async fn native_claude_crash_is_uncertain_and_resume_uses_same_store_identity() {

@@ -49,6 +49,22 @@ impl Completion {
         self.steers.insert(prompt.into());
     }
 
+    /// Claude's main agent is working on this turn: not done with it, and not
+    /// idle while background tasks hold it.
+    pub fn working(&self) -> bool {
+        !(self.result && self.idle())
+    }
+
+    /// Counts a notice among this turn's prompts, while the main agent works.
+    /// Unlike a steer it never preempts a cycle, so a cycle's error stays one.
+    pub fn add_notice(&mut self, prompt: &str) -> bool {
+        let working = self.working();
+        if working {
+            self.prompts.insert(prompt.into());
+        }
+        working
+    }
+
     /// A stop cancels queued steering: their results never come.
     pub fn stop(&mut self) {
         self.steers.clear();

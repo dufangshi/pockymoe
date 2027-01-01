@@ -7,6 +7,7 @@ use super::{
     agents::{clip, is_descendant, wake_task_context},
     coordination, enqueue,
     inbox::{self, MailFilter},
+    notice::answer_command,
 };
 use crate::Supervisor;
 use anyhow::{ensure, Result};
@@ -74,25 +75,42 @@ const MAIL_WAKE_MAX_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How much of a question a wake report quotes.
 const QUESTION_EXCERPT: usize = 1500;
 
-/// Unanswered, unacknowledged questions `member` mailed to `caller`: id,
-/// subject, text and whether a Supervisor prompt already carried it to the
-/// caller (`promptedAt`), oldest first.
-fn open_questions_to(
+/// A question to a caller that its asker still waits with.
+#[derive(Clone)]
+pub(super) struct OpenQuestion {
+    pub id: String,
+    pub subject: String,
+    pub text: String,
+    /// The caller read it, or a Supervisor prompt already carried it.
+    pub shown: bool,
+    /// For a question to its asker's parent: when the asker stops waiting.
+    pub expires_at: Option<String>,
+}
+
+/// The open questions `member` mailed to `caller`, oldest first: those
+/// `inbox::OPEN_QUESTIONS` counts when it calls the member blocked.
+pub(super) fn open_questions_to(
     conn: &Connection,
     caller: &str,
     member: &str,
-) -> Result<Vec<(String, String, String, bool)>> {
+) -> Result<Vec<OpenQuestion>> {
     let mut stmt = conn.prepare(
         "SELECT json_extract(q.value,'$.id'), COALESCE(json_extract(q.value,'$.subject'),''),
                 COALESCE(json_extract(q.value,'$.text'),''),
                 json_extract(q.value,'$.promptedAt') IS NOT NULL
+                  OR json_extract(q.value,'$.readAt') IS NOT NULL
+                  OR json_extract(q.value,'$.acknowledgedAt') IS NOT NULL,
+                json_extract(q.value,'$.askExpiresAt')
          FROM kv q WHERE q.key GLOB ?1
            AND json_extract(q.value,'$.fromThreadId')=?2
            AND json_extract(q.value,'$.kind')='question'
-           AND json_extract(q.value,'$.acknowledgedAt') IS NULL
-           AND NOT EXISTS (SELECT 1 FROM kv r WHERE r.key GLOB ?3
-               AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id')
-               AND json_extract(r.value,'$.fromProject') IS NULL)
+           AND CASE WHEN json_extract(q.value,'$.askExpiresAt') IS NOT NULL
+             THEN json_extract(q.value,'$.askEndedAt') IS NULL
+               AND julianday(json_extract(q.value,'$.askExpiresAt')) > julianday(?4)
+             ELSE json_extract(q.value,'$.acknowledgedAt') IS NULL
+               AND NOT EXISTS (SELECT 1 FROM kv r WHERE r.key GLOB ?3
+                 AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id')
+                 AND json_extract(r.value,'$.fromProject') IS NULL) END
          ORDER BY json_extract(q.value,'$.createdAt') LIMIT 50",
     )?;
     let rows = stmt
@@ -100,12 +118,36 @@ fn open_questions_to(
             params![
                 format!("cli:inbox:{caller}:*"),
                 member,
-                format!("cli:inbox:{member}:*")
+                format!("cli:inbox:{member}:*"),
+                now_rfc3339()
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(OpenQuestion {
+                    id: r.get(0)?,
+                    subject: r.get(1)?,
+                    text: r.get(2)?,
+                    shown: r.get(3)?,
+                    expires_at: r.get(4)?,
+                })
+            },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Drops the caller's delegate wakes on members that are all in `settled`:
+/// what they would report was just returned to the caller.
+pub(super) fn drop_delegate_wakes(tx: &Connection, caller: &str, settled: &[&str]) -> Result<()> {
+    tx.execute(
+        "DELETE FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.kind') IS NOT 'mail'
+           AND NOT EXISTS (SELECT 1 FROM json_each(json_extract(kv.value,'$.members')) m
+             WHERE m.value NOT IN (SELECT value FROM json_each(?2)))",
+        params![
+            format!("cli:wake:{caller}:*"),
+            serde_json::to_string(settled)?
+        ],
+    )?;
+    Ok(())
 }
 
 /// Questions a delegate wake quotes per blocked member.
@@ -327,6 +369,40 @@ pub(crate) fn forget_prompt_mail(tx: &Connection, pending: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stores a mail wake on mail that is not in the inbox yet; its receipt.
+fn insert_mail_wake(
+    c: &Connection,
+    caller: &str,
+    turn: Option<&str>,
+    filter: &MailFilter,
+    lifetime: Option<Duration>,
+) -> Result<Value> {
+    let lifetime = lifetime
+        .unwrap_or(MAIL_WAKE_LIFETIME)
+        .clamp(Duration::from_secs(1), MAIL_WAKE_MAX_LIFETIME);
+    let expires = (chrono::Utc::now()
+        + chrono::Duration::from_std(lifetime).unwrap_or(chrono::Duration::days(1)))
+    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    ensure_below_cap(c, caller)?;
+    // `--new` semantics: mail already waiting is the caller's to read now.
+    let seen = inbox::matching_ids(c, caller, filter)?;
+    let task = turn
+        .map(|turn| crate::service::peer_work::root_turn(c, caller, turn))
+        .transpose()?;
+    let id = Uuid::new_v4().to_string();
+    c.execute(
+        "INSERT INTO kv(key,value) VALUES(?1,?2)",
+        params![
+            format!("cli:wake:{caller}:{id}"),
+            json!({"kind":"mail","filter":filter,"seen":seen,"createdAt":now_rfc3339(),"expiresAt":expires,"taskTurnId":task}).to_string()
+        ],
+    )?;
+    Ok(json!({
+        "registered": true, "wakeId": id, "threadId": caller, "kind": "mail", "filter": filter, "expiresAt": expires,
+        "behavior": "When new mail matching this filter arrives in your inbox, its previews join your running turn if your harness takes steers, or are queued as your next turn. Mail you were already shown does not fire it. If nothing matches before expiresAt, the wake is dropped and a status note is left in your inbox. You may end your turn now.",
+    }))
+}
+
 fn wake_members(conn: &Connection, ids: &[String]) -> Result<Vec<ThreadWakeMemberDto>> {
     let mut members = Vec::new();
     for id in ids {
@@ -400,11 +476,13 @@ impl Supervisor {
         Ok(receipt)
     }
 
-    /// `thread wait --wake`: registers the wake unless every member has already
-    /// settled. Then there is nothing to wait for, and a wake would only replay
-    /// their last results a moment later, so the caller gets those results now,
-    /// in the turn it is still running, with a warning for each member that
-    /// holds an unread task from the caller in its inbox (mailed, never queued).
+    /// `thread wait --wake`: registers the wake unless it would fire at once,
+    /// because every member has settled, or one blocks on something new or
+    /// stalled. Then a wake would only replay that a moment later, so the
+    /// caller gets it now, in the turn it is still running, with a warning for
+    /// each settled member that holds an unread task from the caller in its
+    /// inbox (mailed, never queued). A question that arrives between this check
+    /// and the registration fires the wake, which reads states, not events.
     pub async fn wake_or_report(&self, caller: &str, ids: &[String]) -> Result<Value> {
         ensure!(
             !ids.is_empty() && ids.len() <= 20,
@@ -419,9 +497,46 @@ impl Supervisor {
             }
             Ok(())
         })?;
-        let now = self.wait_threads(ids, false, Duration::ZERO).await?;
-        if now["allSettled"] != true {
-            return self.register_wake(caller, ids);
+        let stalls = match self
+            .delegate_wake_report(caller, &json!({"members": ids}))
+            .await?
+        {
+            WakeCheck::Ready((_, stalls, _, _)) => stalls,
+            WakeCheck::Waiting(_) => {
+                let mut receipt = self.register_wake(caller, ids)?;
+                let open = self.db.with(|c| {
+                    let mut open = Vec::new();
+                    for member in ids {
+                        open.extend(open_questions_to(c, caller, member)?.into_iter().map(
+                            |q| json!({"id": q.id, "threadId": member, "subject": q.subject}),
+                        ));
+                    }
+                    Ok(open)
+                })?;
+                if !open.is_empty() {
+                    receipt["unansweredQuestions"] = json!(open);
+                    receipt["note"] = json!("You were shown these questions and have not answered them; the wake does not repeat them. Answer with `pockymoe thread send NAME --in-reply-to ID --text \"...\"` before you end your turn.");
+                }
+                return Ok(receipt);
+            }
+        };
+        let mut now = self
+            .wait_threads_for(Some(caller), ids, false, Duration::ZERO)
+            .await?;
+        now["registered"] = json!(false);
+        now["threadId"] = json!(caller);
+        if !stalls.is_empty() {
+            self.db.with(|c| {
+                for member in &stalls {
+                    coordination::mark_stall_reported(c, member, caller)?;
+                }
+                Ok(())
+            })?;
+        }
+        if now["blocked"] == true || now["stalled"] == true || now["allSettled"] != true {
+            let what = now["next"].as_str().unwrap_or_default().to_owned();
+            now["next"] = json!(format!("No wake was registered, because this is what it would report now. {what} For the others, register the wake again afterwards."));
+            return Ok(now);
         }
         let unstarted = self.db.with(|c| {
             let mut waiting = Vec::new();
@@ -446,13 +561,52 @@ impl Supervisor {
         } else {
             "No wake was registered: these threads are idle. A task you sent sits unread in a delegate's inbox (`unstartedTasks`): inbox delivery never starts a turn. Send it again with `--delivery queue` (the mailed copy stays in its inbox; say so in the new message or it may be read as a second task), then register the wake."
         };
+        now["unstartedTasks"] = json!(unstarted);
+        now["next"] = json!(next);
+        Ok(now)
+    }
+
+    /// `inbox wait --wake`: mail that matches and was not shown to the caller
+    /// yet is returned now; only without any is the wake registered. One
+    /// transaction, so an answer faster than the registration is never missed.
+    pub fn mail_wake_or_report(
+        &self,
+        caller: &str,
+        filter: &MailFilter,
+        lifetime: Option<Duration>,
+    ) -> Result<Value> {
+        filter.validate()?;
+        let caller_thread = self.get_thread(caller)?;
+        self.ensure_prompt_allowed(&caller_thread)?;
+        let (arrived, receipt) = self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let shown = inbox::shown_ids(&tx, caller)?;
+            let mut arrived = Vec::new();
+            for mail in inbox::matching(&tx, caller, filter, &shown, 50)? {
+                let id = mail["id"].as_str().unwrap_or_default();
+                arrived.extend(inbox::take(&tx, caller, id)?);
+                tx.execute(
+                    "DELETE FROM kv WHERE key=?1",
+                    [format!("cli:ask:{caller}:{id}")],
+                )?;
+            }
+            let receipt = if arrived.is_empty() {
+                let turn = caller_thread.active_turn_id.as_deref();
+                insert_mail_wake(&tx, caller, turn, filter, lifetime)?
+            } else {
+                Value::Null
+            };
+            tx.commit()?;
+            Ok((arrived, receipt))
+        })?;
+        if arrived.is_empty() {
+            self.emit_wake_registered(caller);
+            return Ok(receipt);
+        }
         Ok(json!({
-            "registered": false,
-            "allSettled": true,
-            "threadId": caller,
-            "threads": now["threads"],
-            "unstartedTasks": unstarted,
-            "next": next,
+            "registered": false, "threadId": caller, "kind": "mail", "filter": filter,
+            "messages": arrived,
+            "next": "No wake was registered: this matching mail had already arrived. Handle it and acknowledge it with `pockymoe inbox ack ID...`. If you wait for more, register the wake again.",
         }))
     }
 
@@ -471,33 +625,14 @@ impl Supervisor {
         lifetime: Option<Duration>,
     ) -> Result<Value> {
         filter.validate()?;
-        let lifetime = lifetime
-            .unwrap_or(MAIL_WAKE_LIFETIME)
-            .clamp(Duration::from_secs(1), MAIL_WAKE_MAX_LIFETIME);
-        let expires = (chrono::Utc::now()
-            + chrono::Duration::from_std(lifetime).unwrap_or(chrono::Duration::days(1)))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let caller_thread = self.get_thread(caller)?;
         self.ensure_prompt_allowed(&caller_thread)?;
-        let id = Uuid::new_v4().to_string();
-        self.db.with(|c| {
-            ensure_below_cap(c, caller)?;
-            // `--new` semantics: mail already waiting is the caller's to read now.
-            let seen = inbox::matching_ids(c, caller, filter)?;
-            c.execute(
-                "INSERT INTO kv(key,value) VALUES(?1,?2)",
-                params![
-                    format!("cli:wake:{caller}:{id}"),
-                    json!({"kind":"mail","filter":filter,"seen":seen,"createdAt":now_rfc3339(),"expiresAt":expires,"taskTurnId":caller_thread.active_turn_id.as_deref().map(|turn| crate::service::peer_work::root_turn(c, caller, turn)).transpose()?}).to_string()
-                ],
-            )?;
-            Ok(())
+        let receipt = self.db.with(|c| {
+            let turn = caller_thread.active_turn_id.as_deref();
+            insert_mail_wake(c, caller, turn, filter, lifetime)
         })?;
         self.emit_wake_registered(caller);
-        Ok(json!({
-            "wakeId": id, "threadId": caller, "kind": "mail", "filter": filter, "expiresAt": expires,
-            "behavior": "When new mail matching this filter arrives in your inbox, its previews join your running turn if your harness takes steers, or are queued as your next turn. Mail already waiting does not fire it. If nothing matches before expiresAt, the wake is dropped and a status note is left in your inbox. You may end your turn now.",
-        }))
+        Ok(receipt)
     }
 
     /// The caller's wakes that have not fired, and optionally cancels some:
@@ -570,7 +705,7 @@ impl Supervisor {
                 // Mail that matches is the wake's to report, not to expire.
                 let mut seen: Vec<String> =
                     serde_json::from_value(registered["seen"].clone()).unwrap_or_default();
-                seen.extend(inbox::prompted_ids(&tx, &caller)?);
+                seen.extend(inbox::shown_ids(&tx, &caller)?);
                 if !inbox::matching(&tx, &caller, &filter, &seen, 1)?.is_empty() {
                     continue;
                 }
@@ -725,7 +860,7 @@ impl Supervisor {
         }
         // A blocked member's questions to the caller are quoted in full, with the
         // command that answers them, so the wake turn can reply at once. A
-        // question another Supervisor prompt already carried to the caller (a
+        // question the caller read or another Supervisor prompt carried to it (a
         // mail wake, a `thread ask` delivery, an earlier report) is not quoted
         // again, and a member blocked only on such questions is no news: the
         // wake then waits for it to settle or ask something new.
@@ -741,7 +876,7 @@ impl Supervisor {
             let waiting = s["waitingOn"].as_array().map_or(0, Vec::len);
             let fresh: Vec<_> = open
                 .iter()
-                .filter(|q| !q.3)
+                .filter(|q| !q.shown)
                 .take(QUOTED_QUESTIONS)
                 .cloned()
                 .collect();
@@ -786,7 +921,9 @@ impl Supervisor {
                     .as_str()
                     .or(s["threadId"].as_str())
                     .unwrap_or("ID");
-                for (id, subject, text, _) in s["threadId"]
+                for OpenQuestion {
+                    id, subject, text, ..
+                } in s["threadId"]
                     .as_str()
                     .and_then(|member| questions.get(member))
                     .into_iter()
@@ -801,8 +938,9 @@ impl Supervisor {
                         text.clone()
                     };
                     let block = format!(
-                        "\n  question {id} | {subject}:\n  {}\n  answer with: pockymoe thread send {target} --kind result --in-reply-to {id} --subject \"...\" --text \"...\"",
-                        body.replace('\n', "\n  ")
+                        "\n  question {id} | {subject}:\n  {}\n  answer with: {}",
+                        body.replace('\n', "\n  "),
+                        answer_command(target, id)
                     );
                     line.push_str(&block);
                     asked.push((id.clone(), block));
@@ -874,8 +1012,10 @@ impl Supervisor {
         let mut seen: Vec<String> =
             serde_json::from_value(registered["seen"].clone()).unwrap_or_default();
         self.db.with(|c| {
-            seen.extend(inbox::prompted_ids(c, caller)?);
-            let mail = inbox::matching(c, caller, &filter, &seen, 50)?;
+            seen.extend(inbox::shown_ids(c, caller)?);
+            let mut mail = inbox::matching(c, caller, &filter, &seen, 50)?;
+            // A command the caller is blocked in returns it first.
+            mail.retain(|mail| !self.interaction.wait_covers_mail(caller, mail));
             if mail.is_empty() {
                 return Ok(None);
             }
@@ -992,7 +1132,13 @@ impl Supervisor {
             } else {
                 let members: Vec<String> =
                     serde_json::from_value(registered["members"].clone()).unwrap_or_default();
+                // The `thread wait` it is blocked in reports them; when that
+                // returns, the worker looks again.
+                let waited = self.interaction.wait_covers_threads(&caller, &members);
                 scan.watched.extend(members);
+                if waited {
+                    continue;
+                }
                 match self.delegate_wake_report(&caller, &registered).await? {
                     WakeCheck::Ready(report) => report,
                     WakeCheck::Waiting(recheck) => {
@@ -1029,8 +1175,17 @@ impl Supervisor {
                 json!({"members": registered["members"], "createdAt": registered["createdAt"],
                        "taskTurnId": registered["taskTurnId"]})
             });
+            let mut claimed = false;
             let queued = self.db.with(|c| {
                 let tx = c.unchecked_transaction()?;
+                // Something else showed the caller this mail since the report
+                // was written: it is written again without it.
+                for (id, _) in &carried {
+                    if inbox::get(&tx, &caller, id).map_or(true, |mail| inbox::was_shown(&mail)) {
+                        claimed = true;
+                        return Ok(false);
+                    }
+                }
                 // Another tick may have fired it meanwhile.
                 if tx
                     .query_row("SELECT 1 FROM kv WHERE key=?1", [&key], |_| Ok(()))
@@ -1097,6 +1252,10 @@ impl Supervisor {
                 tx.commit()?;
                 Ok(exists)
             })?;
+            if claimed {
+                scan.recheck = Some(Duration::from_millis(50));
+                continue;
+            }
             if queued && steer_turn.is_some() {
                 if let Err(error) = self.steer_pending_prompt(&caller, &pending).await {
                     // A wake must not be lost: the turn ended or refused it, so

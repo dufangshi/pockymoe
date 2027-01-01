@@ -126,6 +126,8 @@ pub(super) struct Worker {
     watched_asks: HashSet<String>,
     /// When a waiting wake must be read again although nothing announces it.
     wake_recheck: Option<Instant>,
+    /// When a question for a running thread must be looked at again.
+    ask_recheck: Option<Instant>,
     mail_expiry: Option<Instant>,
     automation_due: Option<Instant>,
     /// `BASE_PASS`, except in tests.
@@ -164,6 +166,7 @@ impl Worker {
             watched_wakes: HashSet::new(),
             watched_asks: HashSet::new(),
             wake_recheck: None,
+            ask_recheck: None,
             mail_expiry: None,
             automation_due: None,
             base,
@@ -208,6 +211,7 @@ impl Worker {
             .values()
             .copied()
             .chain(self.wake_recheck)
+            .chain(self.ask_recheck)
             .chain(self.mail_expiry)
             .chain(self.automation_due)
             // A past deadline was handled by the pass that just ran.
@@ -348,10 +352,12 @@ impl Worker {
     async fn asks(&mut self, state: &Arc<Supervisor>, probe: &Probe) {
         if !probe.asks {
             self.watched_asks.clear();
+            self.ask_recheck = None;
             self.asks_dirty = false;
             return;
         }
-        if !self.asks_dirty {
+        let recheck = self.ask_recheck.is_some_and(|at| at <= Instant::now());
+        if !(self.asks_dirty || recheck) {
             return;
         }
         #[cfg(test)]
@@ -360,7 +366,10 @@ impl Worker {
         }
         self.asks_dirty = false;
         match state.deliver_asks().await {
-            Ok(watched) => self.watched_asks = watched,
+            Ok(scan) => {
+                self.watched_asks = scan.watched;
+                self.ask_recheck = scan.recheck.map(|due| Instant::now() + due);
+            }
             Err(error) => {
                 tracing::warn!(%error, "thread ask delivery failed");
                 self.asks_dirty = true;

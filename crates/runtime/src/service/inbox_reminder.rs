@@ -5,13 +5,17 @@ use crate::interaction::{enqueue, inbox};
 use pockymoe_protocol::ThreadEventEnvelope;
 use std::sync::atomic::Ordering;
 
+/// Mail of mailbox ?1 nobody was told about, without questions whose asker
+/// stopped waiting before ?2.
 const UNSEEN: &str = "key GLOB 'cli:inbox:*' AND key GLOB ?1
     AND json_extract(value,'$.acknowledgedAt') IS NULL
     AND json_extract(value,'$.supersededBy') IS NULL
     AND json_extract(value,'$.readAt') IS NULL
     AND json_extract(value,'$.remindedAt') IS NULL
     AND json_extract(value,'$.promptedAt') IS NULL
-    AND json_extract(value,'$.remindAfter') IS NOT NULL";
+    AND json_extract(value,'$.remindAfter') IS NOT NULL
+    AND (json_extract(value,'$.askExpiresAt') IS NULL
+         OR julianday(json_extract(value,'$.askExpiresAt')) > julianday(?2))";
 
 impl Supervisor {
     pub async fn inbox_reminder_tick(&self, now: &str) -> Result<()> {
@@ -60,7 +64,7 @@ impl Supervisor {
                 let mut stmt = tx.prepare(&format!(
                     "SELECT value FROM kv INDEXED BY mailbox_open_idx WHERE {UNSEEN} ORDER BY json_extract(value,'$.createdAt')"
                 ))?;
-                let mail = stmt.query_map([&mailbox], |r| r.get::<_, String>(0))?
+                let mail = stmt.query_map(params![mailbox, now], |r| r.get::<_, String>(0))?
                     .map(|raw| Ok(serde_json::from_str::<Value>(&raw?)?))
                     .collect::<Result<Vec<_>>>()?;
                 drop(stmt);

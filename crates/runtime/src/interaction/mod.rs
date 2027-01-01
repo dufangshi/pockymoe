@@ -3,13 +3,16 @@ mod agents;
 mod ask;
 pub(crate) mod control;
 pub(crate) mod coordination;
+mod digest;
 pub(crate) mod inbox;
 mod isolation;
 #[cfg(target_os = "linux")]
 mod memory;
+mod notice;
 mod peer;
 mod tasks;
 mod transcript;
+mod waits;
 mod wakes;
 mod worker;
 pub use agents::{
@@ -19,6 +22,7 @@ pub use agents::{
 pub(crate) use agents::{stage_role, take_role, validate_name};
 pub use ask::clamp_ask_wait;
 pub use coordination::CoordinationTimers;
+pub(crate) use digest::is_command;
 pub use inbox::MailFilter;
 pub use isolation::{AgentIsolation, AgentRequester};
 pub use peer::{display_name, ProjectOrigin, RemoteSender, PROJECT_MAIL_DAYS};
@@ -122,6 +126,8 @@ pub struct InteractionState {
     timers: std::sync::RwLock<CoordinationTimers>,
     /// Wakes the interaction worker (`Supervisor::notify_interaction`).
     wake: Arc<tokio::sync::Notify>,
+    /// Commands a thread is blocked in, which return its mail themselves.
+    waits: Arc<waits::Waits>,
     /// Replaces `worker::BASE_PASS`, so a test can tell an announced start
     /// from one the periodic pass made.
     #[cfg(test)]
@@ -608,8 +614,8 @@ impl Supervisor {
         };
         let encoded = match (&remote, ask) {
             (Some(sender), _) => serde_json::to_vec(&(&hashed, sender))?,
-            (None, true) => serde_json::to_vec(&(&hashed, "ask"))?,
-            (None, false) => serde_json::to_vec(&hashed)?,
+            (None, Some(_)) => serde_json::to_vec(&(&hashed, "ask"))?,
+            (None, None) => serde_json::to_vec(&hashed)?,
         };
         let fingerprint = hex::encode(Sha256::digest(encoded));
         let result = self.db.with(|conn| {
@@ -753,8 +759,25 @@ impl Supervisor {
                         &tx, id, &pending_id, input.from_thread_id.as_deref(), topic,
                     )?);
                 }
-                if let (true, None, Some(from)) = (ask, &remote, &input.from_thread_id) {
-                    let (delivery, note) = ask::register(&tx, id, from, &pending_id)?;
+                // A question's asker waits for the answer or its deadline.
+                if let Some(question) = &input.in_reply_to {
+                    let sender = ask::Answerer {
+                        thread: input.from_thread_id.as_deref(),
+                        elsewhere: remote.is_some() || plugin.is_some() || system,
+                    };
+                    match ask::reply_arrived(&tx, id, question, &pending_id, sender, &now)? {
+                        ask::ReplyOutcome::Late => {
+                            receipt["lateReply"] = json!(true);
+                            receipt["note"] = json!("The question had expired: the thread was told to decide by itself and went on. This reached its inbox as additional information and reopens nothing. If it must change course, send it a correction with --now.");
+                        }
+                        ask::ReplyOutcome::NotTheAskedThread => {
+                            receipt["note"] = json!("Stored in its inbox, but it does not answer the question: the thread waits for an answer from the parent it asked.");
+                        }
+                        ask::ReplyOutcome::Answered | ask::ReplyOutcome::Ordinary => {}
+                    }
+                }
+                if let (Some(timeout), None, Some(from)) = (ask, &remote, &input.from_thread_id) {
+                    let (delivery, note) = ask::register(&tx, id, from, &pending_id, timeout)?;
                     receipt["promptDelivery"] = json!(delivery);
                     if let Some(note) = note {
                         receipt["promptDeliveryNote"] = json!(note);
@@ -796,6 +819,12 @@ impl Supervisor {
                             from,
                             thread.parent_thread_id.as_deref() == Some(from.as_str()),
                         )?;
+                    }
+                }
+                // Blocked in the command, the asker reads no prompt until it ends.
+                if let Some(question) = &input.in_reply_to {
+                    if ask::asking(&tx, id, question)?.is_some_and(|asked| asked.is_open(&now)) {
+                        receipt["askNote"] = json!("This does not end the wait of `pockymoe thread ask`, which only an inbox reply does. Send the answer with --in-reply-to and no delivery option.");
                     }
                 }
                 if delivery == "steer" {
@@ -898,8 +927,9 @@ pub(super) struct SendMode {
     consult_host: bool,
     /// Made with a thread credential, so the failure breaker applies.
     agent: bool,
-    /// A `thread ask` question: may be delivered promptly to an idle ancestor.
-    ask: bool,
+    /// A `thread ask` question and how long its asker waits: may be delivered
+    /// promptly to an ancestor.
+    ask: Option<std::time::Duration>,
     /// Sent by a built-in plugin on its own behalf (no sender thread): inbox
     /// mail records it as `fromPlugin`, a queued prompt counts as automation.
     plugin: Option<&'static str>,

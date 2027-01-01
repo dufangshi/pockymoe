@@ -1,6 +1,7 @@
 //! Native Claude Code stream-json runtime. ACP remains an independent backend.
 mod completion;
 mod mapping;
+mod notice;
 mod permissions;
 mod pump;
 mod quick_ask;
@@ -1571,6 +1572,12 @@ impl AgentRuntime for ClaudeRuntime {
         let waiting = self.pending.lock().await.values().any(|p| p.session == id);
         let priority = if waiting { "later" } else { "now" };
         s.process.write(json!({"type":"user","uuid":uuid,"session_id":s.raw,"parent_tool_use_id":null,"priority":priority,"message":{"role":"user","content":[{"type":"text","text":prompt}]}})).await
+    }
+    async fn notice_slot(&self, id: &str, turn: &str) -> Option<String> {
+        self.open_notice_slot(id, turn).await
+    }
+    async fn insert_notice(&self, id: &str, slot: &str, text: &str) -> NoticeInsertion {
+        self.write_notice(id, slot, text).await
     }
     async fn active_subagents(&self, id: &str) -> Vec<ThreadSubagentDto> {
         match self.session(id).await {
