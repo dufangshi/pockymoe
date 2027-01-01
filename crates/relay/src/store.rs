@@ -773,6 +773,7 @@ impl RelayStore {
         mobile_auth::ensure_schema(&conn)?;
         notification_scope::ensure_schema(&conn)?;
         workbench::ensure_schema(&conn)?;
+        crate::workbench_tabs::ensure_schema(&conn)?;
         preferences::ensure_schema(&conn)?;
         share_invitations::drop_owner_check(&conn)?;
         crate::model_pricing::ensure_schema(&conn)?;

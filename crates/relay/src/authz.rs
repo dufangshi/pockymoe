@@ -68,6 +68,11 @@ const UNRELATED: &[&str] = &[
     "relay_unpriced_models",
     "relay_upstream_catalog",
     "relay_user_sign_ins",
+    "relay_workbench_tab_browsers",
+    "relay_workbench_tab_deletions",
+    "relay_workbench_tab_history",
+    "relay_workbench_tab_operations",
+    "relay_workbench_tabs",
 ];
 
 /// Columns of a counted table that change on request paths and feed no
