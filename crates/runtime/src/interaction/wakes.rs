@@ -337,7 +337,11 @@ fn wake_members(conn: &Connection, ids: &[String]) -> Result<Vec<ThreadWakeMembe
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let (name, status) = row.unwrap_or_default();
+        let (name, status) = match row {
+            Some(row) => row,
+            // A delegate on another device, as it last reported.
+            None => super::remote::member_label(conn, id)?,
+        };
         members.push(ThreadWakeMemberDto {
             thread_id: id.clone(),
             name,

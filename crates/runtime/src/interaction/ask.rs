@@ -125,7 +125,9 @@ fn settled(tx: &Connection, recipient: &str, asker: &str, message: &str) -> Resu
         return Ok(true);
     };
     // Read, or carried by another Supervisor prompt (a mail wake's preview).
-    if !question["acknowledgedAt"].is_null()
+    // Or its asker on another device no longer waits for it.
+    if super::remote_ask::is_over(&question, chrono::Utc::now())
+        || !question["acknowledgedAt"].is_null()
         || !question["readAt"].is_null()
         || !question["promptedAt"].is_null()
     {
@@ -307,14 +309,30 @@ impl Supervisor {
                     return Ok(false);
                 }
                 let mut question = inbox::get(&tx, recipient, message)?;
-                let name: Option<String> = tx
+                let name: Option<String> = match tx
                     .query_row(
                         "SELECT COALESCE(agent_name,title) FROM threads WHERE id=?1",
                         [asker],
                         |r| r.get(0),
                     )
                     .optional()?
-                    .flatten();
+                {
+                    Some(name) => name,
+                    None => super::remote::member_label(&tx, asker)?.0,
+                };
+                // An asker on another device is answered at `DEVICE/THREAD`.
+                let (from, asker) = match question["replyTo"].as_str() {
+                    Some(address) => (
+                        format!(
+                            "{address} (device \"{}\")",
+                            super::peer::display_name(
+                                question["fromDeviceName"].as_str().unwrap_or("")
+                            )
+                        ),
+                        address.to_owned(),
+                    ),
+                    None => (format!("thread {asker}"), asker.to_owned()),
+                };
                 let text = question["text"].as_str().unwrap_or("");
                 let body = if text.chars().count() > QUESTION_EXCERPT {
                     format!(
@@ -331,7 +349,7 @@ impl Supervisor {
                 // The peer header the receiver and the Web already read; the
                 // urgency line says why it did not wait in the inbox.
                 let prompt = format!(
-                    "[Pockymoe question from thread {asker}{subject}]\nImmediate handling needed: {} is blocked in `pockymoe thread ask` until you reply with --kind result --in-reply-to {message}\n{body}",
+                    "[Pockymoe question from {from}{subject}]\nImmediate handling needed: {} is blocked in `pockymoe thread ask` until you reply with --kind result --in-reply-to {message}\n{body}",
                     name.as_deref().unwrap_or("the sender")
                 );
                 let now = now_rfc3339();

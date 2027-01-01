@@ -69,7 +69,7 @@ A thread credential always creates as itself: the new thread is the caller's chi
 - `--name` is refused with `--detach`: names are addresses within a lineage and a detached thread starts its own. Use `--title`, and address it by thread id. `--role` and `--worktree` work as for a child; the worktree stays until the thread or the person removes it, since the creator cannot `close --remove-worktree` it.
 - Budget: a lineage (the creator's root and every thread under it) may create at most 10 detached threads per rolling hour (`MAX_DETACHED_PER_HOUR`); the next is refused with `conflict:`. A lineage that was itself started with `--detach` cannot detach again (`forbidden:`), so detached threads cannot chain without bound.
 - `--notify-on-complete` is optional and delivers the passive result to the creator's inbox, as for any send with a caller.
-- `--detach` cannot be combined with `--device` (a cross-device thread is already outside the local lineage), and needs a creator: a managed thread, or `--from ID` with the machine credential.
+- `--detach` needs a creator: a managed thread, or `--from ID` with the machine credential. On another device (operation `create` with `detach` and `deviceId`) the new thread is independent in the same way and counts against the same hourly budget; without `detach` it is a delegate there ([Other devices](#other-devices)).
 
 `thread list` lists the threads a person started (lineage roots), each with a count of its agent threads; `--all` lists every thread and `--group ROOT_ID` one root's agent threads. With `--workspace`, it also lists the agent threads that work in that workspace for a conversation started in another one, because there they are top-level. An agent thread folds into its topmost ancestor in its own workspace, so one that works where its root (or an earlier ancestor) works is not listed again. `totalCount` counts the same rows.
 
@@ -129,7 +129,7 @@ Who may do what:
   older Supervisor it is read from the header the receiver sees. The owner's prompts
   and other senders' messages stay in the queue.
 - The machine's own credential acts for the owner: any thread, any waiting message.
-- Requests from other devices are refused.
+- A request from another device is accepted only from a thread the delegate's lineage records as its ancestor ([Other devices](#other-devices)).
 - A message already steered into the running turn cannot be withdrawn.
 
 After a stop the delegate runs what still waits in its queue. A stop does not close
@@ -216,7 +216,10 @@ pockymoe device workspaces DEVICE
 pockymoe thread list --device DEVICE
 pockymoe thread backends --device DEVICE
 pockymoe thread models --device DEVICE --workspace WORKSPACE_ID
-pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --title helper
+pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --name helper --text 'Build it'
+pockymoe thread wait helper
+pockymoe thread stop helper --reason 'wrong branch'
+pockymoe thread close helper
 pockymoe thread show DEVICE/THREAD_UUID
 pockymoe transcript DEVICE/THREAD_UUID --limit 1
 pockymoe transcript DEVICE/THREAD_UUID --view summary
@@ -227,22 +230,49 @@ pockymoe outbox
 ```
 
 `DEVICE` is a relay ID or unique case-insensitive name. Qualified targets and Web
-URLs require a thread UUID; lineage names and self/parent/root resolve only locally.
+URLs require a thread UUID. Lineage names, `parent` and `root` need no device: they
+resolve in the whole lineage, wherever the thread runs.
 A `DEVICE/THREAD_UUID` or Web URL whose device ID is this Supervisor's
-`relayDeviceId` (or legacy `deviceId`) is treated as a local thread, so local-only
-commands such as `thread wait` accept it. For a thread on another device, the
+`relayDeviceId` (or legacy `deviceId`) is treated as a local thread, so every local
+command accepts it. For a thread on another device, the
 CLI rewrites the transcript's continuation commands (`next`, `overview`,
 `detail`, `expand`) to `DEVICE/THREAD_UUID`, so they can be run as printed.
-Remote creation requires a target workspace and does not inherit local lineage or
-approval mode. Remote send supports all four delivery modes; completion results
-return to the sender's local passive inbox. Incoming cross-device mail includes
-`replyTo` for replies. Wait/wake/tree/task/close/delete/inbox remain local operations.
-Because those results arrive as local mail, a sender that ends its turn registers
+Remote send supports all four delivery modes; completion results return to the
+sender's local passive inbox, and cross-device mail includes `replyTo` for replies.
+Task boards and inboxes remain local to their device.
+
+A thread created with `--device` is the caller's delegate, exactly like a local one:
+it has a name and `parent`, counts toward the same depth and 20-thread limits, appears
+in `thread tree`, and the same commands (`status`, `send`, `ask`, `wait`, `wait --wake`,
+`stop`, `queue`, `unqueue`, `close`, `delete`) control it under the same rules. What
+differs:
+
+- The target device and workspace are chosen explicitly, and the approval mode is not
+  inherited. The target keeps its own checks: peer access, isolation, worktree and
+  preview protection.
+- Authority comes from the lineage both devices recorded at creation and the device
+  identity the transport proved. Knowing an ID, naming another `--from` or having the
+  same name gives none. Without a delegating thread (the owner's own create), or with
+  `--detach`, the new thread has no parent.
+- A device that does not answer makes its delegates `unverified`, with
+  `lastConfirmedAt` and `lastConfirmedState`; that is never settled or done. A wait
+  returns after 30 seconds of silence, a wake stays registered and fires on the real
+  state after recovery. One that refuses (access withdrawn, isolated, shared) reports
+  `refused`.
+- Creations, stops, closes and deletions are never saved for later or repeated. When a
+  reply is lost the command says the outcome is unknown; a creation keeps its slot
+  (`creating` in the tree) until the device answers, and the parent is then told.
+- A device running an older version refuses such a creation with a request to update
+  it, and creates nothing.
+
+A question with `thread ask` keeps its deadline on the asking device and ends as
+`answered`, `timedOut`, `refused`, or `timedOut` with `deliveryUnconfirmed` when it is
+not known whether the other device got it. A parent on another device is prompted
+promptly, as a local one is, but not for a question whose deadline passed while it was
+offline; a later answer is marked `lateReply`. For threads that are not your delegates,
 `inbox wait --from-thread DEVICE/THREAD_UUID --kind result --kind question --wake`
-(a mail wake, below) instead of polling or waiting for the 10-minute reminder.
-`thread ask DEVICE/THREAD_UUID` sends the question through the relay like a send
-and waits for the `--in-reply-to` answer in the local inbox; it is not delivered
-promptly to the remote thread, which reads it from its inbox.
+(a mail wake, below) avoids polling. Records, operations and limits:
+[the cross-device contract, §18](cross-device-peer.zh.md#18-跨-device-委派).
 
 Up to 20 attachments are staged locally, uploaded to the target thread's incoming
 directory, and listed in both the message and the receipt's `attachments`
@@ -482,8 +512,7 @@ stored in the KV table; there is no migration.
   and the question never costs two turns. The record is also dropped without a turn when the question
   is read, answered or acknowledged first, or when the recipient is closed. Limits: one unanswered
   prompt-delivered question per asker and recipient, and 3 waiting per asker; past
-  them, and for recipients that are not ancestors or are on another device, the
-  question is ordinary passive mail (`promptDelivery: "passive"` with a
+  them, and for recipients that are not ancestors, the question is ordinary passive mail (`promptDelivery: "passive"` with a
   `promptDeliveryNote`).
 - **One report per turn.** A delegate that mails its own `result` as its last act
   and then ends its turn would be reported twice, by that mail and by the automatic
@@ -540,8 +569,8 @@ stored in the KV table; there is no migration.
   turn a carried prompt starts leaves that mail out of its unread-mail notice.
   A queued (not yet started) wake report or ask prompt keeps a
   `cli:prompt-mail:PENDING` record of what it carries. When it would start, mail its
-  recipient handled meanwhile (acknowledged, superseded, or answered with a local
-  `--in-reply-to` reply; a reply to another device's mail counts once acknowledged)
+  recipient handled meanwhile (acknowledged, superseded, or answered with an
+  `--in-reply-to` reply, to another device too)
   is cut out of its text; with none left, a report that says nothing else (a mail
   wake, an ask prompt, a delegate wake that fired only on those questions) is
   deleted without a turn. A delegate wake dropped that way is registered again,

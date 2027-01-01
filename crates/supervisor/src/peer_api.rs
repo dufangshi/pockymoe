@@ -3,6 +3,7 @@
 use crate::{
     auth::PeerCaller,
     http::{err, map_err, ApiErr},
+    remote_delegates::target,
 };
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use pockymoe_runtime::{
@@ -111,28 +112,32 @@ pub(crate) async fn cli(
     })?;
     let operation = input["operation"].as_str().unwrap_or("").to_owned();
     let answer = operation == "send" && input["delivery"].as_str().unwrap_or("inbox") == "inbox";
-    ensure_peer_access(
-        &state,
-        &caller.device_id,
-        input["threadId"].as_str().filter(|_| answer),
-    )?;
-    if ![
-        "info",
-        "workspaces",
-        "list",
-        "status",
-        "show",
-        "transcript",
-        "backends",
-        "models",
-        "modes",
-        "capabilities",
-        "templates",
-        "createConfigured",
-        "create",
-        "send",
-    ]
-    .contains(&operation.as_str())
+    if !target::belongs(&state, &operation, &caller.device_id, &input) {
+        ensure_peer_access(
+            &state,
+            &caller.device_id,
+            input["threadId"].as_str().filter(|_| answer),
+        )?;
+    }
+    let delegation = target::handles(&operation);
+    if !delegation
+        && ![
+            "info",
+            "workspaces",
+            "list",
+            "status",
+            "show",
+            "transcript",
+            "backends",
+            "models",
+            "modes",
+            "capabilities",
+            "templates",
+            "createConfigured",
+            "create",
+            "send",
+        ]
+        .contains(&operation.as_str())
     {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -151,6 +156,12 @@ pub(crate) async fn cli(
         thread_id: input["fromThreadId"].as_str().map(str::to_owned),
         project: None,
     };
+    if delegation {
+        return target::handle(&state, &operation, input, sender)
+            .await
+            .map(Json)
+            .map_err(map_err);
+    }
     match operation.as_str() {
         "info" => {
             let identity = crate::peer_link::relay_identity(&state);
@@ -182,8 +193,13 @@ pub(crate) async fn cli(
                 .map_err(map_err)?;
             let body = serde_json::from_value::<SendInput>(input.clone())
                 .map_err(|e| map_err(e.into()))?;
-            let mut receipt = state
-                .send_to_thread_from_peer(id, body, sender)
+            let mut receipt = if input["ask"] == true {
+                state.ask_from_peer(id, body, sender.clone(), input["askExpiresAt"].as_str())
+            } else {
+                state.send_to_thread_from_peer(id, body, sender.clone())
+            }
+            .map_err(map_err)?;
+            crate::remote_delegates::reply_arrived(&state, id, &input, &sender, &mut receipt)
                 .map_err(map_err)?;
             if receipt["delivery"] == "steer" {
                 let pending = receipt["pendingSteerId"].as_str().unwrap();

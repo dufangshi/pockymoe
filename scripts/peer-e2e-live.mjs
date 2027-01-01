@@ -1,118 +1,15 @@
 // Cross-device peer acceptance (docs/cross-device-peer.zh.md §15): a relay and two
 // fake-runtime supervisors owned by one user, plus a third device of another user.
-// Real binaries, loopback ports and a temporary HOME; nothing on the host is touched.
 // Usage: cargo build -p pockymoe && node scripts/peer-e2e-live.mjs [path/to/pockymoe]
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { spawn, execFile } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { account, api, boot, device, lab, owner, rc, root, step, stop, until } from './peer-lab.mjs';
 
-const binary = resolve(process.argv[2] ?? 'target/debug/pockymoe');
-assert(existsSync(binary), `missing ${binary}; run cargo build -p pockymoe`);
-const root = mkdtempSync(join(tmpdir(), 'peer-e2e-'));
-if (process.env.PEER_E2E_KEEP) console.log(JSON.stringify({ stage: 'root', root }));
-const password = randomBytes(24).toString('hex');
-const children = new Map();
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const sha256 = data => createHash('sha256').update(data).digest('hex');
-const freePort = () => new Promise(done => {
-  const server = createServer().listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => done(port));
-  });
-});
-const baseEnv = {
-  PATH: process.env.PATH, HOME: join(root, 'home'), HOST: '127.0.0.1',
-  POCKYMOE_E2E_FAKE_RUNTIME: '1',
-  POCKYMOE_ADMIN_USERNAME: 'testadmin', POCKYMOE_ADMIN_PASSWORD: password,
-  POCKYMOE_SESSION_SECRET: randomBytes(32).toString('hex'),
-  POCKYMOE_RELAY_SESSION_SECRET: randomBytes(32).toString('hex'),
-};
-mkdirSync(baseEnv.HOME, { recursive: true });
 
-function start(name, mode, extra) {
-  const child = spawn(binary, [mode], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...baseEnv, ...extra } });
-  let log = '';
-  child.stderr.on('data', chunk => { log = (log + chunk).slice(-20000); });
-  child.log = () => log;
-  children.set(name, child);
-  return child;
-}
-async function stop(name) {
-  const child = children.get(name);
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exit = once(child, 'exit');
-  child.kill('SIGTERM');
-  await exit;
-}
-async function until(fn, timeout = 15000, what = 'condition') {
-  const deadline = Date.now() + timeout;
-  let last;
-  while (Date.now() < deadline) {
-    try { const value = await fn(); if (value) return value; } catch (error) { last = error; }
-    await sleep(150);
-  }
-  assert.fail(`${what} timed out${last ? `: ${last.message}` : ''}`);
-}
-
-const relayPort = await freePort();
-const relay = `http://127.0.0.1:${relayPort}`;
-async function api(token, path, body, method) {
-  const response = await fetch(`${relay}${path}`, {
-    method: method ?? (body ? 'POST' : 'GET'),
-    headers: { ...(body && !(body instanceof FormData) ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
-    ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(60000),
-  });
-  const text = await response.text();
-  assert(response.ok, `HTTP ${response.status} at ${path}: ${text.slice(0, 300)}`);
-  return text ? JSON.parse(text) : null;
-}
-async function account(username) {
-  await api(null, '/relay/auth/register', { username, email: `${username}@example.test`, password });
-  return (await api(null, '/relay/auth/login', { username, password })).token;
-}
-async function device(token, name) {
-  const created = await api(token, '/relay/devices', { name });
-  const port = await freePort();
-  const db = join(root, `${name}.sqlite`);
-  const spec = {
-    name, id: created.device.id, token, prefix: `/relay/devices/${created.device.id}`,
-    cli: db.replace(/\.sqlite$/, '.cli.json'), workspace: join(root, `${name}-workspace`),
-    env: {
-      PORT: String(port), POCKYMOE_RELAY_SUPERVISOR_PORT: String(port),
-      POCKYMOE_RELAY_SERVER_URL: relay, POCKYMOE_RELAY_AGENT_TOKEN: created.token,
-      POCKYMOE_DATABASE_PATH: db, POCKYMOE_WORKSPACE_ROOT: join(root, `${name}-workspaces`),
-    },
-  };
-  mkdirSync(spec.workspace, { recursive: true });
-  return spec;
-}
-async function boot(spec) {
-  start(spec.name, 'relay-supervisor', spec.env);
-  await until(async () => (await api(spec.token, `${spec.prefix}/presence`)).connected, 20000, `${spec.name} presence`);
-  await until(() => existsSync(spec.cli), 10000, `${spec.name} cli config`);
-}
-const owner = (spec, path, body, method) => api(spec.token, `${spec.prefix}${path}`, body, method);
-
-function rc(spec, args, { from, allowFailure = false } = {}) {
-  const argv = ['--cli-config', spec.cli, ...(from ? ['--from', from] : []), ...args];
-  return new Promise(done => execFile(binary, argv, { env: { ...baseEnv }, maxBuffer: 64 << 20 }, (error, stdout, stderr) => {
-    let json = null;
-    try { json = JSON.parse(stdout); } catch { /* text output */ }
-    if (error && !allowFailure) assert.fail(`pockymoe ${args.join(' ')} failed: ${stderr || stdout}`);
-    done({ ok: !error, json, stdout, stderr });
-  }));
-}
-const step = (stage, detail = {}) => console.log(JSON.stringify({ stage, ...detail }));
-
-try {
-  start('relay', 'relay', { PORT: String(relayPort), POCKYMOE_RELAY_DATA_DIR: join(root, 'relay'), POCKYMOE_RELAY_REGISTRATION_ENABLED: 'true' });
-  await until(() => api(null, '/healthz'), 20000, 'relay health');
+await lab(async () => {
   const ownerToken = await account('owner');
   const otherToken = await account('stranger');
   const alpha = await device(ownerToken, 'alpha');
@@ -236,11 +133,4 @@ try {
   assert((await api(beta.token, `${beta.prefix}/presence`)).connected, 'tunnel survived');
   assert.equal((await owner(beta, '/healthz')).processId, before);
   step('large-upload');
-  console.log(JSON.stringify({ ok: true }));
-} catch (error) {
-  for (const [name, child] of children) console.error(`--- ${name} stderr tail ---\n${child.log?.() ?? ''}`);
-  throw error;
-} finally {
-  for (const name of [...children.keys()].reverse()) await stop(name);
-  if (!process.env.PEER_E2E_KEEP) rmSync(root, { recursive: true, force: true });
-}
+});
