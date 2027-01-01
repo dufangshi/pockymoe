@@ -981,6 +981,7 @@ pub(crate) async fn send(state: &Supervisor, caller: Option<&str>, input: &Value
         .flatten()
         .collect();
     let device = resolve(&routes, target)?;
+    crate::interaction::ensure_reply_target(state, caller, input, Some(&device), true)?;
     let projects = sending_projects(state, &directory, workspace.as_deref());
     let sending = routes
         .iter()

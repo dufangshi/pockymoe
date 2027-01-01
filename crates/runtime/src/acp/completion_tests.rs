@@ -192,13 +192,14 @@ async fn claude_background_wake_output_stays_live_and_persists_after_foreground_
                 .send_input(&session, turn_id, "reject-waiting-steer")
                 .await
                 .unwrap_err();
-            tokio::time::timeout(
+            let outcome = tokio::time::timeout(
                 Duration::from_secs(2),
                 runtime.send_input(&session, turn_id, "correct the waiting work"),
             )
             .await
             .expect("waiting delivery must not wait for the response to finish")
             .unwrap();
+            assert_eq!(outcome, SteerOutcome::written(SteerMode::Continued));
             assert!(tokio::time::timeout(Duration::from_millis(400), &mut turn)
                 .await
                 .is_err());

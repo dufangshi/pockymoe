@@ -4,7 +4,7 @@ mod auto_approval;
 pub(crate) mod automation;
 mod automation_cron;
 mod automation_statistics;
-mod child_delete;
+pub(crate) mod child_delete;
 mod claude_history;
 mod claude_reply_phases;
 mod context;
@@ -22,6 +22,7 @@ pub use side_chat::{SideChatCreated, SideChatInput};
 mod import_sync;
 mod inbox_reminder;
 mod live_plan;
+pub mod model_options;
 pub(crate) mod peer_work;
 mod queue_pause;
 pub use queue_pause::ALL_PAUSED;
@@ -31,6 +32,7 @@ mod rewind;
 mod search;
 mod session_resume;
 mod side_chat;
+pub(crate) mod steer;
 mod storage;
 pub mod text_generation;
 pub(crate) mod thread_delete;
@@ -39,6 +41,7 @@ mod turn_selection;
 mod update;
 mod usage_limit;
 use crate::upstreams::thread_sources;
+pub(crate) use usage_limit::is_limit as is_usage_limit_error;
 mod watches;
 mod workspace_opens;
 
@@ -115,7 +118,7 @@ fn goal_status_is_terminal(status: &str) -> bool {
 }
 
 pub(crate) struct LiveTurn {
-    turn_id: String,
+    pub(crate) turn_id: String,
     cancel: CancellationToken,
 }
 
@@ -428,6 +431,14 @@ pub struct Supervisor {
     pub(crate) quick_asks: quick_ask::QuickAskRuns,
 }
 
+// A previous skill is stale after its instructions change, even when a
+// provider resumes the exact same session after an upgrade.
+fn harness_context_marker(session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let revision = Sha256::digest(pockymoe_protocol::THREAD_INTERACTION_SKILL.as_bytes());
+    format!("{revision:x}:{session_id}")
+}
+
 fn harness_context_key(thread_id: &str) -> String {
     format!("harness-context:{thread_id}")
 }
@@ -547,6 +558,11 @@ impl Supervisor {
             &config.database_url,
         ));
         crate::acp::rpc::discard_context_traces(&context_inspection.root);
+        if let Err(error) =
+            crate::upstreams::removal::recover(&crate::upstreams::directory(&config.database_url))
+        {
+            tracing::warn!(%error, "could not finish an interrupted connection deletion");
+        }
         let supervisor = Self {
             environments: Arc::new(crate::environment::EnvironmentManager::new(
                 &config.database_url,
@@ -748,9 +764,10 @@ impl Supervisor {
                     Ok(())
                 }
                 "thread.context.delivered" => match event.payload["providerSessionId"].as_str() {
-                    Some(session) => supervisor
-                        .db
-                        .set_kv(&harness_context_key(&event.thread_id), session),
+                    Some(session) => supervisor.db.set_kv(
+                        &harness_context_key(&event.thread_id),
+                        &harness_context_marker(session),
+                    ),
                     None => Ok(()),
                 },
                 // The harness itself left plan mode (an approved plan review);
@@ -838,6 +855,13 @@ impl Supervisor {
                     }
                     supervisor.upsert_history_item(&event.thread_id, turn_id, &item)?;
                     if event.event_type == "thread.item.completed" {
+                        if item.kind == "contextCompaction"
+                            && item.status.as_deref() != Some("failed")
+                        {
+                            supervisor
+                                .db
+                                .set_kv(&harness_context_key(&event.thread_id), "")?;
+                        }
                         // Link only confirmed creation-command output. This is
                         // best effort and never delays or fails harness output.
                         let detail = item.detail_text.as_deref().unwrap_or("");
@@ -2067,7 +2091,18 @@ impl Supervisor {
         let workspace = self.get_workspace(&input.workspace_id)?;
         // Refuse over-cap or misnamed delegates before a harness session or a
         // worktree exists, so a refusal leaves nothing behind.
-        let lineage = self.resolve_lineage(input.parent_thread_id.as_deref())?;
+        let mut lineage = self.resolve_lineage(input.parent_thread_id.as_deref())?;
+        // Created for a verified parent on another device: its lineage is there,
+        // and the slot and name come from the grant that lineage gave.
+        let delegation = crate::interaction::remote::current_delegation()
+            .filter(|_| lineage.parent.is_none() && options.detached_from.is_none());
+        let admitted = match &delegation {
+            Some(delegation) => {
+                lineage.depth = delegation.lineage.ancestors.len() as i64;
+                Some(delegation.admit(options.name.as_deref())?)
+            }
+            None => None,
+        };
         if let Some(creator) = &options.detached_from {
             ensure!(
                 lineage.parent.is_none(),
@@ -2075,7 +2110,7 @@ impl Supervisor {
             );
             self.ensure_detach_allowed(creator)?;
         }
-        if let Some(name) = &options.name {
+        if let Some(name) = options.name.as_ref().filter(|_| admitted.is_none()) {
             self.ensure_agent_name_free(lineage.root.as_deref(), name)?;
         }
         // A thread runs with its creator's profile: an agent's subthread,
@@ -2163,7 +2198,17 @@ impl Supervisor {
             runtime_agent.as_deref(),
         )?;
         self.mark_profile_used(profile.as_deref());
-        let id = Uuid::new_v4().to_string();
+        let id = match &options.thread_id {
+            Some(id) => {
+                let id = Uuid::parse_str(id)?.to_string();
+                ensure!(
+                    self.get_thread(&id).is_err(),
+                    "conflict: thread {id} already exists"
+                );
+                id
+            }
+            None => Uuid::new_v4().to_string(),
+        };
         let _pending_profile = self.stage_thread_profile(&id, profile.as_deref());
         let worktree = match &options.worktree {
             Some(branch) => {
@@ -2268,6 +2313,18 @@ impl Supervisor {
             if let Some(role) = &options.role {
                 crate::interaction::stage_role(&tx, &id, role)?;
             }
+            if let Some(template) = &options.template {
+                crate::interaction::template_prompt::stage(&tx, &id, template)?;
+            }
+            if let Some(delegation) = &delegation {
+                crate::interaction::remote::record_lineage(
+                    &tx,
+                    &id,
+                    delegation,
+                    options.name.as_deref(),
+                )?;
+            }
+            crate::interaction::remote::record_made(&tx, &id)?;
             tx.commit()?;
             Ok(())
         });
@@ -2286,6 +2343,9 @@ impl Supervisor {
             if let Err(error) = self.register_created_worktree(&id, &worktree.path) {
                 tracing::warn!(%error, "could not index created worktree");
             }
+        }
+        if let Some(admitted) = admitted {
+            admitted.keep();
         }
         // Without a reviewer the thread starts by asking first, and says so.
         self.settle_auto_approval(&id).await?;
@@ -3681,9 +3741,16 @@ impl Supervisor {
         // Mail the prompt itself carries (a wake report, a question), which the
         // unread-mail notice must not list a second time.
         let mut carried: Vec<String> = Vec::new();
-        self.db.with(|conn| {
+        let sent = goal_submission
+            .as_ref()
+            .map_or(prompt.as_str(), |goal| goal.wire_prompt.as_str());
+        let template = self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let conn = &tx;
+            // Before this turn exists: it decides whether an earlier one
+            // already delivered the template's preset prompt.
+            let template =
+                crate::interaction::template_prompt::bind(conn, &thread.id, &turn_id, sent)?;
             let provenance = pending_steer_id.map(|id| thread_summary::prompt_origin(conn,id)).transpose()?.flatten();
             let prompt_sender = pending_steer_id.map(|id| thread_summary::prompt_sender(conn,id)).transpose()?.flatten();
             let turn_origin = if provenance == Some("automation") { "automation" }
@@ -3793,7 +3860,7 @@ impl Supervisor {
                 &now,
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(template)
         })?;
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
@@ -3810,6 +3877,8 @@ impl Supervisor {
             },
         );
         drop(live_turns);
+        // A goal's text becomes its objective, and a command must come first.
+        let takes_digest = goal_submission.is_none() && !crate::interaction::is_command(&prompt);
         let prompt = if let Some(submission) = goal_submission {
             self.updated_goal_snapshot(
                 &thread.id,
@@ -3824,14 +3893,13 @@ impl Supervisor {
         } else {
             thread_summary::guarded_prompt(recipient.as_ref(), &prompt)
         };
-        // The inbox is passive by design: mail never interrupts a turn, and the
-        // receiver is expected to poll. Nothing surfaced it though, so a peer's
-        // result could sit unread while the collaboration silently stalled. Announce
-        // it at the start of a turn - the one moment the agent is about to think
-        // anyway - and say it is passive so it does not abandon work mid-task.
         // A role template applies once, to whichever prompt first starts work.
         let prompt = match crate::interaction::take_role(self, &thread.id) {
             Some(role) => format!("{role}\n\n{prompt}"),
+            None => prompt,
+        };
+        let prompt = match template {
+            Some(template) => format!("{template}\n\n{prompt}"),
             None => prompt,
         };
         // Like the role, the delegate contract reaches only the harness: it is
@@ -3840,8 +3908,15 @@ impl Supervisor {
             Some(contract) => format!("{contract}\n\n{prompt}"),
             None => prompt,
         };
-        let prompt = match self.pending_mail_notice_except(&thread.id, &carried) {
-            Some(notice) => format!("{notice}\n\n{prompt}"),
+        // Mail starts no turn by itself and nobody has to poll for it: what is
+        // new is part of the next turn's prompt, the one moment the agent is
+        // about to think anyway, and says it is passive so the agent does not
+        // abandon its work for it.
+        let digest = takes_digest
+            .then(|| self.claim_mail_digest(&thread.id, &carried))
+            .flatten();
+        let prompt = match &digest {
+            Some(digest) => format!("{}\n\n{prompt}", digest.text),
             None => prompt,
         };
         let prompt = if let Some(handoff) = handoff {
@@ -3918,6 +3993,9 @@ impl Supervisor {
             .as_ref()
             .err()
             .is_some_and(|err| err.is::<crate::actor::ExecutionUncertain>());
+        if let Some(digest) = digest.filter(|_| result_failed && !uncertain && !interrupted) {
+            self.release_mail_digest(&thread.id, &digest);
+        }
         let persisted = match result {
             Ok(items) => {
                 let status = if interrupted {
@@ -4265,8 +4343,9 @@ impl Supervisor {
             )?;
             if removed > 0 {
                 tx.execute(
-                    "DELETE FROM kv WHERE key IN (?1,?2,?3,?4)",
+                    "DELETE FROM kv WHERE key IN (?1,?2,?3,?4,?5)",
                     params![
+                        steer::unconfirmed_key(pending_steer_id),
                         format!("cli:notify:pending:{pending_steer_id}"),
                         format!("cli:peer-work:pending:{pending_steer_id}"),
                         thread_summary::prompt_sender_key(pending_steer_id),
@@ -4308,20 +4387,33 @@ impl Supervisor {
         thread_id: &str,
         pending_steer_id: &str,
     ) -> Result<ThreadDetailDto> {
+        self.steer_pending(thread_id, pending_steer_id, false)
+            .await?;
+        self.thread_action_detail(thread_id).await
+    }
+
+    /// Delivers a pending prompt into the running turn, once. With
+    /// `keep_unconfirmed`, a delivery the harness did not confirm is recorded,
+    /// and the message is then never sent again (`steer::unconfirmed`).
+    pub(crate) async fn steer_pending(
+        &self,
+        thread_id: &str,
+        pending_steer_id: &str,
+        keep_unconfirmed: bool,
+    ) -> Result<steer::Delivered> {
         let lock = self.prompt_lock(thread_id, pending_steer_id).await;
         let _delivery_guard = lock.lock().await;
-        let delivered = self.db.with(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT 1 FROM thread_history_items WHERE thread_id=?1 AND item_id=?2 LIMIT 1",
-                    params![thread_id, format!("steer:{pending_steer_id}")],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some())
+        let (delivered, unconfirmed) = self.db.with(|conn| {
+            Ok((
+                steer::delivered(conn, thread_id, pending_steer_id)?,
+                steer::unconfirmed(conn, pending_steer_id)?,
+            ))
         })?;
-        if delivered {
-            return self.thread_action_detail(thread_id).await;
+        if let Some(delivered) = delivered {
+            return Ok(delivered);
+        }
+        if let Some(error) = unconfirmed {
+            return Err(crate::actor::Unconfirmed(error).into());
         }
         let thread = self.get_thread(thread_id)?;
         let pending = self
@@ -4362,13 +4454,50 @@ impl Supervisor {
                 thread_summary::prompt_sender(conn, &pending.id)?,
             ))
         })?;
-        runtime
+        // An open approval or question holds the turn, so the model reads the
+        // message only after it is answered, whatever the harness reports.
+        let awaiting_answer = !runtime.pending_requests(thread_id).await.is_empty();
+        // The harness and our history cannot commit atomically. If we lose
+        // the request (including cancellation) after the write but before
+        // saving the receipt, never inject a second copy on a CLI retry.
+        const IN_FLIGHT: &str = "Steering began but the delivery receipt was not saved.";
+        if keep_unconfirmed {
+            self.db
+                .with(|conn| steer::record_unconfirmed(conn, &pending.id, IN_FLIGHT))?;
+        }
+        let outcome = match runtime
             .send_input(
                 provider_session_id,
                 active_turn_id,
                 &thread_summary::guarded_prompt(sender.as_ref(), &pending.submitted_prompt),
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if keep_unconfirmed {
+                    self.db.with(|conn| {
+                        if error.is::<crate::actor::Unconfirmed>() {
+                            steer::record_unconfirmed(conn, &pending.id, &error.to_string())
+                        } else {
+                            conn.execute(
+                                "DELETE FROM kv WHERE key=?1",
+                                [steer::unconfirmed_key(&pending.id)],
+                            )?;
+                            Ok(())
+                        }
+                    })?;
+                }
+                return Err(error);
+            }
+        };
+        let delivered = steer::Delivered {
+            turn_id: active_turn_id.into(),
+            steering: serde_json::to_value(steer::Steering {
+                outcome,
+                awaiting_answer,
+            })?,
+        };
 
         // The harness acknowledgement does not echo a user-message event.
         // Move the delivered prompt into durable history before removing its
@@ -4392,6 +4521,8 @@ impl Supervisor {
         if let Some(sender) = sender {
             item.extra.insert("sender".into(), sender);
         }
+        item.extra
+            .insert("steering".into(), delivered.steering.clone());
         self.db.with(|conn| {
             let tx=conn.unchecked_transaction()?;
             let conn=&tx;
@@ -4408,9 +4539,18 @@ impl Supervisor {
                 "UPDATE thread_pending_steers SET delivery='steer',turn_id=?1,updated_at=?2 WHERE thread_id=?3 AND id=?4",
                 params![active_turn_id, now, thread_id, pending.id],
             )?;
+            if keep_unconfirmed {
+                conn.execute("DELETE FROM kv WHERE key=?1", [steer::unconfirmed_key(&pending.id)])?;
+            }
             crate::interaction::bind_notification(conn, &pending.id, &active_turn_id)?;
             tx.commit()?;
             Ok(())
+        }).map_err(|error| {
+            if keep_unconfirmed {
+                anyhow::Error::new(crate::actor::Unconfirmed(IN_FLIGHT.into()))
+            } else {
+                error
+            }
         })?;
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
@@ -4422,7 +4562,7 @@ impl Supervisor {
                 "previousTurnId": pending.turn_id
             }),
         });
-        self.thread_action_detail(thread_id).await
+        Ok(delivered)
     }
 
     pub async fn interrupt(&self, thread_id: &str) -> Result<ThreadDetailDto> {
@@ -5096,6 +5236,7 @@ impl Supervisor {
                 }
             }
             handoff::copy_switch_entries(conn, detail, &new_id, &copied_turns, selected_turn_id.as_deref())?;
+            crate::interaction::template_prompt::copy_to_fork(conn, &detail.thread.id, &new_id, &copied_turns)?;
             tx.commit()?;
             Ok(())
         });
@@ -5202,7 +5343,7 @@ impl Supervisor {
             .get_kv(&harness_context_key(thread_id))
             .ok()
             .flatten()
-            .is_some_and(|delivered| delivered == session_id)
+            .is_some_and(|delivered| delivered == harness_context_marker(session_id))
     }
 
     pub async fn resume_thread(self: &Arc<Self>, id: &str) -> Result<ThreadDetailDto> {
@@ -5671,8 +5812,7 @@ impl Supervisor {
         } else {
             provider.as_str()
         });
-        let include_sources =
-            matches!(key, "codex" | "claude") && crate::interaction::launch_profile().is_none();
+        let include_sources = Self::offers_thread_sources(key);
         let models = match discovered {
             Ok(models) => models,
             Err(_)
@@ -5686,7 +5826,13 @@ impl Supervisor {
             }
             Err(error) => return Err(error),
         };
-        self.prepare_models(provider, agent_id, models, include_sources)
+        let models = self.prepare_models(provider, agent_id, models, include_sources)?;
+        if session_id.is_none() && crate::interaction::launch_profile().is_none() {
+            if let Err(error) = self.remember_models(key, cwd, &models) {
+                tracing::warn!(%error, agent = key, "could not remember a model list");
+            }
+        }
+        Ok(models)
     }
 
     fn prepare_models(
@@ -5849,7 +5995,17 @@ impl Supervisor {
             .await?;
         if catalog["models"].is_array() {
             let models = serde_json::from_value(catalog["models"].take())?;
-            catalog["models"] = json!(self.prepare_models(provider, agent_id, models, false)?);
+            let key = agent_id.unwrap_or(if provider == Provider::Acp {
+                "codex"
+            } else {
+                provider.as_str()
+            });
+            catalog["models"] = json!(self.prepare_models(
+                provider,
+                agent_id,
+                models,
+                Self::offers_thread_sources(key),
+            )?);
         }
         Ok(catalog)
     }
@@ -6128,9 +6284,13 @@ impl Supervisor {
         let thread = self.get_thread(creator)?;
         let root = thread.root_thread_id.clone().unwrap_or(thread.id.clone());
         let (root_detached, recent): (bool, i64) = self.db.with(|conn| {
+            // Started with --detach here, or by an agent of another device.
             let root_detached = conn
                 .query_row(
-                    "SELECT created_by_thread_id IS NOT NULL FROM threads WHERE id=?1",
+                    "SELECT created_by_thread_id IS NOT NULL OR EXISTS(SELECT 1 FROM kv
+                         WHERE key='peer:origin:'||?1 AND json_extract(value,'$.threadId') IS NOT NULL
+                           AND NOT EXISTS(SELECT 1 FROM kv l WHERE l.key='peer:lineage:'||?1))
+                     FROM threads WHERE id=?1",
                     [&root],
                     |row| row.get(0),
                 )
@@ -6138,14 +6298,24 @@ impl Supervisor {
                 .unwrap_or(false);
             let since = (chrono::Utc::now() - chrono::Duration::hours(1))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let recent = conn.query_row(
+            let recent: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM threads
                  WHERE created_by_thread_id IN (SELECT id FROM threads WHERE id=?1 OR root_thread_id=?1)
                    AND created_at >= ?2",
                 params![root, since],
                 |row| row.get(0),
             )?;
-            Ok((root_detached, recent))
+            // Detached threads on other devices count too.
+            conn.execute(
+                "DELETE FROM kv WHERE key GLOB 'peer:detached:*' AND value < ?1",
+                [&since],
+            )?;
+            let elsewhere: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM kv WHERE key GLOB ?1",
+                [format!("peer:detached:{root}:*")],
+                |row| row.get(0),
+            )?;
+            Ok((root_detached, recent + elsewhere))
         })?;
         ensure!(
             !root_detached,
@@ -6162,60 +6332,33 @@ impl Supervisor {
         Ok(())
     }
 
-    /// A one-line notice when peer mail is waiting, or None. Returns None unless the
-    /// CLI is configured, because without credentials the agent cannot act on it and
-    /// the line would be noise. Deliberately states that the mail is passive: an agent
-    /// nudged every turn about work it is reasonably deferring might otherwise
-    /// acknowledge messages just to silence the reminder, which loses them.
-    pub fn pending_mail_notice(&self, thread: &str) -> Option<String> {
-        self.pending_mail_notice_except(thread, &[])
+    /// Counts a detached thread about to be created on another device against
+    /// the same budget, or refuses it. A request that is repeated until it is
+    /// done names its `request` and counts once. Returns what it took, for
+    /// `return_remote_detach`.
+    pub fn take_remote_detach(
+        &self,
+        creator: &str,
+        request: Option<&str>,
+    ) -> Result<Option<String>> {
+        let root = self.get_thread(creator)?;
+        let root = root.root_thread_id.unwrap_or(root.id);
+        let request = request.map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+        let key = format!("peer:detached:{root}:{request}");
+        if self.db.get_kv(&key)?.is_some() {
+            return Ok(None);
+        }
+        self.ensure_detach_allowed(creator)?;
+        self.db.set_kv(&key, &now_rfc3339())?;
+        Ok(Some(key))
     }
 
-    /// `pending_mail_notice` for a turn whose prompt already carries the mail
-    /// `except` names (a wake report, a delivered question): it is not
-    /// announced a second time beside that prompt.
-    pub fn pending_mail_notice_except(&self, thread: &str, except: &[String]) -> Option<String> {
-        if self.interaction.context.read().ok()?.is_none() {
-            return None;
-        }
-        let count = self.inbox_unread_count_except(thread, except).ok()?;
-        if count == 0 {
-            return None;
-        }
-        // Name what is waiting. A bare count cannot tell an agent whether looking now
-        // is worth interrupting itself; "1 question: missing API key" can.
-        let digest = self
-            .inbox_unread_digest_except(thread, 5, except)
-            .unwrap_or_default();
-        let listed = digest
-            .iter()
-            .map(|(kind, subject)| format!("  - {kind}: {subject}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let more = count.saturating_sub(digest.len() as i64);
-        let tail = if more > 0 {
-            format!("\n  - ...and {more} more")
-        } else {
-            String::new()
-        };
-        let waiting_question = digest.iter().any(|(kind, _)| kind == "question");
-        let urgency = if waiting_question {
-            " One is a question, so a peer is waiting on you."
-        } else {
-            ""
-        };
-        // Mail from a plugin is not from a peer.
-        let noun = if digest.iter().any(|(kind, _)| kind == "plugin") {
-            "inbox message"
-        } else {
-            "peer message"
-        };
-        Some(format!(
-            "[remoteCodex: {count} unread {noun}{}.{urgency} Passive - handle at a natural \
-             checkpoint with `pockymoe inbox`, and acknowledge only what you have actually \
-             dealt with.\n{listed}{tail}]",
-            if count == 1 { "" } else { "s" }
-        ))
+    /// Gives back a slot of the budget whose thread was not created.
+    pub fn return_remote_detach(&self, taken: &str) -> Result<()> {
+        self.db.with(|conn| {
+            conn.execute("DELETE FROM kv WHERE key=?1", [taken])?;
+            Ok(())
+        })
     }
 
     /// Descendants of `root` that still hold a slot. Counting *unfinished* rather than
@@ -6224,16 +6367,10 @@ impl Supervisor {
     /// hundreds of threads in a burst - the exact runaway this bound exists to prevent.
     /// A finished turn returns a thread to `idle`, which still counts: the delegate
     /// stays addressable until someone closes it, and closing is what frees the slot.
+    /// Delegates on other devices hold slots of the same lineage.
     pub(crate) fn open_agent_threads(&self, root: &str) -> Result<i64> {
-        self.db.with(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM threads
-                 WHERE root_thread_id=?1 AND closed_at IS NULL
-                   AND COALESCE(status,'idle') NOT IN ('completed','failed','interrupted')",
-                params![root],
-                |row| row.get(0),
-            )?)
-        })
+        self.db
+            .with(|conn| crate::interaction::remote::open_slots(conn, root))
     }
 }
 

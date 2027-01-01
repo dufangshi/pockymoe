@@ -591,6 +591,75 @@ pub enum ExecutionState {
 #[error("Backend connection lost before completion was confirmed: {0}")]
 pub struct ExecutionUncertain(pub String);
 
+/// How a harness took a message into its running turn. None of them proves
+/// that the model read or followed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerMode {
+    /// Added to the running turn's input.
+    Injected,
+    /// Accepted for this turn, but held by the harness until an open approval
+    /// or question is answered (native Claude's `later` priority).
+    Deferred,
+    /// Woke the main agent, which was idle while its subagents worked (DSH).
+    Awakened,
+    /// A second prompt inside the same turn, which may end the work in
+    /// progress early (Antigravity).
+    ConcurrentPrompt,
+    /// A prompt for the same turn, whose foreground was idle while its
+    /// background tasks ran (Claude over ACP).
+    Continued,
+}
+
+/// What a harness reported about a message sent into its running turn.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerOutcome {
+    #[serde(rename = "outcome")]
+    pub mode: SteerMode,
+    /// The harness answered that it took the message. False: the message was
+    /// only written to it, and its protocol has no answer.
+    pub acknowledged: bool,
+    /// The turn ID the harness itself uses, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_turn_id: Option<String>,
+}
+
+impl SteerOutcome {
+    pub fn acknowledged(mode: SteerMode) -> Self {
+        Self {
+            mode,
+            acknowledged: true,
+            harness_turn_id: None,
+        }
+    }
+    pub fn written(mode: SteerMode) -> Self {
+        Self {
+            acknowledged: false,
+            ..Self::acknowledged(mode)
+        }
+    }
+}
+
+/// A request reached the harness, or may have, and no usable answer came back.
+/// Sending it again could deliver it twice. Every other `send_input` error
+/// means the message was not delivered.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Unconfirmed(pub String);
+
+/// What became of a collaboration notice put into a running turn
+/// (`AgentRuntime::insert_notice`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoticeInsertion {
+    /// The harness has it; the model reads it at its next request.
+    Inserted,
+    /// Certainly not delivered: it may be tried again or go another way.
+    Refused(String),
+    /// Written, but not confirmed. Sending it again could repeat it.
+    Uncertain(String),
+}
+
 /// Someone else answered first, or the turn that asked is over.
 pub const REQUEST_GONE: &str =
     "conflict: This request was already answered, or the turn that asked has ended.";
@@ -781,8 +850,28 @@ pub trait AgentRuntime: Send + Sync {
     async fn discard_session_store(&self, _session_id: &str) -> Result<()> {
         Ok(())
     }
-    async fn send_input(&self, _session_id: &str, _turn_id: &str, _prompt: &str) -> Result<()> {
+    /// Sends a message into the running turn `turn_id`, never into another
+    /// turn. An error is `Unconfirmed` when the harness may have taken it.
+    async fn send_input(
+        &self,
+        _session_id: &str,
+        _turn_id: &str,
+        _prompt: &str,
+    ) -> Result<SteerOutcome> {
         anyhow::bail!("steering is not supported by this harness");
+    }
+    /// Where a notice nobody asked for may join the running product turn now:
+    /// the value `insert_notice` takes, naming the turn for the harness. Steering
+    /// support is not enough: `Some` only for a harness version on which the
+    /// insertion was checked to cancel no tool, replace no foreground request,
+    /// wake no idle agent and leave open approvals alone
+    /// (docs/thread-interaction.md, "Notices a running parent gets").
+    async fn notice_slot(&self, _session_id: &str, _turn_id: &str) -> Option<String> {
+        None
+    }
+    /// Puts `text` into the turn `slot` names, and never into another turn.
+    async fn insert_notice(&self, _session_id: &str, _slot: &str, _text: &str) -> NoticeInsertion {
+        NoticeInsertion::Refused("this harness takes no notices during a turn".into())
     }
     /// Harness-owned goal commands that must run inside a tracked prompt turn.
     async fn stage_goal(&self, _session_id: &str, _goal: GoalState) -> Result<()> {

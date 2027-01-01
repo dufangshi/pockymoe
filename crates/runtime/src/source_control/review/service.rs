@@ -415,7 +415,7 @@ impl Supervisor {
             }
             "link" => {
                 let ReviewCaller::Owner = caller else {
-                    bail!("Agents link PRs with `pockymoe pr link`");
+                    bail!("Link the pull request from the Git panel");
                 };
                 let thread = input["threadId"].as_str().context("threadId required")?;
                 self.source_link(thread, &repo.pull_request_url(number), false)?;
@@ -423,7 +423,7 @@ impl Supervisor {
             }
             "workOn" => {
                 let ReviewCaller::Owner = caller else {
-                    bail!("Agents start PR worktrees with `pockymoe pr work-on`");
+                    bail!("Start the pull request worktree from the Git panel");
                 };
                 self.pull_request_work_on(repo, number, input).await
             }
@@ -562,7 +562,7 @@ impl Supervisor {
         }
     }
 
-    /// `pockymoe pr review …` for a thread: the PR belongs to the thread's
+    /// Review action for a thread: the PR belongs to the thread's
     /// repository or is linked to the thread, like every other `pr` command.
     pub async fn source_review_action(
         self: &Arc<Self>,
@@ -590,7 +590,7 @@ impl Supervisor {
             .context("Review action required")?;
         ensure!(
             !matches!(action, "link" | "workOn"),
-            "Use `pockymoe pr link` or `pockymoe pr work-on`"
+            "Link this pull request or open its worktree from the Git panel"
         );
         let caller = if input["agentCaller"] == true {
             ReviewCaller::Agent(thread)

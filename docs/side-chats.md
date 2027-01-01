@@ -102,7 +102,7 @@ nothing else was typed.
   ([harness lifecycle](harness-lifecycle.md)).
 
 The CLI has no command to start a side chat; `pockymoe transcript` and
-`pockymoe thread show` read one by its ID like any thread.
+`pockymoe thread status` read one by its ID like any thread.
 
 ## Verification
 

@@ -20,6 +20,9 @@ use uuid::Uuid;
 pub struct AgentOptions {
     pub name: Option<String>,
     pub role: Option<RoleTemplate>,
+    /// The device template the thread is created from; its preset prompt goes
+    /// to the harness with the first task, however that task is sent.
+    pub template: Option<super::TemplatePrompt>,
     pub run_mode: Option<String>,
     /// `Some(branch)` asks for an isolated git worktree; `Some(None)` names the
     /// branch after the agent.
@@ -32,6 +35,9 @@ pub struct AgentOptions {
     /// `thread create --detach`: the creating thread, recorded as
     /// `createdByThreadId`. The new thread has no parent and is its own root.
     pub detached_from: Option<String>,
+    /// The ID the new thread gets, for a caller that records it before the
+    /// thread exists (a thread batch). Must not belong to a thread already.
+    pub thread_id: Option<String>,
 }
 
 pub struct RoleTemplate {
@@ -313,7 +319,8 @@ pub(crate) fn is_descendant(conn: &Connection, ancestor: &str, id: &str) -> Resu
         match parent {
             Some(p) if p == ancestor => return Ok(true),
             Some(p) => current = p,
-            None => return Ok(false),
+            // Created for a thread on another device, or a delegate there.
+            None => return super::remote::descends(conn, ancestor, &current),
         }
     }
     Ok(false)
@@ -368,6 +375,10 @@ impl Supervisor {
 
     pub(crate) fn ensure_agent_name_free(&self, root: Option<&str>, name: &str) -> Result<()> {
         validate_name(name)?;
+        ensure!(
+            !super::remote::name_taken_elsewhere(name),
+            "conflict: an open thread in this lineage is already named `{name}`; address it by name, or close it first"
+        );
         let Some(root) = root else { return Ok(()) };
         let taken = if self
             .thread_host
@@ -385,7 +396,8 @@ impl Supervisor {
                 |_| Ok(()),
             )
             .optional()?
-            .is_some())
+            .is_some()
+                || super::remote::remote_names(c, root)?.iter().any(|n| n == name))
         })?
         };
         if taken
@@ -477,6 +489,9 @@ impl Supervisor {
             self.thread_host.get().is_none_or(|h| h.visible(id)),
             "thread not found"
         );
+        if let Some(remote) = self.remote_member_state(id)? {
+            return Ok(remote);
+        }
         let timers = self.interaction.timers();
         let (row, last, questions, stall, failures) = self.db.with(|c| {
             // One read transaction for all of it: a pending wake reads every
@@ -607,10 +622,23 @@ impl Supervisor {
         ))
     }
 
-    /// Blocks until the threads settle (all, or any), one blocks on approval, or the
-    /// timeout passes. Lets an orchestrator stay in its turn without polling.
+    /// `wait_threads_for` nobody in particular: states only.
     pub async fn wait_threads(
         &self,
+        ids: &[String],
+        any: bool,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.wait_threads_for(None, ids, any, timeout).await
+    }
+
+    /// Blocks until the threads settle (all, or any), one blocks on approval, or the
+    /// timeout passes. Lets an orchestrator stay in its turn without polling.
+    /// `caller` also gets what these threads asked and reported to it, so it
+    /// need not look in its inbox, and no wake or notice says the same again.
+    pub async fn wait_threads_for(
+        &self,
+        caller: Option<&str>,
         ids: &[String],
         any: bool,
         timeout: Duration,
@@ -622,6 +650,8 @@ impl Supervisor {
         let started = Instant::now();
         let deadline = started + timeout;
         let mut events = self.bus.subscribe();
+        // Dropped after the caller's mail was taken below.
+        let _waiting = caller.map(|caller| self.interaction.wait_on_threads(caller, ids));
         loop {
             let mut states = Vec::new();
             for id in ids {
@@ -636,7 +666,7 @@ impl Supervisor {
                 settled == ids.len()
             };
             if done || blocked || stalled || !pause(&mut events, deadline).await {
-                return Ok(json!({
+                let mut result = json!({
                     "done": done,
                     "allSettled": settled == ids.len(),
                     "blocked": blocked,
@@ -647,13 +677,22 @@ impl Supervisor {
                     "next": if stalled {
                         super::coordination::STALLED_NEXT
                     } else if blocked {
-                        "A delegate is blocked: answer its question (reply with --in-reply-to, or acknowledge it) or resolve its approval, then wait again."
+                        "A delegate is blocked: answer its question (`questions` has its text and `answerCommand`) or resolve its approval, then wait again."
                     } else if done {
                         "Read each settled thread's closingMessage; check artifacts before acting on them. Close delegates you no longer need with `pockymoe thread close NAME`."
                     } else {
                         "Still running. Wait again, or continue other work and check `pockymoe thread tree`."
                     },
-                }));
+                });
+                if let Some(caller) = caller {
+                    for (field, mail) in self
+                        .db
+                        .with(|c| super::waits::collect(c, caller, &states))?
+                    {
+                        result[field] = mail;
+                    }
+                }
+                return Ok(result);
             }
         }
     }
@@ -707,6 +746,39 @@ impl Supervisor {
             state["currentTask"] = self.current_task(root, &id)?;
             threads.push(state);
         }
+        // Delegates on other devices, each under its parent when that is here.
+        for mut remote in self.remote_tree(root, all)? {
+            // A delegate of a delegate can be back on this device.
+            if let Some(id) = remote["threadId"].as_str().map(str::to_owned) {
+                if let Ok(thread) = self.get_thread(&id) {
+                    let (depth, parent, device) = (
+                        remote["depth"].clone(),
+                        remote["parentThreadId"].clone(),
+                        remote["parentDeviceId"].clone(),
+                    );
+                    remote = self.member_state(&id).await?;
+                    if let Some(turn) = remote["lastTurn"].as_object_mut() {
+                        turn.remove("closingMessage");
+                    }
+                    remote["depth"] = depth;
+                    remote["parentThreadId"] = parent;
+                    remote["parentDeviceId"] = device;
+                    remote["worktreePath"] = json!(thread.worktree_path);
+                }
+            }
+            // Below its parent and the rows that already hang there.
+            let parent = threads
+                .iter()
+                .position(|t| t["threadId"] == remote["parentThreadId"]);
+            let at = parent.map_or(threads.len(), |parent| {
+                let depth = threads[parent]["depth"].as_i64();
+                threads[parent + 1..]
+                    .iter()
+                    .position(|t| t["depth"].as_i64() <= depth)
+                    .map_or(threads.len(), |below| parent + 1 + below)
+            });
+            threads.insert(at, remote);
+        }
         Ok(json!({"rootThreadId": root, "threads": threads, "tasks": tasks}))
     }
 
@@ -725,7 +797,8 @@ impl Supervisor {
     ) -> Result<Value> {
         let thread = self.get_thread(id)?;
         ensure!(
-            thread.parent_thread_id.is_some(),
+            thread.parent_thread_id.is_some()
+                || self.db.with(|c| super::remote::lineage(c, id))?.is_some(),
             "only agent-created threads can be closed"
         );
         if let Some(caller) = caller.filter(|c| *c != id) {

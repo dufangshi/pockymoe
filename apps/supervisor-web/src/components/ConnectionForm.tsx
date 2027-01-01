@@ -19,6 +19,7 @@ import {
   type ConnectionSummary,
   type DiscoveredModel,
 } from '../lib/connections';
+import { useConnectionTestText } from '../lib/connectionTest';
 import { ConnectionModelField } from './ConnectionModelField';
 import { ConnectionModels } from './ConnectionModels';
 import { useModelText } from '../lib/upstreamI18n';
@@ -159,6 +160,8 @@ export function ConnectionForm({
   >(null);
   const [modelFilter, setModelFilter] = useState('');
   const [preset, setPreset] = useState('');
+  const testText = useConnectionTestText();
+  const testHint = useId();
   const [busy, setBusy] = useState<'save' | 'test' | 'reload' | null>(null);
   const [error, setError] = useState('');
   const [conflict, setConflict] = useState(false);
@@ -315,11 +318,12 @@ export function ConnectionForm({
         text:
           result.ok === false
             ? translate('settings.connTestFailed')
-            : typeof result.latencyMs === 'number'
+            : (testText.passed(form.name.trim(), result) ??
+              (typeof result.latencyMs === 'number'
               ? translate('settings.connTestOkLatency', {
                   ms: result.latencyMs,
                 })
-              : translate('settings.connTestOk'),
+              : translate('settings.connTestOk'))),
       });
     } catch (e) {
       setTest({
@@ -327,7 +331,7 @@ export function ConnectionForm({
         text:
           e instanceof ApiError && [404, 405].includes(e.statusCode) && dirty
             ? translate('settings.connTestSaveFirst')
-            : connectionErrorMessage(e, translate('settings.connTestFailed')),
+            : testText.failed(e, translate('settings.connTestFailed')),
       });
     } finally {
       setBusy(null);
@@ -775,6 +779,7 @@ export function ConnectionForm({
           type="button"
           className="host-secondary-button inline-flex min-h-10 items-center gap-1.5 sm:min-h-9 rounded-lg border px-3 text-xs disabled:opacity-40"
           disabled={!!busy || !canDiscover || headers === null}
+          aria-describedby={!test && !plane ? testHint : undefined}
           onClick={() => void runTest()}
         >
           <FlaskConical size={14} />
@@ -793,6 +798,14 @@ export function ConnectionForm({
           ) : (
             <ErrorMark message={test.text} onRetry={() => void runTest()} />
           ))}
+        {!test && !plane && (
+          <span
+            id={testHint}
+            className="min-w-0 flex-1 basis-40 text-[11px] leading-4 text-[var(--theme-fg-muted)]"
+          >
+            {testText.cost}
+          </span>
+        )}
       </div>
       {error && conflict && saved && (
         // Saving again would fail again: the way out stays a visible button.

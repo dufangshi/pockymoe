@@ -1,6 +1,7 @@
 pub mod access;
 pub mod environments;
 pub mod org;
+pub mod preview;
 pub use environments::*;
 pub mod sandbox_provider;
 pub use sandbox_provider::*;

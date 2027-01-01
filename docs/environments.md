@@ -5,8 +5,8 @@ device (or on a Dokploy remote server) with its own Pockymoe Supervisor inside.
 It is a separate computer, not a place where this device's threads run: it has
 its own identity, its own harness sign-ins and its own workspaces, and it joins
 Relay as a device when it is given a device token. The device owner creates
-standalone sandboxes from Settings → Persistent sandboxes or with
-`pockymoe sandbox`; an org admin creates [org sandboxes](sandboxes.md) on a
+standalone sandboxes from Settings → Persistent sandboxes. An org admin creates
+[org sandboxes](sandboxes.md) on a
 provisioner. Both kinds share the Dokploy connection, the budget, the image, the
 privilege profiles and the Compose renderer described here.
 
@@ -64,7 +64,7 @@ device tokens and enrolment secrets.
 
 ## Standalone sandboxes
 
-**Create** (`POST /api/sandboxes`, `pockymoe sandbox create`) records a stopped
+**Create** (`POST /api/sandboxes`) records a stopped
 sandbox; with `start` it deploys at once. Every field is optional:
 
 | Field | Meaning |
@@ -103,10 +103,7 @@ sandbox stays running and keeps counting against the budget.
 
 **Who may manage them.** The HTTP routes need the device owner (a local
 session, or an owner browser over Relay); Treer hosts and managed agent
-credentials are refused. The CLI (`pockymoe sandbox …`) works from this
-computer's credential and from the owner's own threads; a thread that others
-can prompt (shares, guest turns, project-member workspaces), remote peers and a
-Supervisor that itself runs in a sandbox are refused, because a sandbox can
+credentials are refused. Only use trusted hosts because a sandbox can
 mount the owner's sign-ins and directories and enrol to any account.
 
 ## Privilege profiles
@@ -176,7 +173,7 @@ The `ssh` pick is the only way anything from `~/.ssh` reaches a sandbox.
 `GET /api/sandboxes/sign-ins` lists `id_ed25519`, `id_ecdsa` and `id_rsa`
 (with the fingerprint from the `.pub`; private key bodies are never read on the
 host), one option each, with the reason when one cannot be used.
-`keyPath` (or `pockymoe sandbox create --sign-in ssh:PATH`) names another key
+`keyPath` names another key
 directly in `~/.ssh`. The key must be a regular, single-link file owned by the
 device user, with no group or other permissions (`chmod 600`), at most 16 KiB,
 with its `.pub` beside it. The sandbox runs as UID 1000, so the device user must
@@ -254,8 +251,7 @@ sections: the friend's agents could read any that are added back.
    device database (`sandbox_friend_offers`, migration 38) and appears in
    responses as `friend: {userId, username, accountKeyId, state, deviceId,
    updatedAt}`, `state` `waiting`, `accepted` or `cancelled`. While it waits,
-   start and rebuild answer `409 sandbox_waiting_for_friend` (also
-   `pockymoe sandbox start`): a first boot without the friend's registration
+   start and rebuild answer `409 sandbox_waiting_for_friend`. A first boot without the friend's registration
    would make a local device that can never bind to them.
 2. The owner's browser creates the offer on the relay (`POST
    /relay/sandbox-offers` `{hostDeviceId, sandboxId, name, friendUserId, cpu,
@@ -299,7 +295,7 @@ sandbox can run here, local only. **Withdraw** on a waiting card (`POST
 /relay/sandbox-offers/{id}/cancel`, then the same host call) does the same from
 the owner's side; deleting a waiting sandbox withdraws its offer first. `GET
 /relay/sandbox-offers?deviceId=` lists the owner's offers of one host.
-Offering to a friend needs a signed-in browser; the CLI has no friend option.
+Offering to a friend needs a signed-in browser.
 
 ## Code
 
@@ -320,8 +316,7 @@ Offering to a friend needs a signed-in browser; the CLI has no friend option.
   `BudgetEditor`, `DokployStatusCard`, `OneClickConnectDialog`),
   `lib/environmentApi.ts`, `lib/sandboxSetupCommand.ts`, `lib/sandboxFriend.ts`
   (joining an account, offers, accepting).
-- CLI: `crates/cli/src/environments.rs` (`pockymoe sandbox`, aliases `env` and
-  `environment`); agent guide `skills/thread-interaction/guides/sandboxes.md`.
+- Archived CLI adapter: [environments.rs](../crates/cli/archive/environments.rs).
 
 The host process guardian that thread harnesses, terminals and automation
 commands run under is unrelated to sandboxes; it is now the hidden

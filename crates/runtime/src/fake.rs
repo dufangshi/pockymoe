@@ -17,9 +17,9 @@ use uuid::Uuid;
 
 use crate::acp::{adapter_for, NegotiatedCaps};
 use crate::actor::{
-    AgentRuntime, EventBus, GoalState, ImportSessionMeta, LoadedSession, ReleaseScope,
-    SessionLifecycle, SessionSettings, StartSessionInput, StartSessionResult, StartTurnInput,
-    TurnRunning,
+    AgentRuntime, EventBus, GoalState, ImportSessionMeta, LoadedSession, NoticeInsertion,
+    ReleaseScope, SessionLifecycle, SessionSettings, StartSessionInput, StartSessionResult,
+    StartTurnInput, SteerMode, SteerOutcome, TurnRunning, Unconfirmed,
 };
 use crate::auto_review;
 use crate::import_id::session_ids_match;
@@ -201,6 +201,14 @@ fn typed_prompt(prompt: &str) -> std::borrow::Cow<'_, str> {
         let rest = format!("{}{}", &prompt[..start], &prompt[end..]);
         return typed_prompt(&rest).into_owned().into();
     }
+    // So is a template's preset prompt.
+    if let Some(start) = prompt.find("[Pockymoe template instructions: ") {
+        const END: &str = "[End of template instructions]\n\n";
+        if let Some(end) = prompt[start..].find(END) {
+            let rest = format!("{}{}", &prompt[..start], &prompt[start + end + END.len()..]);
+            return typed_prompt(&rest).into_owned().into();
+        }
+    }
     let (command, rest) = match prompt.strip_prefix("/goal ") {
         Some(rest) => ("/goal ", rest),
         None => ("", prompt),
@@ -242,6 +250,8 @@ pub struct FakeRuntime {
     start_turn_failures: Mutex<Vec<String>>,
     /// Stand for a harness that reviews approvals itself.
     reviewing: Mutex<Reviewing>,
+    /// What becomes of a notice put into a running turn; `None`: none goes in.
+    notices: Mutex<Option<NoticeInsertion>>,
 }
 
 #[derive(Default)]
@@ -291,7 +301,14 @@ impl FakeRuntime {
             launch_profiles: Default::default(),
             start_turn_failures: Default::default(),
             reviewing: Default::default(),
+            notices: Default::default(),
         }
+    }
+
+    /// Stand for a harness that takes notices during a turn, with this outcome.
+    /// One it did not certainly refuse is in `model_prompts` of the session.
+    pub fn set_notices(&self, outcome: Option<NoticeInsertion>) {
+        *self.notices.lock().unwrap() = outcome;
     }
 
     /// Review approvals automatically with these models only.
@@ -894,7 +911,7 @@ impl AgentRuntime for FakeRuntime {
         let _active = ActiveGuard(&self.active, input.provider_session_id.clone());
         self.touch(&input.provider_session_id, true);
         record_prompt(&input.thread_id, &input.prompt);
-        if input.prompt == HOLD_PROMPT {
+        if input.prompt.ends_with(HOLD_PROMPT) {
             return self.controlled_turn(&input, &bus, cancel).await;
         }
 
@@ -986,9 +1003,45 @@ impl AgentRuntime for FakeRuntime {
         Ok(())
     }
 
-    async fn send_input(&self, session_id: &str, _turn_id: &str, prompt: &str) -> Result<()> {
+    async fn send_input(
+        &self,
+        session_id: &str,
+        _turn_id: &str,
+        prompt: &str,
+    ) -> Result<SteerOutcome> {
+        // A refusal before delivery, and an answer that never came after it.
+        if prompt.contains("fake:steer-refused") {
+            anyhow::bail!("conflict: the fake harness refused the message");
+        }
         record_prompt(session_id, prompt);
-        Ok(())
+        if prompt.contains("fake:steer-unconfirmed") {
+            return Err(Unconfirmed("the fake harness did not answer".into()).into());
+        }
+        Ok(if prompt.contains("fake:steer-deferred") {
+            SteerOutcome::written(SteerMode::Deferred)
+        } else {
+            SteerOutcome::acknowledged(SteerMode::Injected)
+        })
+    }
+
+    async fn notice_slot(&self, _session_id: &str, turn_id: &str) -> Option<String> {
+        self.notices
+            .lock()
+            .unwrap()
+            .is_some()
+            .then(|| turn_id.into())
+    }
+
+    async fn insert_notice(&self, session_id: &str, _slot: &str, text: &str) -> NoticeInsertion {
+        let outcome = self.notices.lock().unwrap().clone();
+        match outcome {
+            Some(NoticeInsertion::Refused(reason)) => NoticeInsertion::Refused(reason),
+            Some(taken) => {
+                record_prompt(session_id, text);
+                taken
+            }
+            None => NoticeInsertion::Refused("no notices".into()),
+        }
     }
 
     async fn pending_requests(&self, thread: &str) -> Vec<ThreadActionRequestDto> {

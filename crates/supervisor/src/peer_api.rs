@@ -3,6 +3,7 @@
 use crate::{
     auth::PeerCaller,
     http::{err, map_err, ApiErr},
+    remote_delegates::target,
 };
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use pockymoe_runtime::{
@@ -21,6 +22,18 @@ pub(crate) fn note_contact(state: &Supervisor, device: &str, thread: &str) -> an
     state.db.set_kv(
         &format!("{CONTACT}{device}:{thread}"),
         &chrono::Utc::now().to_rfc3339(),
+    )
+}
+
+/// Records which device and thread asked for a thread created here.
+pub(crate) fn note_origin(
+    state: &Supervisor,
+    thread: &str,
+    sender: &RemoteSender,
+) -> anyhow::Result<()> {
+    state.db.set_kv(
+        &format!("peer:origin:{thread}"),
+        &serde_json::to_string(sender)?,
     )
 }
 
@@ -111,28 +124,35 @@ pub(crate) async fn cli(
     })?;
     let operation = input["operation"].as_str().unwrap_or("").to_owned();
     let answer = operation == "send" && input["delivery"].as_str().unwrap_or("inbox") == "inbox";
-    ensure_peer_access(
-        &state,
-        &caller.device_id,
-        input["threadId"].as_str().filter(|_| answer),
-    )?;
-    if ![
-        "info",
-        "workspaces",
-        "list",
-        "status",
-        "show",
-        "transcript",
-        "backends",
-        "models",
-        "modes",
-        "capabilities",
-        "templates",
-        "createConfigured",
-        "create",
-        "send",
-    ]
-    .contains(&operation.as_str())
+    if !target::belongs(&state, &operation, &caller.device_id, &input) {
+        ensure_peer_access(
+            &state,
+            &caller.device_id,
+            input["threadId"].as_str().filter(|_| answer),
+        )?;
+    }
+    let delegation = target::handles(&operation);
+    if !delegation
+        && ![
+            "info",
+            "workspaces",
+            "list",
+            "status",
+            "show",
+            "transcript",
+            "agents",
+            "backends",
+            "models",
+            "modelCatalog",
+            "modes",
+            "capabilities",
+            "templates",
+            "createConfigured",
+            "createBatch",
+            "create",
+            "send",
+        ]
+        .contains(&operation.as_str())
     {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -151,6 +171,12 @@ pub(crate) async fn cli(
         thread_id: input["fromThreadId"].as_str().map(str::to_owned),
         project: None,
     };
+    if delegation {
+        return target::handle(&state, &operation, input, sender)
+            .await
+            .map(Json)
+            .map_err(map_err);
+    }
     match operation.as_str() {
         "info" => {
             let identity = crate::peer_link::relay_identity(&state);
@@ -182,21 +208,21 @@ pub(crate) async fn cli(
                 .map_err(map_err)?;
             let body = serde_json::from_value::<SendInput>(input.clone())
                 .map_err(|e| map_err(e.into()))?;
-            let mut receipt = state
-                .send_to_thread_from_peer(id, body, sender)
-                .map_err(map_err)?;
-            if receipt["delivery"] == "steer" {
-                let pending = receipt["pendingSteerId"].as_str().unwrap();
-                match state.steer_pending_prompt(id, pending).await {
-                    Ok(_) => receipt["delivery"] = json!("steered"),
-                    Err(error) => {
-                        receipt["delivery"] = json!("held");
-                        receipt["error"] = json!(error.to_string());
-                    }
-                }
+            let mut receipt = if input["ask"] == true {
+                state.ask_from_peer(id, body, sender.clone(), input["askExpiresAt"].as_str())
+            } else {
+                state.send_to_thread_from_peer(id, body, sender.clone())
             }
+            .map_err(map_err)?;
+            crate::remote_delegates::reply_arrived(&state, id, &input, &sender, &mut receipt)
+                .map_err(map_err)?;
+            state.settle_steer(id, &mut receipt).await;
             Ok(Json(receipt))
         }
+        "createBatch" => crate::thread_batch::from_peer(&state, input, sender)
+            .await
+            .map(Json)
+            .map_err(map_err),
         _ => {
             // A remote thread ID has no meaning in this device's lineage or defaults.
             let fields = input.as_object_mut().unwrap();
@@ -220,13 +246,7 @@ pub(crate) async fn cli(
                 .map_err(map_err)?;
             if creating {
                 if let Some(id) = result["threadId"].as_str() {
-                    state
-                        .db
-                        .set_kv(
-                            &format!("peer:origin:{id}"),
-                            &serde_json::to_string(&sender).map_err(|e| map_err(e.into()))?,
-                        )
-                        .map_err(map_err)?;
+                    note_origin(&state, id, &sender).map_err(map_err)?;
                 }
             }
             Ok(Json(result))
@@ -593,6 +613,28 @@ mod tests {
             .unwrap();
         assert!(saved.parent_thread_id.is_none());
         assert_eq!(saved.approval_mode, "yolo");
+    }
+
+    #[tokio::test]
+    async fn peer_cli_creates_a_batch_under_the_verified_device() {
+        let (_dir, state, router, workspace) = setup();
+        let input = json!({
+            "operation":"createBatch","clientRequestId":"team","workspaceId":workspace,"provider":"codex",
+            "model":"ios-e2e-stream","fromThreadId":"foreign-thread","fromDeviceId":"forged",
+            "members":[{"name":"r1","task":"one"},{"task":""}],
+        });
+        let (status, body) = request(&router, input.clone(), Some(caller("device-a"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        state.set_peer_access(true).unwrap();
+        let (status, body) = request(&router, input.clone(), Some(caller("device-a"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["createdCount"], 1);
+        assert_eq!(body["failed"][0]["index"], 2);
+        let id = body["members"][0]["threadId"].as_str().unwrap();
+        let origin = state.db.get_kv(&format!("peer:origin:{id}")).unwrap();
+        assert!(origin.unwrap().contains("\"deviceId\":\"device-a\""));
+        let (_, other) = request(&router, input, Some(caller("device-b"))).await;
+        assert_ne!(other["members"][0]["threadId"], id);
     }
 
     #[tokio::test]

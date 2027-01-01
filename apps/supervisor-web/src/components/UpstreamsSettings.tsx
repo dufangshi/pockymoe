@@ -96,6 +96,7 @@ function DeviceUpstreams({
           void store.reload();
           void harnessesRes.reload();
         }}
+        onRemoved={() => void harnessesRes.reload()}
       />
       <HarnessConnections
         apiRoot={apiRoot}

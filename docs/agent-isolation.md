@@ -98,10 +98,10 @@ Refusals are `403 forbidden` with a message naming the isolated workspace or
 device. Listings (`thread list`, `device workspaces`) leave out what the caller
 cannot reach.
 
-Persistent sandboxes (`pockymoe sandbox create`, see
+Persistent sandboxes (see
 [environments.md](environments.md)) enforce the same boundaries:
 
-- An extra directory mount (`--mount`) that overlaps an isolated workspace (or
+- An extra directory mount that overlaps an isolated workspace (or
   a parent directory containing one) is refused for threads outside that
   workspace.
 - Threads whose lineage contains a `guest` turn, or whose thread, ancestor, or

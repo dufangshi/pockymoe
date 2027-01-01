@@ -1,4 +1,3 @@
-pub(crate) const THREAD_CONTEXT: &str = "[remoteCodex: this conversation is a Pockymoe thread; `pockymoe thread self` shows its identity. Manage Git worktrees through `pockymoe worktree`, not direct git worktree add/remove/move/prune; read `pockymoe worktree --help` and `pockymoe guide worktrees`. Use returned paths as explicit tool cwd; creating a worktree does not change your current directory. Before you create or message threads, or show the user a local web app, read `pockymoe skill` (short: rules and an index); every command's `--help` has its flags and rules. Deliver finished visual files and their revisions with `pockymoe files publish PATH --show preview` (use `--show canvas` for design review); not source edits or intermediates. For interactive sites see `pockymoe guide preview` and use `preview show` after startup. To call a model API (OpenAI Chat Completions or Responses, Anthropic Messages) through the upstream connections the owner saved in Pockymoe, get a base URL and API key from `pockymoe model list` or `pockymoe model env` (`pockymoe guide models`); do not ask the user for a key. Never put credentials in prompts or output.]";
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -177,5 +176,10 @@ mod tests {
 
 /// Shared first-prompt context for ACP and native harness sessions.
 pub(crate) fn with_thread_context(prompt: &str) -> String {
-    format!("{THREAD_CONTEXT}\n\n{prompt}")
+    // Keep the session instructions in the skill itself. Skip its metadata
+    // and the reference section so a normal turn only needs a short preface.
+    let skill = pockymoe_protocol::THREAD_INTERACTION_SKILL;
+    let quick_start = skill.split_once("\n---\n").map_or(skill, |(_, body)| body);
+    let intro = quick_start.split("\n## ").next().unwrap_or_default().trim();
+    format!("[remoteCodex: {intro}]\n\n{prompt}")
 }

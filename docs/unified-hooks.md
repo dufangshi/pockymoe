@@ -16,7 +16,7 @@ never starts execution. Existing queue/inbox/task/wake rules remain in force.
 
 ## CLI examples
 
-Read `pockymoe skill` and use `thread self` / `POCKYMOE_THREAD_ID` for the
+Read `pockymoe skill` and use `thread status` / `POCKYMOE_THREAD_ID` for the
 Pockymoe thread ID. The following create schedules only when explicitly run.
 They require an existing local device connection and an open target thread.
 Use disposable threads/workspaces when experimenting.
@@ -105,10 +105,9 @@ cat > command-hook.json <<EOF_JSON
 }
 EOF_JSON
 pockymoe hooks create --file command-hook.json --request-id after-focused-build
-pockymoe command run --thread self --command-key focused-build --request-id build-1 \
-  --cwd . --timeout-seconds 120 -- cargo check -p pockymoe-runtime
-# Inspect the commandId returned above; output and exit status persist.
-pockymoe command show --thread self COMMAND_ID
+# Run through the authenticated HTTP endpoint POST /api/threads/{id}/commands
+# with {"commandKey":"focused-build","clientRequestId":"build-1","cwd":".","timeoutSeconds":120,"argv":["cargo","check","-p","pockymoe-runtime"]}.
+# Inspect the result with GET /api/threads/{id}/commands/{commandId}.
 
 # Time and precise completion events can execute scripts too; explicit shell is supported.
 pockymoe automation create --json '{
@@ -149,7 +148,7 @@ kills the owned process group; Windows uses taskkill /T /F (Windows execution is
 implemented but was not part of Linux validation).
 
 A command runs independently of the request that started it: a dropped connection
-only ends the wait, and `command show` (or retrying the same `clientRequestId`)
+only ends the wait, and `GET /api/threads/{id}/commands/{commandId}` (or retrying the same `clientRequestId`)
 returns the saved outcome. Every accepted command reaches a terminal state. A
 failure before spawn is `failed`; an executor error after spawn is `uncertain`.
 When the Host process guardian cannot prove a command's processes stopped, the

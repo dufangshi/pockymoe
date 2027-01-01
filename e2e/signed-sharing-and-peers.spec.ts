@@ -229,3 +229,42 @@ print(json.dumps(row))`, { id: d3.id });
     f.events.push(`peer certified=${sent.code} reset-cached=${warm.code} reset-cached-delivery=${warm.data?.delivery ?? 'none'} unpaired-caller=${unpairedCaller.code}`);
   } finally { await f.close(); }
 });
+
+test('bound devices sync a saved connection only when the owner enables management', async ({ browser }, info) => {
+  const f = await fixture(browser, info);
+  try {
+    const owner = await f.account('sync-owner');
+    const first = await f.device(owner, 1);
+    await f.bind(owner, first);
+    const second = await f.device(owner, 2);
+    await f.bind(owner, second);
+    const model = (device: Device, ...args: string[]) =>
+      f.cli(['--cli-config', device.cli, 'model', ...args]);
+    for (const device of [first, second]) {
+      expect((await f.cli(['--cli-config', device.cli, 'device', 'access', 'on'])).code).toBe(0);
+    }
+    const key = (await import('node:crypto')).randomBytes(24).toString('hex');
+    const created = await f.cli(['--cli-config', first.cli, 'model', 'create', '--name', 'Research',
+      '--protocol', 'openai_chat', '--base-url', 'https://example.invalid/v1', '--model', 'fixture',
+      '--api-key-env', 'FIXTURE_SECRET'], { FIXTURE_SECRET: key });
+    expect(created.code).toBe(0);
+    expect((await model(first, 'allow', 'Research')).code).toBe(0);
+    const push = () => model(first, 'sync', 'Research', '--to-device', second.id);
+    expect((await push()).code).not.toBe(0);
+    expect((await model(second, 'allow', '--manage')).code).toBe(0);
+    const copied = await push();
+    expect(copied.code).toBe(0);
+    expect(copied.data?.synced).toBe(true);
+    expect(copied.data?.connection?.callable).toBe(false);
+    const list = await model(second, 'list');
+    expect(list.code).toBe(0);
+    expect(list.output.includes('Research')).toBe(true);
+    expect((created.output + copied.output + list.output).includes(key)).toBe(false);
+    const reverse = await model(first, 'sync', 'Research', '--from-device', second.id);
+    expect(reverse.data?.upToDate).toBe(true);
+    expect((await model(second, 'deny', '--manage')).code).toBe(0);
+    expect((await push()).code).not.toBe(0);
+  } finally {
+    await f.close();
+  }
+});

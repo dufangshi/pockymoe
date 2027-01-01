@@ -23,7 +23,15 @@ pub(crate) fn require_command(state: &Supervisor, input: &Value) -> anyhow::Resu
     let operation = input["operation"].as_str().unwrap_or("");
     if matches!(
         operation,
-        "devices" | "peerAccess" | "peerTrust" | "fsList" | "fsGet" | "outbox" | "projectThreads"
+        "devices"
+            | "peerAccess"
+            | "peerTrust"
+            | "fsList"
+            | "fsGet"
+            | "outbox"
+            | "projectThreads"
+            | "templateSync"
+            | "modelSync"
     ) || input["deviceId"].as_str().is_some()
         || input["projectDeviceId"].as_str().is_some()
     {
@@ -40,6 +48,10 @@ pub(crate) fn require_command(state: &Supervisor, input: &Value) -> anyhow::Resu
             | "previewShow"
             | "previewStop"
             | "previewShare"
+            | "previewCreateLongTerm"
+            | "previewGrant"
+            | "previewPromote"
+            | "previewRebind"
     ) {
         require_feature(caps.previews, "previews")?;
     }
@@ -154,6 +166,9 @@ mod tests {
             ("POST", "/api/port-mappings/id/lease"),
             ("POST", "/api/port-mappings/id/check"),
             ("POST", "/api/port-mappings/id/share"),
+            ("POST", "/api/port-mappings/id/grant"),
+            ("POST", "/api/port-mappings/id/promote"),
+            ("POST", "/api/port-mappings/id/rebind"),
         ] {
             let (status, body) = request(&state, method, path, json!({}), true).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
@@ -166,12 +181,18 @@ mod tests {
             "fsList",
             "fsGet",
             "outbox",
+            "modelSync",
+            "templateSync",
             "previewCreate",
             "previewList",
             "previewCheck",
             "previewShow",
             "previewStop",
             "previewShare",
+            "previewCreateLongTerm",
+            "previewGrant",
+            "previewPromote",
+            "previewRebind",
             "deviceProjects",
             "projectList",
             "projectShow",
@@ -187,7 +208,17 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{operation}: {body}");
             assert_eq!(body["code"], FEATURE_DISABLED_CODE);
         }
-        for operation in ["list", "create", "show", "status", "send", "transcript"] {
+        for operation in [
+            "list",
+            "create",
+            "createBatch",
+            "agents",
+            "modelCatalog",
+            "show",
+            "status",
+            "send",
+            "transcript",
+        ] {
             let (status, body) = request(
                 &state,
                 "POST",

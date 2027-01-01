@@ -1,4 +1,5 @@
 //! The Agent SDK's stream-json protocol, without an SDK or Node intermediary.
+use crate::actor::Unconfirmed;
 use crate::upstreams::thread_sources;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -180,7 +181,8 @@ impl Process {
             stdin.flush().await
         })
         .await
-        .context("Claude stdin timeout")??;
+        .map_err(|_| Unconfirmed("Claude stdin timeout".into()))?
+        .map_err(|error| Unconfirmed(format!("Claude stdin write failed: {error}")))?;
         Ok(())
     }
     pub async fn request(&self, request: Value) -> Result<Value> {

@@ -3,25 +3,33 @@ mod agents;
 mod ask;
 pub(crate) mod control;
 pub(crate) mod coordination;
+mod digest;
 pub(crate) mod inbox;
 mod isolation;
 #[cfg(target_os = "linux")]
 mod memory;
+mod notice;
 mod peer;
+pub mod remote;
+pub mod remote_ask;
 mod tasks;
+pub(crate) mod template_prompt;
 mod transcript;
+mod waits;
 mod wakes;
 mod worker;
 pub use agents::{
     clamp_wait, create_worktree, create_worktree_from, list_roles, load_role, remove_worktree,
-    AgentOptions, RoleTemplate,
+    validate_name, AgentOptions, RoleTemplate,
 };
-pub(crate) use agents::{stage_role, take_role, validate_name};
+pub(crate) use agents::{stage_role, take_role};
 pub use ask::clamp_ask_wait;
 pub use coordination::CoordinationTimers;
+pub(crate) use digest::is_command;
 pub use inbox::MailFilter;
 pub use isolation::{AgentIsolation, AgentRequester};
 pub use peer::{display_name, ProjectOrigin, RemoteSender, PROJECT_MAIL_DAYS};
+pub use template_prompt::TemplatePrompt;
 pub use transcript::TranscriptQuery;
 pub(crate) use wakes::{forget_prompt_mail, recheck_prompt_mail, take_prompt_mail, PromptRecheck};
 
@@ -122,6 +130,8 @@ pub struct InteractionState {
     timers: std::sync::RwLock<CoordinationTimers>,
     /// Wakes the interaction worker (`Supervisor::notify_interaction`).
     wake: Arc<tokio::sync::Notify>,
+    /// Commands a thread is blocked in, which return its mail themselves.
+    waits: Arc<waits::Waits>,
     /// Replaces `worker::BASE_PASS`, so a test can tell an announced start
     /// from one the periodic pass made.
     #[cfg(test)]
@@ -608,26 +618,15 @@ impl Supervisor {
         };
         let encoded = match (&remote, ask) {
             (Some(sender), _) => serde_json::to_vec(&(&hashed, sender))?,
-            (None, true) => serde_json::to_vec(&(&hashed, "ask"))?,
-            (None, false) => serde_json::to_vec(&hashed)?,
+            (None, Some(_)) => serde_json::to_vec(&(&hashed, "ask"))?,
+            (None, None) => serde_json::to_vec(&hashed)?,
         };
         let fingerprint = hex::encode(Sha256::digest(encoded));
         let result = self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let retry_key = input.client_request_id.as_ref().map(|key| {
-                match &remote {
-                    Some(sender) => format!(
-                        "cli:request:{id}:{}:{}:{}:{key}",
-                        if sender.project.is_some() { "project" } else { "peer" },
-                        sender.device_id,
-                        sender.thread_id.as_deref().unwrap_or("local")
-                    ),
-                    None => format!(
-                        "cli:request:{id}:{}:{key}",
-                        input.from_thread_id.as_deref().unwrap_or("local")
-                    ),
-                }
-            });
+            let retry_key = input.client_request_id.as_deref().map(|key|
+                send_receipt_key(id, input.from_thread_id.as_deref(), remote.as_ref(), key)
+            );
             if let Some(key) = &retry_key {
                 if let Some(raw) = tx
                     .query_row("SELECT value FROM kv WHERE key=?1", [key], |r| {
@@ -659,14 +658,16 @@ impl Supervisor {
                         // A thread directs its own delegates: changing their
                         // work in progress needs no justification. Everyone
                         // else interrupts someone else's turn and says why.
-                        let own_delegate = remote.is_none()
-                            && input
+                        let own_delegate = match &remote {
+                            Some(sender) => remote::controlled_by(&tx, sender, id)?,
+                            None => input
                                 .from_thread_id
                                 .as_deref()
-                                .is_some_and(|from| agents::is_descendant(&tx, from, id).unwrap_or(false));
+                                .is_some_and(|from| agents::is_descendant(&tx, from, id).unwrap_or(false)),
+                        };
                         ensure!(
                             own_delegate || input.interrupt_reason.is_some(),
-                            "peer direct/steer to a thread that is not your delegate requires interruptReason (--interrupt-reason): explain why waiting for the next checkpoint would cause harm or wasted work; otherwise use inbox, or send the task with --after-turn"
+                            "peer direct/steer to a thread that is not your delegate requires interruptReason (--reason, or --interrupt-reason with --text): explain why waiting for the next checkpoint would cause harm or wasted work; otherwise use inbox, or queue the task with --task"
                         );
                     }
                     _ => {}
@@ -675,9 +676,15 @@ impl Supervisor {
             // A thread credential that keeps sending work to a delegate whose
             // turns all fail is stopped until it investigates (`retryFailed`).
             // After deduplication, so an accepted retry keeps its receipt.
-            if agent && !input.retry_failed && input.delivery != "inbox" && kind == "task" {
-                if let Some(from) = &input.from_thread_id {
-                    Supervisor::ensure_breaker_allows(&tx, from, id)?;
+            if !input.retry_failed && input.delivery != "inbox" && kind == "task" {
+                match (&remote, &input.from_thread_id) {
+                    (Some(sender), _) if remote::controlled_by(&tx, sender, id)? => {
+                        Supervisor::ensure_not_failing(&tx, id)?;
+                    }
+                    (None, Some(from)) if agent => {
+                        Supervisor::ensure_breaker_allows(&tx, from, id)?;
+                    }
+                    _ => {}
                 }
             }
             // Resolve only after deduplication, inside the acceptance transaction.
@@ -695,7 +702,7 @@ impl Supervisor {
                     && kind == "task"
                     && input.delivery == "queue"
                     && input.from_thread_id.is_some()),
-                "conflict: the thread is running a turn, so say when it should get this task. --now: it corrects, adds to or replaces what the thread is doing now, and is delivered into the running turn. --after-turn: it is separate work, and starts only after the whole current turn ends, which can be much later. Nothing was sent."
+                "conflict: the thread is running a turn, so say when it should get this task. --now: it corrects, adds to or replaces what the thread is doing now, and is delivered into the running turn. --task (--after-turn with --text): it is separate work, and starts only after the whole current turn ends, which can be much later. Nothing was sent."
             );
             let delivery = if input.delivery == "direct" {
                 match status.as_str() {
@@ -716,7 +723,7 @@ impl Supervisor {
                     thread.provider_session_id.as_deref().is_some_and(|session| {
                         runtime.session_negotiated_caps(thread.agent_id.as_deref(), session).turns.steer
                     }),
-                    "conflict: this thread's harness does not support steering, so it cannot take a message during a turn. Send it with --after-turn to run when the turn ends, or, for your own delegate on the wrong path, `thread stop` it and send again"
+                    "conflict: this thread's harness does not support steering, so it cannot take a message during a turn. Nothing was sent. Queue it with --task to run when the turn ends, or, for your own delegate on the wrong path, `thread stop` it and send again"
                 );
             }
             let mut receipt = json!({"threadId":id,"pendingSteerId":if delivery == "inbox" {None} else {Some(&pending_id)},"clientRequestId":input.client_request_id,"delivery":if delivery == "queue" {"queued"} else {delivery},"requestedDelivery":input.delivery,"acceptedAt":now,"messageId":pending_id,"kind":kind});
@@ -727,6 +734,19 @@ impl Supervisor {
                 // Queued is acceptance only; say plainly how far away reading is.
                 receipt["waitsForTurn"] = json!(active_turn);
                 receipt["note"] = json!("The thread is running. It reads this only after its whole current turn ends. If this changes what it is doing now, withdraw it with `thread unqueue` and send it again with --now.");
+            } else if delivery == "queue" && input.delivery == "direct" {
+                receipt["note"] = json!("The thread was idle, so there was no running turn to correct: this is queued as its next work.");
+            }
+            if delivery == "queue" {
+                // Work accepted earlier runs first; `paused` and `held` never do.
+                let ahead: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM thread_pending_steers WHERE thread_id=?1 AND delivery IN ('continuation','update-resume')",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if ahead > 0 {
+                    receipt["queuedAhead"] = json!(ahead);
+                }
             }
             if delivery == "inbox" {
                 let envelope = inbox::Envelope {
@@ -753,8 +773,33 @@ impl Supervisor {
                         &tx, id, &pending_id, input.from_thread_id.as_deref(), topic,
                     )?);
                 }
-                if let (true, None, Some(from)) = (ask, &remote, &input.from_thread_id) {
-                    let (delivery, note) = ask::register(&tx, id, from, &pending_id)?;
+                // A question's asker waits for the answer or its deadline.
+                if let Some(question) = &input.in_reply_to {
+                    let sender = ask::Answerer {
+                        thread: input.from_thread_id.as_deref(),
+                        elsewhere: remote.is_some() || plugin.is_some() || system,
+                    };
+                    match ask::reply_arrived(&tx, id, question, &pending_id, sender, &now)? {
+                        ask::ReplyOutcome::Late => {
+                            receipt["lateReply"] = json!(true);
+                            receipt["note"] = json!("The question had expired: the thread was told to decide by itself and went on. This reached its inbox as additional information and reopens nothing. If it must change course, send it a correction with --now.");
+                        }
+                        ask::ReplyOutcome::NotTheAskedThread => {
+                            receipt["note"] = json!("Stored in its inbox, but it does not answer the question: the thread waits for an answer from the parent it asked.");
+                        }
+                        ask::ReplyOutcome::Answered | ask::ReplyOutcome::Ordinary => {}
+                    }
+                }
+                if let (Some(deadline), Some(from)) = (ask, &input.from_thread_id) {
+                    let (delivery, note) = match &remote {
+                        // A thread ID alone proves nothing about another
+                        // device: it must be the delegate recorded for it.
+                        Some(sender) if !remote::is_member(&tx, sender)? => (
+                            "passive",
+                            Some("the recipient is not your ancestor, so the question waits in its inbox"),
+                        ),
+                        _ => ask::register(&tx, id, from, &pending_id, deadline)?,
+                    };
                     receipt["promptDelivery"] = json!(delivery);
                     if let Some(note) = note {
                         receipt["promptDeliveryNote"] = json!(note);
@@ -770,7 +815,12 @@ impl Supervisor {
                     &now,
                 )?;
                 // Lets the sender find and withdraw it while it waits.
-                if let (None, Some(from)) = (&remote, &input.from_thread_id) {
+                // A thread on another device is recorded as `DEVICE/THREAD`.
+                let from = match &remote {
+                    Some(sender) => sender.reply_to(),
+                    None => input.from_thread_id.clone(),
+                };
+                if let Some(from) = from {
                     tx.execute(
                         "INSERT OR REPLACE INTO kv(key,value) VALUES(?1,?2)",
                         params![control::sender_key(&pending_id), from],
@@ -788,7 +838,11 @@ impl Supervisor {
                         [format!("cli:prompt-origin:{pending_id}")])?;
                 }
                 // The first task from an ancestor carries the delegate contract.
-                if let (None, "task", Some(from)) = (&remote, kind, &input.from_thread_id) {
+                if let (Some(sender), "task") = (&remote, kind) {
+                    if remote::controlled_by(&tx, sender, id)? {
+                        remote::stage_contract(&tx, id, sender)?;
+                    }
+                } else if let ("task", Some(from)) = (kind, &input.from_thread_id) {
                     if agents::is_descendant(&tx, from, id)? {
                         coordination::stage_contract(
                             &tx,
@@ -796,6 +850,12 @@ impl Supervisor {
                             from,
                             thread.parent_thread_id.as_deref() == Some(from.as_str()),
                         )?;
+                    }
+                }
+                // Blocked in the command, the asker reads no prompt until it ends.
+                if let Some(question) = &input.in_reply_to {
+                    if ask::asking(&tx, id, question)?.is_some_and(|asked| asked.is_open(&now)) {
+                        receipt["askNote"] = json!("This does not end the wait of `pockymoe thread ask`, which only an inbox reply does. Send the answer with --in-reply-to and no delivery option.");
                     }
                 }
                 if delivery == "steer" {
@@ -865,6 +925,15 @@ impl Supervisor {
                 status[field] = member[field].clone();
             }
         }
+        // Its ancestors on other devices; the local fields above cannot name them.
+        if let Some(lineage) = self.remote_lineage(id)? {
+            if thread.parent_thread_id.is_none() {
+                status["remoteParent"] = json!({"deviceId":lineage.parent().map(|p| &p.device_id),
+                    "threadId":lineage.parent().map(|p| &p.thread_id),
+                    "deviceName":lineage.device_name,"name":lineage.parent_name});
+            }
+            status["remoteRoot"] = json!(lineage.root());
+        }
         Ok(status)
     }
 
@@ -898,11 +967,35 @@ pub(super) struct SendMode {
     consult_host: bool,
     /// Made with a thread credential, so the failure breaker applies.
     agent: bool,
-    /// A `thread ask` question: may be delivered promptly to an idle ancestor.
-    ask: bool,
+    /// A `thread ask` question and how long its asker waits: may be delivered
+    /// promptly to an ancestor.
+    ask: Option<ask::Deadline>,
     /// Sent by a built-in plugin on its own behalf (no sender thread): inbox
     /// mail records it as `fromPlugin`, a queued prompt counts as automation.
     plugin: Option<&'static str>,
+}
+
+/// The sender and recipient are part of a request's identity. Recovery
+/// must never infer delivery from another sender's receipt or similar text.
+pub fn send_receipt_key(
+    id: &str,
+    from: Option<&str>,
+    remote: Option<&RemoteSender>,
+    key: &str,
+) -> String {
+    match remote {
+        Some(sender) => format!(
+            "cli:request:{id}:{}:{}:{}:{key}",
+            if sender.project.is_some() {
+                "project"
+            } else {
+                "peer"
+            },
+            sender.device_id,
+            sender.thread_id.as_deref().unwrap_or("local")
+        ),
+        None => format!("cli:request:{id}:{}:{key}", from.unwrap_or("local")),
+    }
 }
 
 pub(crate) fn enqueue(

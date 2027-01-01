@@ -98,7 +98,8 @@ test('a real local connection saves without applying and Content Quality reuses 
   ).toBeVisible();
   await plugin.getByLabel('Reader background').fill('Keep me');
   const picker = plugin.getByLabel('Saved connection');
-  await expect(picker.locator('option', { hasText: name })).toHaveCount(1);
+  await selectControl(page, picker, { label: name });
+  await expect(picker).toHaveText(name);
   // Cancelling a dirty nested form asks first and keeps the plugin form intact.
   await plugin.getByRole('button', { name: 'Add connection' }).click();
   const nested = page.getByRole('dialog', { name: 'Add connection' });
@@ -117,7 +118,7 @@ test('a real local connection saves without applying and Content Quality reuses 
   await nested.getByLabel('Default model').fill('plugin-model');
   await nested.getByRole('button', { name: 'Save connection' }).click();
   await expect(nested).toBeHidden();
-  await expect(picker.locator('option:checked')).toHaveText(pluginName);
+  await expect(picker).toHaveText(pluginName);
   await expect(plugin.getByLabel('Default model')).toHaveValue('plugin-model');
   await expect(plugin.getByLabel('Reader background')).toHaveValue('Keep me');
   await expectInsideViewport(page, plugin);
@@ -128,9 +129,7 @@ test('a real local connection saves without applying and Content Quality reuses 
   await openSettings(page, 'Plugins');
   await page.getByRole('button', { name: 'Content Quality settings' }).click();
   const reopened = page.getByTestId('pluginSettingsDialog');
-  await expect(
-    reopened.getByLabel('Saved connection').locator('option:checked'),
-  ).toHaveText(pluginName);
+  await expect(reopened.getByLabel('Saved connection')).toHaveText(pluginName);
   await expect(reopened.getByLabel('Reader background')).toHaveValue('Keep me');
   await page.keyboard.press('Escape');
   await page.getByRole('tab', { name: 'Upstreams', exact: true }).click();

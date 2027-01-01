@@ -35,7 +35,7 @@ partial updates: clients should merge them or refresh the relevant HTTP state.
 | `thread.context.delivered` | `providerSessionId`; collaboration context delivered |
 | `runtime.usage.updated` | `turnId`, provider `usage`; normalized by the service |
 | `runtime.subscription.updated` | `provider`; the harness reported fresher account allowance |
-| `device.ports.changed` | `reason`; device notification with an empty `threadId` |
+| `device.ports.changed` | `reason`; device notification with an empty `threadId`, for the device owner only, also on a socket opened for one thread |
 
 The goal events and `thread.turn.failed` are declared compatibility values;
 current Rust producers use `thread.updated` for goal refreshes and

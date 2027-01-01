@@ -14,77 +14,29 @@ pub struct Connection {
     #[arg(long, global = true, env = "POCKYMOE_CLI_CONFIG")]
     pub cli_config: Option<PathBuf>,
 }
-#[derive(Args)]
-pub struct Body {
-    /// Deliver a task now: into the thread's running turn, or as a new turn when
-    /// it is idle. Use it when the task corrects, adds to or replaces what the
-    /// thread is doing. To a thread that is not your delegate it also needs
-    /// --interrupt-reason.
-    #[arg(long, conflicts_with_all = ["after_turn", "delivery"])]
-    pub now: bool,
-    /// Queue a task as separate work: it starts when the thread's whole current
-    /// turn has ended (and after anything queued before it).
-    #[arg(long, conflicts_with = "delivery")]
-    pub after_turn: bool,
-    /// Low-level form of the same choice: inbox is passive mail (default for
-    /// everything but tasks); queue = --after-turn; direct = --now; steer is
-    /// direct that fails unless the thread is running.
-    #[arg(long, value_parser=["inbox","direct","queue","steer"])]
-    pub delivery: Option<String>,
-    /// Completion notifications are passive inbox mail; they do not immediately wake or queue the caller.
-    #[arg(long, default_value="inbox", value_parser=["inbox"], requires="notify_on_complete")]
-    pub notify_delivery: String,
-    /// One-line summary, shown in `inbox list` and in the unread notice so the
-    /// receiver can triage without opening the message. Strongly recommended.
-    #[arg(long)]
-    pub subject: Option<String>,
-    /// What this message is for. `question` is the only kind that implies you are
-    /// waiting on a reply; the rest are informational.
-    #[arg(long, value_parser=["result","question","status","task"])]
-    pub kind: Option<String>,
-    /// Message id this answers, so the exchange correlates.
-    #[arg(long, value_name = "MESSAGE_ID")]
-    pub in_reply_to: Option<String>,
-    /// Why waiting for the next checkpoint would cause harm or wasted work.
-    /// Required with --now (direct/steer) unless the receiver is your own delegate.
-    #[arg(long)]
-    pub interrupt_reason: Option<String>,
-    /// Replace older full inbox status snapshots on this topic, from you only.
-    /// Never use for results, questions, replies or incremental patches.
-    #[arg(long)]
-    pub topic_key: Option<String>,
-    #[arg(long, conflicts_with = "text_file")]
-    pub text: Option<String>,
-    #[arg(long)]
-    pub text_file: Option<PathBuf>,
-    #[arg(long)]
-    pub notify_on_complete: bool,
-    #[arg(long)]
-    pub request_id: Option<String>,
-    /// Send a task to your delegate even though its last 3 or more turns failed.
-    /// Investigate first (`thread status`, `transcript`); without this the send is refused.
-    #[arg(long)]
-    pub retry_failed: bool,
+/// What keeps an application running behind an address that is kept. Shown with
+/// every command that can keep one.
+macro_rules! keep_running {
+    () => {
+        r#"Keeping the application running:
+  A long-term mapping keeps the address, not the application. Run the application
+  on its own, for example in a `tmux` server that does not belong to this thread or
+  the Supervisor. Where `tmux` is missing and you may install software, install it;
+  you can reattach after a disconnect. A `tmux` started inside the same cleanup
+  scope can still end with the thread or the Supervisor. To start again after a
+  reboot, use a service with automatic start (systemd or an equivalent).
+
+  When the service stops or another one takes the port, the mapping pauses: nothing
+  is forwarded. It resumes by itself only for the same running listener, or when
+  systemd confirms the restarted unit's main process. Otherwise look and confirm
+  with `pockymoe preview rebind`."#
+    };
 }
-impl Body {
-    fn text(&self) -> Result<Option<String>> {
-        Ok(if let Some(path) = &self.text_file {
-            Some(if path.as_os_str() == "-" {
-                let mut s = String::new();
-                std::io::stdin().take(262145).read_to_string(&mut s)?;
-                s
-            } else {
-                std::fs::read_to_string(path)?
-            })
-        } else {
-            self.text.clone()
-        })
-    }
-}
+
 #[derive(Subcommand)]
 pub enum PreviewCommand {
     /// Reserve a stable private preview address BEFORE starting an HTTP service.
-    #[command(after_long_help = r#"Rules:
+    #[command(after_long_help = concat!(r#"Rules:
   - Reserve the address BEFORE starting the HTTP service; bind the service to 127.0.0.1
     on this port (Vite: --strictPort).
   - Add only the returned hostname/origin to a framework allowlist, and only if the
@@ -95,8 +47,10 @@ pub enum PreviewCommand {
     returned origin.
   - `--embed` lets only the Pockymoe Web show the app in a frame, replacing the
     app's own X-Frame-Options/frame-ancestors. Ordinary previews do not need it.
+  - The mapping is temporary and private. It ends when its service does, or if none
+    starts within five minutes. `--persistent` keeps it, still private.
 
-More: pockymoe guide preview"#)]
+"#, keep_running!()))]
     Create {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
@@ -117,10 +71,29 @@ More: pockymoe guide preview"#)]
         /// Turn `--embed` off again: the app's own framing rules apply.
         #[arg(long)]
         no_embed: bool,
+        /// Keep the address until you stop it, also when the service or this thread
+        /// ends. Access stays private.
+        #[arg(long)]
+        persistent: bool,
     },
-    /// Show enabled mappings, exact allowlist hostnames and browser entry URLs.
+    /// Show mappings with their addresses, retention, state and guest access.
+    /// `activeCount` is how many can be used now (null: Relay not connected).
     List,
-    /// Issue an eight-hour guest URL for a running HTTP service, or revoke it.
+    /// Let guests open a running service without an account, or revoke that.
+    ///
+    /// Only when the user asked for it: guests reach every path, write operation
+    /// and WebSocket of the service. Without `--expires-in` the link has no end;
+    /// its mapping then becomes long-term. Repeating the same mode keeps the
+    /// guest address and ends open guest connections.
+    #[command(after_long_help = concat!(r#"Examples:
+  pockymoe preview share 4013 --mode public --expires-in 24h
+  pockymoe preview share 4013 --mode password --password-stdin < "$SECRET_FILE"
+  pockymoe preview share 4013 --mode private      # revoke at once, keep the mapping
+
+  Give guests `sharing.url`, never `openUrl`. When a dated link ends, a temporary
+  mapping is temporary again and a long-term one stays, private.
+
+"#, keep_running!()))]
     Share {
         /// Mapping ID or port. A thread may only share its own mapping.
         target: String,
@@ -130,6 +103,30 @@ More: pockymoe guide preview"#)]
         /// Read a passphrase from stdin, not command history (required for password mode).
         #[arg(long)]
         password_stdin: bool,
+        /// End guest access after this long: 30m, 24h, 7d (one minute to ten years).
+        /// Omitted: until revoked.
+        #[arg(long, value_parser = preview_lifetime)]
+        expires_in: Option<i64>,
+    },
+    /// Keep an existing mapping long-term: same ID, address and access.
+    ///
+    /// Does nothing when it already is. A thread can only keep its own mapping.
+    #[command(after_long_help = keep_running!())]
+    Promote {
+        /// Mapping ID or port.
+        target: String,
+    },
+    /// Show the service now on a paused mapping's port, then bind it with --confirm.
+    ///
+    /// Without `--confirm` nothing changes: the answer names the process that
+    /// listens, and the access (also public access) that returns with it. Check both,
+    /// then repeat the command with the returned `confirm` value.
+    Rebind {
+        /// Mapping ID or port.
+        target: String,
+        /// The `confirm` value from the first call. It fits only that service and access.
+        #[arg(long)]
+        confirm: Option<String>,
     },
     /// Probe local HTTP and optionally a known WebSocket/HMR endpoint.
     Check {
@@ -153,51 +150,250 @@ More: pockymoe guide preview"#)]
 
 #[derive(Args)]
 pub struct Discovery {
+    /// Target device ID or unique name.
     #[arg(long)]
     device: Option<String>,
+    /// Resolve models and plugin modes in this workspace on the target device.
     #[arg(long)]
     workspace: Option<String>,
     #[arg(long, default_value = "acp")]
     provider: String,
+    /// Harness ID from --view agents. Keep any acp: prefix.
     #[arg(long)]
     agent: Option<String>,
 }
 
 #[derive(Args)]
+pub struct TemplateName {
+    /// Template name on this device; not a thread name.
+    #[arg(value_name = "NAME", required_unless_present = "name_flag")]
+    name: Option<String>,
+    #[arg(
+        long = "name",
+        id = "name_flag",
+        value_name = "NAME",
+        hide = true,
+        conflicts_with = "name"
+    )]
+    name_flag: Option<String>,
+}
+
+impl TemplateName {
+    fn get(&self) -> Option<&String> {
+        self.name.as_ref().or(self.name_flag.as_ref())
+    }
+}
+
+#[derive(Args)]
 pub struct TemplateFields {
+    /// One line that helps people and agents pick the template; never sent to the thread.
     #[arg(long)]
-    name: String,
-    #[arg(long, default_value = "")]
-    description: String,
-    #[arg(long, default_value = "acp")]
-    provider: String,
+    description: Option<String>,
+    /// Instructions every thread from this template reads once, before its first task.
     #[arg(long)]
-    agent: String,
-    #[arg(long, default_value = "default")]
-    model: String,
+    prompt: Option<String>,
+    /// The same from a file; `-` reads standard input.
+    #[arg(long, conflicts_with = "prompt", value_name = "PATH")]
+    prompt_file: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    provider: Option<String>,
+    /// Model ID from `thread capabilities --agent ID`; `default` leaves it to the harness.
+    #[arg(long)]
+    model: Option<String>,
     #[arg(long)]
     reasoning_effort: Option<String>,
+    /// DSH run mode ID from `thread capabilities --agent deepseek`, including installed plugins'.
     #[arg(long)]
     run_mode: Option<String>,
 }
 
 impl TemplateFields {
-    fn value(&self) -> Value {
-        json!({"name":self.name, "description":self.description, "provider":self.provider,
-            "agentId":self.agent, "model":self.model, "reasoningEffort":self.reasoning_effort, "runMode":self.run_mode})
+    /// Only what was given, under the names the Supervisor stores.
+    fn changes(self) -> Result<Value> {
+        let mut changes = serde_json::Map::new();
+        for (flag, field, value) in [
+            ("description", "description", self.description),
+            (
+                "prompt",
+                "prompt",
+                read_text(self.prompt, self.prompt_file, 262_145)?,
+            ),
+            ("provider", "provider", self.provider),
+            ("model", "model", self.model),
+            ("reasoning-effort", "reasoningEffort", self.reasoning_effort),
+            ("run-mode", "runMode", self.run_mode),
+        ] {
+            let Some(value) = value else { continue };
+            // An empty substitution or file must not silently erase a setting.
+            ensure!(
+                !value.trim().is_empty(),
+                "--{flag} is empty; leave it out, or clear a saved one with `template update NAME --clear {flag}`"
+            );
+            changes.insert(field.into(), json!(value));
+        }
+        Ok(Value::Object(changes))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+pub enum TemplateClear {
+    Description,
+    Prompt,
+    Model,
+    ReasoningEffort,
+    RunMode,
+}
+
+impl TemplateClear {
+    fn field(self) -> &'static str {
+        match self {
+            Self::Description => "description",
+            Self::Prompt => "prompt",
+            Self::Model => "model",
+            Self::ReasoningEffort => "reasoningEffort",
+            Self::RunMode => "runMode",
+        }
     }
 }
 
 #[derive(Subcommand)]
 pub enum TemplateCommand {
+    /// Templates with their settings, preset prompt and revision. --device reads another device's.
     List,
-    Create(TemplateFields),
-    #[command(about = "Replace this device's named template; supply all settings again")]
-    Update(TemplateFields),
-    Delete {
+    /// Save a template on this device. `runnable: false` means it is saved, but this
+    /// device lacks something it names; `problems` says what.
+    #[command(after_long_help = r#"Example:
+  pockymoe thread template create 研究者 --agent codex --description 'Compare sources' \
+    --prompt-file instructions.md"#)]
+    Create {
+        #[command(flatten)]
+        name: TemplateName,
+        /// Harness from `thread capabilities --view agents`, for example codex, claude or deepseek.
         #[arg(long)]
-        name: String,
+        agent: String,
+        #[command(flatten)]
+        fields: TemplateFields,
     },
+    /// Change only the settings given here; threads already created are not affected.
+    #[command(after_long_help = r#"Examples:
+  pockymoe thread template update 研究者 --prompt-file instructions.md
+  pockymoe thread template update 研究者 --rename 资料研究 --clear reasoning-effort"#)]
+    Update {
+        #[command(flatten)]
+        name: TemplateName,
+        /// Give it another name; copies synced from it stay linked.
+        #[arg(long, value_name = "NEW_NAME")]
+        rename: Option<String>,
+        /// Another harness. Also give --model, --reasoning-effort or --run-mode if the old values do not apply.
+        #[arg(long)]
+        agent: Option<String>,
+        #[command(flatten)]
+        fields: TemplateFields,
+        /// Remove a setting, or return the model to the harness's default. Repeatable.
+        #[arg(long, value_name = "FIELD")]
+        clear: Vec<TemplateClear>,
+        /// Refuse if the template is no longer at this revision (from `template list`).
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Delete a template from this device; threads created from it are not affected.
+    Delete {
+        #[command(flatten)]
+        name: TemplateName,
+        /// Refuse if the template is no longer at this revision (from `template list`).
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Copy templates from another of your devices (--device) to this one.
+    #[command(after_long_help = r#"Rules:
+  - This is a one-time copy; later edits are not shared. Repeat it to bring a copy up to date.
+  - An unrelated template of the same name is kept; the copy is saved as NAME（DEVICE）.
+  - Edits made only here are kept. If both devices changed it, nothing is written: the
+    entry in `failed` lists the differences. Repeat with --resolve source or local.
+  - Models, plugins, connections and sign-ins are not copied. `runnable: false` with
+    `problems` marks a copy this device cannot run yet.
+
+Example:
+  pockymoe thread template sync 研究者 --device 工作站"#)]
+    Sync {
+        /// Template names on the other device.
+        #[arg(value_name = "NAME", required_unless_present = "all")]
+        names: Vec<String>,
+        /// Every template of that device.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        /// Take the other device's version, or keep this one's, where both or this one changed.
+        #[arg(long, value_parser = ["source", "local"])]
+        resolve: Option<String>,
+    },
+}
+
+impl TemplateCommand {
+    pub(crate) fn input(self, device: Option<String>) -> Result<Value> {
+        ensure!(
+            device.is_none() || matches!(self, Self::List | Self::Sync { .. }),
+            "--device reads another device's templates (list, sync); create, update and delete run on the device itself"
+        );
+        Ok(match self {
+            Self::List => {
+                let mut input = json!({"operation":"templates"});
+                if let Some(device) = device {
+                    input["deviceId"] = json!(device);
+                }
+                input
+            }
+            Self::Create {
+                name,
+                agent,
+                fields,
+            } => {
+                let mut template = fields.changes()?;
+                template["name"] = json!(name.get());
+                template["agentId"] = json!(agent);
+                json!({"operation":"templateCreate","template":template})
+            }
+            Self::Update {
+                name,
+                rename,
+                agent,
+                fields,
+                clear,
+                revision,
+            } => {
+                let mut changes = fields.changes()?;
+                for (field, value) in [("name", rename), ("agentId", agent)] {
+                    if let Some(value) = value {
+                        changes[field] = json!(value);
+                    }
+                }
+                for field in clear.into_iter().map(TemplateClear::field) {
+                    ensure!(
+                        changes.get(field).is_none_or(Value::is_null),
+                        "{field} is both set and cleared"
+                    );
+                    changes[field] = Value::Null;
+                }
+                ensure!(
+                    changes
+                        .as_object()
+                        .is_some_and(|changes| !changes.is_empty()),
+                    "nothing to change; name at least one setting"
+                );
+                json!({"operation":"templateUpdate","name":name.get(),"revision":revision,"changes":changes})
+            }
+            Self::Delete { name, revision } => {
+                json!({"operation":"templateDelete","name":name.get(),"revision":revision})
+            }
+            Self::Sync {
+                names,
+                all,
+                resolve,
+            } => {
+                let device = device.context("name the device to copy from with --device")?;
+                json!({"operation":"templateSync","sourceDeviceId":device,"names":names,"all":all,"resolve":resolve})
+            }
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -211,7 +407,7 @@ pub enum ThreadCommand {
         #[arg(long)]
         drop_queued: bool,
     },
-    /// Switch an idle thread's harness, preserving portable conversation history.
+    /// Switch an idle thread's harness using owner credentials. Preserves portable conversation history.
     Switch {
         id: String,
         /// `codex` ↔ `acp:codex` (or Claude) keeps the session; another agent hands off history.
@@ -230,18 +426,21 @@ pub enum ThreadCommand {
     /// Current Pockymoe thread identity and status.
     #[command(name = "self")]
     SelfInfo,
-    /// Threads a person started, with a count of the agent threads under each.
-    /// With --workspace, also agent threads working there for a conversation
-    /// started in another workspace.
+    /// List conversations, or your direct delegates with --children.
     List {
+        /// Your direct Pockymoe children across devices, with titles, IDs and state.
+        #[arg(long, conflicts_with_all = ["device", "workspace", "group"])]
+        children: bool,
         /// Relay device ID or unique device name; defaults to this device.
         #[arg(long)]
         device: Option<String>,
+        /// Include threads working in this workspace even if their root is elsewhere.
         #[arg(long)]
         workspace: Option<String>,
-        #[arg(long, default_value_t = 20)]
-        limit: u32,
-        /// Include agent-created threads flat, instead of only lineage roots.
+        /// Maximum results. Defaults to 20 conversations or all direct children.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Include closed children with --children. Otherwise list every thread flat.
         #[arg(long)]
         all: bool,
         /// List the descendants of one root instead of the roots themselves.
@@ -253,7 +452,9 @@ pub enum ThreadCommand {
         #[arg(long)]
         device: Option<String>,
     },
+    /// Inspect a thread, or show your own identity when ID is omitted.
     Status {
+        #[arg(default_value = "self")]
         id: String,
         #[arg(long)]
         device: Option<String>,
@@ -265,6 +466,7 @@ pub enum ThreadCommand {
         #[arg(long)]
         stop_preview_servers: bool,
     },
+    /// Inspect the provider backends registered on this device.
     Backends {
         #[arg(long)]
         device: Option<String>,
@@ -275,93 +477,40 @@ pub enum ThreadCommand {
     )]
     Modes(Discovery),
     #[command(
-        about = "Discover models, reasoning efforts, input modalities, run modes and harness controls"
+        about = "Discover harnesses, models, reasoning levels and plugin modes",
+        after_long_help = "Use --view agents to list harness IDs. Then select one with --agent ID.\n  pockymoe thread capabilities --agent deepseek --view modes\nUse available mode IDs exactly as listed. For model sources, see pockymoe model list --help.\nOmit --view to inspect capabilities of one harness (default Codex)."
     )]
-    Capabilities(Discovery),
+    Capabilities {
+        #[command(flatten)]
+        query: Discovery,
+        /// List available agents, model choices or live run modes. Omit for full capabilities.
+        #[arg(long, value_parser = ["agents", "models", "modes"])]
+        view: Option<String>,
+    },
     #[command(
-        visible_alias = "templates",
-        about = "List device templates or manage them locally for thread create --template"
+        alias = "templates",
+        about = "List device templates, or edit and sync them, for thread create --template"
     )]
     Template {
+        /// Another of your devices: the one to list, or to copy from with `sync`.
         #[arg(long, global = true)]
         device: Option<String>,
         #[command(subcommand)]
         command: Option<TemplateCommand>,
     },
-    #[command(after_long_help = r#"Rules:
-  - Label the initial prompt with --kind and --subject. It defaults to queue delivery, so
-    the new thread starts working; --delivery inbox makes it passive.
-  - Give delegates a --name, wait with `thread wait NAME`, and `thread close NAME` once
-    collected. Limits: depth 3 and 20 open threads per root; do not retry a refusal.
-  - Look up named templates first with `thread templates`. Use --template NAME for each
-    matching delegate, with a separate --name. New CLI threads use full access.
-  - Otherwise the model defaults to `default`, not yours. Discover modes and models with
-    `thread capabilities --agent ID`. A failed --run-mode never sends the prompt.
-  - --worktree branches from COMMITTED HEAD; commit what the delegate builds on first.
-  - If sending fails after creation, reuse the returned thread ID instead of creating again.
-  - --detach starts an independent thread: no parent, outside your tree and limits, and
-    you cannot stop or close it. 10 per lineage per hour; no --name.
-
-More: pockymoe guide delegate"#)]
-    Create {
-        /// Other device; requires --workspace and creates no local lineage.
-        #[arg(long)]
-        device: Option<String>,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long, default_value = "acp")]
-        provider: String,
-        /// Harness: `codex` (default) and `claude` run natively; `acp:codex` and
-        /// `acp:claude` use their ACP adapters; other ACP agents by id (`opencode`, `gemini`, …).
-        #[arg(long)]
-        agent: Option<String>,
-        #[arg(long, default_value = "default")]
-        model: String,
-        #[arg(long)]
-        reasoning_effort: Option<String>,
-        #[arg(long, help = "DSH run mode ID from thread modes --agent deepseek")]
-        run_mode: Option<String>,
-        #[arg(long, conflicts_with_all = ["agent", "model", "provider", "reasoning_effort", "run_mode", "role"], help = "Named template on the target device (not the thread name)")]
-        template: Option<String>,
-        /// Address for this delegate, unique among open threads in your lineage
-        /// (`reviewer`). Every command that takes a thread id accepts it.
-        #[arg(long)]
-        name: Option<String>,
-        /// Start from `.pockymoe/agents/ROLE.md` (workspace, then home): its
-        /// model/effort/agent become defaults and its body prefixes the first prompt.
-        #[arg(long)]
-        role: Option<String>,
-        /// Work in an isolated git worktree (sibling `REPO.worktrees/NAME`, branch
-        /// `agent/NAME`) checked out from HEAD. Merge its branch when done.
-        #[arg(long)]
-        worktree: bool,
-        /// Branch for --worktree; an existing branch is checked out as is.
-        #[arg(long, value_name = "BRANCH")]
-        worktree_branch: Option<String>,
-        /// Start an independent thread instead of a delegate: it has no parent,
-        /// is not in your tree or limits, and you have no control over it. It
-        /// records you as its creator.
-        #[arg(long, conflicts_with_all = ["name", "device"])]
-        detach: bool,
-        #[command(flatten)]
-        body: Body,
-    },
-    /// Block until the threads settle (finish, fail, or go idle), one blocks on an
-    /// approval or a question, one stalls, or the timeout passes. Returns each one's
-    /// outcome and closing message.
+    /// Create a delegate, a team or a batch of assigned tasks.
+    Create(Box<crate::thread_create::CreateArgs>),
+    /// Wait for outcomes, blockers or a timeout.
     #[command(after_long_help = r#"Rules:
   - Block here when you will act on the result; your shell may return early, so keep
     waiting on the same command.
-  - With nothing else to do for a long time, use --wake and end your turn saying what you
-    wait for: exactly one turn is queued on you when they settle. Unread inbox mail has a separate 10-minute idle reminder.
+  - --wake returns immediately. Handle questions or results in the response.
+    When registered, a one-time report will reach your current turn if supported
+    or a later turn. You can end your turn while waiting.
   - `blocked: true` means a delegate waits on an approval or your answer (`waitingOn`).
   - `stalled: true` means a delegate's queued work keeps failing to start (`outcome.error`):
     fix the harness, `thread stop NAME --clear-queue --reason ...`, or recreate it.
-  - Settled is not success: check `outcome` and the evidence in each closing message.
-
-More: pockymoe guide delegate"#)]
+  - Settled is not success: check `outcome` and the evidence in each closing message."#)]
     Wait {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
@@ -371,8 +520,7 @@ More: pockymoe guide delegate"#)]
         /// Seconds to wait (max 1800). Keep it below your shell tool's own timeout.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
-        /// Do not block: queue one turn on yourself when they all settle, so you can
-        /// end your turn now.
+        /// Return a ready report now or register a one-time notification.
         #[arg(long, conflicts_with_all = ["any", "timeout"])]
         wake: bool,
     },
@@ -396,8 +544,7 @@ More: pockymoe guide delegate"#)]
         #[arg(long)]
         all: bool,
     },
-    /// Close a finished delegate: frees its slot under the 20-thread cap and its
-    /// name. History stays readable; prompting it again reopens it.
+    /// Release a finished delegate's name and slot, keeping its history.
     Close {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
@@ -409,19 +556,15 @@ More: pockymoe guide delegate"#)]
         #[arg(long)]
         stop_preview_servers: bool,
     },
-    /// Stop what a delegate is doing now. For when it is on the wrong path and
-    /// steering is not enough; its history stays, and it runs again on its next
-    /// message.
+    /// Stop a delegate's current work. Queued work can still run.
     #[command(after_help = r#"You may stop only threads under you in your lineage.
 A stop is followed by whatever still waits in the delegate's queue, in order.
 To replace its work: stop it with --clear-queue, then send the new instructions:
   pockymoe thread stop NAME --clear-queue --reason "building against the wrong branch"
-  pockymoe thread send NAME --now --kind task --subject "..." --text "..."
+  pockymoe thread send NAME --task "New instructions"
 --clear-queue removes only the messages you sent; the owner's and other senders'
 stay, and the receipt says how many remain. To redirect without stopping, use
-`thread send --now`.
-
-More: pockymoe guide messaging"#)]
+`thread send --now`."#)]
     Stop {
         id: String,
         /// What is wrong with what it is doing. Required from a thread.
@@ -446,78 +589,10 @@ More: pockymoe guide messaging"#)]
     },
     /// Role templates available to `thread create --role`.
     Roles,
-    /// Ask a thread (usually `parent`) a question and wait for its answer: mails a
-    /// `question`, then blocks until a reply `--in-reply-to` it arrives and prints it.
-    #[command(
-        after_long_help = r#"Use it when you are blocked and guessing would waste work:
-  pockymoe thread ask parent --subject 'Which staging key?' \
-    --text 'The task names two keys; which one may I use for the smoke test?'
-The answer comes back in `reply` (marked read; `inbox ack` it once handled).
-An idle ancestor gets the question as a turn right away; a busy one at its next
-idle moment. An ancestor that registered a wake on you hears it in that wake, with
-the question quoted (`promptDelivery: wake`). Other recipients read it
-from their inbox. One unanswered prompt question per recipient at a time: a
-second ask while the first is open waits in the inbox (`promptDelivery: passive`).
-
-On timeout (`answered: false`) the question stays open. Wait again with
-  pockymoe inbox wait --in-reply-to QUESTION_ID
-or rerun the same ask with the same --request-id; do not ask again.
-
-More: pockymoe guide messaging"#
-    )]
-    Ask {
-        /// Thread id or name (`parent`, `root`), or DEVICE/THREAD_UUID.
-        id: String,
-        /// One line naming what you need.
-        #[arg(long)]
-        subject: String,
-        /// The question: what you tried, the options and what you need decided.
-        #[arg(
-            long,
-            conflicts_with = "text_file",
-            required_unless_present = "text_file"
-        )]
-        text: Option<String>,
-        /// Read the question from a file (`-` for stdin).
-        #[arg(long)]
-        text_file: Option<PathBuf>,
-        /// Seconds to wait for the answer (default 600, max 1800).
-        #[arg(long, default_value_t = 600)]
-        timeout: u64,
-        /// Makes a rerun ask the same question and resume waiting for it.
-        #[arg(long)]
-        request_id: Option<String>,
-    },
-    /// Mail a thread (results, questions, status) or give it a task.
-    #[command(
-        after_long_help = r#"A task (--kind task) needs a timing when the receiver is running:
-  --now          it corrects, adds to or replaces what the thread is doing NOW.
-                 Delivered into the running turn (a new turn if the thread is idle).
-  --after-turn   it is separate work. It starts after the thread's whole current
-                 turn ends, which can be much later.
-With neither, a task to an idle thread just starts; to a running thread it is
-refused and nothing is sent, so a correction never waits behind the work it corrects.
-To a thread that is not your delegate, --now also needs --interrupt-reason.
-
-Everything else is passive mail (the default): results, progress, questions,
-acknowledgements. Do not use --now because a result is important.
-Always pass --kind and --subject; use --in-reply-to when answering.
-Read the whole JSON receipt: `queued` is acceptance (with `note` when the thread is
-busy), `steered` means it reached the running turn, `held` needs inspection rather
-than retries. Use --request-id for a send you may retry.
-
-More: pockymoe guide messaging"#
-    )]
-    Send {
-        id: String,
-        #[arg(long)]
-        device: Option<String>,
-        /// Copy a local file or zip a directory to the remote thread. Repeatable, up to 20.
-        #[arg(long, value_name = "PATH")]
-        attach: Vec<PathBuf>,
-        #[command(flatten)]
-        body: Body,
-    },
+    /// Ask a thread (usually `parent`) a question and wait for its answer.
+    Ask(crate::send::AskArgs),
+    /// Inform a thread, queue it a task, or correct what it is doing now.
+    Send(crate::send::SendArgs),
 }
 #[derive(Args)]
 pub struct Transcript {
@@ -565,42 +640,24 @@ pub enum DeviceCommand {
     Workspaces { device: String },
     /// Projects this device is attached to, from its own verified records.
     /// A thread sees only those covering its own workspace.
-    #[command(
-        after_long_help = r#"Read-only; attaching and members are managed in the Web.
-More: pockymoe guide devices"#
-    )]
+    #[command(after_long_help = r#"Read-only; attaching and members are managed in the Web."#)]
     Projects,
 }
 
-#[derive(Subcommand)]
-pub enum FsCommand {
-    /// List one directory in a remote workspace.
-    Ls {
-        device: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(default_value = ".")]
-        path: String,
-    },
-    /// Download a remote workspace file and verify its hash.
-    Get {
-        device: String,
-        #[arg(long)]
-        workspace: String,
-        path: String,
-        /// Local destination; defaults to the caller's .temp downloads directory.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-}
-
 #[derive(Debug, PartialEq)]
-struct ThreadTarget {
-    thread_id: String,
-    device_id: Option<String>,
+pub(crate) struct ThreadTarget {
+    pub(crate) thread_id: String,
+    pub(crate) device_id: Option<String>,
 }
 impl ThreadTarget {
-    fn apply(&self, input: &mut Value) {
+    /// The form `wait` takes in its list of threads.
+    fn qualified(self) -> String {
+        match self.device_id {
+            Some(device) => format!("{device}/{}", self.thread_id),
+            None => self.thread_id,
+        }
+    }
+    pub(crate) fn apply(&self, input: &mut Value) {
         input["threadId"] = json!(self.thread_id);
         if let Some(device) = &self.device_id {
             input["deviceId"] = json!(device);
@@ -615,7 +672,7 @@ fn thread_url(value: &str) -> bool {
 /// `project:DEVICE/THREAD`: a thread on another person's device in a
 /// project (docs/orgs-and-projects.md, "Project messaging"). Only `thread
 /// send` takes it.
-fn project_target(value: &str) -> Result<Option<(String, String)>> {
+pub(crate) fn project_target(value: &str) -> Result<Option<(String, String)>> {
     let Some(rest) = value.strip_prefix("project:") else {
         return Ok(None);
     };
@@ -733,6 +790,42 @@ pub struct Client {
     pub from: Option<String>,
     http: reqwest::Client,
 }
+// The lineage query already applies visibility rules and follows remote
+// delegates. Keep only the immediate children and omit task and mail details.
+fn direct_children(tree: &Value, parent: &str, limit: Option<u32>) -> Result<Value> {
+    let rows = tree["threads"].as_array().context("Missing thread tree")?;
+    let mut children = Vec::new();
+    for row in rows {
+        if row["parentThreadId"] != parent || row["threadId"].is_null() {
+            continue;
+        }
+        let mut child = json!({
+            "threadId":row["threadId"], "name":row["name"], "state":row["state"],
+            "title":row["title"].as_str().filter(|s|!s.trim().is_empty()).or_else(||row["name"].as_str()),
+        });
+        for field in ["agentId", "deviceId", "deviceName", "lastConfirmedAt"] {
+            if !row[field].is_null() {
+                child[field] = row[field].clone();
+            }
+        }
+        children.push(child);
+    }
+    let total = children.len();
+    if let Some(limit) = limit {
+        children.truncate(limit as usize);
+    }
+    let mut result = json!({
+        "parentThreadId":parent, "threads":children, "total":total, "truncated":children.len()<total,
+    });
+    // An offline root can only return the part of the tree known locally.
+    // Keep this distinct from applying the caller's own --limit.
+    if tree["partial"] == true {
+        result["partial"] = json!(true);
+        result["error"] = tree["error"].clone();
+    }
+    Ok(result)
+}
+
 impl Client {
     pub fn new(c: Connection) -> Result<Self> {
         let path = match c.cli_config {
@@ -784,6 +877,19 @@ impl Client {
                 .build()?,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn for_test(url: String, from: &str) -> Self {
+        Self {
+            url,
+            token: "test-token".into(),
+            from: Some(from.into()),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        }
+    }
     pub(crate) async fn request(&self, input: Value) -> Result<Value> {
         self.request_for(input, 0).await
     }
@@ -832,8 +938,18 @@ impl Client {
         body: Option<String>,
     ) -> Result<(u16, String)> {
         let url = format!(
-            "{}/api/agent-models/{connection}/{}",
+            "{}/api/agent-models/{}/{}",
             self.url.trim_end_matches('/'),
+            // A name may hold spaces or slashes.
+            connection
+                .bytes()
+                .map(|byte| match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                        char::from(byte).to_string()
+                    }
+                    _ => format!("%{byte:02X}"),
+                })
+                .collect::<String>(),
             path.trim_start_matches('/')
         );
         let request = match body {
@@ -851,7 +967,16 @@ impl Client {
             .await?;
         Ok((response.status().as_u16(), response.text().await?))
     }
-    async fn target(&self, value: &str, device: Option<&str>) -> Result<ThreadTarget> {
+    pub(crate) async fn target(&self, value: &str, device: Option<&str>) -> Result<ThreadTarget> {
+        if value == "self" && device.is_none() {
+            return Ok(ThreadTarget {
+                thread_id: self
+                    .from
+                    .clone()
+                    .context("Current thread is unknown; use --from ID")?,
+                device_id: None,
+            });
+        }
         if let Some(mut target) = parse_target(value, device)? {
             // A URL or DEVICE/THREAD naming this Supervisor is a local thread.
             if target.device_id.is_some() && value.contains('/') {
@@ -874,7 +999,8 @@ impl Client {
                 .as_str()
                 .context("resolve returned no thread")?
                 .into(),
-            device_id: None,
+            // A name, `parent` or `root` may be a thread on another device.
+            device_id: found["deviceId"].as_str().map(str::to_owned),
         })
     }
     pub(crate) async fn id(&self, value: &str) -> Result<String> {
@@ -885,66 +1011,11 @@ impl Client {
         );
         Ok(target.thread_id)
     }
-    async fn send(
-        &self,
-        target: &ThreadTarget,
-        attachments: &[PathBuf],
-        body: &Body,
-        default_delivery: &str,
-    ) -> Result<Value> {
-        let text = body
-            .text()?
-            .context("send requires --text or --text-file")?;
-        // A task is work to execute: unless told otherwise it is queued, not
-        // mailed. A task left in an inbox never starts a turn.
-        let default_delivery = if body.kind.as_deref() == Some("task") {
-            "queue"
-        } else {
-            default_delivery
-        };
-        ensure!(
-            !(body.now || body.after_turn) || body.kind.as_deref() == Some("task"),
-            "--now and --after-turn are timings for a task: add --kind task, or drop the flag to send passive mail"
-        );
-        let timed = if body.now {
-            Some("direct")
-        } else if body.after_turn {
-            Some("queue")
-        } else {
-            body.delivery.as_deref()
-        };
-        let mut input = json!({"operation":"send","text":text,"delivery":timed.unwrap_or(default_delivery),"notifyDelivery":body.notify_delivery,"fromThreadId":self.from,"notifyOnComplete":body.notify_on_complete,"clientRequestId":body.request_id,"subject":body.subject,"kind":body.kind,"inReplyTo":body.in_reply_to,"interruptReason":body.interrupt_reason,"topicKey":body.topic_key});
-        if body.retry_failed {
-            input["retryFailed"] = json!(true);
-        }
-        // No timing named: the Supervisor refuses it if the receiver is busy.
-        if timed.is_none() && body.kind.as_deref() == Some("task") {
-            input["timingUnspecified"] = json!(true);
-        }
-        target.apply(&mut input);
-        if !attachments.is_empty() {
-            ensure!(
-                attachments.len() <= 20,
-                "at most 20 attachments are allowed"
-            );
-            input["attachments"] = json!(attachments
-                .iter()
-                .map(std::fs::canonicalize)
-                .collect::<std::io::Result<Vec<_>>>()?);
-        }
+    /// One operation on one thread, here or on another device.
+    async fn on(&self, id: &str, mut input: Value) -> Result<Value> {
+        self.target(id, None).await?.apply(&mut input);
+        input["fromThreadId"] = json!(self.from);
         self.request(input).await
-    }
-    /// One passive inbox message to a thread on another person's device in a
-    /// project; the Supervisor refuses anything but inbox delivery.
-    async fn project_send(&self, device: &str, thread: &str, body: &Body) -> Result<Value> {
-        let text = body
-            .text()?
-            .context("send requires --text or --text-file")?;
-        self.request(json!({"operation":"send","projectDeviceId":device,"threadId":thread,"text":text,
-            "delivery":body.delivery.as_deref().unwrap_or("inbox"),"fromThreadId":self.from,
-            "notifyOnComplete":body.notify_on_complete,"clientRequestId":body.request_id,"subject":body.subject,
-            "kind":body.kind,"inReplyTo":body.in_reply_to,"interruptReason":body.interrupt_reason,"topicKey":body.topic_key}))
-            .await
     }
     pub async fn thread(&self, command: ThreadCommand) -> Result<Value> {
         match command {
@@ -954,7 +1025,13 @@ impl Client {
                 self.request(json!({"operation":if preview {"harnessPreview"} else {"harnessSwitch"},"threadId":id,"target":{"provider":provider,"agentId":agent,"model":model,"reasoningEffort":reasoning_effort}})).await
             },
             ThreadCommand::SelfInfo => self.request(json!({"operation":"status","threadId":self.from.as_ref().context("Current thread is unknown; use --from ID")?})).await,
-            ThreadCommand::List { device, workspace, limit, all, group } => {
+            ThreadCommand::List { device, workspace, limit, all, group, children } => {
+                if children {
+                    let parent = self.from.as_deref().context("Use --children inside a Pockymoe thread or pass --from ID")?;
+                    let tree = self.request(json!({"operation":"tree","all":all,"fromThreadId":parent})).await?;
+                    return direct_children(&tree, parent, limit);
+                }
+                let limit = limit.unwrap_or(20);
                 let mut input = json!({"operation":"list","workspaceId":workspace,"limit":limit,"includeAgentThreads":all,"groupId":group});
                 if let Some(device) = device { input["deviceId"] = json!(device); }
                 self.request(input).await
@@ -964,7 +1041,7 @@ impl Client {
                 self.target(&id, device.as_deref()).await?.apply(&mut input);
                 self.request(input).await
             }
-            ThreadCommand::Delete { id, stop_preview_servers } => self.request(json!({"operation":"delete","threadId":self.id(&id).await?,"stopPreviewServers":stop_preview_servers,"fromThreadId":self.from})).await,
+            ThreadCommand::Delete { id, stop_preview_servers } => self.on(&id, json!({"operation":"delete","stopPreviewServers":stop_preview_servers})).await,
             ThreadCommand::Backends { device } => {
                 let mut input = json!({"operation":"backends"});
                 if let Some(device) = device { input["deviceId"] = json!(device); }
@@ -972,29 +1049,22 @@ impl Client {
             }
             ThreadCommand::Models(query) => self.discovery("models", query).await,
             ThreadCommand::Modes(query) => self.discovery("modes", query).await,
-            ThreadCommand::Capabilities(query) => self.discovery("capabilities", query).await,
+            ThreadCommand::Capabilities { query, view } => {
+                let op = view.as_deref().unwrap_or("capabilities");
+                ensure!(op != "agents" || query.agent.is_none(), "--view agents lists all harnesses. Omit --agent.");
+                self.discovery(op, query).await
+            },
             ThreadCommand::Template { device, command } => {
-                let mut input = match command.unwrap_or(TemplateCommand::List) {
-                    TemplateCommand::List => json!({"operation":"templates"}),
-                    TemplateCommand::Create(fields) => json!({"operation":"templateCreate","template":fields.value()}),
-                    TemplateCommand::Update(fields) => json!({"operation":"templateUpdate","name":fields.name,"template":fields.value()}),
-                    TemplateCommand::Delete { name } => json!({"operation":"templateDelete","name":name}),
-                };
-                ensure!(device.is_none() || input["operation"] == "templates", "template changes must run on the device itself");
-                if let Some(device) = device { input["deviceId"] = json!(device); }
-                self.request(input).await
+                let sync = matches!(command, Some(TemplateCommand::Sync { .. }));
+                let mut input = command.unwrap_or(TemplateCommand::List).input(device)?;
+                input["fromThreadId"] = json!(self.from);
+                // Each copied template is checked against this device's harnesses.
+                self.request_for(input, if sync { 600 } else { 0 }).await
             }
-            ThreadCommand::Send { id, device, attach, body } => {
-                if let Some((device_id, thread)) = project_target(&id)? {
-                    ensure!(device.is_none(), "--device does not apply to a project:DEVICE/THREAD target");
-                    ensure!(attach.is_empty(), "project messages carry no attachments");
-                    return self.project_send(&device_id, &thread, &body).await;
-                }
-                self.send(&self.target(&id, device.as_deref()).await?, &attach, &body, "inbox").await
-            }
+            ThreadCommand::Send(args) => self.send_message(args).await,
             ThreadCommand::Wait { ids, any, timeout, wake } => {
                 let mut resolved = Vec::new();
-                for id in &ids { resolved.push(self.id(id).await?); }
+                for id in &ids { resolved.push(self.target(id, None).await?.qualified()); }
                 if wake {
                     return self.request(json!({"operation":"wake","threadIds":resolved,"fromThreadId":self.from})).await;
                 }
@@ -1010,45 +1080,20 @@ impl Client {
             ThreadCommand::Close { ids, remove_worktree, stop_preview_servers } => {
                 let (mut closed, mut failed) = (Vec::new(), Vec::new());
                 for id in &ids {
-                    let result = match self.id(id).await {
-                        Ok(resolved) => self.request(json!({"operation":"close","threadId":resolved,"removeWorktree":remove_worktree,"stopPreviewServers":stop_preview_servers,"fromThreadId":self.from})).await,
-                        Err(e) => Err(e),
-                    };
+                    let result = self.on(id, json!({"operation":"close","removeWorktree":remove_worktree,"stopPreviewServers":stop_preview_servers})).await;
                     match result { Ok(v) => closed.push(v), Err(e) => failed.push(json!({"thread":id,"error":e.to_string()})) }
                 }
                 Ok(json!({"closed":closed,"failed":failed}))
             }
-            ThreadCommand::Stop { id, reason, clear_queue } => self.request(json!({"operation":"stop","threadId":self.id(&id).await?,"reason":reason,"clearQueue":clear_queue,"fromThreadId":self.from})).await,
-            ThreadCommand::Queue { id } => self.request(json!({"operation":"queueList","threadId":self.id(&id).await?,"fromThreadId":self.from})).await,
+            ThreadCommand::Stop { id, reason, clear_queue } => self.on(&id, json!({"operation":"stop","reason":reason,"clearQueue":clear_queue})).await,
+            ThreadCommand::Queue { id } => self.on(&id, json!({"operation":"queueList"})).await,
             ThreadCommand::Unqueue { id, message_ids, all } => {
                 ensure!(all != !message_ids.is_empty(), "name the message ids to withdraw, or pass --all");
-                self.request(json!({"operation":"queueRemove","threadId":self.id(&id).await?,"messageIds":message_ids,"all":all,"fromThreadId":self.from})).await
+                self.on(&id, json!({"operation":"queueRemove","messageIds":message_ids,"all":all})).await
             }
             ThreadCommand::Roles => self.request(json!({"operation":"roles","fromThreadId":self.from})).await,
-            ThreadCommand::Ask { id, subject, text, text_file, timeout, request_id } => {
-                let text = read_text(text, text_file, 262145)?.context("thread ask requires --text or --text-file")?;
-                self.ask(&id, &subject, text, timeout, request_id).await
-            }
-            ThreadCommand::Create { device, workspace, title, provider, agent, model, reasoning_effort, run_mode, template, name, role, worktree, worktree_branch, detach, body } => {
-                ensure!(device.is_none() || workspace.is_some(), "cross-device create requires --workspace");
-                ensure!(!body.notify_on_complete || body.text.is_some() || body.text_file.is_some(), "notification requires an initial prompt");
-                ensure!(!body.notify_on_complete || self.from.is_some(), "notification requires --from ID or managed thread context");
-                let operation = if run_mode.is_some() || template.is_some() || role.is_some() { "createConfigured" } else { "create" };
-                let mut input = json!({"operation":operation,"title":title.clone().or_else(||name.clone()),"provider":provider,"agentId":agent,"model":model,"reasoningEffort":reasoning_effort,"runMode":run_mode,"template":template,"fromThreadId":self.from,"name":name,"role":role,"worktree":worktree,"worktreeBranch":worktree_branch});
-                if let Some(device) = &device { input["deviceId"] = json!(device); }
-                if detach { input["detach"] = json!(true); }
-                if let Some(ws) = workspace { input["workspaceId"] = json!(ws); }
-                let mut result = self.request(input).await?;
-                if body.text.is_some() || body.text_file.is_some() {
-                    let id = result["threadId"].as_str().context("create returned no thread ID")?.to_string();
-                    let target = ThreadTarget { thread_id: id.clone(), device_id: device };
-                    let mut body = body;
-                    if body.kind.is_none() { body.kind = Some("task".into()); }
-                    if body.subject.is_none() { body.subject = title.clone(); }
-                    result["send"] = self.send(&target, &[], &body, "queue").await.with_context(||format!("Thread {} was created, but initial send failed; reuse this thread", target.device_id.as_ref().map(|d| format!("{d}/{id}")).unwrap_or(id)))?;
-                }
-                Ok(result)
-            }
+            ThreadCommand::Ask(args) => self.ask_question(args).await,
+            ThreadCommand::Create(args) => self.create(*args).await,
         }
     }
     async fn discovery(&self, operation: &str, query: Discovery) -> Result<Value> {
@@ -1073,11 +1118,15 @@ impl Client {
     }
     pub async fn preview(&self, command: PreviewCommand) -> Result<Value> {
         let mut input = preview_input(command);
-        if input["operation"] == "previewShare" {
+        if input.get("passwordStdin").is_some() {
             let password = input["mode"] == "password";
             ensure!(
                 password == (input["passwordStdin"] == true),
                 "Use --password-stdin only and always with --mode password"
+            );
+            ensure!(
+                input["mode"] != "private" || input["expiresInSeconds"].is_null(),
+                "--expires-in is for --mode public or password"
             );
             if password {
                 let mut secret = String::new();
@@ -1090,7 +1139,7 @@ impl Client {
         // refusal already says what is wrong.
         self.request(input).await.map_err(|error| {
             if format!("{error:#}").contains("unknown CLI operation") {
-                error.context("This Supervisor has no CLI preview support; update it")
+                error.context("This Supervisor does not support this preview command (long-term mappings and links need a newer one); nothing was changed. Update it, then try again")
             } else {
                 error
             }
@@ -1113,35 +1162,6 @@ impl Client {
                 json!({"operation":"workspaces","deviceId":device})
             }
             DeviceCommand::Projects => return self.device_projects().await,
-        };
-        self.request(input).await
-    }
-    pub async fn fs(&self, command: FsCommand) -> Result<Value> {
-        let input = match command {
-            FsCommand::Ls {
-                device,
-                workspace,
-                path,
-            } => {
-                json!({"operation":"fsList","deviceId":device,"workspaceId":workspace,"path":path})
-            }
-            FsCommand::Get {
-                device,
-                workspace,
-                path,
-                out,
-            } => {
-                let out = out
-                    .map(|p| -> Result<PathBuf> {
-                        Ok(if p.is_absolute() {
-                            p
-                        } else {
-                            std::env::current_dir()?.join(p)
-                        })
-                    })
-                    .transpose()?;
-                json!({"operation":"fsGet","deviceId":device,"workspaceId":workspace,"path":path,"out":out,"fromThreadId":self.from})
-            }
         };
         self.request(input).await
     }
@@ -1186,21 +1206,15 @@ pub enum InboxCommand {
         #[arg(required=true,num_args=1..)]
         ids: Vec<String>,
     },
-    /// Block until unacknowledged mail (optionally from given threads, of given
-    /// kinds, or answering one message) is waiting, and return it with text
-    /// inline. Stays in your turn without polling. With --wake, do not block:
-    /// one turn reaches you when matching new mail arrives.
+    /// Wait for matching mail, or register a one-time wake.
     #[command(after_long_help = r#"Rules:
   - Block here when you will act on the mail now; include --kind question while
     waiting on results so a producer that needs your answer can reach you.
-  - To end your turn while you wait for mail, register --wake and say what you wait
-    for. It fires once, on mail that arrives after you register it, from any device:
-      pockymoe thread send DEVICE/THREAD_UUID --delivery queue --kind task \
-        --subject 'Build on the Mac' --text-file task.txt --notify-on-complete
+  - With --wake, process any matching mail returned now. If registered is true,
+    you can end your turn. The one-time wake also works for remote senders:
+      pockymoe thread send DEVICE/THREAD_UUID --task --notify-on-complete - < task.txt
       pockymoe inbox wait --from-thread DEVICE/THREAD_UUID --kind result --kind question --wake
-  - Wakes of both kinds share a limit of 3 pending per thread. Never poll instead.
-
-More: pockymoe guide inbox"#)]
+  - Wakes of both kinds share a limit of 3 pending per thread. Never poll instead."#)]
     Wait {
         /// Only mail from these threads (ids, names or DEVICE/THREAD_UUID). Repeatable.
         #[arg(long = "from-thread", value_name = "ID_OR_NAME")]
@@ -1211,14 +1225,13 @@ More: pockymoe guide inbox"#)]
         /// Only replies to this message (`thread ask` prints its questionId).
         #[arg(long, value_name = "MESSAGE_ID")]
         in_reply_to: Option<String>,
-        /// Ignore mail already waiting when the wait starts (always so with --wake).
+        /// Ignore mail that arrived before this command, including with --wake.
         #[arg(long)]
         new: bool,
         /// Seconds to wait (max 1800). Keep it below your shell tool's own timeout.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
-        /// Do not block: queue one turn on yourself when matching new mail arrives,
-        /// so you can end your turn now.
+        /// Return unseen matching mail now or register a one-time notification.
         #[arg(long, conflicts_with = "timeout")]
         wake: bool,
         /// With --wake: how long the wake waits before it is dropped with a status
@@ -1230,7 +1243,7 @@ More: pockymoe guide inbox"#)]
 impl Client {
     /// `thread ask`: one call on this device; for a thread on another device,
     /// the question goes through the relay and the answer is awaited here.
-    async fn ask(
+    pub(crate) async fn ask(
         &self,
         id: &str,
         subject: &str,
@@ -1242,37 +1255,9 @@ impl Client {
             "thread ask needs your thread identity; run it from a managed thread or pass --from ID",
         )?;
         let timeout = timeout.min(1800);
-        let target = self.target(id, None).await?;
-        let Some(device) = &target.device_id else {
-            return self
-                .request_for(json!({"operation":"ask","threadId":target.thread_id,"subject":subject,"text":text,"clientRequestId":request_id,"timeoutSeconds":timeout,"fromThreadId":from}), timeout)
-                .await;
-        };
-        let mut send = json!({"operation":"send","text":text,"delivery":"inbox","kind":"question","subject":subject,"clientRequestId":request_id,"fromThreadId":from});
-        target.apply(&mut send);
-        let receipt = self.request(send).await?;
-        let Some(question) = receipt["messageId"].as_str().map(str::to_owned) else {
-            // Saved in the outbox: its message id is only known once delivered.
-            return Ok(json!({"answered":false,"receipt":receipt,
-                "next":format!("The question is queued for delivery to {device}. Wait for the answer with `pockymoe inbox wait --from-thread {device}/{} --kind result --wake` and end your turn, or block on the same command without --wake.", target.thread_id)}));
-        };
-        let waited = self.request_for(json!({"operation":"inboxWait","threadId":from,"inReplyTo":question,"timeoutSeconds":timeout}), timeout).await?;
-        let reply = waited["messages"]
-            .as_array()
-            .and_then(|m| m.first())
-            .cloned();
-        let mut result = json!({"threadId":target.thread_id,"deviceId":device,"questionId":question,"promptDelivery":"passive","answered":reply.is_some(),"waitedSeconds":waited["waitedSeconds"]});
-        match reply {
-            Some(reply) => {
-                result["next"] = json!(format!("Act on the answer. It is marked read, not acknowledged: `pockymoe inbox ack {}` once handled.", reply["id"].as_str().unwrap_or("MESSAGE_ID")));
-                result["reply"] = reply;
-            }
-            None => {
-                result["timedOut"] = json!(true);
-                result["next"] = json!(format!("No answer yet; the question stays open on {device}. Wait again with `pockymoe inbox wait --in-reply-to {question}`, or register `pockymoe inbox wait --in-reply-to {question} --wake` and end your turn."));
-            }
-        }
-        Ok(result)
+        let mut input = json!({"operation":"ask","subject":subject,"text":text,"clientRequestId":request_id,"timeoutSeconds":timeout,"fromThreadId":from});
+        self.target(id, None).await?.apply(&mut input);
+        self.request_for(input, timeout).await
     }
 
     pub async fn inbox(&self, args: Inbox) -> Result<Value> {
@@ -1299,7 +1284,7 @@ impl Client {
                 for id in &from_threads {
                     from.push(match project_sender(id)? {
                         Some(sender) => sender,
-                        None => self.id(id).await?,
+                        None => self.target(id, None).await?.thread_id,
                     });
                 }
                 json!({"operation":"inbox","limit":limit,"before":before,"all":all,"fromThreadIds":from,"kinds":kind})
@@ -1327,7 +1312,7 @@ impl Client {
                     });
                 }
                 if wake {
-                    return self.request(json!({"operation":"inboxWake","threadId":thread,"fromThreadIds":from,"kinds":kind,"inReplyTo":in_reply_to,"lifetimeSeconds":expires_in,"fromThreadId":self.from})).await;
+                    return self.request(json!({"operation":"inboxWake","onlyNew":new,"threadId":thread,"fromThreadIds":from,"kinds":kind,"inReplyTo":in_reply_to,"lifetimeSeconds":expires_in,"fromThreadId":self.from})).await;
                 }
                 let input = json!({"operation":"inboxWait","threadId":thread,"fromThreadIds":from,"kinds":kind,"inReplyTo":in_reply_to,"onlyNew":new,"timeoutSeconds":timeout});
                 return self.request_for(input, timeout).await;
@@ -1391,7 +1376,11 @@ pub enum TaskCommand {
     Release { number: i64 },
 }
 
-fn read_text(inline: Option<String>, file: Option<PathBuf>, limit: u64) -> Result<Option<String>> {
+pub(crate) fn read_text(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+    limit: u64,
+) -> Result<Option<String>> {
     Ok(match file {
         Some(path) if path.as_os_str() == "-" => {
             let mut s = String::new();
@@ -1451,6 +1440,30 @@ impl Client {
     }
 }
 
+/// `30m`, `24h`, `7d`; seconds need their unit too, so that `8` is not a guess.
+fn preview_lifetime(value: &str) -> std::result::Result<i64, String> {
+    let usage = || "use a number with a unit, for example 30m, 24h or 7d".to_owned();
+    let unit = value.chars().last().ok_or_else(usage)?;
+    let scale = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 24 * 3600,
+        'w' => 7 * 24 * 3600,
+        _ => return Err(usage()),
+    };
+    let amount = &value[..value.len() - 1];
+    if amount.is_empty() || !amount.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(usage());
+    }
+    amount
+        .parse::<i64>()
+        .ok()
+        .and_then(|amount| amount.checked_mul(scale))
+        .filter(|seconds| (60..=3650 * 24 * 3600).contains(seconds))
+        .ok_or_else(|| "choose between one minute and ten years".to_owned())
+}
+
 fn preview_input(command: PreviewCommand) -> Value {
     match command {
         PreviewCommand::Create {
@@ -1460,18 +1473,40 @@ fn preview_input(command: PreviewCommand) -> Value {
             origin,
             embed,
             no_embed,
+            persistent,
         } => {
             // Absent keeps the mapping's setting.
             let embed = (embed || no_embed).then_some(embed);
-            json!({"operation":"previewCreate","port":port,"label":label,"path":path,"originMode":origin,"embed":embed})
+            // Another operation, not a flag an older Supervisor would ignore.
+            let operation = if persistent {
+                "previewCreateLongTerm"
+            } else {
+                "previewCreate"
+            };
+            json!({"operation":operation,"port":port,"label":label,"path":path,"originMode":origin,"embed":embed})
         }
         PreviewCommand::List => json!({"operation":"previewList"}),
         PreviewCommand::Share {
             target,
             mode,
             password_stdin,
+            expires_in,
         } => {
-            json!({"operation":"previewShare","target":target,"mode":mode,"passwordStdin":password_stdin})
+            // Revoking works with every Supervisor. A link always says how long
+            // it lasts; an older Supervisor refuses `previewGrant` instead of
+            // making an eight-hour link.
+            let operation = if mode == "private" {
+                "previewShare"
+            } else {
+                "previewGrant"
+            };
+            json!({"operation":operation,"target":target,"mode":mode,"passwordStdin":password_stdin,"expiresInSeconds":expires_in})
+        }
+        PreviewCommand::Promote { target } => {
+            json!({"operation":"previewPromote","target":target})
+        }
+        PreviewCommand::Rebind { target, confirm } => {
+            json!({"operation":"previewRebind","target":target,"confirm":confirm})
         }
         PreviewCommand::Show { target, path } => {
             json!({"operation":"previewShow","target":target,"path":path})
@@ -1488,9 +1523,9 @@ fn preview_input(command: PreviewCommand) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    const THREAD: &str = "00000000-0000-0000-0000-000000000001";
+    pub(crate) const THREAD: &str = "00000000-0000-0000-0000-000000000001";
     const RELAY_DEVICE: &str = "00000000-0000-0000-0000-000000000002";
     const HOST: &str = "00000000-0000-0000-0000-000000000003";
 
@@ -1520,6 +1555,62 @@ mod tests {
             "--no-embed"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn preview_links_say_how_long_they_last_and_never_reach_an_older_supervisor() {
+        use clap::Parser;
+        let input = |args: &[&str]| {
+            let args = ["pockymoe", "preview"].iter().chain(args);
+            let crate::Commands::Preview { command } = crate::Cli::try_parse_from(args)?.command
+            else {
+                panic!("preview expected")
+            };
+            Ok::<_, clap::Error>(preview_input(command))
+        };
+        let share = input(&["share", "4013", "--mode", "public"]).unwrap();
+        assert_eq!(share["operation"], "previewGrant");
+        assert!(share.as_object().unwrap().contains_key("expiresInSeconds"));
+        assert!(share["expiresInSeconds"].is_null());
+        for (text, seconds) in [
+            ("90s", 90),
+            ("30m", 1800),
+            ("24h", 86_400),
+            ("2w", 1_209_600),
+        ] {
+            let args = ["share", "4013", "--mode", "public", "--expires-in", text];
+            assert_eq!(input(&args).unwrap()["expiresInSeconds"], seconds, "{text}");
+        }
+        for text in [
+            "8",
+            "0h",
+            "1s",
+            "-5h",
+            "4000d",
+            "h",
+            "１h",
+            "9999999999999999999d",
+        ] {
+            let flag = format!("--expires-in={text}");
+            assert!(
+                input(&["share", "4013", "--mode", "public", &flag]).is_err(),
+                "{text}"
+            );
+        }
+        let revoke = input(&["share", "4013", "--mode", "private"]).unwrap();
+        assert_eq!(revoke["operation"], "previewShare");
+        let keep = input(&["create", "--port", "4013", "--persistent"]).unwrap();
+        assert_eq!(keep["operation"], "previewCreateLongTerm");
+        let plain = input(&["create", "--port", "4013"]).unwrap();
+        assert_eq!(plain["operation"], "previewCreate");
+        assert_eq!(
+            input(&["promote", "4013"]).unwrap()["operation"],
+            "previewPromote"
+        );
+        assert_eq!(
+            input(&["rebind", "4013", "--confirm", "abc"]).unwrap()["confirm"],
+            "abc"
+        );
     }
 
     #[test]
@@ -1606,7 +1697,9 @@ mod tests {
         assert!(!same_device(&json!({"deviceId":HOST}), RELAY_DEVICE));
     }
 
-    async fn mock_client(responses: Vec<Value>) -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
+    pub(crate) async fn mock_client(
+        responses: Vec<Value>,
+    ) -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1649,73 +1742,7 @@ mod tests {
             }
             requests
         });
-        (
-            Client {
-                url,
-                token: "test-token".into(),
-                from: Some(THREAD.into()),
-                http: reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .unwrap(),
-            },
-            task,
-        )
-    }
-
-    #[tokio::test]
-    async fn a_project_target_sends_one_inbox_message_from_the_calling_thread() {
-        use clap::Parser;
-        let (client, task) = mock_client(vec![json!({"delivery":"inbox"})]).await;
-        let cli = crate::Cli::try_parse_from([
-            "pockymoe",
-            "thread",
-            "send",
-            &format!("project:Desk/{THREAD}"),
-            "--text",
-            "Is the schema final?",
-            "--kind",
-            "question",
-            "--subject",
-            "Schema",
-        ])
-        .unwrap();
-        let crate::Commands::Thread { command } = cli.command else {
-            panic!("expected thread")
-        };
-        client.thread(command).await.unwrap();
-        let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 1, "no info or resolve round trip");
-        let sent = &requests[0];
-        assert_eq!(sent["operation"], "send");
-        assert_eq!(sent["projectDeviceId"], "Desk");
-        assert_eq!(sent["threadId"], THREAD);
-        assert_eq!(sent["delivery"], "inbox");
-        assert_eq!(sent["fromThreadId"], THREAD);
-        assert_eq!(sent["kind"], "question");
-        assert!(sent.get("deviceId").is_none());
-        // Attachments and --device do not apply.
-        let (client, _task) = mock_client(vec![]).await;
-        let error = client
-            .thread(ThreadCommand::Send {
-                id: format!("project:Desk/{THREAD}"),
-                device: None,
-                attach: vec!["/tmp/x".into()],
-                body: crate::Cli::try_parse_from([
-                    "pockymoe", "thread", "send", "x", "--text", "t",
-                ])
-                .ok()
-                .and_then(|c| match c.command {
-                    crate::Commands::Thread {
-                        command: ThreadCommand::Send { body, .. },
-                    } => Some(body),
-                    _ => None,
-                })
-                .unwrap(),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("no attachments"));
+        (Client::for_test(url, THREAD), task)
     }
 
     #[tokio::test]
@@ -1871,159 +1898,137 @@ mod tests {
         assert!(task.await.unwrap()[1].get("deviceId").is_none());
         assert_eq!(value, reply);
     }
-
+    /// A delegate elsewhere is controlled by its name alone: the Supervisor says
+    /// where it runs, and the command goes there.
     #[tokio::test]
-    async fn a_task_without_a_timing_is_marked_so_a_busy_receiver_can_refuse_it() {
-        for (now, after_turn, delivery, untimed) in [
-            (false, false, "queue", true),
-            (true, false, "direct", false),
-            (false, true, "queue", false),
-        ] {
-            let (client, task) = mock_client(vec![json!({"delivery":"queued"})]).await;
-            let body = Body {
-                now,
-                after_turn,
-                delivery: None,
-                notify_delivery: "inbox".into(),
-                subject: None,
-                kind: Some("task".into()),
-                in_reply_to: None,
-                interrupt_reason: None,
-                topic_key: None,
-                text: Some("use the other branch".into()),
-                text_file: None,
-                notify_on_complete: false,
-                request_id: None,
-                retry_failed: false,
-            };
+    async fn peer_cli_controls_a_named_delegate_on_its_device() {
+        let commands = [
+            (
+                "delete",
+                ThreadCommand::Delete {
+                    id: "worker".into(),
+                    stop_preview_servers: false,
+                },
+            ),
+            (
+                "close",
+                ThreadCommand::Close {
+                    ids: vec!["worker".into()],
+                    remove_worktree: true,
+                    stop_preview_servers: false,
+                },
+            ),
+            (
+                "stop",
+                ThreadCommand::Stop {
+                    id: "worker".into(),
+                    reason: Some("wrong branch".into()),
+                    clear_queue: true,
+                },
+            ),
+            (
+                "queueList",
+                ThreadCommand::Queue {
+                    id: "worker".into(),
+                },
+            ),
+            (
+                "queueRemove",
+                ThreadCommand::Unqueue {
+                    id: "worker".into(),
+                    message_ids: vec![],
+                    all: true,
+                },
+            ),
+            (
+                "ask",
+                ThreadCommand::Ask(crate::send::AskArgs {
+                    id: "worker".into(),
+                    subject: None,
+                    question: Some("Which?".into()),
+                    text: None,
+                    text_file: None,
+                    timeout: 5,
+                    request_id: None,
+                }),
+            ),
+        ];
+        for (operation, command) in commands {
+            let (client, task) = mock_client(vec![
+                json!({"threadId":HOST,"deviceId":RELAY_DEVICE}),
+                json!({"status":"ok"}),
+            ])
+            .await;
+            client.thread(command).await.unwrap();
+            let requests = task.await.unwrap();
+            assert_eq!(requests[0]["operation"], "resolve");
+            assert_eq!(requests[0]["fromThreadId"], THREAD);
+            assert_eq!(requests[1]["operation"], operation);
+            assert_eq!(requests[1]["threadId"], HOST, "{operation}");
+            assert_eq!(requests[1]["deviceId"], RELAY_DEVICE, "{operation}");
+            assert_eq!(requests[1]["fromThreadId"], THREAD, "{operation}");
+        }
+        // A wait names several threads, so each carries its own device.
+        for wake in [false, true] {
+            let (client, task) = mock_client(vec![
+                json!({"threadId":HOST,"deviceId":RELAY_DEVICE}),
+                json!({"threadId":THREAD}),
+                json!({"threads":[]}),
+            ])
+            .await;
             client
-                .thread(ThreadCommand::Send {
-                    id: THREAD.into(),
-                    device: None,
-                    attach: vec![],
-                    body,
+                .thread(ThreadCommand::Wait {
+                    ids: vec!["worker".into(), "helper".into()],
+                    any: false,
+                    timeout: 1,
+                    wake,
                 })
                 .await
                 .unwrap();
-            let requests = task.await.unwrap();
-            let sent = requests.last().unwrap();
-            assert_eq!(sent["delivery"], delivery);
             assert_eq!(
-                sent["timingUnspecified"].as_bool().unwrap_or(false),
-                untimed
+                task.await.unwrap()[2]["threadIds"],
+                json!([format!("{RELAY_DEVICE}/{HOST}"), THREAD])
             );
         }
     }
+}
 
-    #[tokio::test]
-    async fn peer_cli_keeps_remote_create_initial_prompt_on_the_selected_device() {
-        let (client, task) = mock_client(vec![
-            json!({"threadId":THREAD}),
-            json!({"delivery":"queued"}),
-        ])
-        .await;
-        let body = Body {
-            now: false,
-            after_turn: false,
-            delivery: None,
-            notify_delivery: "inbox".into(),
-            subject: None,
-            kind: None,
-            in_reply_to: None,
-            interrupt_reason: None,
-            topic_key: None,
-            text: Some("do the task".into()),
-            text_file: None,
-            notify_on_complete: true,
-            request_id: Some("stable".into()),
-            retry_failed: false,
-        };
-        let result = client
-            .thread(ThreadCommand::Create {
-                device: Some("Treer".into()),
-                workspace: Some("remote-ws".into()),
-                title: Some("Task".into()),
-                provider: "acp".into(),
-                agent: None,
-                model: "default".into(),
-                reasoning_effort: None,
-                run_mode: None,
-                template: None,
-                name: None,
-                role: None,
-                worktree: false,
-                worktree_branch: None,
-                detach: false,
-                body,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result["send"]["delivery"], "queued");
-        let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["operation"], "create");
-        assert_eq!(requests[0]["workspaceId"], "remote-ws");
-        assert_eq!(requests[1]["operation"], "send");
-        assert_eq!(requests[1]["delivery"], "queue");
-        assert_eq!(requests[1]["kind"], "task");
-        assert_eq!(requests[1]["subject"], "Task");
-        assert_eq!(requests[1]["notifyOnComplete"], true);
-        assert!(requests
-            .iter()
-            .all(|r| r["deviceId"] == "Treer" && r["fromThreadId"] == THREAD));
+#[cfg(test)]
+mod child_summary_tests {
+    use super::*;
+
+    #[test]
+    fn an_offline_root_does_not_imply_no_children() {
+        let tree = json!({"partial":true,"error":"root offline","threads":[]});
+        let rows = direct_children(&tree, "me", None).unwrap();
+        assert_eq!(rows["partial"], true);
+        assert_eq!(rows["error"], "root offline");
+        assert_eq!(rows["truncated"], false);
     }
 
-    #[tokio::test]
-    async fn detached_create_asks_for_an_independent_thread_and_queues_its_prompt() {
-        let (client, task) = mock_client(vec![
-            json!({"threadId":THREAD,"detached":true}),
-            json!({"delivery":"queued"}),
-        ])
-        .await;
-        let body = Body {
-            now: false,
-            after_turn: false,
-            delivery: None,
-            notify_delivery: "inbox".into(),
-            subject: None,
-            kind: None,
-            in_reply_to: None,
-            interrupt_reason: None,
-            topic_key: None,
-            text: Some("look after the release".into()),
-            text_file: None,
-            notify_on_complete: false,
-            request_id: None,
-            retry_failed: false,
-        };
-        let result = client
-            .thread(ThreadCommand::Create {
-                device: None,
-                workspace: None,
-                title: Some("Release".into()),
-                provider: "acp".into(),
-                agent: None,
-                model: "default".into(),
-                reasoning_effort: None,
-                run_mode: None,
-                template: None,
-                name: None,
-                role: None,
-                worktree: false,
-                worktree_branch: None,
-                detach: true,
-                body,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result["send"]["delivery"], "queued");
-        let requests = task.await.unwrap();
-        assert_eq!(requests[0]["operation"], "create");
-        assert_eq!(requests[0]["detach"], true);
-        assert_eq!(requests[0]["fromThreadId"], THREAD);
-        assert!(requests[0].get("approvalMode").is_none());
-        assert_eq!(requests[1]["operation"], "send");
-        assert_eq!(requests[1]["delivery"], "queue");
-        assert_eq!(requests[1]["threadId"], THREAD);
+    #[test]
+    fn children_include_remote_titles_and_exclude_siblings_and_grandchildren() {
+        let tree = json!({"threads":[
+            {"threadId":"me","parentThreadId":"root"},
+            {"threadId":"sibling","parentThreadId":"root"},
+            {"threadId":"a","parentThreadId":"me","title":"Check quotes","name":"sources","state":"idle"},
+            {"threadId":"grand","parentThreadId":"a"},
+            {"threadId":"b","parentThreadId":"me","title":"Review","deviceId":"beta","state":"unverified"},
+        ]});
+        let rows = direct_children(&tree, "me", None).unwrap();
+        assert_eq!(rows["total"], 2);
+        assert_eq!(rows["threads"][0]["title"], "Check quotes");
+        assert_eq!(rows["threads"][1]["title"], "Review");
+        assert_eq!(rows["threads"][1]["threadId"], "b");
+        assert_eq!(rows["threads"][1]["deviceId"], "beta");
+        assert_eq!(rows["threads"][1]["state"], "unverified");
+        assert_eq!(
+            direct_children(&tree, "me", Some(1)).unwrap()["truncated"],
+            true
+        );
+        assert_eq!(
+            direct_children(&tree, "sibling", None).unwrap()["threads"],
+            json!([])
+        );
     }
 }

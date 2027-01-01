@@ -1,24 +1,71 @@
+//! Whether a mapping may forward now: which listener it is bound to, whether
+//! that listener is still there, and what happens when it is not. A temporary
+//! mapping ends; a kept one pauses and keeps its address.
 use super::*;
 use anyhow::{ensure, Context};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use pockymoe_runtime::ListenerIdentity;
 use std::time::Duration;
 
+/// How long a mapping waits for its first listener.
 const STARTUP_MS: i64 = 300_000;
+/// An observation older than this says nothing about now.
+const FRESH_MS: i64 = 60_000;
 
-#[derive(Clone)]
-struct Guest {
-    id: String,
-    thread: Option<String>,
-    lease: Lease,
-    verifier: Option<String>,
+/// Why a kept mapping does not forward although it exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pause {
+    /// The service it was bound to no longer listens.
+    ServiceStopped,
+    /// Something else listens on the port.
+    ServiceChanged,
+    /// The system does not say who listens, so nothing can be confirmed.
+    IdentityUnknown,
+    /// No service started in time after the address was reserved.
+    NotConfirmed,
+    /// The device now belongs to another relay device entry.
+    DeviceChanged,
+}
+impl Pause {
+    fn code(self) -> &'static str {
+        match self {
+            Self::ServiceStopped => "serviceStopped",
+            Self::ServiceChanged => "serviceChanged",
+            Self::IdentityUnknown => "identityUnknown",
+            Self::NotConfirmed => "notConfirmed",
+            Self::DeviceChanged => "deviceChanged",
+        }
+    }
+    pub(super) fn refusal(self) -> Refusal {
+        match self {
+            Self::ServiceStopped => Refusal::ServiceNotRunning,
+            _ => Refusal::Paused,
+        }
+    }
 }
 
+enum Standing {
+    /// The listener is the one the mapping was made for.
+    Bound,
+    /// Nothing listens yet, or (a temporary mapping) any more.
+    Waiting,
+    Paused(Pause),
+    /// A temporary mapping ended: its port has another listener.
+    Stopped,
+}
+
+/// Memory of the last observations. Losing it on a restart is safe: every
+/// connection checks the listener itself ([`verify_listener`]).
 #[derive(Default)]
 struct Watch {
     failures: u8,
     checked: Option<i64>,
-    guest: Option<Guest>,
+    paused: Option<(Pause, i64)>,
+    /// A listener the service manager did not vouch for, and when.
+    rejected: Option<(ListenerIdentity, i64)>,
+    /// A share or change of terms under way.
     pending: Option<Uuid>,
+    /// The state viewers were last told of.
+    announced: Option<&'static str>,
 }
 
 type Watches = Mutex<HashMap<(std::path::PathBuf, String), Watch>>;
@@ -36,120 +83,114 @@ pub(super) fn forget(state: &Supervisor, id: &str) {
     watches().lock().unwrap().remove(&key(state, id));
 }
 
-fn guest(state: &Supervisor, id: &str) -> Option<Guest> {
-    let guest = watches()
+pub(super) fn set_pending(state: &Supervisor, id: &str, pending: Uuid) {
+    watches()
         .lock()
         .unwrap()
-        .get(&key(state, id))?
-        .guest
-        .clone()?;
-    (guest.lease.expires_at > crate::owner_trust::now()
-        && lease_record_live(state, id, &guest.lease.lease_id))
-    .then_some(guest)
+        .entry(key(state, id))
+        .or_default()
+        .pending = Some(pending);
 }
 
-pub(super) fn guest_live(state: &Supervisor, id: &str, public_id: &str) -> bool {
-    guest(state, id).is_some_and(|guest| guest.id == public_id)
+/// Clears the share under way. False when it is no longer `expected`.
+pub(super) fn take_pending(state: &Supervisor, id: &str, expected: Option<Uuid>) -> bool {
+    let mut all = watches().lock().unwrap();
+    let watch = all.entry(key(state, id)).or_default();
+    if expected.is_some() && watch.pending != expected {
+        return false;
+    }
+    watch.pending = None;
+    true
 }
 
-fn protected(state: &Supervisor, mapping: &Mapping) -> bool {
-    mapping.managed
-        || mapping.environment_id.is_some()
-        || mapping.label.starts_with(DSH_CONSOLE)
-        || upstream_cookie(state, &mapping.id).is_some()
+pub(super) fn paused(state: &Supervisor, id: &str) -> Option<Pause> {
+    let all = watches().lock().unwrap();
+    all.get(&key(state, id))?.paused.map(|(pause, _)| pause)
 }
 
+/// Mappings the system makes for its own panels: always temporary and private.
+pub(super) fn internal(mapping: &Mapping) -> bool {
+    mapping.managed || mapping.environment_id.is_some() || mapping.label.starts_with(DSH_CONSOLE)
+}
+
+pub(super) fn protected(state: &Supervisor, mapping: &Mapping) -> bool {
+    internal(mapping) || upstream_cookie(state, &mapping.id).is_some()
+}
+
+/// Whether the mapping stays when its service goes: a long-term one, or a
+/// temporary one until the date of its guest link.
+pub(super) fn kept(mapping: &Mapping) -> bool {
+    mapping.persistent
+        || mapping
+            .guest
+            .as_ref()
+            .is_some_and(|guest| guest.keeps(crate::owner_trust::now()))
+}
+
+/// After a mapping was created again: another holder ends its guest access.
 pub(super) fn reconcile(state: &Supervisor, mapping: &Mapping) {
-    if protected(state, mapping)
-        || guest(state, &mapping.id).is_some_and(|guest| guest.thread != mapping.thread_id)
-    {
-        revoke(state, &mapping.id);
+    if mapping.guest.is_some() && guests::of(state, mapping).is_none() {
+        guests::drop_ended(state);
     }
 }
 
-fn revoke(state: &Supervisor, id: &str) {
-    let _ = replace_guest(state, id, None, None);
-}
-
-fn replace_guest(
-    state: &Supervisor,
-    id: &str,
-    pending: Option<Uuid>,
-    guest: Option<Guest>,
-) -> Result<()> {
-    let key = key(state, id);
-    let mut handles = active().lock().unwrap();
-    {
-        let mut all = watches().lock().unwrap();
-        let watch = all.entry(key.clone()).or_default();
-        ensure!(
-            pending.is_none() || watch.pending == pending,
-            "Sharing settings changed. Try again"
-        );
-        watch.pending = None;
-        watch.guest = guest;
-    }
-    if let Some(handles) = handles.get_mut(&key) {
-        handles.retain(|entry| {
-            if entry
-                .lease_id
-                .as_deref()
-                .is_some_and(|lease| lease.starts_with("guest:"))
-            {
-                entry.handle.abort();
-                return false;
-            }
-            true
-        });
-    }
-    Ok(())
-}
-
-fn base_url(state: &Supervisor) -> Option<url::Url> {
-    let identity = crate::peer_link::relay_identity(state)?;
-    if !identity.preview_sharing {
-        return None;
-    }
-    let url = url::Url::parse(identity.port_preview_base_url.as_deref()?).ok()?;
-    (url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some())
-    .then_some(url)
-}
-
-fn describe_access(state: &Supervisor, mapping: &Mapping) -> Value {
-    let mut info = json!({"mode":"private","canShare":!protected(state, mapping) && base_url(state).is_some()});
-    if let (Some(guest), Some(mut url)) = (guest(state, &mapping.id), base_url(state)) {
-        if url
-            .set_host(Some(&format!("p-{}.{}", guest.id, url.host_str().unwrap())))
-            .is_ok()
-        {
-            info["mode"] = json!(if guest.verifier.is_some() {
-                "password"
-            } else {
-                "public"
-            });
-            info["url"] = json!(url.as_str());
-            info["expiresAt"] = json!(guest.lease.expires_at);
-        }
-    }
-    info
-}
-
+/// What may leave the device: everything but its own notes on the mapping.
 fn metadata(mapping: &Mapping) -> Value {
     let mut item = json!(mapping);
-    item.as_object_mut().unwrap().remove("listener");
+    let fields = item.as_object_mut().unwrap();
+    for private in [
+        "listener",
+        "listenerEpoch",
+        "service",
+        "reservedAt",
+        "homeDevice",
+        "guest",
+    ] {
+        fields.remove(private);
+    }
     item
 }
 
+/// The mapping with its state, for its owner's Web and CLI.
+///
+/// `health` has the values older clients know. `forwarding` adds `paused`, and
+/// `active` is the one definition of a mapping that can be used now: the count
+/// on the Ports entry and the CLI's `activeCount` are its sum.
 pub(crate) fn view(state: &Supervisor, mapping: &Mapping) -> Value {
     let mut item = metadata(mapping);
-    item["sharing"] = describe_access(state, mapping);
+    item["persistent"] = json!(mapping.persistent);
+    item["sharing"] = guests::describe(state, mapping);
     let all = watches().lock().unwrap();
     let watch = all.get(&key(state, &mapping.id));
-    item["checkedAt"] = json!(watch.and_then(|watch| watch.checked));
-    item["health"] = json!(if watch.is_some_and(|watch| watch.failures > 0) {
+    let checked = watch.and_then(|watch| watch.checked);
+    let forwarding = forwarding(mapping, watch);
+    let fresh = checked.is_some_and(|at| (crate::owner_trust::now() - at).abs() <= FRESH_MS);
+    item["checkedAt"] = json!(checked);
+    item["forwarding"] = json!(forwarding);
+    item["health"] = json!(if forwarding == "paused" {
+        "unreachable"
+    } else {
+        forwarding
+    });
+    item["paused"] = match watch.and_then(|watch| watch.paused) {
+        Some((pause, since)) => json!({"reason":pause.code(),"since":since}),
+        None => Value::Null,
+    };
+    item["active"] = json!(forwarding == "online" && fresh);
+    // How long the address itself stays when its service goes: `null` while a
+    // long-term mapping has no end, absent for an ordinary temporary one.
+    if mapping.persistent {
+        item["keptUntil"] = Value::Null;
+    } else if kept(mapping) {
+        item["keptUntil"] = json!(mapping.guest.as_ref().and_then(|guest| guest.expires_at));
+    }
+    item
+}
+
+fn forwarding(mapping: &Mapping, watch: Option<&Watch>) -> &'static str {
+    if watch.is_some_and(|watch| watch.paused.is_some()) {
+        "paused"
+    } else if watch.is_some_and(|watch| watch.failures > 0) {
         "unreachable"
     } else if mapping.listener.is_none() {
         "starting"
@@ -157,82 +198,179 @@ pub(crate) fn view(state: &Supervisor, mapping: &Mapping) -> Value {
         "online"
     } else {
         "checking"
-    });
-    item
+    }
+}
+
+/// How many of these mappings someone can use now; `None` while the Relay is
+/// not connected, when nobody can tell.
+pub(crate) fn active_count(state: &Supervisor, views: &[Value]) -> Option<usize> {
+    state
+        .relay_connected
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .then(|| views.iter().filter(|view| view["active"] == true).count())
 }
 
 pub(crate) fn catalog(state: &Supervisor) -> Vec<Value> {
-    snapshot(state).iter().map(|mapping| {
-        let mut item = metadata(mapping);
-        if let Some(guest) = guest(state, &mapping.id).filter(|guest| guest.thread == mapping.thread_id && !protected(state, mapping)) {
-            item["guest"] = json!({"id":guest.id,"expiresAt":guest.lease.expires_at,
-                "mode":if guest.verifier.is_some() { "password" } else { "public" },"verifier":guest.verifier});
-        }
-        item
-    }).collect()
+    snapshot(state)
+        .iter()
+        .map(|mapping| {
+            let mut item = metadata(mapping);
+            if let Some(guest) = guests::for_relay(state, mapping) {
+                item["guest"] = guest;
+            }
+            item
+        })
+        .collect()
 }
 
-async fn identity(port: u16) -> Result<Vec<u64>> {
+pub(super) async fn identity(port: u16) -> Result<ListenerIdentity> {
     Ok(tokio::task::spawn_blocking(move || pockymoe_runtime::listener_identity(port)).await?)
 }
 
-fn current(state: &Supervisor, id: &str) -> Result<Mapping> {
+pub(super) fn current(state: &Supervisor, id: &str) -> Result<Mapping> {
     snapshot(state)
         .into_iter()
         .find(|mapping| mapping.id == id)
         .context("Port mapping stopped")
 }
 
+/// Whether `found` is the very listener the mapping is bound to. A kept
+/// mapping needs proof. A temporary one also accepts a record or a system
+/// without an epoch, as it always did.
+pub(super) fn same_listener(mapping: &Mapping, found: &ListenerIdentity) -> bool {
+    mapping.listener.as_ref() == Some(&found.ids)
+        && match (&mapping.listener_epoch, &found.epoch) {
+            (Some(bound), Some(now)) => bound == now && (!found.ids.is_empty() || !kept(mapping)),
+            _ => !kept(mapping),
+        }
+}
+
+/// Compares the port's listener with the one the mapping is bound to, binds
+/// the first one, and pauses or ends the mapping otherwise. `connected` means
+/// a connection to the port succeeded, so something listens even if the system
+/// does not show it.
+async fn settle(state: &Supervisor, id: &str, connected: bool) -> Result<Standing> {
+    let found = identity(current(state, id)?.port).await?;
+    // Read after the identity: a rebind in between is judged by the next check.
+    let mapping = current(state, id)?;
+    let gone = found.ids.is_empty() && !connected;
+    if !kept(&mapping) {
+        pause(state, id, None);
+        if gone {
+            return Ok(Standing::Waiting);
+        }
+        if bind_first(state, id, &found)? {
+            return Ok(Standing::Bound);
+        }
+        remove_mapping(state, id)?;
+        return Ok(Standing::Stopped);
+    }
+    let device = crate::peer_link::relay_identity(state).map(|relay| relay.device_id);
+    let moved = matches!((&mapping.home_device, &device), (Some(home), Some(now)) if home != now);
+    if mapping.home_device.is_none() && device.is_some() {
+        edit(state, id, |_, entry| {
+            entry.home_device = device;
+            Ok(())
+        })?;
+    }
+    let proven = found.epoch.is_some() && !found.ids.is_empty();
+    let waiting = mapping
+        .reserved_at
+        .is_some_and(|since| (0..STARTUP_MS).contains(&(crate::owner_trust::now() - since)));
+    let standing = if moved {
+        Standing::Paused(Pause::DeviceChanged)
+    } else if mapping.listener.is_none() {
+        match (gone && found.epoch.is_some(), waiting) {
+            (true, true) => Standing::Waiting,
+            (_, false) => Standing::Paused(Pause::NotConfirmed),
+            (false, true) if !proven => Standing::Paused(Pause::IdentityUnknown),
+            (false, true) => {
+                if bind_first(state, id, &found)? {
+                    long_term::remember_service(state, id).await;
+                    Standing::Bound
+                } else {
+                    Standing::Paused(Pause::ServiceChanged)
+                }
+            }
+        }
+    } else if same_listener(&mapping, &found) {
+        Standing::Bound
+    } else if gone && found.epoch.is_some() {
+        Standing::Paused(Pause::ServiceStopped)
+    } else if !proven {
+        Standing::Paused(Pause::IdentityUnknown)
+    } else {
+        Standing::Paused(Pause::ServiceChanged)
+    };
+    pause(
+        state,
+        id,
+        match &standing {
+            Standing::Paused(reason) => Some(*reason),
+            _ => None,
+        },
+    );
+    Ok(standing)
+}
+
+/// Records a pause or its end. Starting one closes every open connection: they
+/// may lead to a process nobody confirmed.
+fn pause(state: &Supervisor, id: &str, reason: Option<Pause>) {
+    let started = {
+        let mut all = watches().lock().unwrap();
+        let watch = all.entry(key(state, id)).or_default();
+        let before = watch.paused.map(|(pause, _)| pause);
+        if before == reason {
+            return;
+        }
+        watch.paused = reason.map(|pause| (pause, crate::owner_trust::now()));
+        reason.is_some()
+    };
+    if started {
+        close_connections(state, id, false);
+    }
+    changed(state);
+}
+
+/// Binds the mapping to `found` when it has no listener yet. True when `found`
+/// is the listener it is bound to, now or already.
+fn bind_first(state: &Supervisor, id: &str, found: &ListenerIdentity) -> Result<bool> {
+    edit(state, id, |_, entry| {
+        if entry.listener.is_none() {
+            entry.listener = Some(found.ids.clone());
+            entry.listener_epoch = found.epoch.clone();
+            return Ok(true);
+        }
+        let same = same_listener(entry, found);
+        // A record from before epochs were kept.
+        if same && entry.listener_epoch.is_none() {
+            entry.listener_epoch = found.epoch.clone();
+        }
+        Ok(same)
+    })
+}
+
+/// Binds a service that already runs. A temporary mapping whose port changed
+/// hands ends here; a kept one comes back paused.
 pub(crate) async fn pin_if_running(state: &Supervisor, mapping: &Mapping) -> Result<Mapping> {
-    let ids = identity(mapping.port).await?;
-    if !ids.is_empty() {
-        pin(state, mapping, ids)?;
+    if let Standing::Stopped = settle(state, &mapping.id, false).await? {
+        return Err(Refusal::MappingStopped.into());
     }
     current(state, &mapping.id)
 }
 
+/// The check each connection passes after it reached the port and before it
+/// carries a byte.
 pub(super) async fn verify_listener(state: &Supervisor, mapping: &Mapping) -> Result<()> {
-    let ids = identity(mapping.port).await?;
-    pin(state, mapping, ids)
+    match settle(state, &mapping.id, true).await? {
+        Standing::Bound => Ok(()),
+        Standing::Stopped => Err(Refusal::MappingStopped.into()),
+        Standing::Paused(reason) => Err(reason.refusal().into()),
+        Standing::Waiting => Err(Refusal::ServiceNotRunning.into()),
+    }
 }
 
-fn pin(state: &Supervisor, mapping: &Mapping, ids: Vec<u64>) -> Result<()> {
-    if let Some(previous) = &mapping.listener {
-        if previous == &ids {
-            return Ok(());
-        }
-        remove_mapping(state, &mapping.id)?;
-        return Err(Refusal::MappingStopped.into());
-    }
-    let matched = state.db.with(|conn| {
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        let saved: String =
-            tx.query_row("SELECT value FROM kv WHERE key=?1", [KEY], |row| row.get(0))?;
-        let mut mappings: Vec<Mapping> = serde_json::from_str(&saved)?;
-        let entry = mappings
-            .iter_mut()
-            .find(|entry| entry.id == mapping.id)
-            .context(Refusal::MappingStopped)?;
-        if let Some(previous) = &entry.listener {
-            return Ok(*previous == ids);
-        }
-        entry.listener = Some(ids);
-        tx.execute(
-            "UPDATE kv SET value=?1 WHERE key=?2",
-            [&serde_json::to_string(&mappings)?, KEY],
-        )?;
-        tx.commit()?;
-        Ok(true)
-    })?;
-    if !matched {
-        remove_mapping(state, &mapping.id)?;
-        return Err(Refusal::MappingStopped.into());
-    }
-    Ok(())
-}
-
-async fn reachable(port: u16) -> bool {
+pub(super) async fn reachable(port: u16) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -258,14 +396,50 @@ async fn reachable(port: u16) -> bool {
 
 pub(crate) async fn probe(state: &Supervisor, mapping: &Mapping) -> Result<Option<Mapping>> {
     ensure!(mapping.environment_id.is_none(), "Unavailable environment");
-    if let Err(error) = pin_if_running(state, mapping).await {
-        if error.is::<Refusal>() {
-            return Ok(None);
-        }
-        return Err(error);
+    match settle(state, &mapping.id, false).await? {
+        Standing::Stopped => return Ok(None),
+        Standing::Paused(Pause::ServiceChanged) if vouched(state, &mapping.id).await? => {}
+        // Nobody confirmed what listens there: not even a probe goes to it.
+        Standing::Paused(_) => return record_probe(state, mapping, false).await,
+        _ => {}
     }
     let up = reachable(mapping.port).await;
     record_probe(state, mapping, up).await
+}
+
+/// Resumes a paused mapping when the service manager confirms that the new
+/// listener is the service it was bound to, and the service answers.
+async fn vouched(state: &Supervisor, id: &str) -> Result<bool> {
+    let mapping = current(state, id)?;
+    let (Some(service), Some(_)) = (&mapping.service, &mapping.listener) else {
+        return Ok(false);
+    };
+    let found = identity(mapping.port).await?;
+    let now = crate::owner_trust::now();
+    if found.ids.is_empty()
+        || found.epoch.is_none()
+        || watches()
+            .lock()
+            .unwrap()
+            .get(&key(state, id))
+            .and_then(|watch| watch.rejected.as_ref())
+            .is_some_and(|(other, at)| *other == found && (0..FRESH_MS).contains(&(now - at)))
+    {
+        return Ok(false);
+    }
+    if long_term::service(mapping.port).await.as_ref() != Some(service) {
+        if let Some(watch) = watches().lock().unwrap().get_mut(&key(state, id)) {
+            watch.rejected = Some((found, now));
+        }
+        return Ok(false);
+    }
+    // The listener that was vouched for must be the one that answered.
+    if !reachable(mapping.port).await || identity(mapping.port).await? != found {
+        return Ok(false);
+    }
+    long_term::bind_to(state, &mapping, &found, None)?;
+    pause(state, id, None);
+    Ok(true)
 }
 
 pub(crate) async fn record_probe(
@@ -273,41 +447,47 @@ pub(crate) async fn record_probe(
     mapping: &Mapping,
     up: bool,
 ) -> Result<Option<Mapping>> {
-    let now = crate::owner_trust::now();
-    let current_mapping = current(state, &mapping.id)?;
-    let started = current_mapping.listener.is_some();
-    if up {
-        if let Err(error) = verify_listener(state, &current_mapping).await {
-            if error.is::<Refusal>() {
-                return Ok(None);
-            }
-            return Err(error);
-        }
+    let id = &mapping.id;
+    let started = current(state, id)?.listener.is_some();
+    // A successful answer must have come from the bound listener.
+    if up && matches!(settle(state, id, true).await?, Standing::Stopped) {
+        return Ok(None);
     }
+    let paused = paused(state, id).is_some();
+    let now = crate::owner_trust::now();
+    let mapping = current(state, id)?;
     let expired = chrono::DateTime::parse_from_rfc3339(&mapping.created_at)
         .map_or(true, |created| {
             now - created.timestamp_millis() >= STARTUP_MS
         });
-    let stop = {
+    let (stop, news) = {
         let mut all = watches().lock().unwrap();
-        let watch = all.entry(key(state, &mapping.id)).or_default();
+        let watch = all.entry(key(state, id)).or_default();
         watch.checked = Some(now);
-        watch.failures = if up || !started {
+        watch.failures = if up || !started || paused {
             0
         } else {
             watch.failures.saturating_add(1)
         };
-        !up && (if started {
-            watch.failures >= 3
-        } else {
-            expired
-        })
+        let stop = !kept(&mapping)
+            && !up
+            && (if started {
+                watch.failures >= 3
+            } else {
+                expired
+            });
+        let shown = forwarding(&mapping, Some(watch));
+        (stop, watch.announced.replace(shown) != Some(shown))
     };
     if stop {
-        remove_mapping(state, &mapping.id)?;
+        remove_mapping(state, id)?;
         return Ok(None);
     }
-    Ok(Some(current(state, &mapping.id)?))
+    if news {
+        // Viewers read the list again, and with it the count.
+        changed(state);
+    }
+    Ok(Some(mapping))
 }
 
 pub(crate) async fn monitor(state: Arc<Supervisor>) {
@@ -315,19 +495,10 @@ pub(crate) async fn monitor(state: Arc<Supervisor>) {
         return;
     }
     loop {
+        guests::drop_ended(&state);
         let items = snapshot(&state);
-        watches().lock().unwrap().retain(|(database, id), watch| {
-            if database != &state.config.database_url {
-                return true;
-            }
-            if watch
-                .guest
-                .as_ref()
-                .is_some_and(|guest| guest.lease.expires_at <= crate::owner_trust::now())
-            {
-                watch.guest = None;
-            }
-            items.iter().any(|mapping| mapping.id == *id)
+        watches().lock().unwrap().retain(|(database, id), _| {
+            database != &state.config.database_url || items.iter().any(|mapping| mapping.id == *id)
         });
         let supervisor = state.as_ref();
         futures_util::stream::iter(items)
@@ -339,134 +510,8 @@ pub(crate) async fn monitor(state: Arc<Supervisor>) {
     }
 }
 
-pub(crate) async fn check_endpoint(
-    State(state): State<Arc<Supervisor>>,
-    Path(id): Path<String>,
-) -> Response {
-    let Ok(mapping) = current(&state, &id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match probe(&state, &mapping).await {
-        Ok(Some(mapping)) => Json(view(&state, &mapping)).into_response(),
-        Ok(None) => Json(json!({"stopped":true})).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"message":error.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-pub(crate) async fn share(
-    state: &Supervisor,
-    mapping: &Mapping,
-    input: &Value,
-    authority: MappingAuthority<'_>,
-) -> Result<Value> {
-    if let MappingAuthority::Tunnel(owner) = authority {
-        let owner =
-            owner.context("Enable device protection and register this browser before sharing")?;
-        ensure!(
-            state.db.with(|conn| owner_in(conn, owner))?,
-            "Owner required"
-        );
-    }
-    let mode = input["mode"]
-        .as_str()
-        .context("Choose private, public or password")?;
-    let id = &mapping.id;
-    if mode == "private" {
-        revoke(state, id);
-    } else {
-        ensure!(
-            base_url(state).is_some(),
-            "Sharing requires an updated HTTPS Relay"
-        );
-        ensure!(
-            !protected(state, mapping),
-            "Internal device panels cannot be shared"
-        );
-        let public_id = Uuid::new_v4().simple().to_string();
-        let pending = Uuid::new_v4();
-        watches()
-            .lock()
-            .unwrap()
-            .entry(key(state, id))
-            .or_default()
-            .pending = Some(pending);
-        let verifier = match mode {
-            "public" => {
-                ensure!(
-                    input["password"].is_null(),
-                    "Choose password mode to use a passphrase"
-                );
-                None
-            }
-            "password" => {
-                let password = input["password"]
-                    .as_str()
-                    .context("A passphrase is required")?;
-                ensure!(
-                    password.trim().chars().count() >= 8 && password.len() <= 256,
-                    "Use at least 8 characters, up to 256 bytes"
-                );
-                let password = password.to_owned();
-                let salt = public_id.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || -> Result<String> {
-                        let mut output = [0; 32];
-                        scrypt::scrypt(
-                            password.as_bytes(),
-                            salt.as_bytes(),
-                            &scrypt::Params::new(14, 8, 1, 32)?,
-                            &mut output,
-                        )?;
-                        Ok(URL_SAFE_NO_PAD.encode(output))
-                    })
-                    .await??,
-                )
-            }
-            _ => bail!("Choose private, public or password"),
-        };
-        let checked = probe(state, mapping)
-            .await?
-            .context("Service changed or stopped")?;
-        ensure!(
-            checked.thread_id == mapping.thread_id
-                && !protected(state, &checked)
-                && checked.listener.as_ref().is_some_and(|ids| !ids.is_empty())
-                && view(state, &checked)["health"] == "online",
-            "Start the HTTP service on a verifiable local listener before sharing"
-        );
-        let lease = create_lease(state, id, authority)?;
-        let guest = Guest {
-            id: public_id,
-            thread: mapping.thread_id.clone(),
-            lease,
-            verifier,
-        };
-        replace_guest(state, id, Some(pending), Some(guest))?;
-        reconcile(state, &current(state, id)?);
-    }
-    changed(state);
-    Ok(view(state, &current(state, id)?))
-}
-
-pub(crate) async fn share_endpoint(
-    State(state): State<Arc<Supervisor>>,
-    Path(id): Path<String>,
-    owner: Option<Extension<crate::owner_trust::BrowserPrincipal>>,
-    forwarded: Option<Extension<crate::auth::TrustedRelayForward>>,
-    Json(input): Json<Value>,
-) -> Response {
-    let Ok(mapping) = current(&state, &id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let authority = MappingAuthority::for_request(
-        forwarded.as_ref().map(|value| &value.0),
-        owner.as_ref().map(|value| &value.0),
-    );
-    match share(&state, &mapping, &input, authority).await {
+pub(super) fn answer(result: Result<Value>) -> Response {
+    match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,
@@ -474,6 +519,19 @@ pub(crate) async fn share_endpoint(
         )
             .into_response(),
     }
+}
+
+pub(crate) async fn check_endpoint(
+    State(state): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(mapping) = current(&state, &id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    answer(probe(&state, &mapping).await.map(|found| match found {
+        Some(mapping) => view(&state, &mapping),
+        None => json!({"stopped":true}),
+    }))
 }
 
 #[cfg(test)]
@@ -515,6 +573,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://preview.example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -528,36 +587,53 @@ mod tests {
             tokio::spawn(async move { axum::serve(socket, axum::Router::new()).await.unwrap() });
         let authority = MappingAuthority::Local;
         let public = json!({"mode":"public"});
-        assert!(
-            share(&state, &mapping, &public, MappingAuthority::Tunnel(None))
-                .await
-                .is_err()
-        );
+        assert!(share(
+            &state,
+            &mapping,
+            &public,
+            Terms::Legacy,
+            MappingAuthority::Tunnel(None)
+        )
+        .await
+        .is_err());
         let other_thread = json!({"operation":"previewShare","mode":"public","target":mapping.id});
         assert!(
             crate::preview_cli::run(&state, &other_thread, Some("different"))
                 .await
                 .is_err()
         );
-        let info = share(&state, &mapping, &public, authority).await.unwrap();
+        let info = share(&state, &mapping, &public, Terms::Legacy, authority)
+            .await
+            .unwrap();
         assert_eq!(info["sharing"]["mode"], "public");
-        let first = guest(&state, &mapping.id).unwrap();
-        assert!(guest_live(&state, &mapping.id, &first.id));
+        let guest = || guests::of(&state, &current(&state, &mapping.id).unwrap());
+        let first = guest().unwrap();
+        assert!(guests::admits(&state, &mapping.id, &first.id));
         assert_ne!(first.id, mapping.id);
         let secret = json!({"mode":"password","password":"test password"});
-        let protected = share(&state, &mapping, &secret, authority).await.unwrap();
-        assert!(!guest_live(&state, &mapping.id, &first.id));
+        let protected = share(&state, &mapping, &secret, Terms::Legacy, authority)
+            .await
+            .unwrap();
+        assert!(!guests::admits(&state, &mapping.id, &first.id));
         assert!(!protected.to_string().contains("test password"));
         assert!(!protected.to_string().contains("verifier"));
         assert!(catalog(&state)[0]["guest"]["verifier"].is_string());
-        let private = share(&state, &mapping, &json!({"mode":"private"}), authority)
-            .await
-            .unwrap();
+        let private = share(
+            &state,
+            &mapping,
+            &json!({"mode":"private"}),
+            Terms::Legacy,
+            authority,
+        )
+        .await
+        .unwrap();
         assert_eq!(private["sharing"]["mode"], "private");
         assert!(catalog(&state)[0]["guest"].is_null());
         assert!(local_lease(&state, &mapping.id).unwrap().is_some());
         let panel = create_panel_mapping(&state, port, "panel", authority).unwrap();
-        assert!(share(&state, &panel, &public, authority).await.is_err());
+        assert!(share(&state, &panel, &public, Terms::Legacy, authority)
+            .await
+            .is_err());
         service.abort();
     }
 

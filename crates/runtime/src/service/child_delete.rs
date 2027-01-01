@@ -1,13 +1,25 @@
 use super::*;
-use crate::interaction::finish_notification;
+use crate::interaction::{finish_notification, remote, RemoteSender};
 use anyhow::ensure;
 use pockymoe_protocol::ThreadEventEnvelope;
+
+/// The direct parent that asks for the deletion.
+#[derive(Clone, Copy)]
+pub(crate) enum Parent<'a> {
+    Local(&'a str),
+    /// On another device; its identity was verified by the transport.
+    Remote(&'a RemoteSender),
+}
 
 impl Supervisor {
     /// Delete one direct child only. Admission/completion and the DB transaction
     /// serialize the check with new work; no subtree or force-delete variant.
     pub async fn delete_child_thread(&self, parent: &str, id: &str) -> Result<Value> {
         Uuid::parse_str(parent)?;
+        self.delete_child(Parent::Local(parent), id).await
+    }
+
+    pub(crate) async fn delete_child(&self, parent: Parent<'_>, id: &str) -> Result<Value> {
         Uuid::parse_str(id)?;
         let live = self.live.lock().await;
         ensure!(
@@ -74,7 +86,11 @@ impl Supervisor {
         self.claude_history.forget(id);
         self.context_steps.remove(id);
         drop(live);
-        for thread_id in [Some(parent), root.as_deref()]
+        let parent = match parent {
+            Parent::Local(parent) => Some(parent),
+            Parent::Remote(_) => None,
+        };
+        for thread_id in [parent, root.as_deref()]
             .into_iter()
             .flatten()
             .collect::<HashSet<_>>()
@@ -90,12 +106,14 @@ impl Supervisor {
     }
 }
 
-fn validate(conn: &Connection, parent: &str, id: &str) -> Result<Option<String>> {
-    let parent_exists = conn
-        .query_row("SELECT 1 FROM threads WHERE id=?1", [parent], |_| Ok(()))
-        .optional()?
-        .is_some();
-    ensure!(parent_exists, "parent thread not found");
+fn validate(conn: &Connection, parent: Parent<'_>, id: &str) -> Result<Option<String>> {
+    if let Parent::Local(parent) = parent {
+        let parent_exists = conn
+            .query_row("SELECT 1 FROM threads WHERE id=?1", [parent], |_| Ok(()))
+            .optional()?
+            .is_some();
+        ensure!(parent_exists, "parent thread not found");
+    }
     let (owner, status, root): (Option<String>, String, Option<String>) = conn
         .query_row(
             "SELECT parent_thread_id,status,root_thread_id FROM threads WHERE id=?1",
@@ -104,10 +122,13 @@ fn validate(conn: &Connection, parent: &str, id: &str) -> Result<Option<String>>
         )
         .optional()?
         .ok_or_else(|| anyhow::anyhow!("child thread not found"))?;
-    ensure!(
-        owner.as_deref() == Some(parent),
-        "forbidden: only your own direct child may be deleted"
-    );
+    match parent {
+        Parent::Local(parent) => ensure!(
+            owner.as_deref() == Some(parent),
+            "forbidden: only your own direct child may be deleted"
+        ),
+        Parent::Remote(sender) => remote::ensure_remote_parent(conn, sender, id)?,
+    }
     ensure!(
         matches!(
             status.as_str(),
@@ -126,7 +147,7 @@ fn validate(conn: &Connection, parent: &str, id: &str) -> Result<Option<String>>
         |r| r.get(0),
     )?;
     ensure!(
-        !descendants,
+        !descendants && !remote::has_remote_children(conn, id)?,
         "conflict: child still owns child threads; clean them up from their own parent first"
     );
     Ok(root)

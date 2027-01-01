@@ -270,8 +270,10 @@ impl Supervisor {
             use sha2::{Digest, Sha256};
             let request = hex::encode(Sha256::digest(serde_json::to_vec(&watch)?));
             let url = watch.repository.pull_request_url(watch.number);
-            let quoted = shell_words::quote(&url);
-            let prompt=format!("PR watch: {}. Inspect PR #{} in {}/{} using pockymoe pr show {} --item-url {} and pockymoe pr checks {} --item-url {} before acting.",reasons.join("; "),watch.number,watch.repository.owner,watch.repository.name,watch.number,quoted,watch.number,quoted);
+            let prompt = format!(
+                "PR watch: {}. Inspect PR #{} in {}/{} ({url}), including current checks and reviews, before acting.",
+                reasons.join("; "), watch.number, watch.repository.owner, watch.repository.name
+            );
             // Stable request identity makes a crash after queueing but before
             // persisting the snapshot safe to retry after restart.
             let input = serde_json::from_value(

@@ -28,7 +28,7 @@ static STAMP: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Whether a turn's error says the allowance ran out. A passing "too many
 /// requests" is not that: trying again shortly works.
-pub(super) fn is_limit(error: &str) -> bool {
+pub(crate) fn is_limit(error: &str) -> bool {
     LIMIT.is_match(error)
 }
 

@@ -620,7 +620,9 @@ impl Supervisor {
         Ok(self.plugin_descriptor(self.plugins.get(id)?.as_ref()))
     }
 
-    pub fn plugin_using_connection(&self, connection: &str) -> Result<Option<&'static str>> {
+    /// The enabled plugins whose settings name the connection.
+    pub fn plugins_using_connection(&self, connection: &str) -> Result<Vec<&'static str>> {
+        let mut users = Vec::new();
         for (id, name) in [
             (content_quality::PLUGIN_ID, "Content Quality"),
             (plane::PLANE_PLUGIN_ID, "Plane"),
@@ -651,10 +653,10 @@ impl Supervisor {
                     )?)
                 })?);
             if in_use {
-                return Ok(Some(name));
+                users.push(name);
             }
         }
-        Ok(None)
+        Ok(users)
     }
 
     pub fn plugin_settings(&self, id: &str) -> Result<PluginSettings> {

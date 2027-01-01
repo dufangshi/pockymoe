@@ -2,6 +2,7 @@
 mod approvals;
 mod commands;
 mod mapping;
+mod notice;
 mod notifications;
 mod plan_review;
 mod quick_ask;
@@ -13,7 +14,7 @@ use crate::{
     actor::*,
     upstreams::thread_sources,
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
 use notifications::Notifications;
 use pockymoe_protocol::*;
@@ -35,9 +36,10 @@ struct Session {
     cwd: String,
     loaded: RwLock<LoadedSession>,
     active: RwLock<Option<String>>,
+    /// The Supervisor's ID of the turn `active` belongs to.
+    product_turn: RwLock<Option<String>>,
     operation: Mutex<()>,
     subagents: RwLock<Vec<ThreadSubagentDto>>,
-    context_delivered: std::sync::atomic::AtomicBool,
     goal_active: std::sync::atomic::AtomicBool,
     context_reader: Option<Arc<std::sync::Mutex<crate::context_inspection::CodexTraceReader>>>,
     /// This Codex can review approvals itself.
@@ -319,9 +321,9 @@ impl CodexRuntime {
                 cwd: cwd.into(),
                 loaded: RwLock::new(loaded),
                 active: RwLock::new(None),
+                product_turn: RwLock::new(None),
                 operation: Mutex::new(()),
                 subagents: RwLock::new(vec![]),
-                context_delivered: std::sync::atomic::AtomicBool::new(false),
                 goal_active: std::sync::atomic::AtomicBool::new(false),
                 context_reader,
                 auto_review,
@@ -548,11 +550,9 @@ impl AgentRuntime for CodexRuntime {
         let include_context = !input.context_delivered
             && !input.hidden
             && !session.process.cli_env.is_empty()
-            && !session
-                .context_delivered
-                .load(std::sync::atomic::Ordering::SeqCst);
+            && !matches!(command, Some(commands::Command::Review(_)));
         let prompt = if include_context {
-            format!("{}\n\n{}", crate::acp::prompt::THREAD_CONTEXT, input.prompt)
+            crate::acp::prompt::with_thread_context(&input.prompt)
         } else {
             input.prompt.clone()
         };
@@ -624,12 +624,17 @@ impl AgentRuntime for CodexRuntime {
                     bus.clone(),
                 )
             });
-        // A review does not carry the prompt, so the context still needs delivering.
-        if include_context && !matches!(command, Some(commands::Command::Review(_))) {
-            session
-                .context_delivered
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        // turn/start was accepted. The shared service owns the delivery
+        // marker so reconnect and compaction see the same state.
+        if include_context {
+            bus.emit(ThreadEventEnvelope {
+                event_type: ThreadEventType::ThreadContextDelivered,
+                thread_id: input.thread_id.clone(),
+                timestamp: now_rfc3339(),
+                payload: json!({"providerSessionId": input.provider_session_id}),
+            });
         }
+        *session.product_turn.write().unwrap() = Some(input.turn_id.clone());
         *session.active.write().unwrap() = Some(turn.clone());
         session.loaded.write().unwrap().prompted = true;
         let mut mapper = TurnMapper::new(&input.turn_id);
@@ -794,6 +799,7 @@ impl AgentRuntime for CodexRuntime {
             observer.finish();
         }
         *session.active.write().unwrap() = None;
+        *session.product_turn.write().unwrap() = None;
         self.unchecked.close_session(&input.provider_session_id);
         session.grants.expire(&turn);
         session.loaded.write().unwrap().last_activity_at = chrono::Utc::now();
@@ -840,11 +846,37 @@ impl AgentRuntime for CodexRuntime {
             .await?;
         Ok(())
     }
-    async fn send_input(&self, id: &str, _turn: &str, prompt: &str) -> Result<()> {
+    async fn send_input(&self, id: &str, turn: &str, prompt: &str) -> Result<SteerOutcome> {
         let s = self.session(id)?;
-        let turn = s.active.read().unwrap().clone().context("No active turn")?;
-        s.request("turn/steer",json!({"threadId":native_raw(id),"expectedTurnId":turn,"input":[{"type":"text","text":prompt}]})).await?;
-        Ok(())
+        // The product turn must still be the one this session runs; Codex then
+        // checks its own turn (`expectedTurnId`).
+        ensure!(
+            s.product_turn.read().unwrap().as_deref() == Some(turn),
+            "conflict: The active turn finished before this prompt could be steered."
+        );
+        let native = s
+            .active
+            .read()
+            .unwrap()
+            .clone()
+            .context("conflict: Codex has no active turn")?;
+        let response = s.request("turn/steer",json!({"threadId":native_raw(id),"expectedTurnId":native,"input":[{"type":"text","text":prompt}]})).await?;
+        if let Some(joined) = response["turnId"].as_str().filter(|id| *id != native) {
+            return Err(Unconfirmed(format!(
+                "Codex reported the message in turn {joined}, not in the running turn {native}"
+            ))
+            .into());
+        }
+        Ok(SteerOutcome {
+            harness_turn_id: Some(native),
+            ..SteerOutcome::acknowledged(SteerMode::Injected)
+        })
+    }
+    async fn notice_slot(&self, id: &str, _turn: &str) -> Option<String> {
+        self.open_notice_slot(id).await
+    }
+    async fn insert_notice(&self, id: &str, slot: &str, text: &str) -> NoticeInsertion {
+        self.steer_notice(id, slot, text).await
     }
     async fn apply_session_settings(&self, id: &str, settings: SessionSettings) -> Result<()> {
         let s = self.session(id)?;

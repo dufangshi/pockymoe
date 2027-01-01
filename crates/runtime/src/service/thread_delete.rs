@@ -68,9 +68,15 @@ pub(crate) fn queue_thread_deletion(conn: &Connection, id: &str) -> Result<()> {
             [format!("handoff:{kind}:{id}")],
         )?;
     }
+    for key in [
+        super::usage_limit::hold_key(id),
+        crate::interaction::template_prompt::key(id),
+    ] {
+        conn.execute("DELETE FROM kv WHERE key=?1", [key])?;
+    }
     conn.execute(
         "DELETE FROM kv WHERE key=?1",
-        [super::usage_limit::hold_key(id)],
+        [crate::interaction::remote::lineage_key(id)],
     )?;
     conn.execute(
         "DELETE FROM thread_pending_steers WHERE thread_id=?1",

@@ -1,123 +1,169 @@
 // Cross-device peer acceptance (docs/cross-device-peer.zh.md §15): a relay and two
 // fake-runtime supervisors owned by one user, plus a third device of another user.
-// Real binaries, loopback ports and a temporary HOME; nothing on the host is touched.
+// Real binaries, loopback ports and a temporary HOME.
 // Usage: cargo build -p pockymoe && node scripts/peer-e2e-live.mjs [path/to/pockymoe]
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
-import { spawn, execFile } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { account, api, binary, boot, device, lab, owner, rc, root, step, stop, until } from './peer-lab.mjs';
 
-const binary = resolve(process.argv[2] ?? 'target/debug/pockymoe');
-assert(existsSync(binary), `missing ${binary}; run cargo build -p pockymoe`);
-const root = mkdtempSync(join(tmpdir(), 'peer-e2e-'));
-if (process.env.PEER_E2E_KEEP) console.log(JSON.stringify({ stage: 'root', root }));
-const password = randomBytes(24).toString('hex');
-const children = new Map();
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const sha256 = data => createHash('sha256').update(data).digest('hex');
-const freePort = () => new Promise(done => {
-  const server = createServer().listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => done(port));
-  });
-});
-const baseEnv = {
-  PATH: process.env.PATH, HOME: join(root, 'home'), HOST: '127.0.0.1',
-  POCKYMOE_E2E_FAKE_RUNTIME: '1',
-  POCKYMOE_ADMIN_USERNAME: 'testadmin', POCKYMOE_ADMIN_PASSWORD: password,
-  POCKYMOE_SESSION_SECRET: randomBytes(32).toString('hex'),
-  POCKYMOE_RELAY_SESSION_SECRET: randomBytes(32).toString('hex'),
-};
-mkdirSync(baseEnv.HOME, { recursive: true });
 
-function start(name, mode, extra) {
-  const child = spawn(binary, [mode], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...baseEnv, ...extra } });
-  let log = '';
-  child.stderr.on('data', chunk => { log = (log + chunk).slice(-20000); });
-  child.log = () => log;
-  children.set(name, child);
-  return child;
+// Run a fixed scenario inside a fake harness. Use its thread credential, never
+// the owner config, for delegated operations. No credentials leave that process.
+async function exerciseDelegation(alpha, betaWorkspace, workspaceId, threadId, driver) {
+  const report = join(root, 'delegation.json');
+  const config = { binary, threadId, betaWorkspace, workspaceId, report };
+  writeFileSync(driver, '#!/usr/bin/env node\n(' + delegationScenario.toString() + ')(' + JSON.stringify(config) + ');\n', { mode: 0o700 });
+  await owner(alpha, '/api/config/peer-access', { enabled: true }, 'PATCH');
+  await owner(alpha, `/api/threads/${threadId}/prompt`, { prompt: 'Exercise peer delegation', clientRequestId: randomUUID() });
+  const done = await until(() => existsSync(report) && JSON.parse(readFileSync(report, 'utf8')), 230000, 'delegation driver');
+  assert.equal(done.ok, true, JSON.stringify(done));
+  step('delegation', { checks: done.checks });
 }
-async function stop(name) {
-  const child = children.get(name);
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const exit = once(child, 'exit');
-  child.kill('SIGTERM');
-  await exit;
-}
-async function until(fn, timeout = 15000, what = 'condition') {
-  const deadline = Date.now() + timeout;
-  let last;
-  while (Date.now() < deadline) {
-    try { const value = await fn(); if (value) return value; } catch (error) { last = error; }
-    await sleep(150);
+
+async function delegationScenario({ binary, threadId, betaWorkspace, workspaceId, report }) {
+  const me = process.env.POCKYMOE_THREAD_ID;
+  const { spawnSync } = await import('node:child_process');
+  const { writeFileSync, renameSync, existsSync } = await import('node:fs');
+  const { default: assert } = await import('node:assert/strict');
+  if (me !== threadId) {
+    // A designated child asks a real question from inside the harness.
+    if (existsSync(report + '.' + me)) {
+      const reply = spawnSync(binary, ['thread', 'ask', 'parent', 'Which region?', '--timeout', '15'], { encoding: 'utf8', timeout: 25000 });
+      const answered = reply.status === 0 && JSON.parse(reply.stdout).answered === true && reply.stdout.includes('Europe');
+      writeFileSync(report + '.' + me + '.done', JSON.stringify({ answered }));
+    }
+    return;
   }
-  assert.fail(`${what} timed out${last ? `: ${last.message}` : ''}`);
+  let checks = 0;
+  const results = {};
+  try {
+    function run(argv, input, expectError = false) {
+      checks++;
+      const { status, stdout, stderr } = spawnSync(binary, argv, { input, encoding: 'utf8', timeout: 55000 });
+      assert.notEqual(status, null, 'CLI timed out');
+      if ((status !== 0) !== expectError) throw new Error(`${argv.slice(0, 2).join(' ')} status ${status} ${(stderr || stdout).slice(-330)}`);
+      return stdout.trim() ? JSON.parse(stdout) : null;
+    }
+    const self = run(['thread', 'status']);
+    assert.equal(self.threadId ?? self.id, threadId);
+    // Use the same CLI and Supervisor that supply instructions to the agent.
+    const skill = spawnSync(binary, ['skill'], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(skill.status, 0);
+    assert(skill.stdout.includes('pockymoe thread create --agent codex "TASK"'));
+    assert(skill.stdout.includes('thread list --children'));
+    const models = run(['thread', 'capabilities', '--agent', 'codex', '--view', 'models']);
+    const catalog = run(['model', 'list', '--agent', 'codex']);
+    const choices = catalog.sources.flatMap(s => s.models).flatMap(m => m.selectableBy)
+      .filter(o => o.agent === 'codex').map(o => o.selectionId);
+    assert(choices.includes('ios-e2e-stream'));
+    assert.deepEqual(new Set(choices), new Set(models.filter(m => !m.hidden).map(m => m.model)));
+    const helper = run(['thread', 'create', '--agent', 'codex', 'Check a citation']);
+    const entry = run(['thread', 'list', '--children']).threads.find(t => t.threadId === helper.threadId);
+    assert(entry?.title, 'an unnamed Codex child needs a title');
+    assert(!run(['thread', 'wait', helper.threadId, '--timeout', '15']).timedOut);
+    run(['thread', 'close', helper.threadId]);
+    assert(!run(['thread', 'list', '--children']).threads.some(t => t.threadId === helper.threadId));
+    assert(run(['thread', 'list', '--children', '--all']).threads.some(t => t.threadId === helper.threadId));
+    // Exercise the management grant with a synthetic key and no model calls.
+    const secret = (await import('node:crypto')).randomBytes(20).toString('hex');
+    const createGateway = ['model', 'create', '--name', 'Paper', '--protocol', 'openai_chat', '--base-url', 'https://example.invalid/v1', '--model', 'fixture', '--api-key-stdin'];
+    run(['model', 'allow', '--manage'], undefined, true);
+    run(createGateway, secret);
+    run(['model', 'allow', 'Paper']);
+    run(['model', 'sync', 'Paper', '--to-device', 'beta'], undefined, true);
+    const remoteCatalog = run(['model', 'list', '--device', 'beta']);
+    assert(Array.isArray(remoteCatalog.sources));
+    assert(!JSON.stringify(remoteCatalog).includes(secret), 'source data exposed the key');
+    run(['model', 'deny', 'Paper']);
+    run(['model', 'delete', 'Paper']);
+    // Check that the template and prompt survive a patch and sync.
+    const tpl = (...args) => run(['thread', 'template', ...args]);
+    tpl('create', '研究者', '--agent', 'codex', '--model', 'ios-e2e-stream', '--prompt', 'Check citations');
+    tpl('update', '研究者', '--description', 'Check sources');
+    for (let i = 0; i < 2; ++i) tpl('sync', '研究者', '--device', 'beta');
+    const local = tpl('list').templates;
+    assert.equal(local.length, 2);
+    assert.equal(local.find(t => t.name === '研究者').prompt, 'Check citations');
+    assert.equal(local.find(t => t.name === '研究者（beta）').prompt, 'Compare sources');
+    for (const remote of [false, true]) {
+      const where = remote ? ['--device', 'beta', '--workspace', betaWorkspace] : ['--workspace', workspaceId];
+      const name = remote ? 'remote-child' : 'local-child';
+      const create = ['thread', 'create', ...where, '--template', '研究者'];
+      const title = `Review evidence (${name})`;
+      const child = run([...create, '--name', name, '--title', title]);
+      const mine = run(['thread', 'list', '--children']);
+      assert(mine.threads.some(t => t.threadId === child.threadId && t.title === title && t.name === name), 'missing child title ' + name);
+      assert(child.threadId);
+      const status = run(['thread', 'status', name]);
+      assert.equal(status.threadId ?? status.id, child.threadId);
+      assert.equal(run(['thread', 'send', name, 'information']).delivery, 'inbox');
+      const signal = report + '.' + child.threadId;
+      writeFileSync(signal, 'ask');
+      run(['thread', 'send', name, '--task', 'run this job']);
+      const blocked = run(['thread', 'wait', name, '--timeout', '12']);
+      const q = blocked.questions?.find(item => item.threadId === child.threadId);
+      assert(q?.id && blocked.blocked, 'parent wait needs an actionable question from ' + name);
+      assert(q.answerCommand.includes('--in-reply-to ' + q.id));
+      if (remote) assert(q.answerCommand.includes('/' + child.threadId));
+      run(['thread', 'send', name, '--in-reply-to', q.id, 'Europe']);
+      const { readFileSync } = await import('node:fs');
+      for (let i = 0; i < 200 && !existsSync(signal + '.done'); i++) await new Promise(resolve => setTimeout(resolve, 100));
+      assert(JSON.parse(readFileSync(signal + '.done', 'utf8')).answered, 'missing answer in ' + name);
+      run(['thread', 'stop', name, '--reason', 'Question was delivered']);
+      const wait = run(['thread', 'wait', name, '--timeout', '45']);
+      assert.equal(wait.threads[0].threadId ?? wait.threads[0].id, child.threadId);
+      assert(!wait.timedOut);
+      run(['thread', 'close', name]);
+
+      const tasks = [...create, '--tasks-file', '-', '--request-id', `team-${name}`];
+      const input = JSON.stringify([1,2,3,4,5].map(n => ({ name: `${name}-${n}`, task: n === 2 ? '' : `job ${n}` })));
+      const members = run(tasks, input, true).members;
+      assert.equal(members.length, 5);
+      assert.equal(members.filter(m => m.threadId).length, 4);
+      assert.deepEqual(run(tasks, input, true).members.map(m => m.threadId), members.map(m => m.threadId));
+      run(tasks, '[{"task":"conflicting input"}]', true);
+      const aliases = members.filter(m => m.threadId).map(m => m.name);
+      const joined = run(['thread', 'wait', ...aliases, '--timeout', '45']);
+      assert.equal(joined.threads.length, 4);
+      assert(!joined.timedOut);
+      for (const alias of aliases) run(['thread', 'delete', alias]);
+    }
+    // Two teams in the same tree must never receive the same aliases.
+    const team = ['thread', 'create', '--template', '研究者', '--count', '5'];
+    const here = run(team).members;
+    const there = run([...team, '--device', 'beta', '--workspace', betaWorkspace]).members;
+    const both = [...here, ...there];
+    assert.equal(here.length, 5);
+    assert.equal(there.length, 5);
+    assert.equal(new Set(both.map(m => m.name)).size, 10);
+    const listed = run(['thread', 'list', '--children']);
+    for (const member of both) {
+      const row = listed.threads.find(t => t.threadId === member.threadId);
+      assert(row?.title && row.name === member.name, 'each idle member needs a title and name');
+    }
+    const closed = run(['thread', 'close', ...both.map(m => m.name)]);
+    assert.equal(closed.closed.length, 10);
+    results.ok = true;
+  } catch (err) {
+    results.error = String(err.message).slice(0, 360);
+  }
+  writeFileSync(report + '.part', JSON.stringify({ checks, ...results }));
+  renameSync(report + '.part', report);
 }
 
-const relayPort = await freePort();
-const relay = `http://127.0.0.1:${relayPort}`;
-async function api(token, path, body, method) {
-  const response = await fetch(`${relay}${path}`, {
-    method: method ?? (body ? 'POST' : 'GET'),
-    headers: { ...(body && !(body instanceof FormData) ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
-    ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(60000),
-  });
-  const text = await response.text();
-  assert(response.ok, `HTTP ${response.status} at ${path}: ${text.slice(0, 300)}`);
-  return text ? JSON.parse(text) : null;
-}
-async function account(username) {
-  await api(null, '/relay/auth/register', { username, email: `${username}@example.test`, password });
-  return (await api(null, '/relay/auth/login', { username, password })).token;
-}
-async function device(token, name) {
-  const created = await api(token, '/relay/devices', { name });
-  const port = await freePort();
-  const db = join(root, `${name}.sqlite`);
-  const spec = {
-    name, id: created.device.id, token, prefix: `/relay/devices/${created.device.id}`,
-    cli: db.replace(/\.sqlite$/, '.cli.json'), workspace: join(root, `${name}-workspace`),
-    env: {
-      PORT: String(port), POCKYMOE_RELAY_SUPERVISOR_PORT: String(port),
-      POCKYMOE_RELAY_SERVER_URL: relay, POCKYMOE_RELAY_AGENT_TOKEN: created.token,
-      POCKYMOE_DATABASE_PATH: db, POCKYMOE_WORKSPACE_ROOT: join(root, `${name}-workspaces`),
-    },
-  };
-  mkdirSync(spec.workspace, { recursive: true });
-  return spec;
-}
-async function boot(spec) {
-  start(spec.name, 'relay-supervisor', spec.env);
-  await until(async () => (await api(spec.token, `${spec.prefix}/presence`)).connected, 20000, `${spec.name} presence`);
-  await until(() => existsSync(spec.cli), 10000, `${spec.name} cli config`);
-}
-const owner = (spec, path, body, method) => api(spec.token, `${spec.prefix}${path}`, body, method);
-
-function rc(spec, args, { from, allowFailure = false } = {}) {
-  const argv = ['--cli-config', spec.cli, ...(from ? ['--from', from] : []), ...args];
-  return new Promise(done => execFile(binary, argv, { env: { ...baseEnv }, maxBuffer: 64 << 20 }, (error, stdout, stderr) => {
-    let json = null;
-    try { json = JSON.parse(stdout); } catch { /* text output */ }
-    if (error && !allowFailure) assert.fail(`pockymoe ${args.join(' ')} failed: ${stderr || stdout}`);
-    done({ ok: !error, json, stdout, stderr });
-  }));
-}
-const step = (stage, detail = {}) => console.log(JSON.stringify({ stage, ...detail }));
-
-try {
-  start('relay', 'relay', { PORT: String(relayPort), POCKYMOE_RELAY_DATA_DIR: join(root, 'relay'), POCKYMOE_RELAY_REGISTRATION_ENABLED: 'true' });
-  await until(() => api(null, '/healthz'), 20000, 'relay health');
+await lab(async () => {
   const ownerToken = await account('owner');
   const otherToken = await account('stranger');
   const alpha = await device(ownerToken, 'alpha');
   const beta = await device(ownerToken, 'beta');
   const gamma = await device(otherToken, 'gamma');
+  const driver = join(root, 'agent.cjs');
+  writeFileSync(driver, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  alpha.env.POCKYMOE_E2E_FAKE_CLI_DRIVER = driver;
+  beta.env.POCKYMOE_E2E_FAKE_CLI_DRIVER = driver;
   for (const spec of [alpha, beta, gamma]) await boot(spec);
   step('booted', { alpha: alpha.id, beta: beta.id, gamma: gamma.id });
 
@@ -137,7 +183,7 @@ try {
   assert(!rows.some(d => d.deviceId === gamma.id), 'directory never lists another owner');
   step('directory', { devices: rows.length });
 
-  // Only the target opts in. Alpha keeps peer access off for the whole run, so
+  // Only the target opts in. Alpha keeps peer access off until the delegation checks, so
   // beta's replies and completion notifications below come in as answers.
   const offTarget = await rc(alpha, ['thread', 'list', '--device', 'beta'], { allowFailure: true });
   assert(!offTarget.ok && /peer_access_disabled|disabled/i.test(offTarget.stderr + offTarget.stdout), 'target opt-in required');
@@ -206,12 +252,22 @@ try {
 
   // Read-only pull from the remote workspace.
   writeFileSync(join(beta.workspace, 'report.txt'), 'remote report\n');
-  const listing = (await rc(alpha, ['fs', 'ls', 'beta', '--workspace', workspaceB.id])).json;
-  assert(JSON.stringify(listing).includes('report.txt'), 'remote listing');
+  // Exercise the retained peer file transport, independently of the retired CLI.
+  const peerFile = async (operation, args) => {
+    const { url, token } = JSON.parse(readFileSync(alpha.cli, 'utf8'));
+    assert.equal(new URL(url).hostname, '127.0.0.1');
+    return fetch(`${url}/api/cli`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ operation, deviceId: 'beta', workspaceId: workspaceB.id, ...args }),
+    });
+  };
+  const listing = await peerFile('fsList', { path: '.' });
+  assert(listing.ok && (await listing.text()).includes('report.txt'), 'remote listing');
   const out = join(root, 'pulled.txt');
-  await rc(alpha, ['fs', 'get', 'beta', '--workspace', workspaceB.id, 'report.txt', '--out', out]);
+  assert((await peerFile('fsGet', { path: 'report.txt', out })).ok);
   assert.equal(readFileSync(out, 'utf8'), 'remote report\n');
-  const escape = await rc(alpha, ['fs', 'get', 'beta', '--workspace', workspaceB.id, '../alpha.sqlite', '--out', join(root, 'x')], { allowFailure: true });
+  const escape = await peerFile('fsGet', { path: '../alpha.sqlite', out: join(root, 'x') });
   assert(!escape.ok, 'workspace confinement');
   step('fs');
 
@@ -236,11 +292,8 @@ try {
   assert((await api(beta.token, `${beta.prefix}/presence`)).connected, 'tunnel survived');
   assert.equal((await owner(beta, '/healthz')).processId, before);
   step('large-upload');
-  console.log(JSON.stringify({ ok: true }));
-} catch (error) {
-  for (const [name, child] of children) console.error(`--- ${name} stderr tail ---\n${child.log?.() ?? ''}`);
-  throw error;
-} finally {
-  for (const name of [...children.keys()].reverse()) await stop(name);
-  if (!process.env.PEER_E2E_KEEP) rmSync(root, { recursive: true, force: true });
-}
+  // Template scenario. Both devices already have an independent copy.
+  for (const spec of [alpha, beta]) await rc(spec, ['model', 'allow', '--manage']);
+  await rc(beta, ['thread', 'template', 'create', '研究者', '--agent', 'codex', '--model', 'ios-e2e-stream', '--prompt', 'Compare sources']);
+  await exerciseDelegation(alpha, workspaceB.id, workspaceA.id, caller, driver);
+});

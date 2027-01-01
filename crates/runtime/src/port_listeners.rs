@@ -5,24 +5,67 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-pub fn listener_identity(port: u16) -> Vec<u64> {
+/// The listening sockets of one port. `ids` are socket inodes on Linux and
+/// process IDs elsewhere. Both are reused, so `epoch` binds them to what makes
+/// them unique: this boot of the kernel, or each process's start time. `None`
+/// when the system does not tell: such an identity proves nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListenerIdentity {
+    pub ids: Vec<u64>,
+    pub epoch: Option<String>,
+}
+
+pub fn listener_identity(port: u16) -> ListenerIdentity {
     let wanted = HashSet::from([port]);
-    #[cfg(target_os = "linux")]
-    let mut ids: Vec<u64> = ["/proc/net/tcp", "/proc/net/tcp6"]
-        .into_iter()
-        .filter_map(|table| std::fs::read_to_string(table).ok())
-        .flat_map(|table| proc_net_listeners(&table, &wanted))
-        .map(|(_, inode)| inode)
-        .collect();
-    #[cfg(not(target_os = "linux"))]
-    let mut ids: Vec<u64> = platform::all(&wanted)
-        .into_iter()
-        .map(|(_, pid)| u64::from(pid))
-        .collect();
+    let (mut ids, epoch) = platform::identity(&wanted);
     ids.retain(|id| *id != 0);
     ids.sort_unstable();
     ids.dedup();
-    ids
+    ListenerIdentity { ids, epoch }
+}
+
+/// Who listens on a port, for a person deciding whether to trust it.
+#[derive(Clone, Debug)]
+pub struct ListenerProcess {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// The processes holding the port's listening sockets. Those of other users may
+/// be unreadable and are then missing.
+pub fn listener_processes(port: u16) -> Vec<ListenerProcess> {
+    let wanted = HashSet::from([port]);
+    let mut pids: Vec<u32> = platform::owners(&wanted)
+        .into_iter()
+        .map(|(_, pid)| pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids.into_iter()
+        .map(|pid| ListenerProcess {
+            pid,
+            name: crate::harness_processes::name_of_pid(pid).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// For each listening socket of `port`, the processes holding it. `None` when
+/// a socket's owner cannot be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn socket_owners(port: u16) -> Option<Vec<HashSet<u32>>> {
+    let ids = listener_identity(port).ids;
+    let holders = platform::holders(&ids.iter().copied().collect());
+    let owners: Vec<HashSet<u32>> = ids
+        .iter()
+        .map(|id| {
+            holders
+                .iter()
+                .filter(|(inode, _)| inode == id)
+                .map(|(_, pid)| *pid)
+                .collect()
+        })
+        .collect();
+    (!owners.is_empty() && owners.iter().all(|pids| !pids.is_empty())).then_some(owners)
 }
 
 /// `(port, pid)` for each of `ports` that one of `pids` listens on. A port that
@@ -106,18 +149,47 @@ fn netstat_listeners(output: &str, wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
 mod platform {
     use super::*;
 
-    pub(super) fn listeners(pids: &[u32], wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
-        let mut inodes: HashMap<u64, u16> = HashMap::new();
-        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            if let Ok(text) = std::fs::read_to_string(table) {
-                for (port, inode) in proc_net_listeners(&text, wanted) {
-                    inodes.insert(inode, port);
-                }
-            }
-        }
-        if inodes.is_empty() {
-            return Vec::new();
-        }
+    const TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
+
+    /// Socket inodes are not reused within a boot in practice, but start over
+    /// with the next one.
+    pub(super) fn identity(wanted: &HashSet<u16>) -> (Vec<u64>, Option<String>) {
+        let tables: Vec<String> = TABLES
+            .into_iter()
+            .filter_map(|table| std::fs::read_to_string(table).ok())
+            .collect();
+        let epoch = (!tables.is_empty())
+            .then(|| std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok())
+            .flatten()
+            .map(|boot| boot.trim().to_owned())
+            .filter(|boot| !boot.is_empty());
+        let ids = tables
+            .iter()
+            .flat_map(|table| proc_net_listeners(table, wanted))
+            .map(|(_, inode)| inode)
+            .collect();
+        (ids, epoch)
+    }
+
+    fn all_pids() -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    pub(super) fn owners(wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
+        listeners(&all_pids(), wanted)
+    }
+
+    /// `(inode, pid)` for every process that holds one of these sockets.
+    pub(super) fn holders(inodes: &HashSet<u64>) -> Vec<(u64, u32)> {
+        sockets(&all_pids(), |inode| inodes.contains(&inode))
+    }
+
+    fn sockets(pids: &[u32], wanted: impl Fn(u64) -> bool) -> Vec<(u64, u32)> {
         let mut out = Vec::new();
         for pid in pids {
             let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
@@ -132,12 +204,30 @@ mod platform {
                     .and_then(|name| name.strip_prefix("socket:["))
                     .and_then(|name| name.strip_suffix(']'))
                     .and_then(|inode| inode.parse::<u64>().ok());
-                if let Some(port) = inode.and_then(|inode| inodes.get(&inode)) {
-                    out.push((*port, *pid));
+                if let Some(inode) = inode.filter(|inode| wanted(*inode)) {
+                    out.push((inode, *pid));
                 }
             }
         }
         out
+    }
+
+    pub(super) fn listeners(pids: &[u32], wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
+        let mut inodes: HashMap<u64, u16> = HashMap::new();
+        for table in TABLES {
+            if let Ok(text) = std::fs::read_to_string(table) {
+                for (port, inode) in proc_net_listeners(&text, wanted) {
+                    inodes.insert(inode, port);
+                }
+            }
+        }
+        if inodes.is_empty() {
+            return Vec::new();
+        }
+        sockets(pids, |inode| inodes.contains_key(&inode))
+            .into_iter()
+            .map(|(inode, pid)| (inodes[&inode], pid))
+            .collect()
     }
 }
 
@@ -155,19 +245,41 @@ mod platform {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    pub(super) fn all(wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
+    /// `None` when the system's tool could not be run.
+    fn all(wanted: &HashSet<u16>) -> Option<Vec<(u16, u32)>> {
         if cfg!(windows) {
             run("netstat", &["-ano"]).map(|text| netstat_listeners(&text, wanted))
         } else {
             run("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
                 .map(|text| lsof_listeners(&text, wanted))
         }
-        .unwrap_or_default()
+    }
+
+    /// A process ID is reused; with its start time it names one process.
+    pub(super) fn identity(wanted: &HashSet<u16>) -> (Vec<u64>, Option<String>) {
+        let Some(found) = all(wanted) else {
+            return (Vec::new(), None);
+        };
+        let mut pids: Vec<u32> = found.into_iter().map(|(_, pid)| pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        let epoch = pids
+            .iter()
+            .map(|pid| {
+                crate::harness_processes::started_at(*pid).map(|start| format!("{pid}:{start}"))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|starts| starts.join(","));
+        (pids.into_iter().map(u64::from).collect(), epoch)
+    }
+
+    pub(super) fn owners(wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
+        all(wanted).unwrap_or_default()
     }
 
     pub(super) fn listeners(pids: &[u32], wanted: &HashSet<u16>) -> Vec<(u16, u32)> {
         let pids: HashSet<u32> = pids.iter().copied().collect();
-        all(wanted)
+        owners(wanted)
             .into_iter()
             .filter(|(_, pid)| pids.contains(pid))
             .collect()
@@ -220,6 +332,13 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let me = std::process::id();
         assert_eq!(among(&[me], &[port]), vec![(port, me)]);
+        let identity = listener_identity(port);
+        assert_eq!(identity.ids.len(), 1);
+        assert!(identity.epoch.is_some());
+        assert_eq!(identity, listener_identity(port), "stable while it runs");
+        assert!(listener_processes(port)
+            .iter()
+            .any(|process| process.pid == me));
         // Reported once even when the same process is listed twice.
         assert_eq!(among(&[me, me], &[port]), vec![(port, me)]);
         assert!(
@@ -231,5 +350,24 @@ mod tests {
             among(&[me], &[port]).is_empty(),
             "a closed listener is gone"
         );
+        let gone = listener_identity(port);
+        assert!(
+            gone.ids.is_empty() && gone.epoch.is_some(),
+            "gone, not unknown"
+        );
+        let _next = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_ne!(
+            identity,
+            listener_identity(port),
+            "another socket on the port"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_outside_the_supervisors_tree_has_a_name() {
+        let parent = std::os::unix::process::parent_id();
+        let name = crate::harness_processes::name_of_pid(parent);
+        assert!(name.is_some_and(|name| !name.is_empty() && name != "?"));
     }
 }

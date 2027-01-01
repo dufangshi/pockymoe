@@ -17,7 +17,9 @@ import sys,json,os
 with open(os.path.join(os.path.dirname(__file__),'argv.jsonl'),'a') as f: f.write(json.dumps(sys.argv[1:])+'\n')
 def emit(v): print(json.dumps(v),flush=True)
 def result(): emit({'type':'result','subtype':'success','is_error':False})
-def assistant(text): emit({'type':'assistant','uuid':'native-uuid','message':{'id':'api-message','model':'fixture','content':[{'type':'text','text':text}],'usage':{'input_tokens':10,'output_tokens':2}}})
+def state(value): emit({'type':'system','subtype':'session_state_changed','state':value})
+def assistant(text,id='api-message'): emit({'type':'assistant','uuid':'native-uuid' if id=='api-message' else id,'message':{'id':id,'model':'fixture','content':[{'type':'text','text':text}],'usage':{'input_tokens':10,'output_tokens':2}}})
+later=[]
 for line in sys.stdin:
  v=json.loads(line)
  if v['type']=='control_request':
@@ -25,13 +27,15 @@ for line in sys.stdin:
   if r['subtype']=='initialize':
    data={'models':[{'value':'fixture','displayName':'Fixture','supportedEffortLevels':['low','high']}],'commands':[]}
   emit({'type':'control_response','response':{'subtype':'success','request_id':v['request_id'],'response':data}})
-  if r['subtype']=='interrupt': result()
+  if r['subtype']=='interrupt': result(); state('idle')
  elif v['type']=='user':
   text=v['message']['content'][0].get('text','')
+  if v.get('priority')=='later': later.append(text); continue
+  if v.get('priority')=='next': text='read next: '+text
   if text=='crash': sys.exit(9)
   if text=='hang': continue
   if text=='approval':
-   emit({'type':'control_request','request_id':'permission','request':{'subtype':'can_use_tool','tool_name':'Bash','input':{'command':'echo fixture'},'tool_use_id':'tool'}}); continue
+   state('running'); emit({'type':'control_request','request_id':'permission','request':{'subtype':'can_use_tool','tool_name':'Bash','input':{'command':'echo fixture'},'tool_use_id':'tool'}}); continue
   if text=='stream':
    emit({'type':'stream_event','event':{'type':'message_start','message':{'id':'api-message'}}})
    emit({'type':'stream_event','event':{'type':'content_block_delta','delta':{'type':'text_delta','text':'Hello'}}})
@@ -40,6 +44,8 @@ for line in sys.stdin:
   result()
  elif v['type']=='control_response':
   assistant(v['response']['response']['behavior']); result()
+  while later: assistant(later.pop(0),'later-message'); result()
+  state('idle')
 "#).unwrap();
     let command = shell_words::join(["python3", path.to_str().unwrap()]);
     (dir, runtime(command))
@@ -178,7 +184,9 @@ async fn native_claude_interrupt_and_live_steering() {
         });
         rx.recv().await.unwrap();
         if steering {
-            runtime.send_input(&id, "turn", "steered").await.unwrap();
+            let outcome = runtime.send_input(&id, "turn", "steered").await.unwrap();
+            // Written at once; the stream has no answer to user input.
+            assert_eq!(outcome, SteerOutcome::written(SteerMode::Injected));
         } else {
             runtime.interrupt(&id, "turn").await.unwrap();
         }
@@ -191,6 +199,122 @@ async fn native_claude_interrupt_and_live_steering() {
             assert!(items.iter().any(|i| i.text == "steered"));
         }
     }
+    runtime.release_session(&id).await.unwrap();
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn a_notice_is_read_next_by_a_working_turn_of_a_checked_version() {
+    let (dir, old) = fake();
+    let id = start(&old, dir.path().to_str().unwrap()).await;
+    for (runtime, takes) in [
+        (old.clone(), false),
+        (
+            runtime(crate::native::notice::versioned(
+                dir.path(),
+                "2.1.356 (Claude Code)",
+                &old.command,
+            )),
+            true,
+        ),
+    ] {
+        let id = if takes {
+            start(&runtime, dir.path().to_str().unwrap()).await
+        } else {
+            id.clone()
+        };
+        assert_eq!(runtime.notice_slot(&id, "turn").await, None, "no turn");
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let (running, input) = (runtime.clone(), turn(&id, "hang"));
+        let task = tokio::spawn(async move {
+            running
+                .start_turn(input, bus, CancellationToken::new())
+                .await
+        });
+        rx.recv().await.unwrap();
+        assert_eq!(runtime.notice_slot(&id, "another").await, None);
+        let slot = runtime.notice_slot(&id, "turn").await;
+        assert_eq!(slot.as_deref(), takes.then_some("turn"));
+        if takes {
+            assert_eq!(
+                runtime.insert_notice(&id, "turn", "question").await,
+                NoticeInsertion::Inserted
+            );
+        } else {
+            runtime.interrupt(&id, "turn").await.unwrap();
+        }
+        let items = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(items.iter().any(|i| i.text == "read next: question"), takes);
+        assert!(matches!(
+            runtime.insert_notice(&id, "turn", "late").await,
+            NoticeInsertion::Refused(_)
+        ));
+        runtime.release_session(&id).await.unwrap();
+    }
+}
+#[test]
+fn a_notice_never_wakes_an_agent_that_only_waits_for_background_work() {
+    let mut turn = super::completion::Completion::default();
+    turn.begin_turn("prompt");
+    assert!(turn.add_notice("one"));
+    turn.record(&json!({"type":"system","subtype":"session_state_changed","state":"running"}));
+    turn.record(
+        &json!({"type":"system","subtype":"task_started","task_id":"t","is_backgrounded":true}),
+    );
+    turn.record(&json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":["prompt","one"]}));
+    turn.record(&json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
+    assert!(turn.waiting().is_some());
+    assert!(!turn.add_notice("two"));
+    // The task ends and Claude works on its result.
+    turn.record(
+        &json!({"type":"system","subtype":"task_notification","task_id":"t","status":"completed"}),
+    );
+    assert!(turn.add_notice("three"));
+}
+#[tokio::test]
+async fn native_claude_reports_a_message_held_behind_an_open_permission() {
+    let (dir, runtime) = fake();
+    let id = start(&runtime, dir.path().to_str().unwrap()).await;
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    let (running, input) = (runtime.clone(), turn(&id, "approval"));
+    let task = tokio::spawn(async move {
+        running
+            .start_turn(input, bus, CancellationToken::new())
+            .await
+    });
+    let request = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let e = rx.recv().await.unwrap();
+            if e.event_type == "thread.request.created" {
+                break e.payload["request"]["id"].as_str().unwrap().to_owned();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        runtime.send_input(&id, "turn", "use 2026").await.unwrap(),
+        SteerOutcome::written(SteerMode::Deferred)
+    );
+    // The message neither answers the card nor withdraws it.
+    assert_eq!(runtime.pending_requests("thread").await.len(), 1);
+    runtime
+        .respond_permission(&request, true, None)
+        .await
+        .unwrap();
+    let items = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(items.iter().any(|i| i.text == "use 2026"), "same turn");
+    let ended = runtime.send_input(&id, "turn", "late").await.unwrap_err();
+    assert!(!ended.is::<Unconfirmed>(), "{ended}");
     runtime.release_session(&id).await.unwrap();
 }
 #[tokio::test]

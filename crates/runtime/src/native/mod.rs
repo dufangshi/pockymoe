@@ -1,6 +1,7 @@
 //! Per-device protocol selection with backend affinity for loaded sessions.
 pub mod claude;
 pub mod codex;
+mod notice;
 pub(crate) mod turn_events;
 use crate::actor::*;
 use anyhow::Result;
@@ -493,9 +494,24 @@ impl AgentRuntime for ProtocolRouter {
             .discard_session_store(session_id)
             .await
     }
-    async fn send_input(&self, session_id: &str, turn_id: &str, prompt: &str) -> Result<()> {
+    async fn send_input(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        prompt: &str,
+    ) -> Result<crate::actor::SteerOutcome> {
         self.session(session_id)
             .send_input(session_id, turn_id, prompt)
+            .await
+    }
+    async fn notice_slot(&self, session_id: &str, turn_id: &str) -> Option<String> {
+        self.session(session_id)
+            .notice_slot(session_id, turn_id)
+            .await
+    }
+    async fn insert_notice(&self, session_id: &str, slot: &str, text: &str) -> NoticeInsertion {
+        self.session(session_id)
+            .insert_notice(session_id, slot, text)
             .await
     }
     async fn stage_goal(&self, session_id: &str, goal: GoalState) -> Result<()> {

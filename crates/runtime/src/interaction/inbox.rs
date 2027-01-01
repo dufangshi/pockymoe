@@ -13,8 +13,15 @@ pub(crate) const REMINDER_CANDIDATES: &str = "SELECT DISTINCT json_extract(value
       AND json_extract(value,'$.remindedAt') IS NULL
       AND json_extract(value,'$.supersededBy') IS NULL
       AND json_extract(value,'$.promptedAt') IS NULL
-      AND julianday(json_extract(value,'$.remindAfter')) <= julianday(?1)";
+      AND julianday(json_extract(value,'$.remindAfter')) <= julianday(?1)
+      AND (json_extract(value,'$.askExpiresAt') IS NULL
+           OR julianday(json_extract(value,'$.askExpiresAt')) > julianday(?1))";
 
+/// What thread ?1 waits for an answer to: id, subject and the thread it asked.
+/// A question to its parent (`ask::asking`) is open until it is answered or
+/// expires, acknowledged or not; the range is that thread's records by
+/// primary key. Any other question is open until it is acknowledged or
+/// answered.
 pub(super) const OPEN_QUESTIONS: &str = "SELECT json_extract(q.value,'$.id'),
     COALESCE(json_extract(q.value,'$.subject'),''), json_extract(q.value,'$.threadId')
     FROM kv q INDEXED BY mailbox_open_idx
@@ -26,7 +33,16 @@ pub(super) const OPEN_QUESTIONS: &str = "SELECT json_extract(q.value,'$.id'),
             AND json_extract(r.value,'$.threadId')=?1
             AND json_extract(r.value,'$.inReplyTo') IS NOT NULL
             AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id')
-            AND json_extract(r.value,'$.fromProject') IS NULL)";
+            AND json_extract(r.value,'$.fromProject') IS NULL)
+      AND json_extract(q.value,'$.askExpiresAt') IS NULL
+    UNION ALL
+    SELECT json_extract(m.value,'$.id'), COALESCE(json_extract(m.value,'$.subject'),''),
+           json_extract(m.value,'$.threadId')
+    FROM kv a JOIN kv m ON m.key='cli:inbox:' || json_extract(a.value,'$.to')
+        || substr(a.key, length('cli:asking:' || ?1) + 1)
+    WHERE a.key > 'cli:asking:' || ?1 || ':' AND a.key < 'cli:asking:' || ?1 || ';'
+      AND json_extract(a.value,'$.endedAt') IS NULL
+      AND julianday(json_extract(a.value,'$.expiresAt')) > julianday('now')";
 
 /// Keep handled mail for 30 days for read/--all. Preserve replies that still
 /// resolve an unacknowledged question, or deleting them could re-block a wake.
@@ -61,6 +77,7 @@ pub(crate) fn cleanup_acknowledged(conn: &Connection, now: &str) -> Result<()> {
            AND julianday(json_extract(value,'$.createdAt')) < julianday(?1)-?2",
         params![now, super::peer::PROJECT_MAIL_DAYS],
     )?;
+    super::ask::prune(&tx, now)?;
     tx.execute(
         "INSERT INTO kv(key,value) VALUES('cli:mailbox-cleanup',?1)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -244,6 +261,26 @@ impl MailFilter {
     }
 }
 
+impl MailFilter {
+    /// Whether unacknowledged, current `mail` matches, as `FILTERED_UNREAD`
+    /// decides it. Project mail that answers a message of this device counts
+    /// here too: its recipient is checked when it is returned.
+    pub(super) fn accepts(&self, mail: &Value) -> bool {
+        let sender = mail["fromThreadId"].as_str();
+        let named = sender.is_some_and(|sender| self.from_thread_ids.iter().any(|id| id == sender));
+        let kind = mail["kind"].as_str().unwrap_or("status");
+        mail["acknowledgedAt"].is_null()
+            && mail["supersededBy"].is_null()
+            && (named || self.from_thread_ids.is_empty())
+            && (self.kinds.is_empty() || self.kinds.iter().any(|wanted| wanted == kind))
+            && self
+                .in_reply_to
+                .as_deref()
+                .is_none_or(|question| mail["inReplyTo"] == question)
+            && (mail["fromProject"].is_null() || named || self.in_reply_to.is_some())
+    }
+}
+
 /// Matching mail, oldest first, at most `limit`.
 pub(super) fn matching(
     conn: &Connection,
@@ -359,12 +396,48 @@ pub(crate) fn mark_prompted(
     Ok(())
 }
 
-/// Ids of `thread`'s open mail that a Supervisor prompt already carried.
-pub(super) fn prompted_ids(conn: &Connection, thread: &str) -> Result<Vec<String>> {
+/// Marks a message a blocking command returned: its text was read, and no
+/// prompt needs to carry it.
+pub(super) fn mark_shown(conn: &Connection, thread: &str, id: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE kv SET value=json_set(value,'$.readAt',COALESCE(json_extract(value,'$.readAt'),?2),
+            '$.promptedAt',COALESCE(json_extract(value,'$.promptedAt'),?2)) WHERE key=?1",
+        params![key(thread, id), now],
+    )?;
+    Ok(())
+}
+
+/// The caller already has this message's text, or was told of it in a prompt.
+pub(super) fn was_shown(message: &Value) -> bool {
+    !message["readAt"].is_null() || !message["promptedAt"].is_null()
+}
+
+/// Message `id` as a blocking command returns it: text clipped, marked shown.
+/// `None` when it no longer exists.
+pub(super) fn take(conn: &Connection, thread: &str, id: &str) -> Result<Option<Value>> {
+    let Ok(mut message) = get(conn, thread, id) else {
+        return Ok(None);
+    };
+    let now = now_rfc3339();
+    mark_read(conn, thread, &mut message, &now)?;
+    mark_shown(conn, thread, id, &now)?;
+    clip_text(&mut message);
+    Ok(Some(message))
+}
+
+pub(super) fn clip_text(message: &mut Value) {
+    let text = message["text"].as_str().unwrap_or("").to_string();
+    message["textLength"] = json!(text.chars().count());
+    message["text"] = json!(super::agents::clip(&text, 4000));
+}
+
+/// Ids of `thread`'s open mail that it read or a Supervisor prompt carried.
+pub(super) fn shown_ids(conn: &Connection, thread: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT json_extract(value,'$.id') FROM kv WHERE key GLOB ?1
            AND json_extract(value,'$.acknowledgedAt') IS NULL
-           AND json_extract(value,'$.promptedAt') IS NOT NULL",
+           AND (json_extract(value,'$.promptedAt') IS NOT NULL
+                OR json_extract(value,'$.readAt') IS NOT NULL)",
     )?;
     let ids = stmt
         .query_map([format!("{}*", prefix(thread))], |r| r.get(0))?
@@ -373,13 +446,16 @@ pub(super) fn prompted_ids(conn: &Connection, thread: &str) -> Result<Vec<String
 }
 
 /// Whether `thread` is done with message `id`: acknowledged, superseded,
-/// cleaned up, or answered with a local `--in-reply-to` reply. A reply to
+/// cleaned up, a question its asker no longer waits with, or answered with a local `--in-reply-to` reply. A reply to
 /// another device's mail leaves no local trace; acknowledging it counts.
 pub(crate) fn handled(conn: &Connection, thread: &str, id: &str) -> Result<bool> {
     let Ok(message) = get(conn, thread, id) else {
         return Ok(true);
     };
-    if !message["acknowledgedAt"].is_null() || !message["supersededBy"].is_null() {
+    if !message["acknowledgedAt"].is_null()
+        || !message["supersededBy"].is_null()
+        || super::ask::is_over(&message, &now_rfc3339())
+    {
         return Ok(true);
     }
     // A local reply lands in the sender's own inbox.
@@ -444,64 +520,49 @@ pub(super) fn store_from_peer(
     Ok(())
 }
 impl Supervisor {
-    /// Waiting questions and tasks first, so newer status cannot hide a blocker.
-    /// Showing what is waiting is what makes a passive inbox workable: a bare count
-    /// tells an agent nothing about whether looking now is worth interrupting itself.
-    pub fn inbox_unread_digest(&self, thread: &str, limit: usize) -> Result<Vec<(String, String)>> {
-        self.inbox_unread_digest_except(thread, limit, &[])
-    }
-    /// `inbox_unread_digest` without the messages `except` names: those the
-    /// prompt it introduces already carries.
-    pub(crate) fn inbox_unread_digest_except(
+    /// A reply goes back to whoever sent the message it answers: `message`
+    /// must be in `me`'s inbox, sent by `thread` (on `device`, when that is
+    /// another one). Both the names a message gives its sender are accepted:
+    /// `fromThreadId` with `fromDeviceId`, and a project sender's `replyTo`.
+    pub fn ensure_reply_to_sender(
         &self,
+        me: &str,
+        message: &str,
         thread: &str,
-        limit: usize,
-        except: &[String],
-    ) -> Result<Vec<(String, String)>> {
-        self.db.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT value FROM kv WHERE key GLOB ?1
-                   AND json_extract(value,'$.acknowledgedAt') IS NULL
-                   AND json_extract(value,'$.supersededBy') IS NULL
-                   AND json_extract(value,'$.id') NOT IN (SELECT value FROM json_each(?3))
-                 ORDER BY CASE json_extract(value,'$.kind')
-                   WHEN 'question' THEN 0 WHEN 'task' THEN 1 WHEN 'result' THEN 2 ELSE 3 END,
-                   json_extract(value,'$.createdAt') DESC, json_extract(value,'$.id') DESC LIMIT ?2",
-            )?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        format!("{}*", prefix(thread)),
-                        limit as i64,
-                        serde_json::to_string(except)?
-                    ],
-                    |r| r.get::<_, String>(0),
-                )?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(rows
-                .iter()
-                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
-                .map(|m| {
-                    let kind = m["kind"].as_str().unwrap_or("status").to_string();
-                    // Text another account wrote never goes into a prompt.
-                    if !m["fromProject"].is_null() {
-                        return (kind, "project mail (subject not shown; read it with `pockymoe inbox`)".to_string());
-                    }
-                    // Nobody is waiting on plugin mail: it never counts as a question.
-                    if let Some(label) = plugin_mail_label(&m) {
-                        return ("plugin".to_string(), label);
-                    }
-                    let subject = m["subject"].as_str().map(str::to_owned).unwrap_or_else(|| {
-                        // Pre-envelope mail, and senders that skipped --subject.
-                        let text = m["text"].as_str().unwrap_or("");
-                        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                        line.chars().take(60).collect()
-                    });
-                    (kind, subject)
-                })
-                .collect())
-        })
+        device: Option<&str>,
+        project: bool,
+    ) -> Result<()> {
+        let question = self
+            .db
+            .with(|c| get(c, me, message))
+            .map_err(|_| anyhow::anyhow!("conflict: message {message} is not in your inbox, so there is nothing to reply to. Use the ID of the message you received (`pockymoe inbox list --all`). Nothing was sent."))?;
+        let from = question["fromThreadId"].as_str();
+        let from_device = question["fromDeviceId"].as_str();
+        let matches = if project {
+            let target = format!("project:{}/{thread}", device.unwrap_or_default());
+            from.is_some_and(|from| from.eq_ignore_ascii_case(&target))
+        } else {
+            question["fromProject"].is_null()
+                && from == Some(thread)
+                && match (from_device, device) {
+                    (None, None) => true,
+                    (Some(from), Some(to)) => from.eq_ignore_ascii_case(to),
+                    _ => false,
+                }
+        };
+        if matches {
+            return Ok(());
+        }
+        let sender = question["replyTo"].as_str().or(from);
+        anyhow::bail!(
+            "conflict: message {message} is not from that thread, so it cannot be answered there. {} Nothing was sent.",
+            match sender {
+                Some(sender) => format!("Reply to its sender, {sender}."),
+                None => "It names no thread to reply to.".to_string(),
+            }
+        )
     }
+
     /// Blocks until unacknowledged mail matching the filters is waiting, then returns
     /// it with text inline (bounded). `only_new` ignores mail that was already
     /// waiting, for a caller deliberately deferring something it has seen.
@@ -542,26 +603,29 @@ impl Supervisor {
         } else {
             vec![]
         };
+        // Mail this command returns is not also delivered by a wake or a notice.
+        let _waiting = self.interaction.wait_on_mail(thread, filter, &seen);
         let unread = || {
             self.db.with(|c| {
-                let mut messages = matching(c, thread, filter, &seen, 200)?;
+                let tx = c.unchecked_transaction()?;
+                let mut messages = matching(&tx, thread, filter, &seen, 200)?;
                 let now = now_rfc3339();
                 for message in &mut messages {
-                    mark_read(c, thread, message, &now)?;
+                    mark_read(&tx, thread, message, &now)?;
+                    mark_shown(
+                        &tx,
+                        thread,
+                        message["id"].as_str().unwrap_or_default(),
+                        &now,
+                    )?;
+                    clip_text(message);
                 }
+                tx.commit()?;
                 Ok(messages)
             })
         };
         loop {
-            let matching: Vec<Value> = unread()?
-                .into_iter()
-                .map(|mut m| {
-                    let text = m["text"].as_str().unwrap_or("").to_string();
-                    m["textLength"] = json!(text.chars().count());
-                    m["text"] = json!(super::agents::clip(&text, 4000));
-                    m
-                })
-                .collect();
+            let matching: Vec<Value> = unread()?;
             if !matching.is_empty() || !super::agents::pause(&mut events, deadline).await {
                 let found = !matching.is_empty();
                 return Ok(json!({
@@ -580,10 +644,7 @@ impl Supervisor {
     }
 
     pub fn inbox_unread_count(&self, thread: &str) -> Result<i64> {
-        self.inbox_unread_count_except(thread, &[])
-    }
-    pub(crate) fn inbox_unread_count_except(&self, thread: &str, except: &[String]) -> Result<i64> {
-        self.db.with(|c| Ok(c.query_row("SELECT count(*) FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.acknowledgedAt') IS NULL AND json_extract(value,'$.supersededBy') IS NULL AND json_extract(value,'$.id') NOT IN (SELECT value FROM json_each(?2))",params![format!("{}*",prefix(thread)),serde_json::to_string(except)?],|r|r.get(0))?))
+        self.db.with(|c| Ok(c.query_row("SELECT count(*) FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.acknowledgedAt') IS NULL AND json_extract(value,'$.supersededBy') IS NULL",params![format!("{}*",prefix(thread))],|r|r.get(0))?))
     }
     pub fn inbox_list(&self, thread: &str, query: &Value) -> Result<Value> {
         self.get_thread(thread)?;
@@ -687,11 +748,17 @@ impl Supervisor {
         self.db.with(|c| {
             let tx = c.unchecked_transaction()?;
             let now = now_rfc3339();
+            let mut awaited = Vec::new();
             for id in ids {
                 let id = id
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("invalid message ID"))?;
                 let mut message = get(&tx, thread, id)?;
+                if let Some(asker) = message["fromThreadId"].as_str() {
+                    if super::ask::asking(&tx, asker, id)?.is_some_and(|asked| asked.is_open(&now)) {
+                        awaited.push(json!(id));
+                    }
+                }
                 if message["acknowledgedAt"].is_null() {
                     message["acknowledgedAt"] = json!(now);
                     tx.execute(
@@ -701,7 +768,12 @@ impl Supervisor {
                 }
             }
             tx.commit()?;
-            Ok(json!({"threadId":thread,"acknowledged":ids}))
+            let mut result = json!({"threadId":thread,"acknowledged":ids});
+            if !awaited.is_empty() {
+                result["stillAwaitingAnswer"] = json!(awaited);
+                result["next"] = json!("Your delegate asked these with `pockymoe thread ask` and stays blocked until you answer or its time runs out; acknowledging is not an answer. Reply with `pockymoe thread send NAME --in-reply-to MESSAGE_ID \"...\"`.");
+            }
+            Ok(result)
         })
     }
 }

@@ -294,10 +294,14 @@ async fn antigravity_steers_by_concurrent_prompt_and_emits_both_usages() {
     wait_for_tool_call(&mut events).await;
 
     // Send steer while tool is in progress; agent answers request 1 immediately with end_turn.
-    runtime
+    let outcome = runtime
         .send_input(&session, "turn-1", "BANANA")
         .await
         .expect("steer delivery should succeed once written");
+    assert_eq!(
+        outcome,
+        crate::actor::SteerOutcome::written(crate::actor::SteerMode::ConcurrentPrompt)
+    );
     wait_for_marker(dir.path(), "steer-1-handled").await;
 
     // Request 1 answered immediately, yet the turn must stay open past the 250ms drain window.

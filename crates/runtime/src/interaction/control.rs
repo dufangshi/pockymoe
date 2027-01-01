@@ -6,7 +6,8 @@ use anyhow::{anyhow, bail, ensure, Result};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
-/// Where a queued CLI message records the local thread that sent it.
+/// Where a queued CLI message records the thread that sent it: its ID, or
+/// `DEVICE/THREAD` for one on another device.
 pub(crate) fn sender_key(pending: &str) -> String {
     format!("cli:prompt-from:{pending}")
 }
@@ -31,6 +32,8 @@ struct Queued {
     prompt: String,
     created_at: String,
     sender: Option<String>,
+    /// Why it is not known whether the harness took a held message.
+    unconfirmed: Option<String>,
 }
 
 impl Supervisor {
@@ -60,6 +63,12 @@ impl Supervisor {
                 None => break,
             }
         }
+        if self
+            .db
+            .with(|conn| super::remote::descends(conn, ancestor, &current))?
+        {
+            return Ok(());
+        }
         bail!("forbidden: only your own delegates (threads under you in the lineage) may be stopped or have their queue changed")
     }
 
@@ -68,7 +77,8 @@ impl Supervisor {
         self.db.with(|conn| {
             let mut query = conn.prepare(
                 "SELECT p.id,p.delivery,p.submitted_prompt,p.created_at,
-                        (SELECT value FROM kv WHERE key='cli:prompt-from:'||p.id)
+                        (SELECT value FROM kv WHERE key='cli:prompt-from:'||p.id),
+                        (SELECT value FROM kv WHERE key='cli:steer-unconfirmed:'||p.id)
                  FROM thread_pending_steers p WHERE p.thread_id=?1
                  ORDER BY p.created_at,p.rowid",
             )?;
@@ -81,6 +91,7 @@ impl Supervisor {
                         sender: sender_of(row.get(4)?, &prompt),
                         prompt,
                         created_at: row.get(3)?,
+                        unconfirmed: row.get(5)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -96,7 +107,7 @@ impl Supervisor {
             .into_iter()
             .map(|message| {
                 let preview: String = message.prompt.chars().take(240).collect();
-                json!({
+                let mut listed = json!({
                     "messageId": message.id,
                     // `held` never runs by itself: it targeted a turn that ended.
                     "state": match message.delivery.as_str() {
@@ -114,7 +125,11 @@ impl Supervisor {
                     "createdAt": message.created_at,
                     "preview": preview,
                     "truncated": message.prompt.chars().count() > 240,
-                })
+                });
+                if let Some(error) = message.unconfirmed {
+                    listed["deliveryUnknown"] = json!(error);
+                }
+                listed
             })
             .collect();
         Ok(
@@ -244,7 +259,7 @@ impl Supervisor {
             } else if remaining > 0 {
                 "Messages remain in the queue and run next, in order. Inspect them with `pockymoe thread queue`."
             } else if was_running {
-                "The thread is stopped with an empty queue. Send its new instructions with `pockymoe thread send --delivery direct`."
+                "The thread is stopped with an empty queue. Send its new instructions with `pockymoe thread send ID --task TEXT`."
             } else {
                 "The thread was not running; nothing was interrupted."
             },

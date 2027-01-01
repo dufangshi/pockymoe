@@ -1,22 +1,28 @@
 mod allocator;
 mod attach;
 mod automations;
-mod environments;
+mod help;
 mod legacy_env;
 mod mcp;
 mod models;
 mod plane;
 mod plugins;
 mod projects;
-mod source_control;
+mod send;
+mod thread_create;
 mod threads;
 mod worktrees;
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{FromArgMatches, Parser, Subcommand};
 use std::io::Read;
 
 #[derive(Parser)]
-#[command(name = "pockymoe", version, about = "Pockymoe supervisor and relay")]
+#[command(
+    name = "pockymoe",
+    version,
+    about = "Work with Pockymoe threads and devices",
+    disable_help_subcommand = true
+)]
 struct Cli {
     /// Startup subsystem policy (independent of local/server/relay authentication).
     #[arg(long, global = true)]
@@ -225,29 +231,103 @@ mod tests {
     }
 
     #[test]
-    fn thread_create_detach_parses_and_refuses_a_name_or_another_device() {
+    fn template_commands_send_only_the_settings_they_name() {
+        let input = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+            let cli = Cli::try_parse_from(
+                ["pockymoe", "thread", "template"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )?;
+            let Commands::Thread {
+                command: threads::ThreadCommand::Template { device, command },
+            } = cli.command
+            else {
+                panic!("expected template")
+            };
+            command.unwrap().input(device)
+        };
+        assert_eq!(
+            input(&[
+                "create",
+                "研究者",
+                "--agent",
+                "codex",
+                "--prompt",
+                "Cite\nsources"
+            ])
+            .unwrap(),
+            serde_json::json!({"operation":"templateCreate","template":{"name":"研究者","agentId":"codex","prompt":"Cite\nsources"}})
+        );
+        // The name flag of earlier versions still works.
+        let update = input(&[
+            "update",
+            "--name",
+            "研究者",
+            "--model",
+            "m",
+            "--clear",
+            "prompt",
+            "--revision",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(update["name"], "研究者");
+        assert_eq!(update["revision"], 3);
+        assert_eq!(
+            update["changes"],
+            serde_json::json!({"model":"m","prompt":null})
+        );
+        assert_eq!(
+            input(&["sync", "研究者", "--device", "desk", "--resolve", "source"]).unwrap(),
+            serde_json::json!({"operation":"templateSync","sourceDeviceId":"desk","names":["研究者"],"all":false,"resolve":"source"})
+        );
+        for refused in [
+            &["update", "a"][..],
+            &["update", "a", "--prompt", ""],
+            &["update", "a", "--prompt", "x", "--clear", "prompt"],
+            &["update", "--model", "m"],
+            &["create", "a", "--agent", "codex", "--device", "desk"],
+            &["sync", "a"],
+            &["sync", "--device", "desk"],
+            &["sync", "a", "--all", "--device", "desk"],
+        ] {
+            assert!(input(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn thread_create_detach_allows_other_devices_but_refuses_a_lineage_name() {
         let cli = Cli::try_parse_from(["pockymoe", "thread", "create", "--detach", "--text", "go"])
             .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Create { detach, .. },
+            command: threads::ThreadCommand::Create(create),
         } = cli.command
         else {
             panic!("expected create")
         };
-        assert!(detach);
+        assert!(create.detach);
         let cli = Cli::try_parse_from(["pockymoe", "thread", "create"]).unwrap();
         assert!(matches!(
             cli.command,
             Commands::Thread {
-                command: threads::ThreadCommand::Create { detach: false, .. }
-            }
+                command: threads::ThreadCommand::Create(create)
+            } if !create.detach
         ));
-        for extra in [["--name", "helper"], ["--device", "Mac"]] {
-            let args = [
-                "pockymoe", "thread", "create", "--detach", extra[0], extra[1],
-            ];
-            assert!(Cli::try_parse_from(args).is_err(), "{extra:?}");
-        }
+        assert!(Cli::try_parse_from([
+            "pockymoe",
+            "thread",
+            "create",
+            "--detach",
+            "--device",
+            "Mac",
+            "--workspace",
+            "work"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "pockymoe", "thread", "create", "--detach", "--name", "helper"
+        ])
+        .is_err());
     }
 
     #[test]
@@ -264,16 +344,13 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Ask { id, timeout, .. },
+            command: threads::ThreadCommand::Ask(send::AskArgs { id, timeout, .. }),
         } = cli.command
         else {
             panic!("expected ask")
         };
         assert_eq!((id.as_str(), timeout), ("parent", 600));
-        // A question needs a subject and text.
-        assert!(
-            Cli::try_parse_from(["pockymoe", "thread", "ask", "parent", "--text", "x"]).is_err()
-        );
+        // A question needs text; its first line names it without a subject.
         assert!(
             Cli::try_parse_from(["pockymoe", "thread", "ask", "parent", "--subject", "x"]).is_err()
         );
@@ -322,8 +399,8 @@ mod tests {
         assert!(matches!(
             cli.command,
             Commands::Thread {
-                command: threads::ThreadCommand::Send { body, .. }
-            } if body.retry_failed
+                command: threads::ThreadCommand::Send(send)
+            } if send.retry_failed
         ));
     }
 
@@ -439,6 +516,9 @@ mod tests {
                 "--password-stdin",
             ],
             vec!["preview", "share", "4013", "--mode", "private"],
+            vec!["preview", "create", "--port", "4013", "--persistent"],
+            vec!["preview", "promote", "4013"],
+            vec!["preview", "rebind", "4013", "--confirm", "value"],
             vec!["preview", "stop", "4013"],
         ] {
             assert!(Cli::try_parse_from(std::iter::once("pockymoe").chain(args)).is_ok());
@@ -514,7 +594,7 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Send { body, .. },
+            command: threads::ThreadCommand::Send(body),
         } = cli.command
         else {
             panic!("expected send")
@@ -537,7 +617,7 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Send { body, .. },
+            command: threads::ThreadCommand::Send(body),
         } = cli.command
         else {
             panic!("expected send")
@@ -641,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_cli_parses_device_file_outbox_and_remote_thread_commands() {
+    fn peer_cli_parses_device_outbox_and_remote_thread_commands() {
         for args in [
             vec!["device", "list"],
             vec!["device", "access"],
@@ -671,18 +751,6 @@ mod tests {
                 "--limit",
                 "1",
             ],
-            vec!["fs", "ls", "Treer", "--workspace", "ws"],
-            vec!["fs", "ls", "Treer", "--workspace", "ws", "src"],
-            vec![
-                "fs",
-                "get",
-                "Treer",
-                "--workspace",
-                "ws",
-                "src/file",
-                "--out",
-                "copy",
-            ],
             vec!["outbox"],
         ] {
             let argv = std::iter::once("pockymoe").chain(args.iter().copied());
@@ -702,7 +770,7 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Send { attach, .. },
+            command: threads::ThreadCommand::Send(send::SendArgs { attach, .. }),
         } = cli.command
         else {
             panic!("expected send")
@@ -745,27 +813,19 @@ enum PasscodeAction {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create, inspect, and control persistent Dokploy sandboxes.
-    #[command(name = "sandbox", alias = "env", alias = "environment")]
-    #[command(after_long_help = r#"More: pockymoe guide sandboxes"#)]
-    Environment {
-        #[command(subcommand)]
-        command: environments::EnvironmentCommand,
-    },
     /// Internal Linux host subreaper guardian. Never starts or registers a Supervisor.
     #[command(hide = true)]
     HostGuardian { mode: String, args: Vec<String> },
 
     /// Bind one Treer Agent to a hub thread and keep its interface registered.
     Attach(attach::Options),
-    /// Reserve, check and explicitly share device web previews.
-    #[command(after_long_help = r#"More: pockymoe guide preview"#)]
+    /// Open, share and manage local web services.
+    #[command(display_order = 6)]
     Preview {
         #[command(subcommand)]
         command: threads::PreviewCommand,
     },
     /// Durable device hooks: trigger -> typed condition -> prompt, inbox or script.
-    #[command(after_long_help = r#"More: pockymoe guide automation"#)]
     #[command(alias = "hooks", alias = "hook")]
     Automation {
         #[command(subcommand)]
@@ -783,48 +843,42 @@ enum Commands {
         #[command(subcommand)]
         command: plugins::McpCommand,
     },
-    /// Controlled command execution with persistent exit/output and completion hooks.
-    Command {
-        #[command(subcommand)]
-        command: automations::CommandCommand,
-    },
-    /// Call models through the owner's saved upstream connections, without their keys.
-    #[command(after_long_help = r#"More: pockymoe guide models"#)]
+    /// Find models and call an upstream connection.
+    #[command(display_order = 7)]
     Model {
         #[command(subcommand)]
         command: models::ModelCommand,
     },
     /// Read and create Plane work items through this device's Plane plugin, without its key.
-    #[command(after_long_help = r#"More: pockymoe guide plane, pockymoe guide slack-triage"#)]
     Plane {
         #[command(subcommand)]
         command: plane::PlaneCommand,
     },
-    /// Manage a thread's Git worktrees and inspect its actual working directory.
+    /// Manage Git checkouts and check the current directory.
+    #[command(display_order = 4)]
     Worktree(worktrees::WorktreeArgs),
-    /// Suggest a directory or publish a finished file in this thread's Files panel.
+    /// Deliver a finished file or folder.
+    #[command(display_order = 5)]
     Files {
         #[command(subcommand)]
         command: worktrees::FilesCommand,
     },
-    /// Pull requests using the owner’s host sign-in.
-    Pr(source_control::SourceControlArgs),
-    /// Browse, create, comment on and link issues.
-    Issue(source_control::SourceControlArgs),
-    /// Create, contact, and inspect local threads or same-owner device peers.
-    #[command(
-        after_long_help = r#"Rules for delivery and collaboration: pockymoe skill
-Details: pockymoe guide delegate | messaging"#
-    )]
+    /// Find, create and coordinate threads.
+    #[command(display_order = 1)]
     Thread {
         #[command(subcommand)]
         command: threads::ThreadCommand,
     },
-    /// Read recent conversation text, then expand one turn or item.
-    #[command(after_long_help = r#"More: pockymoe guide transcript"#)]
+    /// Read a conversation, turn or item.
+    #[command(display_order = 3)]
+    #[command(
+        after_long_help = "For a pockymoe_session_id, use the supplied ID or DEVICE/ID unchanged.\n  pockymoe transcript ID --view summary\n  pockymoe transcript ID --turn TURN --view overview\n  pockymoe transcript ID --turn TURN --item ITEM\nOnly request longer text with --text-offset or --raw when needed."
+    )]
     Transcript(threads::Transcript),
     /// Discover same-owner devices and manage this device's peer access/trust.
-    #[command(after_long_help = r#"More: pockymoe guide devices"#)]
+    #[command(
+        after_long_help = "Use device list, then device workspaces DEVICE. Choose an accessible workspace on the target device.\nAddress a thread as DEVICE/THREAD_UUID. For a project contact on another account, use project:DEVICE/THREAD_UUID for passive messages only.\nAn offline receipt identifies queued mail. Inspect outbox before retrying. Verify identity changes with the owner before resetting trust."
+    )]
     Device {
         #[command(subcommand)]
         command: threads::DeviceCommand,
@@ -834,44 +888,36 @@ Details: pockymoe guide delegate | messaging"#
         after_long_help = r#"From this device's own verified records, never the relay's.
 The machine credential sees every attachment and member; a thread sees only
 projects that cover its own workspace, and of their members labels and roles.
-Attaching, members and approvals are managed in the Web.
-
-More: pockymoe guide devices"#
+Attaching, members and approvals are managed in the Web."#
     )]
     Project {
         #[command(subcommand)]
         command: projects::ProjectCommand,
     },
-    /// Read workspace files on another device.
-    Fs {
-        #[command(subcommand)]
-        command: threads::FsCommand,
-    },
     /// List cross-device messages waiting for delivery from this device.
     Outbox,
-    /// Read and acknowledge persistent peer messages without starting turns.
+    /// Read, wait for and acknowledge messages.
+    #[command(display_order = 2)]
     #[command(after_long_help = r#"Rules:
-  - Read at natural checkpoints: when the turn notice names something, before work that
-    depends on a peer, after a build or batch. Not after every tool call.
+  - Handle short messages in the turn notice or wait receipt directly. Read by ID
+    to expand a long message or verify its details.
   - To wait, use `inbox wait --kind result --kind question` instead of polling; to end
     your turn while you wait (for example on another device's result), add --wake.
-  - Ack only what you handled. Do not reply "received"; answer questions before acking.
-
-More: pockymoe guide inbox"#)]
+  - Ack only what you handled. Do not reply "received"; answer questions before acking."#)]
     Inbox(threads::Inbox),
     /// Shared task board for the threads of one lineage.
     #[command(
-        after_long_help = r#"Delegates loop: `task claim --wait`, do it, `task done --result`, until `finished: true`.
-
-More: pockymoe guide tasks"#
+        after_long_help = r#"Delegates loop: `task claim --wait`, do it, `task done --result`, until `finished: true`."#
     )]
     Task {
         #[command(subcommand)]
         command: threads::TaskCommand,
     },
-    /// Print the running Supervisor's interaction skill, or the bundled guide offline.
+    /// Show common commands or an index of extra and administrative operations.
+    Help { path: Vec<String> },
+    /// Print the quick start for managed agents.
     Skill,
-    /// Print a detailed interaction guide; without a topic, list the topics.
+    /// Compatibility navigation to command help.
     Guide {
         /// Topic name, for example `delegate`, `messaging` or `preview`.
         topic: Option<String>,
@@ -881,7 +927,7 @@ More: pockymoe guide tasks"#
     Supervisor,
     /// Alias for supervisor (local mode).
     Start,
-    /// Print a simple status payload.
+    /// Check the local service on PORT (default 8787). Use thread status for a thread.
     Status,
     /// Run the public relay server.
     Relay,
@@ -1126,7 +1172,8 @@ async fn run() -> Result<()> {
     {
         return pockymoe_runtime::acp::run_codex_app_server_bridge().await;
     }
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches_mut(&mut help::command().get_matches())
+        .unwrap_or_else(|err| err.exit());
     // WebSocket trace diagnostics may contain the attach identity payload.
     let filter = if matches!(cli.command, Commands::Attach(_)) {
         tracing_subscriber::EnvFilter::new("off")
@@ -1146,14 +1193,6 @@ async fn run() -> Result<()> {
         pockymoe_runtime::host_mode::require_feature(caps.account_binding, "accountBinding")?;
     }
     match cli.command {
-        Commands::Environment { command } => println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &threads::Client::new(cli.connection)?
-                    .environment(command)
-                    .await?
-            )?
-        ),
         Commands::HostGuardian { mode, args } => {
             // Exit immediately instead of dropping the Tokio runtime while the
             // blocking stdin reader waits for a launch frame.
@@ -1203,28 +1242,14 @@ async fn run() -> Result<()> {
                 &threads::Client::new(cli.connection)?.mcp(command).await?
             )?
         ),
-        Commands::Command { command } => {
-            let value = threads::Client::new(cli.connection)?
-                .command_execution(command)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
-            if matches!(
-                value["state"].as_str(),
-                Some("failed" | "timedOut" | "uncertain")
-            ) {
-                std::process::exit(
-                    value["exitCode"]
-                        .as_i64()
-                        .filter(|c| (1..=255).contains(c))
-                        .unwrap_or(1) as i32,
-                );
-            }
-        }
+        Commands::Help { path } => help::show(&path)?,
         Commands::Guide { topic } => {
             let guides = pockymoe_protocol::THREAD_INTERACTION_GUIDES;
             match topic.as_deref() {
                 None => {
-                    println!("Usage: pockymoe guide TOPIC\n\nTopics:");
+                    println!(
+                        "See pockymoe skill or pockymoe <command> --help. Legacy topic index:"
+                    );
                     for (name, summary, _) in guides {
                         println!("  {name:<11} {summary}");
                     }
@@ -1251,28 +1276,18 @@ async fn run() -> Result<()> {
         }
         Commands::Skill => {
             let text = match threads::Client::new(cli.connection) {
-                Ok(client) => match client.skill().await {
-                    Ok(text) => text,
-                    Err(_) => {
-                        eprintln!("Supervisor skill unavailable; using the CLI's bundled guide.");
-                        pockymoe_protocol::THREAD_INTERACTION_SKILL.to_owned()
+                Ok(client) => {
+                    match client.skill().await {
+                        Ok(text) => text,
+                        Err(_) => {
+                            eprintln!("Using the CLI's bundled skill while the Supervisor is unavailable.");
+                            pockymoe_protocol::THREAD_INTERACTION_SKILL.to_owned()
+                        }
                     }
-                },
+                }
                 Err(_) => pockymoe_protocol::THREAD_INTERACTION_SKILL.to_owned(),
             };
             println!("{text}");
-        }
-        Commands::Pr(args) => {
-            let value = threads::Client::new(cli.connection)?
-                .source_control(args, false)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
-        }
-        Commands::Issue(args) => {
-            let value = threads::Client::new(cli.connection)?
-                .source_control(args, true)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Commands::Files { command } => {
             let value = threads::Client::new(cli.connection)?.files(command).await?;
@@ -1287,7 +1302,9 @@ async fn run() -> Result<()> {
                 .thread(command)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
-            if value["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+            if value["failed"].as_array().is_some_and(|f| !f.is_empty())
+                || value["complete"] == false
+            {
                 std::process::exit(1);
             }
         }
@@ -1315,10 +1332,6 @@ async fn run() -> Result<()> {
             let value = threads::Client::new(cli.connection)?
                 .project(command)
                 .await?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
-        }
-        Commands::Fs { command } => {
-            let value = threads::Client::new(cli.connection)?.fs(command).await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Commands::Outbox => {

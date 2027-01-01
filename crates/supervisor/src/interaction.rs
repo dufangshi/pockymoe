@@ -68,6 +68,33 @@ fn workspace_top_level(threads: Vec<ThreadDto>, workspace: &str) -> Vec<ThreadDt
         .collect()
 }
 
+/// `thread send ID --in-reply-to MESSAGE_ID TEXT` sets `replyToSender`: the
+/// answer may only go to the thread the message came from. `device` is the
+/// target's device when it is another one.
+pub(crate) fn ensure_reply_target(
+    state: &Supervisor,
+    caller: Option<&str>,
+    input: &Value,
+    device: Option<&str>,
+    project: bool,
+) -> anyhow::Result<()> {
+    if input["replyToSender"] != true {
+        return Ok(());
+    }
+    let me = caller
+        .or_else(|| input["fromThreadId"].as_str().filter(|id| !id.is_empty()))
+        .context("a reply needs the replying thread's identity; run it from a managed thread or pass --from ID")?;
+    state.ensure_reply_to_sender(
+        me,
+        input["inReplyTo"]
+            .as_str()
+            .context("replyToSender requires inReplyTo")?,
+        input["threadId"].as_str().context("threadId is required")?,
+        device,
+        project,
+    )
+}
+
 /// Roles are looked up from the caller's workspace, or the default root.
 fn caller_cwd(state: &Supervisor, from: Option<&str>) -> anyhow::Result<String> {
     Ok(match from {
@@ -112,16 +139,56 @@ pub(crate) async fn run(
     if input["operation"] == "outsideMcp" {
         return crate::mcp::local(state, &input, caller.as_deref()).await;
     }
+    if input["operation"] == "createBatch" {
+        return crate::thread_batch::local(state, input, caller).await;
+    }
+    run_planned(state, input, caller, CreatePlan::default()).await
+}
+
+/// How one `create` runs for a thread batch (`thread_batch.rs`). Set by the
+/// Supervisor only; no request can carry it.
+#[derive(Clone, Default)]
+pub(crate) struct CreatePlan {
+    /// Validate everything the members share, then stop before creating.
+    pub check_only: bool,
+    /// The ID the batch recorded for this thread.
+    pub thread_id: Option<String>,
+    pub worktree_name: Option<String>,
+    /// The template as the batch read it, so every member gets one revision.
+    pub template: Option<Value>,
+}
+
+/// `run` for one member of a batch.
+pub(crate) async fn run_planned(
+    state: &Arc<Supervisor>,
+    input: Value,
+    caller: Option<String>,
+    plan: CreatePlan,
+) -> anyhow::Result<Value> {
     let selected = caller.as_deref().or_else(|| input["threadId"].as_str());
     let host = selected.map(|id| state.environments.host_process_context(id));
-    pockymoe_runtime::execution::host_process::scope(host, run_as(state, input, caller, false))
-        .await
+    pockymoe_runtime::execution::host_process::scope(
+        host,
+        // This dispatcher includes all CLI operations. Keep its largest future
+        // off the task stack, including when a peer creates a whole batch.
+        Box::pin(run_as(state, input, caller, false, plan)),
+    )
+    .await
 }
 
 /// The read/create subset for requests from other devices, after `peer_api`
 /// removed the caller's `fromThreadId`.
 pub(crate) async fn run_from_peer(state: &Arc<Supervisor>, input: Value) -> anyhow::Result<Value> {
-    run_as(state, input, None, true).await
+    Box::pin(run_as(state, input, None, true, CreatePlan::default())).await
+}
+
+/// `run_from_peer` for one member of a batch.
+pub(crate) async fn run_planned_from_peer(
+    state: &Arc<Supervisor>,
+    input: Value,
+    plan: CreatePlan,
+) -> anyhow::Result<Value> {
+    Box::pin(run_as(state, input, None, true, plan)).await
 }
 
 /// Who an operation acts for, for agent isolation. The machine's own credential
@@ -139,6 +206,7 @@ async fn run_as(
     input: Value,
     caller: Option<String>,
     peer: bool,
+    plan: CreatePlan,
 ) -> anyhow::Result<Value> {
     crate::host_policy::require_command(state, &input)?;
     let requester = requester(caller.as_deref(), peer);
@@ -179,11 +247,31 @@ async fn run_as(
         | "sandboxShow" | "sandboxStart" | "sandboxStop" | "sandboxRebuild" | "sandboxDelete" => {
             crate::environments::cli(state, &input, caller.as_deref(), peer).await
         }
-        "previewCreate" | "previewList" | "previewCheck" | "previewShow" | "previewStop"
-        | "previewShare" => {
+        "previewCreate"
+        | "previewList"
+        | "previewCheck"
+        | "previewShow"
+        | "previewStop"
+        | "previewShare"
+        | "previewCreateLongTerm"
+        | "previewGrant"
+        | "previewPromote"
+        | "previewRebind" => {
+            // Another device may look, and reserve an address that ends by
+            // itself; what guests reach and what stays is decided here.
             anyhow::ensure!(
-                !peer || input["operation"] != "previewShare",
-                "Sharing requires a local credential"
+                !peer
+                    || !matches!(
+                        input["operation"].as_str(),
+                        Some(
+                            "previewShare"
+                                | "previewCreateLongTerm"
+                                | "previewGrant"
+                                | "previewPromote"
+                                | "previewRebind"
+                        )
+                    ),
+                "Sharing and long-term mappings require a local credential"
             );
             // Only the authenticated credential names the thread, never `fromThreadId`.
             crate::preview_cli::run(state, &input, caller.as_deref()).await
@@ -243,9 +331,14 @@ async fn run_as(
         }
         // Model calls spend the owner's upstream keys: a thread reaches only the
         // connections the owner opened to agents, a peer none.
-        "modelList" | "modelAccess" | "modelComplete" => {
+        "modelList" | "modelEnv" | "modelComplete" => {
             crate::model_proxy::cli(state, &input, requester).await
         }
+        "modelCatalog" => crate::model_catalog::run(state, &input, requester).await,
+        // Calling a connection never includes changing one: management is the
+        // owner's, or a local thread's once the owner allowed it.
+        "modelTest" | "modelManagement" | "modelCreate" | "modelUpdate" | "modelDelete"
+        | "modelAccess" | "modelSync" => crate::model_admin::cli(state, &input, requester).await,
         // Plane work items through the Plane plugin: reading its index, and
         // creating items and comments with its key behind a separate switch.
         // The owner, or a local thread once the owner allows it; never a
@@ -343,6 +436,7 @@ async fn run_as(
         }
         "send" => {
             drive(id)?;
+            ensure_reply_target(state, caller.as_deref(), &input, None, false)?;
             let mut body = serde_json::from_value::<SendInput>(input.clone())?;
             if let Some(caller) = &caller {
                 anyhow::ensure!(
@@ -373,18 +467,7 @@ async fn run_as(
             } else {
                 send(state, id, body)?
             };
-            if receipt["delivery"] == "steer" {
-                let pending = receipt["pendingSteerId"].as_str().unwrap();
-                match state.steer_pending_prompt(id, pending).await {
-                    Ok(_) => receipt["delivery"] = json!("steered"),
-                    Err(error) => {
-                        // Kept as an explicitly held pending message; the
-                        // background continuation worker never runs it.
-                        receipt["delivery"] = json!("held");
-                        receipt["error"] = json!(error.to_string());
-                    }
-                }
-            }
+            state.settle_steer(id, &mut receipt).await;
             Ok(receipt)
         }
         // A thread stops and unqueues only under itself, and only its own
@@ -448,8 +531,13 @@ async fn run_as(
         "wait" => {
             let threads = strings(&input["threadIds"]);
             threads.iter().try_for_each(|thread| reach(thread))?;
+            // With an identity it also returns what these threads asked and
+            // mailed the caller, marked as shown.
+            let me = caller
+                .as_deref()
+                .or(from.filter(|from| !peer && state.get_thread(from).is_ok()));
             state
-                .wait_threads(&threads, input["any"] == true, wait)
+                .wait_threads_for(me, &threads, input["any"] == true, wait)
                 .await
         }
         "wake" => {
@@ -522,13 +610,14 @@ async fn run_as(
                 me == id && from.is_none_or(|from| from == me),
                 "forbidden: a mail wake watches only your own inbox"
             );
-            state.register_mail_wake(
-                me,
-                &filter,
-                input["lifetimeSeconds"]
-                    .as_u64()
-                    .map(std::time::Duration::from_secs),
-            )
+            let lifetime = input["lifetimeSeconds"]
+                .as_u64()
+                .map(std::time::Duration::from_secs);
+            if input["onlyNew"] == true {
+                state.register_mail_wake(me, &filter, lifetime)
+            } else {
+                state.mail_wake_or_report(me, &filter, lifetime)
+            }
         }
         "ask" => {
             drive(id)?;
@@ -605,37 +694,17 @@ async fn run_as(
             )
         }
         "backends" => Ok(serde_json::to_value(state.backends())?),
-        "templates" | "templateCreate" | "templateUpdate" | "templateDelete" => {
-            use crate::thread_templates::{self, Change};
+        "templates" | "templateCreate" | "templateUpdate" | "templateDelete" | "templateSync" => {
             if let Some(caller) = caller.as_deref() {
                 state.ensure_owner_host_allowed(caller)?;
             }
             if input["operation"] == "templates" {
-                return thread_templates::list(state);
+                return crate::thread_templates::list(state);
             }
             anyhow::ensure!(!peer, "forbidden: edit templates locally");
-            let previous = || {
-                thread_templates::find(
-                    state,
-                    input["name"].as_str().context("template name required")?,
-                )
-            };
-            let template = || serde_json::from_value(input["template"].clone());
-            let change = match input["operation"].as_str() {
-                Some("templateCreate") => Change::Create {
-                    template: template()?,
-                },
-                Some("templateUpdate") => Change::Update {
-                    previous: previous()?,
-                    template: template()?,
-                },
-                _ => Change::Delete {
-                    previous: previous()?,
-                },
-            };
-            thread_templates::change(state, change)
+            crate::thread_templates::command(state, &input, caller.as_deref().or(from)).await
         }
-        "models" | "modes" | "capabilities" => {
+        "agents" | "models" | "modes" | "capabilities" => {
             let provider = serde_json::from_value::<Provider>(
                 input.get("provider").cloned().unwrap_or(json!("acp")),
             )?;
@@ -650,6 +719,19 @@ async fn run_as(
             } else {
                 state.config.workspace_root.to_string_lossy().into_owned()
             };
+            // Web installation records contain local paths, commands and raw
+            // errors. Only return the fields needed to choose a harness.
+            if input["operation"] == "agents" {
+                let agents = state
+                    .with_thread_profile(profile_thread, state.list_agents(provider))
+                    .await?;
+                let choices: Vec<_> = agents.into_iter().filter(|agent| !agent.hidden).map(|agent| {
+                    let details = agent.acp_agent.unwrap_or_default();
+                    json!({"id": agent.id, "displayName": agent.display_name,
+                           "availability": details["availability"], "connectionStatus": details["connectionStatus"]})
+                }).collect();
+                return Ok(json!({"agents": choices}));
+            }
             // Models as the calling thread's profile sees them.
             if input["operation"] != "models" {
                 return state
@@ -692,7 +774,7 @@ async fn run_as(
             };
             let mut input = input;
             let template: Option<String> = serde_json::from_value(input["template"].clone())?;
-            if let Some(name) = &template {
+            let template = if let Some(name) = &template {
                 if let Some(caller) = caller.as_deref() {
                     state.ensure_owner_host_allowed(caller)?;
                 }
@@ -700,8 +782,16 @@ async fn run_as(
                     input["role"].is_null(),
                     "choose either a template or a role"
                 );
-                crate::thread_templates::find(state, name)?.apply(&mut input);
-            }
+                let revision = input["templateRevision"].as_u64();
+                let template = match &plan.template {
+                    Some(saved) => serde_json::from_value(saved.clone())?,
+                    None => crate::thread_templates::resolve(state, name, revision)?,
+                };
+                template.apply(&mut input);
+                Some(template)
+            } else {
+                None
+            };
             let mut run_mode: Option<String> = serde_json::from_value(input["runMode"].clone())?;
             let mut detached_from = None;
             if input["detach"] == true {
@@ -777,13 +867,24 @@ async fn run_as(
                     creator.as_deref(),
                     state.list_models(provider, create.agent_id.as_deref(), Some(&cwd)),
                 )
+                .await;
+            if let Some(template) = &template {
+                crate::thread_templates::ensure_usable(
+                    state,
+                    creator.as_deref(),
+                    Path::new(&cwd),
+                    template,
+                    &models,
+                )
                 .await?;
+            }
+            let models = models?;
             let model = models
                 .iter()
                 .find(|m| m.id == create.model || m.model == create.model);
             anyhow::ensure!(
                 create.model == "default" || model.is_some(),
-                "model not available; use thread models for this provider/agent"
+                "model not available; choose a selectionId from `pockymoe model list --agent <agent>`"
             );
             // Discovery only knows a model's efforts once a session on it
             // reported them. A model that lists efforts must include this one;
@@ -809,13 +910,19 @@ async fn run_as(
                     );
                 }
             }
+            if plan.check_only {
+                return Ok(json!({"checked":true}));
+            }
             let t = state
                 .create_thread_with(
                     create,
                     AgentOptions {
+                        thread_id: plan.thread_id,
+                        worktree_name: plan.worktree_name,
                         name,
                         role,
                         run_mode: run_mode.clone(),
+                        template: template.as_ref().map(|template| template.preset()),
                         worktree,
                         detached_from,
                         ..Default::default()
@@ -826,8 +933,9 @@ async fn run_as(
             if let Some(mode) = run_mode {
                 receipt["runMode"] = json!(mode);
             }
-            if let Some(name) = template {
-                receipt["template"] = json!(name);
+            if let Some(template) = template {
+                receipt["template"] = json!(template.name);
+                receipt["templateRevision"] = json!(template.revision);
             }
             if let Some(creator) = &t.created_by_thread_id {
                 receipt["detached"] = json!(true);
@@ -976,6 +1084,48 @@ mod tests {
             filtered["timedOut"], true,
             "only replies to that message count"
         );
+    }
+
+    #[tokio::test]
+    async fn a_strict_reply_answers_only_the_sender_of_the_message() {
+        let f = setup().await;
+        let asker = thread(&f.state, &f.open).await;
+        let (answerer, other) = (
+            thread(&f.state, &f.open).await,
+            thread(&f.state, &f.open).await,
+        );
+        let asked = cli(
+            &f,
+            Some(&asker),
+            json!({"operation":"send","threadId":answerer,"text":"Which year?","kind":"question"}),
+        )
+        .await
+        .unwrap();
+        let reply = |to: &str, strict: bool| json!({"operation":"send","threadId":to,"text":"2026","inReplyTo":asked["messageId"],"replyToSender":strict});
+        let error = cli(&f, Some(&answerer), reply(&other, true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&asker), "{error}");
+        assert_eq!(f.state.inbox_unread_count(&other).unwrap(), 0);
+        let error = cli(&f, None, reply(&asker, true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--from"), "{error}");
+        // To another device, the sender's device must match as well; it is
+        // checked before the message leaves.
+        let mut remote = reply(&asker, true);
+        remote["deviceId"] = json!(uuid::Uuid::new_v4());
+        let error = crate::peer_send::intercept(&f.state, Some(&answerer), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not from that thread"), "{error}");
+        let receipt = cli(&f, Some(&answerer), reply(&asker, true)).await.unwrap();
+        assert_eq!(receipt["delivery"], "inbox");
+        // The older syntax keeps accepting any target.
+        assert!(cli(&f, Some(&answerer), reply(&other, false)).await.is_ok());
     }
 
     fn create(extra: Value) -> Value {

@@ -1,5 +1,5 @@
 use super::*;
-fn input() -> StartSessionInput {
+pub(super) fn input() -> StartSessionInput {
     StartSessionInput {
         cwd: ".".into(),
         agent_id: Some("codex".into()),
@@ -9,7 +9,7 @@ fn input() -> StartSessionInput {
         sandbox_mode: None,
     }
 }
-fn turn(id: &str, prompt: &str) -> StartTurnInput {
+pub(super) fn turn(id: &str, prompt: &str) -> StartTurnInput {
     StartTurnInput {
         provider_session_id: id.into(),
         prompt: prompt.into(),
@@ -27,7 +27,7 @@ fn turn(id: &str, prompt: &str) -> StartTurnInput {
         context_delivered: true,
     }
 }
-fn runtime() -> (tempfile::TempDir, Arc<CodexRuntime>) {
+pub(super) fn runtime() -> (tempfile::TempDir, Arc<CodexRuntime>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.py");
     std::fs::write(&path, include_str!("test_server.py")).unwrap();
@@ -318,10 +318,17 @@ async fn steering_and_interrupt_use_native_turn_identity() {
             .await
             .unwrap();
         if steer {
-            runtime
-                .send_input(&id, "pockymoe-turn", "continue")
+            // Only the turn the session runs: the message of an ended turn
+            // never reaches the one after it.
+            let stale = runtime
+                .send_input(&id, "earlier-turn", "continue")
                 .await
-                .unwrap();
+                .unwrap_err();
+            assert!(!stale.is::<Unconfirmed>(), "{stale}");
+            let outcome = runtime.send_input(&id, "turn", "continue").await.unwrap();
+            assert_eq!(outcome.mode, SteerMode::Injected);
+            assert!(outcome.acknowledged);
+            assert_eq!(outcome.harness_turn_id.as_deref(), Some("native-turn"));
         } else {
             runtime.interrupt(&id, "pockymoe-turn").await.unwrap();
         }

@@ -109,6 +109,102 @@ test('device settings and CLI share the same revocable guest link on a protected
   }
 });
 
+test('a long-term guest link survives restarts and never shows the service that took its port', async ({ browser }, info) => {
+  const fixture = await isolatedRelay(browser, info, true);
+  // Every process can be started again with what it was started with.
+  const started: [string, Record<string, string>][] = [];
+  const start = fixture.start.bind(fixture);
+  fixture.start = (mode, extra) => { started.push([mode, extra]); start(mode, extra); };
+  const site = (body: string) => createServer((_request, response) => response.end(body));
+  const listen = (server: ReturnType<typeof site>, port: number) => new Promise<void>((done, fail) => {
+    server.once('error', fail); server.listen(port, '127.0.0.1', done);
+  });
+  const first = site('first site');
+  const second = site('second site');
+  await listen(first, 0);
+  const port = (first.address() as { port: number }).port;
+  const visit = (link: string) => new Promise<string>((done, fail) => {
+    const request = httpRequest(fixture.base, { headers: { host: new URL(link).host }, signal: AbortSignal.timeout(10_000) }, async response => {
+      let body = ''; for await (const part of response) body += String(part);
+      done(`${response.statusCode} ${response.headers['x-pockymoe-gateway'] ?? body}`);
+    });
+    request.on('error', fail); request.end();
+  }).catch(() => 'unreachable');
+  try {
+    await expect.poll(() => fixture.api('/healthz').then(result => result.status).catch(() => 0)).toBe(200);
+    const owner = await fixture.account('long-term');
+    const supervisorPort = String(await freePort());
+    const device = await fixture.device(owner, 1, { PORT: supervisorPort, POCKYMOE_RELAY_SUPERVISOR_PORT: supervisorPort });
+    await fixture.bind(owner, device);
+    const supervisor = fixture.processes.at(-1)!;
+    const cli = async (...args: string[]) => {
+      const result = await fixture.cli(['--cli-config', device.cli, 'preview', ...args]);
+      expect(result.code, args[0]).toBe(0);
+      return result.data;
+    };
+    const mapping = await cli('create', '--port', String(port), '--label', 'Long site');
+    expect(mapping).toMatchObject({ persistent: false, sharing: { mode: 'private' } });
+    const shared = await cli('share', String(port), '--mode', 'public');
+    expect(shared).toMatchObject({ id: mapping.id, persistent: true, promoted: true, sharing: { mode: 'public', expiresAt: null } });
+    const link: string = shared.sharing.url;
+    await expect.poll(() => visit(link)).toBe('200 first site');
+
+    // The device restarts: same address, same access.
+    await new Promise<void>(done => { supervisor.once('exit', () => done()); supervisor.kill('SIGTERM'); });
+    start(...started.find(([mode]) => mode === 'relay-supervisor')!);
+    await expect.poll(() => visit(link), { timeout: 30_000 }).toBe('200 first site');
+
+    // The thread's tool rail counts what can be used.
+    const { page } = owner;
+    await page.goto(device.url);
+    const rail = page.getByRole('button', { name: /^Port mappings/ });
+    await expect(rail).toHaveAccessibleName('Port mappings · 1 available');
+
+    // Another service takes the port. No visitor ever sees it.
+    first.closeAllConnections();
+    await new Promise<void>(done => first.close(() => done()));
+    await listen(second, port);
+    const seen = new Set<string>();
+    await expect.poll(async () => { const answer = await visit(link); seen.add(answer); return answer; }).toBe('503 paused');
+    expect([...seen].join()).not.toContain('second site');
+    expect((await cli('list')).mappings[0]).toMatchObject({ id: mapping.id, forwarding: 'paused', sharing: { url: link } });
+    await expect(rail).toHaveAccessibleName('Port mappings');
+
+    await rail.click();
+    const panel = page.locator('.port-manager');
+    await panel.getByRole('button', { name: 'Bind again' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Bind to the service running now?' });
+    await expect(dialog).toContainText(`127.0.0.1:${port} is now served by`);
+    await expect(dialog).not.toContainText('without a readable name');
+    await expect(dialog).toContainText('(Public, until revoked)');
+    expect(await visit(link)).toBe('503 paused');
+    await dialog.getByRole('button', { name: 'Bind again' }).click();
+    await expect.poll(() => visit(link)).toBe('200 second site');
+    await expect(rail).toHaveAccessibleName('Port mappings · 1 available');
+
+    // A new kind of access replaces the address, with the end that was chosen.
+    await panel.getByRole('button', { name: 'Public' }).click();
+    await panel.getByRole('button', { name: 'Passphrase' }).click();
+    const passphrase = randomBytes(20).toString('hex');
+    fixture.secrets.push(passphrase);
+    await panel.getByLabel(/at least 8/).fill(passphrase);
+    await panel.getByRole('combobox', { name: 'Lasts' }).click();
+    await page.getByRole('option', { name: '1 day' }).click();
+    await panel.getByRole('button', { name: 'Replace guest link' }).click();
+    await expect.poll(() => visit(link)).toBe('404 not-mapped');
+    const { sharing } = (await cli('list')).mappings[0];
+    expect(sharing.mode).toBe('password');
+    expect(Math.abs(sharing.expiresAt - Date.now() - 86_400_000)).toBeLessThan(60_000);
+    expect(await visit(sharing.url)).toMatch(/^401 /);
+    await cli('share', String(port), '--mode', 'private');
+    await expect.poll(() => visit(sharing.url)).toBe('404 not-mapped');
+    expect((await cli('list')).mappings[0]).toMatchObject({ persistent: true, sharing: { mode: 'private' } });
+  } finally {
+    await fixture.close();
+    for (const server of [first, second]) { server.closeAllConnections(); server.close(); }
+  }
+});
+
 test('private device ports support browser links, HTTP streaming, WebSocket and immediate revocation', async ({ browser }, testInfo) => {
   const fixture = await isolatedRelay(browser, testInfo, false);
   const { base, password } = fixture;

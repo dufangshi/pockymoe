@@ -1,6 +1,7 @@
 //! Native Claude Code stream-json runtime. ACP remains an independent backend.
 mod completion;
 mod mapping;
+mod notice;
 mod permissions;
 mod pump;
 mod quick_ask;
@@ -75,7 +76,6 @@ struct Session {
     reported_mcp: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Fast mode as last applied.
     fast: std::sync::Mutex<Option<bool>>,
-    context_delivered: AtomicBool,
     load: Mutex<LoadedSession>,
     models: Vec<ModelOptionDto>,
     subagents: Mutex<Vec<ThreadSubagentDto>>,
@@ -375,7 +375,6 @@ impl ClaudeRuntime {
                 fast: Default::default(),
                 configured_mcp,
                 reported_mcp: Default::default(),
-                context_delivered: AtomicBool::new(false),
                 load: Mutex::new(load),
                 models: parse_models(&init["models"]),
                 subagents: Mutex::new(Vec::new()),
@@ -1233,10 +1232,7 @@ impl AgentRuntime for ClaudeRuntime {
         )
         .await?;
         let mut actual_input = input.clone();
-        if !input.hidden
-            && !input.context_delivered
-            && !s.context_delivered.load(Ordering::SeqCst)
-            && !crate::interaction::launch_env().is_empty()
+        if !input.hidden && !input.context_delivered && !crate::interaction::launch_env().is_empty()
         {
             actual_input.prompt = crate::acp::prompt::with_thread_context(&input.prompt);
         }
@@ -1299,7 +1295,6 @@ impl AgentRuntime for ClaudeRuntime {
         let mut compact_failure = None;
         let outcome: Result<bool> = async {
             s.process.write(json!({"type":"user","uuid":prompt_id,"session_id":s.raw,"parent_tool_use_id":null,"message":{"role":"user","content":blocks}})).await?;
-            if !input.hidden { s.context_delivered.store(true,Ordering::SeqCst); }
             let mut stopping: Option<tokio::time::Instant> = None;
             loop {
                 let message = tokio::select! {
@@ -1486,7 +1481,9 @@ impl AgentRuntime for ClaudeRuntime {
                 None,
             );
         }
-        if include_context && !failed && !input.hidden {
+        let completed_tools = mapper.inner.completed_tool_ids();
+        let mut items = mapper.finish(interrupted || failed);
+        if include_context && !failed && !items.iter().any(|i| i.kind == "contextCompaction") {
             // Persisted by the service, so a resumed session keeps knowing.
             bus.emit(ThreadEventEnvelope {
                 event_type: pockymoe_protocol::ThreadEventType::ThreadContextDelivered,
@@ -1495,8 +1492,6 @@ impl AgentRuntime for ClaudeRuntime {
                 payload: json!({"providerSessionId": input.provider_session_id}),
             });
         }
-        let completed_tools = mapper.inner.completed_tool_ids();
-        let mut items = mapper.finish(interrupted || failed);
         if let Some(reader) = reader.as_ref() {
             reader.annotate_background_reply_phases(&mut items, !interrupted && !failed);
         }
@@ -1554,7 +1549,7 @@ impl AgentRuntime for ClaudeRuntime {
             .await?;
         Ok(())
     }
-    async fn send_input(&self, id: &str, turn: &str, prompt: &str) -> Result<()> {
+    async fn send_input(&self, id: &str, turn: &str, prompt: &str) -> Result<SteerOutcome> {
         let s = self.session(id).await?;
         ensure!(
             s.active
@@ -1562,15 +1557,31 @@ impl AgentRuntime for ClaudeRuntime {
                 .await
                 .as_ref()
                 .is_some_and(|(_, active)| active == turn),
-            "Claude turn is no longer active"
+            "conflict: Claude turn is no longer active"
+        );
+        ensure!(
+            s.process.alive.load(Ordering::SeqCst),
+            "Claude is no longer running"
         );
         let uuid = uuid::Uuid::new_v4().to_string();
         s.completion.lock().unwrap().add_prompt(&uuid);
         // Like claude-agent-acp's steering: into the running turn now, or after
         // an open question or permission so its card is not withdrawn.
         let waiting = self.pending.lock().await.values().any(|p| p.session == id);
-        let priority = if waiting { "later" } else { "now" };
-        s.process.write(json!({"type":"user","uuid":uuid,"session_id":s.raw,"parent_tool_use_id":null,"priority":priority,"message":{"role":"user","content":[{"type":"text","text":prompt}]}})).await
+        let (priority, mode) = if waiting {
+            ("later", SteerMode::Deferred)
+        } else {
+            ("now", SteerMode::Injected)
+        };
+        s.process.write(json!({"type":"user","uuid":uuid,"session_id":s.raw,"parent_tool_use_id":null,"priority":priority,"message":{"role":"user","content":[{"type":"text","text":prompt}]}})).await?;
+        // The stream protocol does not answer user input.
+        Ok(SteerOutcome::written(mode))
+    }
+    async fn notice_slot(&self, id: &str, turn: &str) -> Option<String> {
+        self.open_notice_slot(id, turn).await
+    }
+    async fn insert_notice(&self, id: &str, slot: &str, text: &str) -> NoticeInsertion {
+        self.write_notice(id, slot, text).await
     }
     async fn active_subagents(&self, id: &str) -> Vec<ThreadSubagentDto> {
         match self.session(id).await {

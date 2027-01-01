@@ -4,28 +4,44 @@ The `pockymoe` CLI can create peer threads, send prompts, inspect runtime state,
 
 ## Commands
 
+Run `pockymoe --help` for everyday commands. `pockymoe help extra` lists
+specialized tools and `pockymoe help admin` lists configuration and service
+commands. These indexes work offline. Use `-h` for common options, `--help`
+for full instructions or `pockymoe help thread create` for a specific operation.
+Older guide topics point to this help. See the [retired adapters](../crates/cli/archive/README.md)
+for removed CLI entry points.
+
 ```sh
 pockymoe skill
-pockymoe thread self
+pockymoe thread status
 pockymoe worktree current
 pockymoe worktree list
+pockymoe thread list --children
 pockymoe thread list --workspace WORKSPACE_ID
 pockymoe thread status THREAD_ID
 pockymoe thread delete CHILD_THREAD_ID
 pockymoe thread queue CHILD
 pockymoe thread unqueue CHILD MESSAGE_ID
 pockymoe thread stop CHILD --clear-queue --reason "wrong branch"
-pockymoe thread models --provider acp --agent grok
-pockymoe thread create --provider acp --agent grok \
+pockymoe thread capabilities --view agents
+pockymoe thread capabilities --view models --agent grok
+pockymoe thread create --agent grok \
   --model grok-4.6 --reasoning-effort xhigh --title helper
+pockymoe thread create --name tests "Fix the flaky auth test"
+pockymoe thread create --name docs --worktree - < brief.md
+pockymoe thread create --template 研究者 --count 5
+pockymoe thread create --template 研究者 --tasks-file tasks.json
 pockymoe thread create --agent acp:claude --title helper   # claude runs natively; acp:claude uses its ACP adapter
-pockymoe thread send THREAD_ID --delivery queue --kind task --text-file task.txt --notify-on-complete
-pockymoe thread send CHILD --delivery queue --kind task --text-file retry.txt --retry-failed
-pockymoe thread ask parent --subject "Which key?" --text "May I use the staging key?"
+pockymoe thread send THREAD_ID "The dataset is uploaded"
+pockymoe thread send THREAD_ID --task - --notify-on-complete < task.txt
+pockymoe thread send CHILD --task - --retry-failed < retry.txt
+pockymoe thread send CHILD --now "Use the 2026 sample; the old data is wrong"
+pockymoe thread send CHILD --in-reply-to QUESTION_ID "Leave out refunded orders"
+pockymoe thread ask parent "May I use the staging key?"
 pockymoe inbox wait --in-reply-to QUESTION_ID
 pockymoe inbox wait --from-thread DEVICE/THREAD_ID --kind result --kind question --wake
 pockymoe model list
-pockymoe model ask CONNECTION "question" --model MODEL
+pockymoe model call CONNECTION "question" --model MODEL
 pockymoe transcript THREAD_ID --view summary
 pockymoe transcript THREAD_ID --view summary --before-turn TURN_ID --limit 10
 pockymoe transcript THREAD_ID
@@ -38,25 +54,79 @@ pockymoe transcript THREAD_ID --turn TURN_ID --item ITEM_ID --raw
 
 `model` calls model APIs through the saved connections the owner opened to agents, without their keys; see [upstream connections](upstream-connections.md#agent-access).
 
-`thread create` also accepts `--text` / `--text-file` for an initial prompt. Without a managed caller, specify `--workspace`. Creation defaults to the caller's workspace, not its history or approval settings. New CLI threads use full access (`yolo`); there is no approval flag or template field. Existing threads and non-CLI creation are unchanged.
+`thread create [TASK]` starts the new thread on TASK (`-` reads stdin); without one the thread stays idle. The first message has no timing to choose, since a new thread has nothing to interrupt: it is queued and starts at once. An empty TASK is refused before anything is created. The earlier form (`--text` / `--text-file` with `--kind`, `--subject`, `--delivery`, `--now`, `--after-turn`, `--in-reply-to`, `--interrupt-reason`, `--topic-key`, `--retry-failed`, and `--provider`) keeps its behavior but is no longer shown in help; its message options cannot be combined with TASK, `--count` or `--tasks-file`. `-h` shows the everyday options, `--help` all current ones. Without a managed caller, specify `--workspace`. Creation defaults to the caller's workspace, not its history or approval settings. New CLI threads use full access (`yolo`); there is no approval flag or template field. Existing threads and non-CLI creation are unchanged.
 
 ### Device templates and harness discovery
 
 ```sh
 pockymoe thread capabilities --agent deepseek
-pockymoe thread modes --agent deepseek
-pockymoe thread template create --name 研究者 --description 'Compare sources' --agent deepseek --model "$MODEL_ID" --reasoning-effort high --run-mode "$MODE_ID"
-pockymoe thread templates
-pockymoe thread create --template 研究者 --name research-1 --kind task --subject 'Compare sources' --text-file brief.txt
+pockymoe thread capabilities --view modes --agent deepseek
+pockymoe thread template create 研究者 --description 'Compare sources' --agent deepseek --model "$MODEL_ID" --reasoning-effort high --run-mode "$MODE_ID" --prompt-file instructions.md
+pockymoe thread template update 研究者 --description 'Compare sources and cite them' --clear reasoning-effort
+pockymoe thread template sync 研究者 --device 工作站
+pockymoe thread template list
+pockymoe thread create --template 研究者 --name research-1 - < brief.txt
 ```
 
-The CLI and **Settings → Templates** share one Supervisor database. Names are unique on that device, not restricted to ASCII and separate from the thread title and lineage name. Descriptions are one line of discovery metadata, never prompt text. `thread template update` replaces the named configuration with all supplied fields; `thread template delete --name NAME` removes it without changing existing threads. Use either a template or explicit settings / a file role (`runMode` is supported in role front matter). A template stores only the name, description, provider, agent key, model, optional effort and optional DSH mode.
+The CLI and **Settings → Templates** share one Supervisor database. A template stores a name, a one-line description, a preset prompt, the agent key, model, optional effort and optional DSH mode. Names are unique on that device (at most 80 characters, not restricted to ASCII) and separate from the thread title and lineage name. Use either a template or explicit settings / a file role (`runMode` is supported in role front matter). Changing, syncing or deleting a template never changes existing threads. Other devices can list a device's templates and create from them, not edit them.
 
-In Relay mode choose an online device you own under **Sync from another device** and copy individual templates to the current device. The browser reads and writes the two devices over their normal authenticated channels. This is a one-time copy, not a subscription. A same-name replacement needs confirmation; concurrent edits are rejected. It copies no sign-ins, models or plugins. Remote CLI creation resolves `--template` on the target, not the caller; use `thread templates --device DEVICE` to check first.
+**Editing.** `thread template update NAME` changes only the settings given. `--clear FIELD` removes `description`, `prompt`, `reasoning-effort` or `run-mode`, or returns `model` to `default`; an empty value is refused instead of read as a removal. `--rename` keeps the template's identity. Every template has a `revision` that grows with each change. `--revision N` refuses the change if the template moved on; the Web always sends the revision it loaded. A stale one is a `409` that writes nothing.
 
-`thread capabilities` includes the models with input modalities and reasoning levels, effective harness controls, and modes. `thread modes` returns the mode IDs, default, descriptions and availability, including broken plugin modes. Both accept `--workspace` and `--device`. Use `--run-mode ID` with `--agent deepseek` or store it in the template. Creation checks the live mode and its session projection before publishing the thread or sending the task. Unknown, broken or unconfirmed modes fail closed; no default is substituted. Configured creates use a distinct CLI operation so an older Supervisor cannot ignore the requested settings.
+**Preset prompt.** `--prompt` or `--prompt-file` (`-` reads standard input), at most 16,000 characters. The harness reads it once, ahead of the thread's first task, marked as template instructions; the conversation and `transcript` show only the task. The description is never sent.
+
+- Creating an idle thread stages the prompt and starts nothing. It goes with the first prompt that starts work, whoever sends it. Harness commands (`/compact`, `/goal …`) leave it for the next one.
+- The thread keeps the revision it was created from (`templateRevision` in the receipt), whatever happens to the template later.
+- A retry carries it again only if the first turn was rewound or failed before the harness answered. A usage limit does not repeat it.
+- A fork made before the first task keeps it pending. A switch to another harness carries delivered instructions in the handoff, shortened if they exceed half its budget.
+
+**Sync** copies templates one way, from another of your online devices to this one, when you ask: `thread template sync NAME… --device DEVICE` (or `--all`), or **Sync from another device** in the Web. It is not a subscription. It copies no sign-ins, models, plugins or connections.
+
+- A copy is recognised by its source device and template ID, so renaming either side is safe and repeating the sync updates it.
+- An unrelated template with the same name is kept: the copy becomes `研究者（工作站）`, then `研究者（工作站 2）` and so on.
+- If only the source changed, the copy is updated. If only this device changed it, the copy is kept (`keptLocal`) and the differences are reported. If both changed, nothing is written (`conflict`): the Web shows both versions side by side, the CLI lists them in `failed` and exits 1. `--resolve source` or `--resolve local` decides.
+
+**What the device lacks.** Saving and syncing keep a template this device cannot run, so it can be corrected, and say so: `runnable: false` with `problems`, each naming the `field`, its `value`, whether it is `missing` or `unavailable`, and the `available` choices. `runnable: null` means the check did not finish. Creating a thread checks again and refuses with `template_unavailable` (HTTP 400) before anything is created; harness, model, effort and DSH mode (including plugin modes) are never replaced by a default. Creation resolves `--template` on the target device, not the caller's; `thread template list --device DEVICE` shows what it has.
+
+Templates are kept under `template-record:ID` in the Supervisor's `kv` table. Rows from before revisions (`thread-template:NAME`) are copied once and left in place, so an older Supervisor still finds them after a rollback; it does not see later edits.
+
+`thread capabilities` includes the models with input modalities and reasoning levels, effective harness controls, and modes. `thread capabilities --view modes` returns the mode IDs, default, descriptions and availability, including broken plugin modes. Both accept `--workspace` and `--device`. Use `--run-mode ID` with `--agent deepseek` or store it in the template. Creation checks the live mode and its session projection before publishing the thread or sending the task. Unknown, broken or unconfirmed modes fail closed; no default is substituted. Configured creates use a distinct CLI operation so an older Supervisor cannot ignore the requested settings.
 
 A thread credential always creates as itself: the new thread is the caller's child even when `fromThreadId` is omitted (for example an empty `POCKYMOE_THREAD_ID`), a `fromThreadId` naming another thread is refused with `forbidden:`, and a raw `parentThreadId` is replaced by the caller. The machine credential acts for the owner: it may name any thread with `--from`, or none for a top-level thread.
+
+### Creating several threads at once
+
+`--count N` creates N idle threads. `--tasks-file PATH` (`-` for stdin) creates one thread per entry and starts each on its own task; the calling agent writes the file:
+
+```json
+[{"name": "r1", "task": "Check the receipts."}, {"name": "r2", "task": "Check approvals."}]
+```
+
+A batch has 1 to 20 threads with one device, workspace, template (or harness and model) and set of options. It takes no `--name`, `--title`, `--worktree-branch` or `--detach` beyond a single thread. `name` is optional: a missing one is generated from the harness (`codex-1`). Template names and descriptions never supply thread titles. With `--worktree` every thread has its own checkout.
+
+**Shared problems** (an unreadable or empty file, unknown workspace, template, model or mode, lineage depth, no repository for `--worktree`) refuse the whole batch before anything is created. **A member's problem** is its own: an empty task, an unknown field, an invalid or taken name, no open-thread slot left, a harness that does not start, a refused delivery. Members are created in file order, so the first usable entry keeps a repeated name and the first entries get the remaining slots. The others continue.
+
+The result has one row per entry and, when something failed, exit status 1:
+
+| Field | Meaning |
+| --- | --- |
+| `requestId`, `reused` | The batch's ID, and whether it existed before this command |
+| `complete` | `false`: not every member was tried yet |
+| `members[].createStatus` | `created`, `failed`, `pending`, or `unknown` after an interruption |
+| `members[].sendStatus` | `none` (idle by request), `accepted`, `failed`, `notSent` (no thread), `skipped`, `unknown`, `pending` |
+| `members[].state`, `outcome` | The thread now (`idle`, `queued`, `running`, `blocked`, …, `deleted`). `accepted` only means queued |
+| `members[].threadId`, `name`, `messageId`, `error`, `next` | `next` is what the caller may do about this member |
+| `failed[]` | `index`, `name`, `threadId`, `stage` (`input`, `create`, `send`) and `error` |
+
+**Repeating it.** `--request-id ID` makes a create repeatable, for a single TASK too. Without it the CLI generates one, prints it on stderr and keeps it in `~/.remote-codex/pending-batches/` (without the tasks) until the outcome is known. Running the same command again with the ID:
+
+- never creates or sends a member that succeeded again;
+- continues an interrupted batch, including after a Supervisor restart;
+- retries failed members. A member whose task was refused keeps its thread, and only the task is sent. If that thread was used or closed meanwhile, its task is `skipped`;
+- is refused (409) when the input differs. Two commands with equal input but no common ID are two batches.
+
+If no member has been created yet, fix a missing template and retry. Once a member exists, the batch keeps its template revision. After an edit, submit only missing members with a fresh ID. If a used thread has no matching delivery receipt, inspect it before resending. Similar prompts cannot prove delivery. An ID belongs to the calling thread (or the owner, or the calling device and its thread) and is remembered for 30 days after its last use.
+
+**How it works.** The CLI posts one `createBatch` operation (`crates/supervisor/src/thread_batch.rs`): `clientRequestId`, `attempt`, `count` or `members`, and the shared fields of `createConfigured`. The run is a task of its own, so a caller that times out does not cut it short. The Supervisor answers after at most 20 s (`waitSeconds`) with what there is, and the CLI posts the same request again until `complete`. `attempt` identifies one command: its polls only read, a later command also retries. Progress is a KV record, `thread-batch:CALLER:REQUEST_ID`, written before and after each step; it holds a fingerprint of the input, not the tasks. A member's thread ID is recorded before the thread is created, and its message uses the request ID `batch:ID:N`, so an interrupted step is checked before it is repeated. When neither the delivery record nor the thread's prompts prove an interrupted delivery, the member is `unknown` and nothing is sent. Every member goes through the ordinary `createConfigured` and `send` operations and their rules. An older Supervisor or device refuses `createBatch`, and the CLI says so instead of creating threads one by one.
 
 ### Detached threads
 
@@ -64,16 +134,20 @@ A thread credential always creates as itself: the new thread is the caller's chi
 
 - It has no parent and is its own lineage root (`parentThreadId` and `rootThreadId` null, depth 0). It does not count toward the caller's depth limit or the 20 open threads per root, and it is not in the caller's `thread tree`. It is listed as a top-level thread.
 - The creator gets no ancestor powers over it: `thread stop`, `thread unqueue`, `thread close` and `thread delete` are refused as for an unrelated thread. It can still be read, waited for and sent work like any thread the caller can reach. Only the person (Web or machine credential) manages it.
-- The creator is recorded in `createdByThreadId` (column `threads.created_by_thread_id`, runtime migration 26) for audit. It appears in `thread show`/`status`, `thread list` and the thread DTO, and grants nothing.
+- The creator is recorded in `createdByThreadId` (column `threads.created_by_thread_id`, runtime migration 26) for audit. It appears in `thread status`, `thread list` and the thread DTO, and grants nothing.
 - The workspace defaults to the creator's; `--workspace` picks another, and [agent isolation](agent-isolation.md) applies as to any create. Like other CLI-created threads it starts with full access.
 - `--name` is refused with `--detach`: names are addresses within a lineage and a detached thread starts its own. Use `--title`, and address it by thread id. `--role` and `--worktree` work as for a child; the worktree stays until the thread or the person removes it, since the creator cannot `close --remove-worktree` it.
 - Budget: a lineage (the creator's root and every thread under it) may create at most 10 detached threads per rolling hour (`MAX_DETACHED_PER_HOUR`); the next is refused with `conflict:`. A lineage that was itself started with `--detach` cannot detach again (`forbidden:`), so detached threads cannot chain without bound.
 - `--notify-on-complete` is optional and delivers the passive result to the creator's inbox, as for any send with a caller.
-- `--detach` cannot be combined with `--device` (a cross-device thread is already outside the local lineage), and needs a creator: a managed thread, or `--from ID` with the machine credential.
+- `--detach` needs a creator: a managed thread, or `--from ID` with the machine credential. On another device (operation `create` with `detach` and `deviceId`) the new thread is independent in the same way and counts against the same hourly budget; without `detach` it is a delegate there ([Other devices](#other-devices)).
+
+When asked to start a thread or delegate work, use `pockymoe thread create --agent codex "TASK"` (substitute the requested harness). A named harness selects which agent runs the managed child. Use standalone harnesses and native subagents only when the user explicitly requests them. The session preface and Skill carry this guidance.
+
+`thread list --children` lists the caller's direct Pockymoe children across devices with `threadId`, `title`, `name`, `state` and device details when remote. It excludes siblings and grandchildren. Closed children appear with `--all`. A limit is optional, with `total` and `truncated` in the result. If the root device is unreachable, `partial: true` and `error` indicate that the list and count cover only the known part of the tree. Detached threads and harness-internal subagents have no such parent. Use `thread tree` to see the full lineage.
 
 `thread list` lists the threads a person started (lineage roots), each with a count of its agent threads; `--all` lists every thread and `--group ROOT_ID` one root's agent threads. With `--workspace`, it also lists the agent threads that work in that workspace for a conversation started in another one, because there they are top-level. An agent thread folds into its topmost ancestor in its own workspace, so one that works where its root (or an earlier ancestor) works is not listed again. `totalCount` counts the same rows.
 
-Ordinary `send` stores passive inbox mail without immediately starting or interrupting a turn. Explicit `queue --kind task` assigns executable work: idle recipients start automatically and busy recipients process it after current work. Urgent peer corrections/unblock requests may use direct/steer with an interrupt reason. The receiver sees the sender's Pockymoe thread ID and can use the same CLI to reply. `--request-id KEY` makes retries of the same send return the original receipt; reusing a key with different content is rejected. A send receipt does not mean execution has completed.
+`thread send ID TEXT` is passive inbox mail: it starts and interrupts nothing. `--task` assigns work for after the receiver's current turn, `--now` corrects the running one, and `thread ask` waits for an answer ([Sending and asking](#sending-and-asking)). The receiver sees the sender's Pockymoe thread ID and can use the same CLI to reply. `--request-id KEY` makes retries of the same send return the original receipt; reusing a key with different content is rejected. A send receipt does not mean execution has completed.
 
 `--notify-on-complete` is optional per executable send. It requires a caller identity. When that receiving turn ends, the Supervisor stores a passive inbox result with the peer/turn IDs and completed, failed or interrupted status. It does not immediately wake the caller or queue a turn. Multiple opted-in messages steered into one turn keep independent subscriptions; cancelling an unconsumed queued prompt removes its subscription.
 
@@ -102,7 +176,7 @@ workspace files, worktrees, branches and native harness logs remain intact.
 ## Stopping a delegate and its queue
 
 A thread can stop a delegate that is on the wrong path and withdraw the messages it
-queued behind that delegate's turn. Steering (`thread send --delivery steer`) stays
+queued behind that delegate's turn. Steering (`thread send --now`) stays
 the first tool; these are for when the delegate does not turn, or corrections are
 only piling up in its queue.
 
@@ -116,7 +190,8 @@ only piling up in its queue.
 - `thread queue ID` lists the waiting messages, oldest first: `messageId`, `state`
   (`queued`, `paused`, `held`, `steered` or `resume`; `paused` is a person's message
   behind a task that was stopped or failed, and waits for them), `fromThreadId`, `mine`, `createdAt`
-  and a 240-character `preview`.
+  and a 240-character `preview`. A held message whose delivery the harness never
+  confirmed also has `deliveryUnknown`, the reason.
 - `thread unqueue ID MESSAGE_ID...` or `--all` withdraws waiting messages.
 
 Who may do what:
@@ -129,7 +204,7 @@ Who may do what:
   older Supervisor it is read from the header the receiver sees. The owner's prompts
   and other senders' messages stay in the queue.
 - The machine's own credential acts for the owner: any thread, any waiting message.
-- Requests from other devices are refused.
+- A request from another device is accepted only from a thread the delegate's lineage records as its ancestor ([Other devices](#other-devices)).
 - A message already steered into the running turn cannot be withdrawn.
 
 After a stop the delegate runs what still waits in its queue. A stop does not close
@@ -188,10 +263,10 @@ A serving Supervisor creates a private connection file next to its SQLite databa
 
 ```sh
 pockymoe --cli-config /path/to/supervisor.cli.json thread list
-pockymoe --cli-config /path/to/supervisor.cli.json --from THREAD_ID thread send OTHER_ID --text hello
+pockymoe --cli-config /path/to/supervisor.cli.json --from THREAD_ID thread send OTHER_ID hello
 ```
 
-Managed ACP processes receive `POCKYMOE_URL`, `POCKYMOE_TOKEN` and `POCKYMOE_THREAD_ID`, plus a PATH whose first entry provides `pockymoe` for the running binary. Release binaries carry a platform suffix, so the Supervisor links `pockymoe` in `<database>.cli-bin/`; otherwise an older global install could shadow newer commands. The same context reaches client-owned ACP terminal commands. Creation and session loading bind identity to the Pockymoe thread. A fork that shares a parent process is loaded independently when it needs a different CLI identity. The first user prompt in a loaded session includes a brief discovery hint for `pockymoe thread self`, `pockymoe skill` and passive inboxes. Later prompts are sent without that repeated prefix. Process reloads, identity changes and explicit context compaction rearm the hint; hidden control prompts never receive it. Automatic harness compaction relies on the harness preserving the summary, while the identity and CLI commands remain available through the process environment.
+Managed ACP processes receive `POCKYMOE_URL`, `POCKYMOE_TOKEN` and `POCKYMOE_THREAD_ID`, plus a PATH whose first entry provides `pockymoe` for the running binary. Release binaries carry a platform suffix, so the Supervisor links `pockymoe` in `<database>.cli-bin/`; otherwise an older global install could shadow newer commands. The same context reaches client-owned ACP terminal commands. Creation and session loading bind identity to the Pockymoe thread. A fork that shares a parent process is loaded independently when it needs a different CLI identity. The first normal prompt in a managed session carries the introduction from `pockymoe skill`. The service records the thread, provider session and skill revision. Reconnecting to a known session reuses the record. Switching sessions, changing the instructions or observing context compaction rearms delivery. Hidden control prompts omit it. Harnesses that do not signal automatic compaction may require an explicit `pockymoe skill` read.
 
 CLI connections use a loopback HTTP URL and bypass system proxies. Managed processes receive an opaque thread-bound bearer credential; the local connection file holds a machine credential for discovery and messaging. `POST /api/cli` rejects missing/invalid credentials even in local mode and rejects trusted Relay-forwarded requests. Child deletion verifies the authenticated parent. Creation binds the parent to the credential's thread (see above). Managed peer sends bind attribution to the credential: omitting `fromThreadId` cannot bypass delivery checks and a conflicting `--from` is rejected. Machine credentials still support explicit attribution. Shared filesystem access is not a per-agent isolation boundary. The owner can still close a device or workspace to agents outside it ([agent isolation](agent-isolation.md)). Do not publish or print the connection file/token. Full thread URLs use `info.relayDeviceId` (with legacy `deviceId` compatibility) to select local handling or another device.
 
@@ -214,50 +289,78 @@ and `device list` marks it `sharedControl: true`
 pockymoe device list
 pockymoe device workspaces DEVICE
 pockymoe thread list --device DEVICE
-pockymoe thread backends --device DEVICE
-pockymoe thread models --device DEVICE --workspace WORKSPACE_ID
-pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --title helper
-pockymoe thread show DEVICE/THREAD_UUID
+pockymoe thread capabilities --view agents --device DEVICE
+pockymoe thread capabilities --view models --device DEVICE --workspace WORKSPACE_ID
+pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --name helper "Build it"
+pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --tasks-file tasks.json
+pockymoe thread wait helper
+pockymoe thread stop helper --reason 'wrong branch'
+pockymoe thread close helper
+pockymoe thread status DEVICE/THREAD_UUID
 pockymoe transcript DEVICE/THREAD_UUID --limit 1
 pockymoe transcript DEVICE/THREAD_UUID --view summary
-pockymoe thread send DEVICE/THREAD_UUID --text 'Review this' --attach ./file
-pockymoe fs ls DEVICE --workspace WORKSPACE_ID [PATH]
-pockymoe fs get DEVICE --workspace WORKSPACE_ID PATH --out ./download
+pockymoe thread send DEVICE/THREAD_UUID 'Review this' --attach ./file
 pockymoe outbox
 ```
 
 `DEVICE` is a relay ID or unique case-insensitive name. Qualified targets and Web
-URLs require a thread UUID; lineage names and self/parent/root resolve only locally.
+URLs require a thread UUID. Lineage names, `parent` and `root` need no device: they
+resolve in the whole lineage, wherever the thread runs.
 A `DEVICE/THREAD_UUID` or Web URL whose device ID is this Supervisor's
-`relayDeviceId` (or legacy `deviceId`) is treated as a local thread, so local-only
-commands such as `thread wait` accept it. For a thread on another device, the
+`relayDeviceId` (or legacy `deviceId`) is treated as a local thread, so every local
+command accepts it. For a thread on another device, the
 CLI rewrites the transcript's continuation commands (`next`, `overview`,
 `detail`, `expand`) to `DEVICE/THREAD_UUID`, so they can be run as printed.
-Remote creation requires a target workspace and does not inherit local lineage or
-approval mode. Remote send supports all four delivery modes; completion results
-return to the sender's local passive inbox. Incoming cross-device mail includes
-`replyTo` for replies. Wait/wake/tree/task/close/delete/inbox remain local operations.
-Because those results arrive as local mail, a sender that ends its turn registers
+Remote send supports all four delivery modes; completion results return to the
+sender's local passive inbox, and cross-device mail includes `replyTo` for replies.
+Task boards and inboxes remain local to their device.
+
+A thread created by another thread with `--device` and a target workspace is a delegate by default.
+It has a name and `parent`, counts toward the same depth and 20-thread limits, appears
+in `thread tree`, and the same commands (`status`, `send`, `ask`, `wait`, `wait --wake`,
+`stop`, `queue`, `unqueue`, `close`, `delete`) control it under the same rules. What
+differs:
+
+- The target device and workspace are chosen explicitly, and the approval mode is not
+  inherited. The target keeps its own checks: peer access, isolation, worktree and
+  preview protection.
+- Authority comes from the lineage both devices recorded at creation and the device
+  identity the transport proved. Knowing an ID, naming another `--from` or having the
+  same name gives none. Without a delegating thread (the owner's own create), or with
+  `--detach`, the new thread has no parent.
+- A device that does not answer makes its delegates `unverified`, with
+  `lastConfirmedAt` and `lastConfirmedState`; that is never settled or done. A wait
+  returns after 30 seconds of silence, a wake stays registered and fires on the real
+  state after recovery. One that refuses (access withdrawn, isolated, shared) reports
+  `refused`.
+- Creations, stops, closes and deletions are never saved for later or repeated. When a
+  reply is lost the command says the outcome is unknown; a creation keeps its slot
+  (`creating` in the tree) until the device answers, and the parent is then told.
+- A device running an older version refuses such a creation with a request to update
+  it, and creates nothing.
+
+A question with `thread ask` keeps its deadline on the asking device and ends as
+`answered`, `timedOut`, `refused`, or `timedOut` with `deliveryUnconfirmed` when it is
+not known whether the other device got it. A parent on another device is prompted
+promptly, as a local one is, but not for a question whose deadline passed while it was
+offline; a later answer is marked `lateReply`. For threads that are not your delegates,
 `inbox wait --from-thread DEVICE/THREAD_UUID --kind result --kind question --wake`
-(a mail wake, below) instead of polling or waiting for the 10-minute reminder.
-`thread ask DEVICE/THREAD_UUID` sends the question through the relay like a send
-and waits for the `--in-reply-to` answer in the local inbox; it is not delivered
-promptly to the remote thread, which reads it from its inbox.
+(a mail wake, below) avoids polling. Records, operations and limits:
+[the cross-device contract, §18](cross-device-peer.zh.md#18-跨-device-委派).
 
 Up to 20 attachments are staged locally, uploaded to the target thread's incoming
 directory, and listed in both the message and the receipt's `attachments`
-(directories become zip files). `fs` provides
-workspace-scoped read-only listing/downloads and verifies downloaded hashes.
-Without `--out`, downloads go under the caller's thread `.temp` directory or the
-local workspace's `.temp/downloads/` when no caller exists.
+(directories become zip files).
 
 Only inbox/queue sends with retryable relay/offline/timeout failures enter the local
 durable outbox. Its worker scans every five seconds, retries after 5 s, 15 s, 60 s,
 5 min, then every 15 min, and expires records after seven days. Success removes the
 record and staged files; expiry or a permanent error mails a passive status failure
-to the local sender. See [the cross-device contract](cross-device-peer.zh.md).
+to the local sender. A `--now` correction is never kept for later: its error says
+that nothing was sent, or, after a timeout, that it may have arrived and which
+`--request-id` repeats it safely. See [the cross-device contract](cross-device-peer.zh.md).
 
-The JSON facade has `operation` values `info`, `skill`, `list`, `show`, `status`, `backends`, `models`, `create`, `send`, `transcript`, the inbox operations, and the coordination operations described below (`resolve`, `tree`, `wait`, `wake`, `close`, `roles`, `inboxWait`, `inboxWake`, `ask`, `task*`). It delegates to the existing runtime service; it does not connect directly to a provider app-server. Request DTOs use camelCase in `crates/protocol/src/interaction.rs`.
+The JSON facade has `operation` values `info`, `skill`, `list`, `show`, `status`, `backends`, `models`, `create`, `createConfigured`, `createBatch`, `send`, `transcript`, the inbox operations, and the coordination operations described below (`resolve`, `tree`, `wait`, `wake`, `close`, `roles`, `inboxWait`, `inboxWake`, `ask`, `task*`). It delegates to the existing runtime service; it does not connect directly to a provider app-server. Request DTOs use camelCase in `crates/protocol/src/interaction.rs`.
 
 Optional notification subscriptions and explicit retry receipts use the existing KV table. Retry records store a content hash rather than duplicate prompt text. Subscriptions bind to the consumed turn in the queue-consumption transaction; turn completion and notification enqueue commit together. A lightweight worker resumes pending continuations and checks terminal subscriptions. Harness setup failures leave the accepted prompt queued, expose `lastError` and back off before retrying. An in-progress external operation interrupted by a process crash is not automatically re-executed by this feature.
 
@@ -270,27 +373,86 @@ rules are in [orgs and projects](orgs-and-projects.md#project-messaging).
 
 A Docker end-to-end check lives in [e2e/thread-interaction](../e2e/thread-interaction/README.md). The [skill](../skills/thread-interaction/SKILL.md) teaches discovery, handoff, waiting, creation and progressive reads. `pockymoe skill` fetches the running Supervisor's embedded guide, falling back to the CLI's copy if offline or talking to an older Supervisor.
 
-## 0.12.32 delivery and inbox revision
+## Sending and asking
 
-This section supersedes the earlier default-delivery examples above. Ordinary `thread send` defaults to `--delivery inbox`; the create command's initial prompt defaults to `queue`, and so does the CLI's `thread send --kind task` (a task is work to execute; one left in an inbox never starts a turn, so mailing a task takes an explicit `--delivery inbox`). Explicit `queue` submits execution and explicit `steer` requires a running capable backend. Steering failures after durable acceptance return a held receipt; held input is excluded from background draining.
+A caller states one intent; `crates/cli/src/send.rs` maps it to the request.
+
+| Command | Request | Receiver idle | Receiver running |
+| --- | --- | --- | --- |
+| `thread send ID TEXT` | `inbox`, kind `status` (or `--kind result\|question`) | stays in its inbox | stays in its inbox |
+| `thread send ID --in-reply-to MESSAGE_ID TEXT` | the same, with `inReplyTo` and `replyToSender` | the same; a waiting `thread ask` returns it | the same |
+| `thread send ID --task TEXT` | `queue`, kind `task` | starts as its next turn | starts after the whole turn and earlier work |
+| `thread send ID --now TEXT` | `direct`, kind `task` | queued as its next turn; the receipt says there was nothing to correct | put into the turn running at acceptance, or refused |
+| `thread ask ID QUESTION` | `ask` | see [Ask](#delegate-outcomes-asks-and-mail-wakes) | see there |
+
+- `TEXT` and `QUESTION` are one argument. `-` reads stdin (UTF-8, at most 256 KiB),
+  and `--` comes before text that starts with a dash. Blank text is refused.
+- `--task`, `--now` and `--in-reply-to` exclude each other. `--reason` belongs to
+  `--now` and is required unless the receiver is the caller's own delegate.
+  `--notify-on-complete` and `--retry-failed` need `--task` or `--now`.
+- A reply goes back to the sender. `MESSAGE_ID` must be in the caller's inbox and
+  come from `ID`, including its device or project; otherwise the send is refused
+  and names the right recipient. This device checks it before the message leaves.
+- The subject defaults to the first nonempty line, up to 72 characters.
+- `--task` and `--now` always carry a request ID. If the Supervisor's answer is lost,
+  the error gives the `--request-id` that returns the receipt without a second send.
+
+**Older syntax.** `--text`, `--text-file`, `--after-turn`, `--delivery`,
+`--notify-delivery` and `--interrupt-reason` (and `--subject`, `--text`,
+`--text-file` of `ask`) still work with their original rules, but help no longer
+lists them. `--kind task` without a timing is refused by a running receiver
+(`timingUnspecified`), `--delivery steer` needs a running one, and `--in-reply-to`
+accepts any recipient. Combining them with a `TEXT` argument, `--task` or `--reason`
+is an error, never a guess. `thread create` sends its initial prompt with `queue`.
 
 `inbox` / `inbox list` returns bounded unread previews; `inbox read ID` expands one message; `inbox ack ID...` marks handled messages while retaining history for 30 days after acknowledgement. `--thread ID` selects a mailbox. Listing and reading never trigger turns or mark messages processed. `status` includes `unreadMessageCount`. Mail uses namespaced records in the existing KV store, with partial indexes for unacknowledged mail and indexed reply lookups.
 
 Since 0.12.48, completion subscriptions on executable messages always deliver to the passive inbox; `--notify-delivery queue` is rejected before acceptance. Still-pending legacy subscriptions also deliver to inbox, never waking or queuing the caller. Already-enqueued input is preserved. Parents actively inspect inbox/status/transcript at checkpoints. Passive mail rejects completion subscriptions because there is no corresponding receiving turn.
 
-## Direct delivery (0.12.33)
+## Correcting a running turn
 
-`thread send ID --delivery direct --text TEXT` requests immediate handling. The server resolves idle to a durable continuation and running to steering within the acceptance transaction, after request-ID deduplication. Other states are rejected. The receipt includes `requestedDelivery` and the actual `delivery` (`queued`, `steered`, or `held`); a queued receipt is not proof that execution has started. An idle-route continuation keeps its original route if other work starts first.
+`thread send ID --now TEXT` (`delivery: "direct"`) requests immediate handling. The server resolves idle to a durable continuation and running to steering within the acceptance transaction, after request-ID deduplication. Other states are rejected. An idle-route continuation keeps its original route if other work starts first.
 
-Unsupported active steering is rejected without enqueueing. Accepted steering targets that specific turn; failures or a replaced/finished turn remain held, never silently becoming a continuation or steering a replacement turn. Retries reuse the original route. Existing unpinned steering from older versions retains its previous behavior.
+A session that cannot take input during a turn is refused before acceptance, and nothing is stored. Accepted steering targets that specific turn; failures or a replaced/finished turn remain held, never silently becoming a continuation or steering a replacement turn. Retries reuse the original route. Held input is excluded from background draining.
+
+### What a correction's receipt says
+
+`delivery` is where the message is, and `requestedDelivery` what was asked for. Each
+adapter's `send_input` reports how its harness took the message (`SteerOutcome` in
+`crates/runtime/src/actor.rs`), and `Supervisor::settle_steer`
+(`crates/runtime/src/service/steer.rs`) writes that to the receipt's `steering`.
+
+| `delivery` | `steering.outcome` | Meaning |
+| --- | --- | --- |
+| `queued` | none | Accepted as later work, not started. `waitsForTurn` names the running turn and `queuedAhead` counts the work accepted before it |
+| `steered` | `injected` | Added to the running turn's input |
+| `steered` | `deferred` | The harness holds it until an open approval or question is answered, then reads it in the same turn (native Claude) |
+| `steered` | `awakened` | It woke the main agent, idle while its subagents worked (DSH) |
+| `steered` | `concurrentPrompt` | A second prompt in the same turn; the step in progress may end early (Antigravity) |
+| `steered` | `continued` | A prompt for the same turn, whose foreground was idle while background tasks ran (Claude over ACP) |
+| `held` | `notDelivered` | The harness refused it, or the turn ended first |
+| `held` | `unknown` | The harness may have received it: no answer, a lost connection, or an answer that says neither |
+| `withdrawn` | none | A repeated request whose message was withdrawn with `thread unqueue` |
+| `outboxed` | none | Stored on the sending device only; the other device has not received it |
+
+- `steering.acknowledged` is true when the harness answered that it took the message
+  (Codex `turn/steer`, DSH, `_session/steering`). False means that it was written and
+  the protocol has no answer (native Claude's stream, concurrent and continued prompts).
+- `steering.turnId` is the turn that took it and `harnessTurnId` the harness's own ID.
+  `steering.awaitingAnswer` marks an approval or question that was open at that moment,
+  in any harness. `note` says the same in words.
+- No receipt proves that the model read or followed the message.
+- A repeated request ID returns the first outcome. A delivered message and one with an
+  `unknown` outcome are never sent again; the latter is kept as
+  `cli:steer-unconfirmed:<id>` until it is withdrawn.
 
 ### Mid-turn steering across harnesses
 
-A harness advertises mid-turn steering through `capabilities.turns.steer`. Native Codex and native Claude deliver steers over their direct protocols, and ACP harnesses that declare `_meta.steering.supported` receive `_session/steering` (with Claude's `promptRequired` follow-up when foreground work is waiting on a background task).
+A harness advertises mid-turn steering through `capabilities.turns.steer`. Native Codex sends `turn/steer` with the native turn ID, after checking that the session still runs the targeted Supervisor turn. Native Claude writes a user message, with priority `later` while a card is open. Both use their direct protocols, and ACP harnesses that declare `_meta.steering.supported` receive `_session/steering` (with Claude's `promptRequired` follow-up when foreground work is waiting on a background task).
 
 Google Antigravity (`agy acp`) does not advertise `_meta.steering.supported`, so its adapter (`AntigravityAdapter`) enables `turns.steer` with concurrent-prompt steering: `send_input` writes a second `session/prompt` to the active ACP session, which causes `agy` to settle the previous prompt with `end_turn` immediately and continue the running turn under the steered request. Pockymoe tracks pending prompts inside the active turn loop so the turn finishes only when the last pending prompt responds (using its stop reason), rejects late steers once the last prompt has already settled (`conflict:`), cancels all in-flight prompts on `session/cancel`, and relies on the Supervisor's recorded steer item because `agy` emits no `user_message_chunk` echo. Unverified ACP harnesses do not enable concurrent-prompt steering.
 
-Inbox remains passive by default. A task names its timing: `thread send --kind task --now` (direct: into the running turn, or a new turn when idle) or `--after-turn` (queue: after the whole current turn). A thread's task with neither is sent with `timingUnspecified`; it starts on an idle receiver and is refused with `conflict:` on a running one, so a correction is never queued behind the work it corrects by default. A queued receipt for a running receiver carries `waitsForTurn` and a `note`. A thread may send direct/steer to its own delegates without a reason; to any other thread it needs `--kind task|question --interrupt-reason REASON`. Completion notification delivery is always inbox. Claude `CronCreate` / `/loop` can independently wake its native session while the harness process remains alive; that is not an automatic completion callback. See [scheduled history recovery](claude-scheduled-history.md) for visibility and persistence limits.
+A thread may send direct/steer to its own delegates without a reason; to any other thread it needs kind `task` or `question` and an `interruptReason` (`--reason`). Completion notification delivery is always inbox. Claude `CronCreate` / `/loop` can independently wake its native session while the harness process remains alive; that is not an automatic completion callback. See [scheduled history recovery](claude-scheduled-history.md) for visibility and persistence limits.
 
 ## Delayed unread inbox reminders
 
@@ -316,8 +478,10 @@ its expired replies become eligible at the next cleanup. Reminder and wake scans
 use indexes to avoid reading and parsing acknowledged history; replies are exact
 indexed lookups, including replies already acknowledged.
 
-`inbox read` and inline messages returned by `inbox wait` record `readAt` and
-cancel their reminder eligibility. Listing bounded previews does not. Reading
+`inbox read` and inline messages returned by `inbox wait` or `thread wait` record
+`readAt` and cancel their reminder eligibility, as does being listed at the start
+of a turn. A question to its asker's parent that was answered or expired is not
+reminded of. Listing bounded previews does not. Reading
 still does not acknowledge or remove messages: counts and the default list retain
 unhandled messages until explicit `ack`. Use blocking wait or an explicit delegate
 wake for required handoffs; the delayed reminder is a fallback, not a replacement.
@@ -350,7 +514,8 @@ due automations and plugin schedules, and does the periodic upkeep above.
   an announcement, an event on a thread a pending wake or ask involves (its
   caller, members, mail senders, asker or recipient), any turn's end (it can
   leave mail), an expiry or stall deadline, and every 30 seconds as recovery.
-  Each member's state is read in one read transaction.
+  Each member's state is read in one read transaction. A question for a busy parent
+  also sets the time of its next look (gathering, spacing, or 15 s).
 - **Every 30 seconds** (and at start): completion notifications left by a crash
   between a turn's end and their delivery, the Plane plugin's background task
   (turning a plugin on or off starts or stops it directly), the unread-mail
@@ -363,7 +528,7 @@ due automations and plugin schedules, and does the periodic upkeep above.
 
 The runtime enforces peer delivery rules at acceptance, including calls from older
 CLIs: queue requires `kind=task`; direct/steer requires `kind=task|question` and a
-nonempty `interruptReason` (CLI `--interrupt-reason`, up to 500 characters). Rejected
+nonempty `interruptReason` (CLI `--reason`, up to 500 characters) unless the receiver is the sender's own delegate. Rejected
 messages are not stored or dispatched, and the error names the required delivery.
 There is no silent downgrade. Human Web prompts and unattributed machine sends retain
 their execution routes. Accepted legacy request-ID retries return their saved receipt;
@@ -379,9 +544,32 @@ request IDs for retries; do not use this for patches or safety corrections.
 
 Inbox list/wait accepts `fromThreadIds` and `kinds` (repeatable `--from-thread` and
 `--kind` on the CLI). Filtering and `--new` exclusions happen before pagination/limits,
-so a backlog cannot hide a matching result. The start-of-turn notice prioritizes
-questions and tasks, then results, then status. Receive at natural checkpoints;
-when blocked on results, include questions in the wait to avoid mutual deadlock.
+so a backlog cannot hide a matching result. Nobody has to poll: new mail is part of
+the next turn's start (below). When blocked on results, include questions in the
+wait.
+
+## What a turn starts with
+
+`interaction/digest.rs` puts a `[remoteCodex: N unread peer messages. …]` block
+before a turn's prompt, for the harness only (it is never stored as the prompt).
+
+- **New mail, once.** It lists mail that is unacknowledged, not superseded, and was
+  neither read nor carried by a Supervisor prompt before: kind, subject, sender
+  (name and ID), message ID, the message it answers, and its text on one line. At
+  most 5 messages and 240 characters of each text, so 1,200 in all; a shortened one
+  names its `inbox read` command and the rest are counted. Order: `thread ask`
+  questions, other questions (oldest first), replies, tasks, results, status; then
+  plugin and project mail, and last questions whose asker went on.
+- **Prompted is not read.** In the transaction that lists them the messages get
+  `promptedAt`, nothing else: they stay unread and unacknowledged. If the turn
+  fails, they are given back and the next turn lists them again.
+- **What still waits.** Questions shown earlier and not yet answered or acknowledged
+  are counted in one line with up to 3 IDs.
+- **Left out.** Mail the prompt itself carries, mail a pending wake of the thread is
+  about to deliver, and questions the thread has answered. A prompt that is a
+  harness command (`/compact`) or sets a goal gets no block; the next turn has it.
+- **Other people's text.** Control and text-direction characters are removed. Of
+  project mail and plugin mail only what it is and its ID are named.
 
 ## Coordination (0.12.53)
 
@@ -389,7 +577,7 @@ Runtime migration 10 (`agent_coordination`) adds `agent_name`, `agent_role`, `wo
 
 - **Names.** `thread create --name N` stores an address unique among the open threads of one lineage (partial unique index on `root_thread_id, agent_name` where not closed). The CLI resolves a non-UUID target, and `self`/`parent`/`root`, through the `resolve` operation from the caller's lineage.
 - **Close.** `thread close` sets `closed_at`. The open-thread cap now counts `closed_at IS NULL` threads that are not failed or interrupted: a delegate whose turn finished is `idle` and keeps its slot until closed (previously nothing ever set a thread `completed`, so finished delegates held slots forever). Starting a turn clears `closed_at`; sending execution to a closed delegate checks the cap first. `--remove-worktree` runs `git worktree remove`, which refuses dirty checkouts. Closing also ends the delegate's harness process ([harness lifecycle](harness-lifecycle.md)) and with it every process the delegate started. When one of them listens on a port with an enabled web preview, `close` and `delete` are refused (409) with the port and process named, so a preview link is never left pointing at a service that was just ended; `--stop-preview-servers` (`stopPreviewServers`) proceeds, and the receipt lists them in `stoppedPreviewServers` ([port previews](port-previews.md#the-service-behind-a-mapping)). The CLI closes several targets per call and exits nonzero if any fails.
-- **Wait.** `thread wait` (`wait`) blocks server-side until the listed threads settle (no in-progress turn and no queued continuation), any one blocks - a pending approval, or a `question` it mailed that has neither an `--in-reply-to` reply in its inbox nor an acknowledgement - or stalls (below), or the timeout (default 300 s, max 1800 s) passes. It returns each thread's state, `outcome`, `consecutiveFailures` and last turn's closing message. `inboxWait` also takes `inReplyTo` (CLI `--in-reply-to`): only replies to that message. `inbox wait` (`inboxWait`) blocks until matching unacknowledged mail exists and returns it inline; `--new` excludes, by id, mail that was already waiting. Both wake on bus `thread.updated` events with a 1 s fallback tick; the CLI extends its HTTP timeout by the wait.
+- **Wait.** `thread wait` (`wait`) blocks server-side until the listed threads settle (no in-progress turn and no queued continuation), any one blocks - a pending approval, or a `question` it mailed that has neither an `--in-reply-to` reply in its inbox nor an acknowledgement - or stalls (below), or the timeout (default 300 s, max 1800 s) passes. It returns each thread's state, `outcome`, `consecutiveFailures` and last turn's closing message. A caller with an identity also gets its mail from them, so it need not open its inbox: `questions` (ID, asking thread, subject, text up to 4,000 characters, `expiresAt`, `answerCommand`; one it was shown before has `shownBefore` and `readCommand` instead of the text) and, of settled members, unread `results` (`sameAsClosingMessage` instead of a text that repeats the closing message). `thread ask` questions of its other direct children are added with `notWaitedFor`, without ending the wait for them. What it returns is marked read and prompted in one transaction. `inboxWait` also takes `inReplyTo` (CLI `--in-reply-to`): only replies to that message. `inbox wait` (`inboxWait`) blocks until matching unacknowledged mail exists and returns it inline; `--new` excludes, by id, mail that was already waiting. Both wake on bus `thread.updated` events with a 1 s fallback tick; the CLI extends its HTTP timeout by the wait.
 - **Wake.** `thread wait --wake` stores a one-shot `cli:wake:CALLER:ID` KV record (members must be the caller's descendants; at most 3 pending per caller, mail wakes included). Registering a wake on exactly the delegates of one already pending returns that wake (`alreadyRegistered: true`, now nested under the current task) instead of a second one that would report the same settle twice. The interaction worker fires it when every member settles or one blocks or stalls; the header line says which (`have settled`, `is blocked` or `is stalled`), followed by a line saying the report adds information to the delegated task rather than giving a new instruction, then each member's state, outcome and closing message. If the caller is running a turn and its harness takes steers (Claude also while it waits on a native subagent), the report is steered into that turn; if steering fails, or the caller is idle or its harness cannot steer, it is queued as a single continuation. Its prompt origin is `system`, so it is not counted as the user's speech. Until it fires, the caller's thread detail lists it in `pendingWakes` (members with name and thread status), shown above the composer's corner as a small bell counting the agent threads (a tap lists them with their state and says when the wake comes); a queued wake report names its source in the queue instead of its header. This is an immediate, receiver-requested continuation, not an automation; the delayed inbox reminder below is a separate fallback.
 - **Task board.** Tasks are numbered per lineage root. `task claim` is a single transaction guarded on `status='pending'`; dependencies (`--after`) must be completed before a claim. A null claim reports `finished` (nothing pending, or nothing in progress that could unblock what is pending) and task counts; `task claim --wait` blocks while pending work is only blocked on in-progress tasks. `task done` mails the creator the result and mails assignees of newly unblocked tasks; `--assign` mails the assignee. All mail is passive.
 - **Efforts.** `thread create --reasoning-effort E` (and a role's `effort`) must be one the model lists in discovery when it lists any. Discovery learns a model's efforts from sessions on that model, so a model can list none for a while; then the effort is accepted as given, the receipt carries `reasoningEffortUnconfirmed: true`, and the harness applies or refuses it when the session starts (a refusal fails that turn visibly). Efforts are short tokens (letters, digits, `-`, `_`). A harness model list that omits a model's efforts is filled with the efforts learned from a session on it.
@@ -457,34 +645,82 @@ stored in the KV table; there is no migration.
   `[remoteCodex: ...]` discovery notice it is never stored as the turn's prompt, so
   the transcript, queue listings, sender parsing (`control.rs`) and summaries see
   only the sender's message.
-- **Ask.** `thread ask TARGET --subject S --text T` (`ask`) stores a passive
-  `question` from the caller (marked `ask: true`) and blocks, like `inbox wait
-  --in-reply-to`, until a reply to it arrives in the caller's inbox (default
-  600 s, max 1800 s). It returns the reply inline (`answered: true`, `reply`) and
-  marks it read, not acknowledged. On timeout it returns `questionId` and says the
-  question stays open and how to wait again. `--request-id` makes a rerun the same
-  question: the saved receipt is returned and the wait resumes. While the asker is
-  blocked, its own state is `blocked` on that question, as before.
+- **Ask.** `thread ask TARGET QUESTION` (`ask`) stores a passive
+  `question` from the caller (marked `ask: true`) and blocks until a reply to it
+  arrives in the caller's inbox (default 600 s, max 1800 s). It returns the reply
+  inline (`answered: true`, `reply`) and marks it read, not acknowledged.
+  `--request-id` makes a rerun the same question: the saved receipt is returned and
+  the wait resumes. While the asker is blocked, its own state is `blocked` on that
+  question. How the question ends depends on who is asked (next two sections).
   Prompt delivery: an ask to an **ancestor** is recorded in `cli:ask:RECIPIENT:ID`
   (`promptDelivery: "prompt"`). The interaction worker, serialized with turn
   admission, queues it as one continuation as soon as the recipient is idle (open,
   no turn in progress, nothing queued): the usual peer header `[Pockymoe question
   from thread ID | subject]`, an `Immediate handling needed:` line saying the sender
   is blocked and how to reply, then the question, with prompt origin `peer`. The
-  question is then marked read. A busy recipient gets it at its next idle moment; it
-  is not steered, because a running ancestor either waits (its `thread wait` already
-  returns `blocked` on the question) or registered a wake on the asker, which fires
-  as `is blocked`. A recipient with a pending delegate wake covering the asker hears
-  the question only there (`promptDelivery: "wake"`): the blocked report quotes each
-  open question to the caller (up to 1,500 characters) with the command that answers
-  it, firing it drops any prompt record for those questions and marks them read
-  (so the delayed reminder does not start a turn for a question already quoted),
-  and the question never costs two turns. The record is also dropped without a turn when the question
-  is read, answered or acknowledged first, or when the recipient is closed. Limits: one unanswered
-  prompt-delivered question per asker and recipient, and 3 waiting per asker; past
-  them, and for recipients that are not ancestors or are on another device, the
-  question is ordinary passive mail (`promptDelivery: "passive"` with a
+  question is then marked read. A busy recipient gets it at its next idle moment, or,
+  when it is the asker's own parent, in its running turn (below). A recipient with a
+  pending delegate wake covering the asker hears the question only there
+  (`promptDelivery: "wake"`): the blocked report quotes each open question to the
+  caller (up to 1,500 characters) with the command that answers it, firing it drops
+  any prompt record for those questions and marks them read, and the question never
+  costs two turns. If that wake is cancelled, a question to the parent is delivered
+  the ordinary way. The record is also dropped without a turn when the question is
+  read, answered, acknowledged or expired first, or when the recipient is closed.
+  Limits: one open prompt-delivered question per asker and recipient, and 3 waiting
+  per asker; past them, and for recipients that are not ancestors or are on another
+  device, the question is ordinary passive mail (`promptDelivery: "passive"` with a
   `promptDeliveryNote`).
+- **Asking the parent ends by itself.** For a question to the asker's direct parent
+  on this device, `cli:asking:ASKER:QUESTION` records `to`, `expiresAt` (acceptance
+  plus the timeout), and once it is over `endedAt`, `outcome` and `replyId`. The
+  mail repeats `askExpiresAt`, `askEndedAt` and `askOutcome`. Records go 30 days
+  after their deadline.
+  - *Answered* only by mail with `inReplyTo` from the thread that was asked, or from
+    the owner. Another thread's reply is stored and its receipt says that it does not
+    answer. Nor does a reply sent into the asker's turn or queue, which it cannot read
+    while blocked (`askNote` in the receipt). Acknowledging does not answer either: `inbox ack` returns the question in
+    `stillAwaitingAnswer` and the asker stays blocked.
+  - *Expired* at `expiresAt`: the command returns `answered: false`, `timedOut: true`,
+    `questionId`, `questionShown` (whether a prompt or a read showed it to the
+    parent) and a `message` telling the asker to decide from what it knows and is
+    authorized to do and to continue; what needs approval still waits for approval.
+    Undelivered prompts, notices and reminders for it are dropped, and the asker no
+    longer counts as blocked. The stored deadline decides, also for a rerun.
+  - *Late*: the deadline is compared with the moment a reply is accepted, in that
+    transaction, so a reply and an expiry never both win. A reply after it is mail
+    with `lateReply: true` and no reminder, and its receipt says the same.
+  A question to anyone else has no such record. When its wait times out it stays open
+  until it is answered or acknowledged, and the command says how to wait again.
+- **No mutual waiting.** Asks that are blocked now are known in memory
+  (`interaction/waits.rs`). An ask whose target waits, directly or through others,
+  for the asker's own answer does not block: it returns `waitCycle`, the questions
+  from the target to the asker, the last with its text and `answerCommand`. Its own
+  question stays open. Only this device's asks are seen; across devices the timeout
+  ends such a wait.
+- **Notices a running parent gets.** Its direct child is blocked in `thread ask`, and
+  the parent is busy with something else (`interaction/notice.rs`). If nothing
+  covers the question yet, it is put into the parent's running turn as
+  `[Pockymoe wake: your delegates are waiting for your answer]`, with each asker,
+  the question ID, subject, text and the command that answers it. Nothing has to be
+  registered. Only a real `thread ask` counts, never a message's kind or wording.
+  - *Limits*: questions are gathered for 2 s; one notice has at most 5, each with 240
+    characters of text; notices to one thread are at least 30 s apart.
+  - *When*: the parent is open, running and may be prompted, and has no approval or
+    question for the owner open. And `AgentRuntime::notice_slot` names a place: only
+    for a harness version on which the insertion was checked with the real CLI to
+    cancel no tool, leave an open approval alone, and stay in the turn. These are
+    native Codex from 0.178.0 (`turn/steer` with the expected turn) and native Claude
+    Code from 2.1.356 (a user message with priority `next`, and only while the main
+    agent works, not while it idles beside background tasks). Supporting `steer` is
+    not enough, so ACP harnesses, DSH and Antigravity take none.
+  - *Otherwise* the question waits for the parent's next `thread wait`, the next
+    opportunity in the turn, or the turn's end.
+  - *Once*: a claim (`promptedAt`, `inserting` in the ask record) is committed before
+    the harness is written to. A certain refusal takes it back. If it is unknown
+    whether the harness took it, also after a crash in between, it is not sent again:
+    the mail gets `noticeUncertain`, and the next turn's start names it as a question
+    that may not have arrived. Exactly-once cannot be promised across a crash.
 - **One report per turn.** A delegate that mails its own `result` as its last act
   and then ends its turn would be reported twice, by that mail and by the automatic
   turn notification (`--notify-on-complete`). A notification that arrives within 60
@@ -498,10 +734,12 @@ stored in the KV table; there is no migration.
   process cannot start either, the queued work stalls as described above. A stalled
   delegate's wake line leaves out its last closing message, which belongs to an
   earlier task.
-- **Nothing to wait for.** `thread wait --wake` on delegates that have all settled
-  already registers nothing (`registered: false`): a wake would only replay their
-  last results a moment later, so the receipt carries their states now, in the turn
-  the caller is still running. `unstartedTasks` names each member holding an unread
+- **Nothing to wait for.** `thread wait --wake` registers nothing (`registered:
+  false`) when the wake would fire at once: all delegates have settled, or one
+  stalled or is blocked on something the caller was not shown. The receipt is what
+  `thread wait` returns, in the turn the caller is still running. Questions the
+  caller was shown and has not answered do not fire a wake; the receipt of a
+  registered one lists them in `unansweredQuestions`. `unstartedTasks` names each member holding an unread
   `task` from the caller in its inbox, the usual cause (the task was mailed, not
   queued), and `next` says how to resend it.
 - **Listing and cancelling wakes.** `thread wakes` (`wakes`) lists the caller's
@@ -514,8 +752,10 @@ stored in the KV table; there is no migration.
   never comes cannot hold one of the three wakes forever.
 - **Mail wake.** `inbox wait [--kind K] [--from-thread ID|DEVICE/ID] [--in-reply-to
   ID] --wake` (`inboxWake`) registers a one-shot `cli:wake:CALLER:ID` record with
-  `kind: "mail"`, the filter and the ids of matching mail already waiting (`--new`
-  semantics). It needs the caller's identity and watches only its own inbox. It
+  `kind: "mail"`, the filter and the ids of matching mail already waiting. Matching
+  mail the caller was not shown yet is not skipped: the command returns it in
+  `messages` and registers nothing (`registered: false`), in the same transaction
+  that would store the wake, so an answer that came first is not missed. It needs the caller's identity and watches only its own inbox. It
   shares the 3-wake cap with delegate wakes. The worker fires it when matching
   unacknowledged mail it has not seen arrives, from this or another device, and
   delivers it like a delegate wake (steered into a running turn that takes steers,
@@ -528,19 +768,22 @@ stored in the KV table; there is no migration.
   that predates `kind` still lists them. Delegate wakes have `kind: "threads"`. The
   composer bell counts a mail wake as one entry and lists it as "Waiting for mail
   from NAME" (or any mail, or a reply).
-- **One delivery per message.** A Supervisor-written prompt that carries a message
-  to its recipient (a delegate wake quoting a question, a mail wake previewing mail,
-  a `thread ask` prompt delivery) marks it `promptedAt` in that inbox. Such a
-  message does not fire or appear in another mail wake (old or newly registered),
-  is not quoted again by a delegate wake, is not delivered by `thread ask` and gets
-  no delayed reminder. A delegate wake whose blocked members wait only on questions
-  already carried this way is not ready on them: it waits for the member to settle,
-  stall or ask something new. Each scan fires delegate wakes before mail wakes, so
-  a question both match arrives once, quoted in full with how to answer it. The
-  turn a carried prompt starts leaves that mail out of its unread-mail notice.
+- **One channel per message.** A message reaches its recipient one way, the first of:
+  the command it is blocked in (`thread wait`, `inbox wait`, `thread ask`), a wake it
+  registered, a notice in its running turn, the start of its next turn. While such a
+  command runs, wakes and notices leave it what it will return; when it ends, they
+  look again. A `thread wait` that saw all members of a delegate wake settle drops
+  that wake. Whatever carries a message marks it `promptedAt` in that inbox; what was
+  prompted or read does not fire or appear in a mail wake, is not quoted by a
+  delegate wake, is not delivered by `thread ask` and gets no delayed reminder. A
+  delegate wake whose blocked members wait only on questions already shown is not
+  ready on them: it waits for the member to settle, stall or ask something new. Each
+  scan fires delegate wakes before mail wakes, so a question both match arrives once,
+  quoted in full with how to answer it. A report whose mail was shown another way
+  while it was written is written again.
   A queued (not yet started) wake report or ask prompt keeps a
   `cli:prompt-mail:PENDING` record of what it carries. When it would start, mail its
-  recipient handled meanwhile (acknowledged, superseded, or answered with a local
+  recipient handled meanwhile (acknowledged, superseded, expired, or answered with a local
   `--in-reply-to` reply; a reply to another device's mail counts once acknowledged)
   is cut out of its text; with none left, a report that says nothing else (a mail
   wake, an ask prompt, a delegate wake that fired only on those questions) is

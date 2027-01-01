@@ -319,6 +319,27 @@ fn subcommand_of(words: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// When `pid` started, on the platform's own scale. With the ID it names one
+/// process, which the reused ID alone does not.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn started_at(pid: u32) -> Option<u64> {
+    platform::start_time(pid)
+}
+
+/// The name of any process on the machine. On Linux a [`ProcessSample`] only
+/// has the Supervisor's own tree.
+pub(crate) fn name_of_pid(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let argv = platform::argv(pid);
+    #[cfg(not(target_os = "linux"))]
+    let argv = ProcessSample::collect(false)
+        .entries
+        .remove(&pid)
+        .map(|entry| entry.argv)
+        .unwrap_or_default();
+    (!argv.is_empty()).then(|| name_of(&argv))
+}
+
 /// Executable basename plus one distinguishing argument, never the full
 /// command line (it may carry secrets).
 pub(crate) fn name_of(argv: &[String]) -> String {

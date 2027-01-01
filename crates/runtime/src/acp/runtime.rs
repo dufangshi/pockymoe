@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::actor::{
     AgentRuntime, EventBus, ForkPoint, ForkResult, GoalState, ImportSessionMeta, SessionSettings,
-    StartSessionInput, StartSessionResult, StartTurnInput,
+    StartSessionInput, StartSessionResult, StartTurnInput, SteerMode, SteerOutcome, Unconfirmed,
 };
 use crate::files::{write_file_with_scope, WriteScope};
 use crate::import_id::session_ids_match;
@@ -3917,7 +3917,9 @@ impl AgentRuntime for AcpRuntime {
             }
             live.load.touch();
             live.active_subagents.clear();
-            if include_context && prompt_done {
+            if mapper.compacted() {
+                live.context_thread_id = None;
+            } else if include_context && prompt_done {
                 live.context_thread_id = Some(input.thread_id.clone());
                 // Persisted by the service, so a resumed session keeps knowing.
                 bus.emit(ThreadEventEnvelope {
@@ -4514,7 +4516,12 @@ impl AgentRuntime for AcpRuntime {
         })
     }
 
-    async fn send_input(&self, session_id: &str, turn_id: &str, prompt: &str) -> Result<()> {
+    async fn send_input(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        prompt: &str,
+    ) -> Result<SteerOutcome> {
         let (process, provider_session_id, background_owned, dsh) = {
             let mut sessions = self.inner.sessions.lock().await;
             let live = sessions
@@ -4565,10 +4572,14 @@ impl AgentRuntime for AcpRuntime {
                 };
                 if active.continuations.send(response).is_err() {
                     active.pending_prompts = active.pending_prompts.saturating_sub(1);
-                    bail!("ACP turn output owner closed during delivery");
+                    return Err(
+                        Unconfirmed("ACP turn output owner closed during delivery".into()).into(),
+                    );
                 }
                 live.load.prompt();
-                return Ok(());
+                // The prompt is on the harness's input; its answer comes when
+                // the prompt ends, and belongs to this turn.
+                return Ok(SteerOutcome::written(SteerMode::ConcurrentPrompt));
             }
             let background_owned = live.adapter_id == "claude"
                 && live
@@ -4605,7 +4616,7 @@ impl AgentRuntime for AcpRuntime {
             )
             .await?;
         match result.get("outcome").and_then(Value::as_str) {
-            Some("injected") => Ok(()),
+            Some("injected") => Ok(SteerOutcome::acknowledged(SteerMode::Injected)),
             Some("promptRequired") if background_owned && result["reason"] == "noRunningTurn" => {
                 // Claude's foreground is idle while native tasks still belong to
                 // this product turn. Submit a normal prompt and hand its response
@@ -4634,13 +4645,21 @@ impl AgentRuntime for AcpRuntime {
                     )
                     .await?;
                 active.pending_prompts += 1;
-                active
-                    .continuations
-                    .send(response)
-                    .map_err(|_| anyhow!("ACP turn output owner closed during delivery"))?;
-                Ok(())
+                active.continuations.send(response).map_err(|_| {
+                    Unconfirmed("ACP turn output owner closed during delivery".into())
+                })?;
+                Ok(SteerOutcome::written(SteerMode::Continued))
             }
-            _ => bail!("ACP harness did not confirm steering delivery: {result}"),
+            Some("promptRequired") => {
+                bail!("conflict: The harness has no running turn to take this message.")
+            }
+            Some("failed") => bail!("The harness refused the message: {result}"),
+            // No outcome, or one this version does not know (a detached turn
+            // the harness started by itself): what it did is not established.
+            _ => Err(Unconfirmed(format!(
+                "ACP harness did not confirm steering delivery: {result}"
+            ))
+            .into()),
         }
     }
 

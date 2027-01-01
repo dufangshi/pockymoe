@@ -339,6 +339,44 @@ fn codex_catalog(models: &mut [DiscoveredModel], bundled: &Value) -> Result<Valu
     Ok(json!({"models":result}))
 }
 
+fn catalog_file(root: &Path, content: &[u8]) -> PathBuf {
+    root.join(format!(
+        "pockymoe-models-{}.json",
+        hex::encode(Sha256::digest(content))
+    ))
+}
+
+/// Whether Pockymoe generated this Codex model catalog.
+pub(super) fn is_catalog_file(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("pockymoe-models-"))
+}
+
+/// A generated catalog without one source's models, as a new file: the running
+/// harness may still read the old one.
+pub(super) fn catalog_without_source(
+    root: &Path,
+    content: &str,
+    source: &str,
+) -> Result<(PathBuf, String)> {
+    let mut catalog: Value =
+        serde_json::from_str(content).map_err(|_| anyhow!("The Codex model catalog is invalid"))?;
+    catalog["models"]
+        .as_array_mut()
+        .context("The Codex model catalog is invalid")?
+        .retain(|row| !is_from_source(row["slug"].as_str().unwrap_or(""), source));
+    let content = serde_json::to_string(&catalog)?;
+    Ok((
+        std::path::absolute(catalog_file(root, content.as_bytes()))?,
+        content,
+    ))
+}
+
+pub(super) fn is_from_source(model: &str, source: &str) -> bool {
+    route(model).is_some_and(|(id, _)| id == source)
+}
+
 fn write_codex_catalog(profile: &mut Profile, root: &Path, rules: &ModelPolicy) -> Result<()> {
     let binary = which::which_in(
         "codex",
@@ -351,10 +389,7 @@ fn write_codex_catalog(profile: &mut Profile, root: &Path, rules: &ModelPolicy) 
         &mut profile.models,
         &serde_json::from_slice(&bytes)?,
     )?)?;
-    let path = root.join(format!(
-        "pockymoe-models-{}.json",
-        hex::encode(Sha256::digest(&content))
-    ));
+    let path = catalog_file(root, &content);
     private_write(&path, &content)?;
     let cfg = &mut profile.settings_config;
     clear_global_windows(cfg);
@@ -385,11 +420,7 @@ pub(super) fn project(
         if harness == "codex"
             && profile.settings_config["model_catalog_json"]
                 .as_str()
-                .is_some_and(|path| {
-                    Path::new(path)
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("pockymoe-models-"))
-                })
+                .is_some_and(is_catalog_file)
         {
             profile
                 .settings_config

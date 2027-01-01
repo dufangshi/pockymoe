@@ -23,6 +23,8 @@ mod local_passcode_tests;
 mod management;
 mod mcp;
 mod message_sender;
+mod model_admin;
+mod model_catalog;
 mod model_proxy;
 mod notifications;
 mod owner_trust;
@@ -30,6 +32,9 @@ mod plane_cli;
 mod preview_cli;
 mod source_control;
 mod source_control_review;
+mod thread_batch;
+#[cfg(test)]
+mod thread_batch_tests;
 mod thread_templates;
 mod worktrees;
 // Device-to-device messaging and files (docs/cross-device-peer.zh.md).
@@ -45,6 +50,7 @@ mod profile_routes;
 mod profiles;
 mod project_peer;
 mod projects;
+mod remote_delegates;
 mod sandbox_friends;
 mod sandboxes;
 mod secure_transport;

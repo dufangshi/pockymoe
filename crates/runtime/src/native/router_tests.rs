@@ -125,9 +125,11 @@ impl AgentRuntime for Recorder {
         self.record("fork_session_at", id);
         anyhow::bail!("keep unloaded")
     }
-    async fn send_input(&self, id: &str, _: &str, _: &str) -> Result<()> {
+    async fn send_input(&self, id: &str, _: &str, _: &str) -> Result<crate::actor::SteerOutcome> {
         self.record("send_input", id);
-        Ok(())
+        Ok(crate::actor::SteerOutcome::written(
+            crate::actor::SteerMode::Injected,
+        ))
     }
     async fn stage_goal(&self, id: &str, _: GoalState) -> Result<()> {
         self.record("stage_goal", id);

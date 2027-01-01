@@ -4,7 +4,8 @@
 /* The key may be drawn small; its touch target is never under 40px (§10). */
 .managed-menu-trigger::after { content: ''; position: absolute; left: 50%; top: 50%; width: max(100%, 40px); height: max(100%, 40px); transform: translate(-50%, -50%); }
 
-.managed-menu { position: fixed; z-index: 100; box-sizing: border-box; width: max-content; min-width: 212px; max-width: min(320px, calc(100vw - 16px)); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--theme-border); border-radius: 8px; background: var(--theme-panel); color: var(--theme-fg); box-shadow: var(--theme-shadow); font-size: 13px; }
+/* At the page root, where a modal window turns pointer events off: its own menu keeps them. */
+.managed-menu { pointer-events: auto; position: fixed; z-index: 100; box-sizing: border-box; width: max-content; min-width: 212px; max-width: min(320px, calc(100vw - 16px)); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--theme-border); border-radius: 8px; background: var(--theme-panel); color: var(--theme-fg); box-shadow: var(--theme-shadow); font-size: 13px; }
 /* An annotation's menu opens over the floating card that lists them. */
 .managed-menu.quote-note-menu { z-index: 1210; }
 .managed-menu-row { display: flex; align-items: center; }

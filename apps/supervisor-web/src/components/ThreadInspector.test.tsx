@@ -277,10 +277,10 @@ it('sets compactHeader only when the header switch replaces the title row', () =
   expect(screen.getByTestId('compact-flag')).toHaveTextContent('false');
 });
 
-it('gives Ports its own entry with the number of mapped ports, beside the shared one', async () => {
-  vi.mocked(fetchPortMappings).mockResolvedValue({ mappings: [{ id: 'a' }, { id: 'b' }] as PortMapping[] });
+it('gives Ports its own entry with the number of usable ports, beside the shared one', async () => {
+  vi.mocked(fetchPortMappings).mockResolvedValue({ mappings: [{ id: 'a', active: true }, { id: 'b', active: true }, { id: 'c', active: false }] as PortMapping[] });
   render(<Harness previews />);
-  const ports = await screen.findByRole('button', { name: 'Port mappings · 2 enabled' });
+  const ports = await screen.findByRole('button', { name: 'Port mappings · 2 available' });
   expect(screen.getByTestId('ports-count')).toHaveTextContent('2');
   const dock = screen.getByRole('button', { name: 'Thread panel' });
   expect(dock).toHaveAttribute('title', 'Thread panel (Git · Schedules · Web preview)');
@@ -317,13 +317,14 @@ it.each([{ owner: false, previews: true }, { owner: true, previews: false }])('h
   expect(fetchPortMappings).not.toHaveBeenCalled();
 });
 
-it('keeps the Ports entry without a number while the device is offline or cannot answer', async () => {
+it('keeps the Ports entry and says the number is unknown while the device is offline or cannot answer', async () => {
   const view = render(<Harness previews offline />);
-  expect(screen.getByRole('button', { name: 'Port mappings' })).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Port mappings · availability unknown' })).toBeVisible();
+  expect(screen.getByTestId('ports-unknown')).toBeInTheDocument();
   expect(fetchPortMappings).not.toHaveBeenCalled();
   vi.mocked(fetchPortMappings).mockRejectedValue(new Error('Not found'));
   view.rerender(<Harness previews />);
   await waitFor(() => expect(fetchPortMappings).toHaveBeenCalled());
-  expect(screen.getByRole('button', { name: 'Port mappings' })).toBeVisible();
+  expect(await screen.findByRole('button', { name: 'Port mappings · availability unknown' })).toBeVisible();
   expect(screen.queryByTestId('ports-count')).toBeNull();
 });
