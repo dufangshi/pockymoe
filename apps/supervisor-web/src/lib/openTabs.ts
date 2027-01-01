@@ -18,59 +18,64 @@ export interface OpenFileTab { thread: string; path: string }
 export interface OpenTab { key: string; title: string; subtitle: string; href: string; agent?: string;
   /** Files opened from it as tabs of their own, in order. */
   files?: OpenFileTab[] }
-export interface OpenTabFolder { folder: string; name: string; tabs: OpenTab[] }
-export type OpenTabItem = OpenTab | OpenTabFolder;
+/** The strip's shape, for the tabs of this browser and for the account's (`tabIntents.ts`). */
+export interface TabFolder<T> { folder: string; name: string; tabs: T[] }
+export type TabItem<T> = T | TabFolder<T>;
+export type OpenTabFolder = TabFolder<OpenTab>;
+export type OpenTabItem = TabItem<OpenTab>;
+interface Keyed { key: string }
 export interface OpenTabsState {
   items: OpenTabItem[];
   /** The legacy list's keys already taken over: closing one here never brings it back. */
   legacy: string[];
 }
 
-export const isFolder = (item: OpenTabItem): item is OpenTabFolder => 'folder' in item;
+export const isFolder = <T extends Keyed>(item: TabItem<T>): item is TabFolder<T> => 'folder' in item;
 /** An item's key in the strip's order; a folder's cannot be mistaken for a thread's. */
-export const itemKey = (item: OpenTabItem) => isFolder(item) ? FOLDER_KEY_PREFIX + item.folder : item.key;
-export const allTabs = (items: readonly OpenTabItem[]): OpenTab[] => items.flatMap(item => isFolder(item) ? item.tabs : [item]);
+export const itemKey = <T extends Keyed>(item: TabItem<T>) => isFolder(item) ? FOLDER_KEY_PREFIX + item.folder : item.key;
+export const allTabs = <T extends Keyed>(items: readonly TabItem<T>[]): T[] => items.flatMap(item => isFolder(item) ? item.tabs : [item]);
 
 // Changes. Each returns the list it was given when there is nothing to change,
 // and may run twice on the way to storage, so running it again changes nothing.
-type Items = OpenTabItem[];
 
 /** Changes or, with null, drops every tab, wherever it is. */
-export function mapTabs(items: Items, change: (tab: OpenTab) => OpenTab | null): Items {
+export function mapTabs<T extends Keyed>(items: TabItem<T>[], change: (tab: T) => T | null): TabItem<T>[] {
   let changed = false;
-  const apply = (tab: OpenTab) => {
+  const apply = (tab: T) => {
     const next = change(tab);
     if (next !== tab) changed = true;
     return next ? [next] : [];
   };
-  const next = items.flatMap((item): OpenTabItem[] => {
+  const next = items.flatMap((item): TabItem<T>[] => {
     if (!isFolder(item)) return apply(item);
     const tabs = item.tabs.flatMap(apply);
     return [tabs.length === item.tabs.length && tabs.every((tab, at) => tab === item.tabs[at]) ? item : { ...item, tabs }];
   });
   return changed ? next : items;
 }
-export const closeTabs = (items: Items, keys: readonly string[]) => mapTabs(items, tab => keys.includes(tab.key) ? null : tab);
+export const closeTabs = <T extends Keyed>(items: TabItem<T>[], keys: readonly string[]) => mapTabs(items, tab => keys.includes(tab.key) ? null : tab);
 
 /** Adds a conversation after the one that was active: beside that one's folder when it is in one, never inside. */
-export function addTab(items: Items, tab: OpenTab, afterKey: string | null): Items {
+export function addTab<T extends Keyed>(items: TabItem<T>[], tab: T, afterKey: string | null): TabItem<T>[] {
   if (allTabs(items).some(other => other.key === tab.key)) return items;
   const at = items.findIndex(item => isFolder(item) ? item.tabs.some(other => other.key === afterKey) : item.key === afterKey);
   return at < 0 ? [...items, tab] : [...items.slice(0, at + 1), tab, ...items.slice(at + 1)];
 }
-/** Puts the strip's items (folder and thread keys) in this order; ones it does not name follow. */
-export function reorderItems(items: Items, keys: readonly string[]): Items {
+/** Puts the items it names (folder and thread keys) in this order, in the places they
+    hold now; one it does not name (opened elsewhere meanwhile) stays where it is. */
+export function reorderItems<T extends Keyed>(items: TabItem<T>[], keys: readonly string[]): TabItem<T>[] {
   const rank = new Map(keys.map((key, at) => [key, at]));
-  const next = [...items].sort((a, b) => (rank.get(itemKey(a)) ?? keys.length) - (rank.get(itemKey(b)) ?? keys.length));
+  const named = items.filter(item => rank.has(itemKey(item))).sort((a, b) => rank.get(itemKey(a))! - rank.get(itemKey(b))!);
+  const next = items.map(item => rank.has(itemKey(item)) ? named.shift()! : item);
   return next.every((item, at) => item === items[at]) ? items : next;
 }
 /** Makes a folder; with conversations, it takes the place of the first still open and holds them all, in order. */
-export function createFolder(items: Items, folder: string, name: string, ...tabKeys: (string | undefined)[]): Items {
+export function createFolder<T extends Keyed>(items: TabItem<T>[], folder: string, name: string, ...tabKeys: (string | undefined)[]): TabItem<T>[] {
   if (items.some(item => isFolder(item) && item.folder === folder)) return items;
   const [tabKey, ...others] = tabKeys.filter((key): key is string => allTabs(items).some(tab => tab.key === key));
   return others.reduce((next, key) => moveTab(next, key, folder), folderAround(items, folder, name, tabKey));
 }
-function folderAround(items: Items, folder: string, name: string, tabKey: string | undefined): Items {
+function folderAround<T extends Keyed>(items: TabItem<T>[], folder: string, name: string, tabKey: string | undefined): TabItem<T>[] {
   const at = items.findIndex(item => isFolder(item) ? item.tabs.some(tab => tab.key === tabKey) : item.key === tabKey);
   const holder = items[at];
   if (!holder) return [...items, { folder, name, tabs: [] }];
@@ -79,12 +84,12 @@ function folderAround(items: Items, folder: string, name: string, tabKey: string
     { folder, name, tabs: holder.tabs.filter(tab => tab.key === tabKey) }, ...items.slice(at + 1)];
 }
 /** Moves a conversation to the end of a folder, or (null) out, right after the folder it was in. */
-export function moveTab(items: Items, tabKey: string, folder: string | null): Items {
+export function moveTab<T extends Keyed>(items: TabItem<T>[], tabKey: string, folder: string | null): TabItem<T>[] {
   const from = items.find(item => isFolder(item) ? item.tabs.some(tab => tab.key === tabKey) : item.key === tabKey);
   const tab = allTabs(items).find(other => other.key === tabKey);
   if (!from || !tab || (isFolder(from) ? from.folder === folder : folder === null)) return items;
   if (folder !== null && !items.some(item => isFolder(item) && item.folder === folder)) return items;
-  return items.flatMap((item): OpenTabItem[] => {
+  return items.flatMap((item): TabItem<T>[] => {
     if (item === tab) return [];
     if (!isFolder(item)) return [item];
     if (item === from) {
@@ -94,17 +99,18 @@ export function moveTab(items: Items, tabKey: string, folder: string | null): It
     return [item.folder === folder ? { ...item, tabs: [...item.tabs, tab] } : item];
   });
 }
-export function renameFolder(items: Items, folder: string, name: string): Items {
+export function renameFolder<T extends Keyed>(items: TabItem<T>[], folder: string, name: string): TabItem<T>[] {
   return items.some(item => isFolder(item) && item.folder === folder && item.name !== name)
     ? items.map(item => isFolder(item) && item.folder === folder ? { ...item, name } : item) : items;
 }
 /** Takes a folder away and leaves its conversations open in its place. */
-export function dissolveFolder(items: Items, folder: string): Items {
+export function dissolveFolder<T extends Keyed>(items: TabItem<T>[], folder: string): TabItem<T>[] {
   return items.some(item => isFolder(item) && item.folder === folder)
     ? items.flatMap(item => isFolder(item) && item.folder === folder ? item.tabs : [item]) : items;
 }
 
 // Storage.
+type Items = OpenTabItem[];
 interface Stored extends OpenTabsState {
   /** The latest changes this list includes, whichever window made them. */
   ops: string[];
@@ -210,6 +216,12 @@ function refresh(key: string, list: TabList) {
   return lost.map(change => make(list, change)).some(Boolean);
 }
 const tell = (list: TabList) => list.listeners.forEach(listener => listener());
+
+/** What this browser kept before its tabs belonged to an account. Read only: it says nothing of whose they are. */
+export function readBrowserTabs(key = OPEN_TABS_KEY) {
+  const raw = read(key), legacyRaw = read(legacyKeyOf(key));
+  return { source: `${raw}\n${legacyRaw}`, items: () => parse(raw, legacyRaw).items };
+}
 
 /** The items open now. The same array until something changes. */
 export const openTabItems = (key: string): OpenTabItem[] => tabList(key).value.items;

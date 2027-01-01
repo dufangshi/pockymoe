@@ -16,7 +16,7 @@ export function shareSessionRead<T>(read: () => Promise<T>) {
 
 // Leave connections free for the device handshake when reloading a thread.
 // An offline device must not hold up the rest of the workbench indefinitely.
-const secondary = new Set(['relay/portal', 'relay/orgs', 'relay/inbox', 'relay/account/workbench', 'relay/account/preferences']);
+const secondary = new Set(['relay/portal', 'relay/orgs', 'relay/inbox', 'relay/account/workbench', 'relay/account/workbench/tabs', 'relay/account/preferences']);
 let opening: { revision: number; done: Promise<void> } | undefined;
 
 export function prioritizeThread(detail: Promise<void>) {

@@ -4192,6 +4192,8 @@ export function ThreadDetailPage() {
     setError(null);
     try {
       await deleteThread(deletingThread.id);
+      // Its tab goes for good, in every browser of the account. Tidying the recents may fail; the thread is deleted either way.
+      void workbenchNavigation.onThreadRemoved(`${relayRouteDeviceId ?? 'local'}:${deletingThread.id}`).catch(() => undefined);
       setThreads((current) =>
         current.filter((thread) => thread.id !== deletingThread.id),
       );

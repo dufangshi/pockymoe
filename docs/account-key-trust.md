@@ -87,7 +87,10 @@ Limits:
   "Chrome on macOS") and times, revocations, recipients' account public keys,
   HTTP methods and paths, thread, workspace and shell IDs, message types, sizes
   and timing, preview lease IDs, and the thread lineage and port mappings that
-  devices report in heartbeats. It keeps per-device and per-hour totals of
+  devices report in heartbeats. For [tab sync](thread-interaction.md#tab-sync) it
+  stores, readable and for bound devices too, the titles, subtitles and agents of
+  the threads open as tabs, the folder names and order, and up to 30 days of
+  earlier layouts. It keeps per-device and per-hour totals of
   request counts and sizes, tunnel connection times and each device's reported
   version for its admin console ([recorded statistics](relay-admin.md#recorded-statistics)).
 - **Availability.** The relay can drop, delay or refuse requests, hide devices and
@@ -1575,6 +1578,8 @@ senders).
 | `POST /relay/shares`, `POST /relay/grants` | Owner of the device | The row's target, permissions and `expiresAt` → the row, waiting for its recipient (`acceptanceState: "pending"`); 400 `bad_request` ([grant values](#grant-values)), 404 `not_found`, 409 `conflict`, 500 `internal` |
 | `PATCH /relay/shares/{id}`, `PATCH /relay/grants/{id}` | Owner of the live row | Only the fields it changes; `null` clears a nullable one → `{id, ok: true}` once every field changed; 400 `bad_request`, 404 `not_found`, 500 `internal` |
 | `GET`/`PATCH /relay/account/preferences` | Signed in | `{sendShortcut, showReasoningSummaries, pinnedSchedules}`; a `PATCH` names only what it changes; `pinnedSchedules` (`[{deviceId, automationId}]`, at most 200) replaces the whole list |
+| `GET`/`PUT /relay/account/workbench/tabs` | Signed in | → `{userId, revision, items, deleted, browsers}`, revision 0 when empty. `PUT` `{userId, expectedRevision, operationId, items, deleted, browserId?, browserTabs?}`: `userId` must be the session's; `deleted` adds permanently deleted threads, which are removed from every list; `browserId` with `browserTabs` replaces only that browser's own tabs; repeating an applied `operationId` answers 200 with the latest document; 409 with the latest document when the revision has moved; 403 `account_changed`, 400 `invalid_tabs` (also for a tab that carries an address or files), 422 `too_many_tabs` (over 1,000 tabs in one list, 200 folders, 1,000 deletions in one write or 512 KiB in all). At most 20 `browsers`; the one unchanged for longest makes room |
+| `GET /relay/account/workbench/tabs/history` | Signed in | → `{userId, history: [{revision, savedAt, items, browsers}]}`, newest first, starting with the current layout; layouts replaced more than 30 days ago are removed, and older ones are [thinned out](thread-interaction.md#tab-sync) within 4 MiB |
 | `POST /relay/devices/{id}/port-mappings/{mappingId}/open?lease=` | Owner, or a recipient of the thread that created the mapping | `{path}` → `{url}`; 403 `preview_lease_required`; 400 `invalid_lease` (not 43 characters of `[A-Za-z0-9_-]`) |
 | `POST /relay/admin/users/{id}/reset-password` | Relay admin | `{password}` (at least 12 characters, not for admin accounts) → one-time temporary password |
 

@@ -16,6 +16,7 @@ import { DokploySettings } from './DokploySettings';
 import { environmentText } from '../lib/environmentI18n';
 import { ModelPricingSettings } from './ModelPricingSettings';
 import { ComposerShortcutSettings } from './ComposerShortcutSettings';
+import { TabSyncSettings } from './TabSyncSettings';
 import { TourSettingsEntry } from './onboarding/TourProvider';
 import { ThemePresetSettings } from './ThemePresetSettings';
 import { useThemeRegistry } from '../lib/themePacks';
@@ -110,6 +111,7 @@ export function AppShellSettingsDialog({
             </section>
           )}
           {section === 'preferences' && !hostScope && <ComposerShortcutSettings />}
+          {section === 'preferences' && !hostScope && <TabSyncSettings />}
           {section === 'preferences' && !hostScope && <TourSettingsEntry />}
           {section === 'preferences' ? (
             <fieldset className="settings-section">

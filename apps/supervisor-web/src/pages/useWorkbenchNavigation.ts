@@ -6,7 +6,7 @@ import { useBrowserStateKey } from '../lib/browserStateScope';
 import { narrationQuery } from '../lib/transcriptPreferences';
 import { useHostScope } from '../lib/hostCapabilities';
 import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ThreadActionRequestDto, ThreadDetailDto, ThreadDto, ThreadPendingRequestDto, WorkspaceDto } from '@pockymoe/shared';
 import type {
   WorkbenchNotification,
@@ -17,12 +17,11 @@ import type {
 import { ApiError, isInvisibleThreadError, relayModeActive, request, respondToThreadRequest } from '../lib/api';
 import { threadHref, threadsHref } from '../lib/relayRoutes';
 import { devicePageHref } from '../lib/devicesRoute';
-import {
-  addTab, allTabs, closeTabs, createFolder, dissolveFolder, FOLDER_KEY_PREFIX, isFolder, itemKey, mapTabs, moveTab, newFolderId, OPEN_FILES_LIMIT,
-  OPEN_TABS_KEY, openTabItems, reloadOpenTabs, renameFolder, reorderItems, subscribeOpenTabs, updateOpenTabs,
-  type OpenFileTab, type OpenTab, type OpenTabItem,
-} from '../lib/openTabs';
+import { addTab, allTabs, FOLDER_KEY_PREFIX, isFolder, itemKey, newFolderId, OPEN_TABS_KEY, type OpenFileTab, type OpenTab } from '../lib/openTabs';
+import { isNewVisit, useWorkbenchTabs } from '../lib/tabSync';
+import { isOwnDevice, isThreadGone, noteOwnDevices } from '../lib/tabAccess';
 import { useMySandboxes } from '../lib/sandboxSetup';
+import { currentSessionActor } from '../lib/sessionActor';
 import { useOpeningThread } from '../lib/openingThread';
 import { isTourDevice, tourStateKey } from '../lib/tourSandbox/tourDevice';
 import { displayThreadTitle, pendingRequestOf, tabAfterClosing, threadThemeAgentKey } from '@pockymoe/thread-ui';
@@ -101,7 +100,7 @@ const removedThreadKeys = new Set<string>();
 /** A definitive answer from the thread's device that it no longer exists (or, scoped, is out of reach). */
 function threadGone(error: unknown, hostScope: boolean) {
   if (hostScope) return isInvisibleThreadError(error);
-  return error instanceof ApiError && error.statusCode === 404 && /thread.*not found/i.test(error.message);
+  return isThreadGone(error);
 }
 /** A tab whose thread is missing from its device's live list is checked again at most this often. */
 const OPEN_TAB_CHECK_MS = 5 * 60_000;
@@ -190,11 +189,14 @@ export function useWorkbenchNavigation(
   // The order the reader dragged each workspace's conversations into, kept in
   // this browser: `device:workspace` -> root thread keys, first to last.
   const orderKey = scopedKey(useBrowserStateKey(WORKSPACE_ORDER_KEY));
-  const openTabsKey = scopedKey(useBrowserStateKey(OPEN_TABS_KEY));
-  const subscribeTabs = useCallback((listener: () => void) => subscribeOpenTabs(openTabsKey, listener), [openTabsKey]);
-  const tabItems = useSyncExternalStore(subscribeTabs, () => openTabItems(openTabsKey));
+  const relay = !hostScope && !tour && relayModeActive();
+  // The account's with a relay, the same in all its browsers; else this browser's.
+  const tabs = useWorkbenchTabs(relay, scopedKey(useBrowserStateKey(OPEN_TABS_KEY)));
+  const tabItems = tabs.shown;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
   const openTabs = useMemo(() => allTabs(tabItems), [tabItems]);
-  useEffect(() => { if (enabled) reloadOpenTabs(openTabsKey); }, [openTabsKey, enabled]);
+  useEffect(() => { if (enabled) tabsRef.current.reload(); }, [tabs.scope, enabled]);
   // The account index keeps live sockets for the devices of open tabs, whose
   // states the tabs show; other devices follow its slower list refresh.
   useFocusedDevices(sharedIndex, enabled && !tour ? openTabs.map(tab => tab.key.slice(0, tab.key.indexOf(':'))) : []);
@@ -230,11 +232,11 @@ export function useWorkbenchNavigation(
   const referenceChecks = useRef(new Map<string, number>());
   threadsRef.current = threads;
   useI18n();
-  const relay = !hostScope && !tour && relayModeActive();
   const mySandboxes = useMySandboxes(relay && enabled);
   // Thread switches remount the page: start from the last navigation state seen
   // in this browser scope (favorites, read marks, statuses) until it refreshes.
-  const cacheKey = `${relay ? 'relay' : 'local'}:${storageKey}`;
+  const [openedAs] = useState(currentSessionActor);
+  const cacheKey = `${relay ? `relay:${openedAs ?? ''}` : 'local'}:${storageKey}`;
   const cached = lastNavigation.get(cacheKey);
   const initialShared = sharedIndex?.getSnapshot() ?? null;
   const [snapshot, setSnapshot] = useState<NavigationSnapshot>(() => cached?.snapshot ?? {
@@ -267,12 +269,14 @@ export function useWorkbenchNavigation(
     if (!sharedIndex) return;
     let lastThreads: unknown, lastDevices: unknown;
     let owned = new Set<string>();
+    const actor = currentSessionActor();
     const sync = () => {
       const index = sharedIndex.getSnapshot();
       if (lastThreads === index.threads && lastDevices === index.devices) return;
       lastThreads = index.threads; lastDevices = index.devices;
       const replaced = new Set([...owned, ...index.devices.map(device => device.id)]);
       owned = new Set(index.devices.map(device => device.id));
+      noteOwnDevices([...owned], actor);
       const keepShared = <T,>(previous: Record<string, T>) => Object.fromEntries(Object.entries(previous).filter(([key]) => !replaced.has(key.split(':')[0]!)));
       const lists = Object.fromEntries(index.devices.map(device => [device.id, index.threads.filter(thread => thread.deviceId === device.id)]));
       setDeviceLists(previous => ({ ...keepShared(previous), ...lists }));
@@ -360,7 +364,8 @@ export function useWorkbenchNavigation(
             try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* The list still holds for this visit. */ }
           }
         }
-        if (!alive) return;
+        // Another window may have signed in as somebody else: their threads are not this page's.
+        if (!alive || (relay && currentSessionActor() !== openedAs)) return;
         if (startedAtRevision === revision.current) { setSnapshot(next); setNavigationReady(true); }
         setError(null);
         if (relay) {
@@ -417,7 +422,7 @@ export function useWorkbenchNavigation(
                   const root = { ...r, threadId: value.thread.rootThreadId ?? r.threadId };
                   groups.set(referenceKey(root), root);
                 } catch (error) {
-                  if (error instanceof ApiError && error.statusCode === 404 && /thread.*not found/i.test(error.message)) missing.push(r);
+                  if (isThreadGone(error)) missing.push(r);
                   else if (r.deviceId !== sharedDevice) noteReach(unreachable, r.deviceId!, error);
                   updates[referenceKey(r)] = { status: 'unknown' };
                 }
@@ -456,6 +461,8 @@ export function useWorkbenchNavigation(
             setDeviceLists(previous => ({ ...previous, ...Object.fromEntries(deviceSnapshots) }));
             // Only a definitive response from the addressed device can remove
             // stale navigation. Offline, timeouts and access errors preserve it.
+            // Its tab goes for good too, in every browser of the account.
+            if (missing.length) tabsRef.current.change({ type: 'delete', keys: missing.map(referenceKey) });
             for (const r of missing) {
               if (!alive) break;
               await request('relay/account/workbench', { method: 'DELETE', body: JSON.stringify({ deviceId: r.deviceId, threadId: r.threadId }), signal: controller.signal });
@@ -883,31 +890,31 @@ export function useWorkbenchNavigation(
   // standing at its end until the next conversation opens.
   const [closing, setClosing] = useState<string | null>(null);
   useEffect(() => { setClosing(null); }, [currentRootKey]);
-  const currentTab: OpenTab | null = currentRoot && routeThreadId && !removedThreadKeys.has(currentRoot.key) && closing !== currentRoot.key
+  const currentTab: OpenTab | null = currentRoot && routeThreadId && !removedThreadKeys.has(currentRoot.key) && !tabs.isDeleted(currentRoot.key) && closing !== currentRoot.key
     ? { key: currentRoot.key, title: currentRoot.title, subtitle: currentRoot.subtitle, href: currentRoot.href, ...(currentRoot.agent ? { agent: currentRoot.agent } : {}) }
     : null;
+  // Tabs this browser kept before they belonged to an account: the list names
+  // nobody, so only ones this account is known to reach join it by themselves.
+  const mine = (key: string) => isOwnDevice(key.slice(0, key.indexOf(':'))) || known.has(key) || snapshot.threads.some(r => referenceKey(r) === key);
+  const ownLegacyTabs = enabled ? allTabs(tabs.legacy()).map(tab => tab.key).filter(mine).join('\n') : '';
+  useEffect(() => { if (ownLegacyTabs) tabsRef.current.takeLegacy(mine); }, [ownLegacyTabs, tabs.scope]);
   useEffect(() => {
     if (!currentTab) return;
-    // A conflicting save in another window can replay this insertion later.
-    const after = lastActiveTab.current;
-    updateOpenTabs(openTabsKey, items => addTab(mapTabs(items, stored => {
-      if (stored.key !== currentTab.key) return stored;
-      const merged: OpenTab = { ...currentTab, ...(currentTab.agent || !stored.agent ? {} : { agent: stored.agent }), ...(stored.files ? { files: stored.files } : {}) };
-      return stored.title === merged.title && stored.subtitle === merged.subtitle && stored.href === merged.href && stored.agent === merged.agent ? stored : merged;
-    }), currentTab, after));
+    // Going there opens it. Another browser closing it while it is read here
+    // stands: a reload or a new title is not a visit.
+    if (isNewVisit(tabs.scope, currentTab.key)) tabsRef.current.change({ type: 'open', tab: currentTab, after: lastActiveTab.current });
     lastActiveTab.current = currentTab.key;
-  }, [currentTab?.key, currentTab?.title, currentTab?.subtitle, currentTab?.href, currentTab?.agent, routeThreadId, openTabsKey]);
-  const storeOpenTabs = (update: (items: OpenTabItem[]) => OpenTabItem[]) => updateOpenTabs(openTabsKey, update);
-  /** Changes a conversation's own file tabs: the open one's, unless named. */
-  const updateOpenFiles = (update: (files: OpenFileTab[]) => OpenFileTab[], key = currentRootKey) => storeOpenTabs(items => mapTabs(items, tab => {
-    if (tab.key !== key) return tab;
-    const before = tab.files ?? [], files = update(before);
-    return files === before ? tab : { ...tab, files: files.slice(-OPEN_FILES_LIMIT) };
-  }));
+  }, [currentTab?.key, routeThreadId, tabs.scope]);
+  useEffect(() => {
+    if (currentTab) tabsRef.current.change({ type: 'refresh', tab: currentTab });
+  }, [currentTab?.key, currentTab?.title, currentTab?.subtitle, currentTab?.agent, routeThreadId, tabs.scope]);
+  /** Changes a conversation's own file tabs: the open one's, unless named. They stay in this browser. */
+  const updateOpenFiles = (update: (files: OpenFileTab[]) => OpenFileTab[], key = currentRootKey) => tabs.setFiles(key, update);
   // Include a newly opened thread's tab on its very first render (before the
   // persistence effect runs) so an early-committed loading thread page never
   // jumps its tab strip when detail arrives.
-  const shownItems = currentTab ? addTab(tabItems, currentTab, lastActiveTab.current) : tabItems;
+  const currentFiles = currentTab ? tabs.filesOf(currentTab.key) : [];
+  const shownItems = currentTab ? addTab(tabItems, { ...currentTab, ...(currentFiles.length ? { files: currentFiles } : {}) }, lastActiveTab.current) : tabItems;
   // Each tab shows the conversation as known now, with its agent threads.
   const openTabThreads: WorkbenchThread[] = allTabs(shownItems).flatMap(tab => {
     const live = known.get(tab.key);
@@ -970,11 +977,11 @@ export function useWorkbenchNavigation(
         if (!gone.length) return;
         // The tab may have become the open one while its device answered.
         const keep = currentTabRef.current;
-        updateOpenTabs(openTabsKey, items => closeTabs(items, gone.filter(key => key !== keep)));
+        tabsRef.current.change({ type: 'delete', keys: gone.filter(key => key !== keep) });
       });
     }, OPEN_TAB_CHECK_DELAY_MS);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [unlistedTabs, openTabsKey, hostScope]);
+  }, [unlistedTabs, tabs.scope, hostScope]);
   /**
    * Where to go when deleting `key` takes away what is open, as closing its tab
    * does: its neighbour there (`tabAfterClosing`), else the workspace's list. An
@@ -987,7 +994,7 @@ export function useWorkbenchNavigation(
       return known.get(currentRootKey)?.href ?? null;
     }
     if (key !== currentKey && key !== currentRootKey) return null;
-    const items = openTabItems(openTabsKey);
+    const items = tabs.items();
     const next = tabAfterClosing(items.map(item => isFolder(item) ? item.tabs.map(tab => tab.key) : item.key), currentRootKey);
     return allTabs(items).find(tab => tab.key === next)?.href ?? threadsHref(workspaceId, tabContext.deviceId);
   };
@@ -1013,24 +1020,24 @@ export function useWorkbenchNavigation(
     openTabs: withDraft(openTabThreads),
     onCloseTab: (key: string) => {
       if (key === currentRootKey) setClosing(key);
-      storeOpenTabs(items => closeTabs(items, [key]));
+      tabs.change({ type: 'close', keys: [key] });
     },
     /** The strip's folders and order, and what the tab menus do with them. */
     tabFolders: {
       order: shownItems.map(itemKey),
       list: shownItems.filter(isFolder).map(folder => ({ key: itemKey(folder), name: folder.name, tabs: folder.tabs.map(tab => tab.key) })),
-      onCreate: (name: string, rootKey?: string, withKey?: string) => { const id = newFolderId(); storeOpenTabs(items => createFolder(items, id, name, rootKey, withKey)); },
-      onMove: (rootKey: string, folderKey: string | null) => storeOpenTabs(items => moveTab(items, rootKey, folderKey && folderId(folderKey))),
-      onRename: (folderKey: string, name: string) => storeOpenTabs(items => renameFolder(items, folderId(folderKey), name)),
-      onDissolve: (folderKey: string) => storeOpenTabs(items => dissolveFolder(items, folderId(folderKey))),
+      onCreate: (name: string, rootKey?: string, withKey?: string) => { tabs.change({ type: 'createFolder', folder: newFolderId(), name, tabs: [rootKey, withKey].filter(key => key !== undefined) }); },
+      onMove: (rootKey: string, folderKey: string | null) => tabs.change({ type: 'move', key: rootKey, folder: folderKey && folderId(folderKey) }),
+      onRename: (folderKey: string, name: string) => tabs.change({ type: 'rename', folder: folderId(folderKey), name }),
+      onDissolve: (folderKey: string) => tabs.change({ type: 'dissolve', folder: folderId(folderKey) }),
     } satisfies WorkbenchTabFolders,
     updateOpenFiles,
     /** Closes a file's tab from a page that shows none of them; the thread page asks about edits first. */
     onCloseFile: (file: WorkbenchFileTab) => {
-      const owner = openTabs.find(tab => tab.files?.some(entry => fileTabHref(entry) === file.key));
+      const owner = allTabs(shownItems).find(tab => tab.files?.some(entry => fileTabHref(entry) === file.key));
       if (owner) updateOpenFiles(files => files.filter(entry => fileTabHref(entry) !== file.key), owner.key);
     },
-    onReorderOpenTabs: (keys: string[]) => storeOpenTabs(items => reorderItems(items, keys)),
+    onReorderOpenTabs: (keys: string[]) => tabs.change({ type: 'reorder', keys }),
     currentKey,
     favorite,
     favoriteBusy: busy,
@@ -1055,7 +1062,8 @@ export function useWorkbenchNavigation(
     onThreadRemoved: async (key: string) => {
       removedThreadKeys.add(key);
       setLocalEdits(edits => ({ ...edits, removed: [...edits.removed, key] }));
-      storeOpenTabs(items => closeTabs(items, [key]));
+      // Deleted, not closed: no browser of the account brings its tab back.
+      tabs.change({ type: 'delete', keys: [key] });
       const target = snapshot.threads.find(t => referenceKey(t) === key);
       if (relay && !target) return;
       ++revision.current;
