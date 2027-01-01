@@ -1,6 +1,7 @@
 import { translate, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import type { UpstreamConnectionProtocol } from '@pockymoe/thread-ui';
 import { ApiError, request } from './api';
+import type { ConnectionDiagnosis } from './connectionTest';
 
 export type ConnectionProtocol = UpstreamConnectionProtocol;
 /** Model APIs: what harnesses, Content Quality and agents can use. */
@@ -106,6 +107,11 @@ export type ConnectionCatalog = {
   deviceId: string | null;
   catalogAvailable: boolean;
   catalogError?: string;
+  /**
+   * Whether this device's agents may change its connections, and the owner's other
+   * devices may sync them. Absent on Supervisors that cannot allow it.
+   */
+  agentManagement?: boolean;
   /** Wire formats each managed harness adapter accepts. */
   harnessProtocols?: Record<string, ConnectionProtocol[]>;
   /**
@@ -114,6 +120,58 @@ export type ConnectionCatalog = {
    */
   native?: Record<string, NativeUpstream>;
 };
+
+/** One thing that uses a connection, and what removing the connection does to it. */
+export type RemovalDependency = {
+  /** `default`, `group`, `threadSource`, `route` or `setting`. */
+  kind: string;
+  harness?: string;
+  setting?: string;
+  action: string;
+  /** The harness has no sign-in of its own to fall back to. */
+  signInRequired?: boolean;
+  /** False: only cleaned up, nothing runs on it. */
+  blocking?: boolean;
+};
+
+export type RemovalPlan = {
+  name: string;
+  /** Removing it needs `force`: something falls back to another default. */
+  inUse: boolean;
+  dependencies: RemovalDependency[];
+  /** Plugins using it; they must be changed first, even with `force`. */
+  plugins: string[];
+  threads: {
+    threadId: string;
+    title: string;
+    harness?: string | null;
+    status: string;
+    /** It names this connection itself, not its harness's default. */
+    pinned?: boolean;
+  }[];
+  moreThreads?: number;
+  templates?: string[];
+  /** Identifies this preview; the device refuses when it no longer holds. */
+  impact: string;
+};
+
+function removalPlan(value: unknown): RemovalPlan | null {
+  const plan = value as RemovalPlan | null | undefined;
+  return plan &&
+    typeof plan.impact === 'string' &&
+    Array.isArray(plan.dependencies) &&
+    Array.isArray(plan.plugins) &&
+    Array.isArray(plan.threads)
+    ? plan
+    : null;
+}
+
+/** A refused removal says what the connection is used by now. */
+export function refusedPlan(error: unknown) {
+  return error instanceof ApiError
+    ? removalPlan(error.payload.details?.plan)
+    : null;
+}
 
 export type NativeUpstream = {
   available: boolean;
@@ -190,6 +248,9 @@ export function connectionsApi(apiRoot: string) {
         deviceId: value.deviceId ?? null,
         catalogAvailable: !!value.catalogAvailable,
         ...(value.catalogError ? { catalogError: value.catalogError } : {}),
+        ...(typeof value.agentManagement === 'boolean'
+          ? { agentManagement: value.agentManagement }
+          : {}),
         harnessProtocols: { ...harnessProtocols, ...value.harnessProtocols },
         // Older Supervisors report no native state: nothing is assumed.
         ...(value.native && typeof value.native === 'object'
@@ -202,10 +263,25 @@ export function connectionsApi(apiRoot: string) {
         method: 'PUT', body: JSON.stringify({ previous, sources }),
       }),
     save: (draft: ConnectionDraft) => post<ConnectionSummary>('', draft),
-    remove: (id: string) =>
-      request<unknown>(`${base}/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
+    /** What removing it changes; null on a Supervisor that cannot say. */
+    removal: (id: string) =>
+      request<unknown>(`${base}/${encodeURIComponent(id)}/removal`, {
+        cache: 'no-store',
+      }).then(removalPlan, (error: unknown) => {
+        if (error instanceof ApiError && [404, 405].includes(error.statusCode))
+          return null;
+        throw error;
       }),
+    /** With the plan the owner saw; one that is in use falls back by force. */
+    remove: (id: string, plan: RemovalPlan | null) =>
+      request<unknown>(
+        `${base}/${encodeURIComponent(id)}${
+          plan
+            ? `?force=${plan.inUse}&impact=${encodeURIComponent(plan.impact)}`
+            : ''
+        }`,
+        { method: 'DELETE' },
+      ),
     /** Saved connections reuse their stored key; drafts send their fields. */
     models: (target: { id: string } | ConnectionDraft, signal?: AbortSignal) =>
       'name' in target
@@ -217,8 +293,8 @@ export function connectionsApi(apiRoot: string) {
           ),
     test: (target: { id: string; model?: string } | ConnectionDraft) =>
       'name' in target
-        ? post<{ ok: boolean; latencyMs?: number }>('/test', target)
-        : post<{ ok: boolean; latencyMs?: number }>(
+        ? post<ConnectionDiagnosis>('/test', target)
+        : post<ConnectionDiagnosis>(
             `/${encodeURIComponent(target.id)}/test`,
             target.model ? { model: target.model } : {},
           ),
@@ -228,6 +304,12 @@ export function connectionsApi(apiRoot: string) {
         `${base}/${encodeURIComponent(id)}/agent-access`,
         { method: 'PUT', body: JSON.stringify({ enabled }) },
       ),
+    /** Lets agents and the owner's other devices change connections here. */
+    setAgentManagement: (enabled: boolean) =>
+      request<{ agentManagement: boolean }>(`${base}/agent-management`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      }),
     /** Switches a harness back to its own sign-in or native configuration. */
     activateNative: (harness: string, revision?: string) =>
       request<{ ok?: boolean }>(

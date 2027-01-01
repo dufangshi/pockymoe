@@ -243,9 +243,14 @@ async fn run_as(
         }
         // Model calls spend the owner's upstream keys: a thread reaches only the
         // connections the owner opened to agents, a peer none.
-        "modelList" | "modelAccess" | "modelComplete" => {
+        "modelList" | "modelEnv" | "modelComplete" => {
             crate::model_proxy::cli(state, &input, requester).await
         }
+        "modelCatalog" => crate::model_catalog::run(state, &input, requester).await,
+        // Calling a connection never includes changing one: management is the
+        // owner's, or a local thread's once the owner allowed it.
+        "modelTest" | "modelManagement" | "modelCreate" | "modelUpdate" | "modelDelete"
+        | "modelAccess" | "modelSync" => crate::model_admin::cli(state, &input, requester).await,
         // Plane work items through the Plane plugin: reading its index, and
         // creating items and comments with its key behind a separate switch.
         // The owner, or a local thread once the owner allows it; never a
@@ -783,7 +788,7 @@ async fn run_as(
                 .find(|m| m.id == create.model || m.model == create.model);
             anyhow::ensure!(
                 create.model == "default" || model.is_some(),
-                "model not available; use thread models for this provider/agent"
+                "model not available; choose a selectionId from `pockymoe model list --agent <agent>`"
             );
             // Discovery only knows a model's efforts once a session on it
             // reported them. A model that lists efforts must include this one;

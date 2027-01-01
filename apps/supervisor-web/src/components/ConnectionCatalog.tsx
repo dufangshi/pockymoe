@@ -11,7 +11,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   connectionErrorMessage,
   connectionState,
@@ -29,7 +29,10 @@ import {
   type ConnectionSummary,
 } from '../lib/connections';
 import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
+import { useConnectionTestText } from '../lib/connectionTest';
 import { ConnectionDialog } from './ConnectionDialog';
+import { ConnectionManageAccess } from './ConnectionManageAccess';
+import { ConnectionRemoveDialog } from './ConnectionRemoveDialog';
 import { harnessLabels } from './ConnectionModels';
 import { useModelText } from '../lib/upstreamI18n';
 import { FormDialog } from './FormDialog';
@@ -60,6 +63,7 @@ export function ConnectionCatalog({
   store,
   harnessNames = {},
   onRefresh,
+  onRemoved,
 }: {
   apiRoot: string;
   store: ConnectionCatalogStore;
@@ -67,8 +71,11 @@ export function ConnectionCatalog({
   /** Display names for harness ids in the catalog's bindings. */
   harnessNames?: Record<string, string>;
   onRefresh?: () => void;
+  /** A removal may have put harnesses back on their own defaults. */
+  onRemoved?: () => void;
 }) {
   useI18n();
+  const testText = useConnectionTestText();
   const {
     api,
     catalog,
@@ -189,17 +196,18 @@ export function ConnectionCatalog({
         throw Error(translate('settings.connTestFailed'));
       noteRow(
         c.id,
-        typeof result.latencyMs === 'number'
-          ? translate('settings.connTestOkNamed', {
-              name: c.name,
-              ms: result.latencyMs,
-            })
-          : translate('settings.connTestOkNamedPlain', { name: c.name }),
+        testText.passed(c.name, result) ??
+          (typeof result.latencyMs === 'number'
+            ? translate('settings.connTestOkNamed', {
+                name: c.name,
+                ms: result.latencyMs,
+              })
+            : translate('settings.connTestOkNamedPlain', { name: c.name })),
       );
     } catch (e) {
       setRowError((current) => ({
         ...current,
-        [c.id]: connectionErrorMessage(e, translate('settings.connTestFailed')),
+        [c.id]: testText.failed(e, translate('settings.connTestFailed')),
       }));
     } finally {
       setTesting(null);
@@ -378,6 +386,7 @@ export function ConnectionCatalog({
           ))}
         </ul>
       )}
+      <ConnectionManageAccess store={store} />
       {editing && (
         <ConnectionDialog
           modelTools={!!catalog?.modelPoliciesSupported}
@@ -427,16 +436,17 @@ export function ConnectionCatalog({
         </FormDialog>
       )}
       {deleting && (
-        <DeleteDialog
+        <ConnectionRemoveDialog
+          api={api}
+          id={deleting.id}
           name={deleting.name}
+          harnessNames={harnessNames}
           onClose={() => setDeleting(null)}
-          onDelete={async () => {
-            await api.remove(deleting.id);
+          onRemoved={(text) => {
             setDeleting(null);
-            setNotice(
-              translate('settings.connRemoved', { name: deleting.name }),
-            );
-            await reload();
+            setNotice(text);
+            void reload();
+            onRemoved?.();
           }}
         />
       )}
@@ -713,6 +723,8 @@ function ConnectionRow({
             <RowMenu
               name={c.name}
               testing={testing}
+              // A Plane credential's test reads no model and costs nothing.
+              billed={!isPlaneProtocol(c.protocol)}
               onEdit={onEdit}
               onTest={onTest}
               // Plane credentials are not model APIs; agents never call them.
@@ -740,6 +752,7 @@ function ConnectionRow({
 function RowMenu({
   name,
   testing,
+  billed,
   onEdit,
   onTest,
   agentAccess,
@@ -748,6 +761,8 @@ function RowMenu({
 }: {
   name: string;
   testing: boolean;
+  /** Its test is a real model request. */
+  billed: boolean;
   onEdit: () => void;
   onTest: () => void;
   /** Undefined on a Supervisor without the model proxy: the item is left out. */
@@ -755,6 +770,8 @@ function RowMenu({
   onAgentAccess: (enabled: boolean) => void;
   onDelete: () => void;
 }) {
+  const testText = useConnectionTestText();
+  const testHint = useId();
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -808,7 +825,7 @@ function RowMenu({
       {open && (
         <div
           ref={list}
-          className="absolute right-0 top-11 z-10 min-w-44 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-panel)] p-1 shadow-lg sm:top-10"
+          className="absolute right-0 top-11 z-10 w-60 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-panel)] p-1 shadow-lg sm:top-10"
           role="menu"
           aria-label={translate('settings.upstreamsMoreActions', { name })}
         >
@@ -827,10 +844,26 @@ function RowMenu({
             role="menuitem"
             className={item}
             disabled={testing}
+            aria-label={translate(
+              testing ? 'settings.connTesting' : 'settings.connTest',
+            )}
+            aria-describedby={billed ? testHint : undefined}
             onClick={() => choose(onTest)}
           >
-            <FlaskConical size={14} aria-hidden />
-            {translate(testing ? 'settings.connTesting' : 'settings.connTest')}
+            <FlaskConical size={14} className="shrink-0" aria-hidden />
+            <span className="min-w-0 flex-1 py-1.5">
+              {translate(
+                testing ? 'settings.connTesting' : 'settings.connTest',
+              )}
+              {billed && (
+                <span
+                  id={testHint}
+                  className="block text-[11px] leading-4 text-[var(--theme-fg-muted)]"
+                >
+                  {testText.cost}
+                </span>
+              )}
+            </span>
           </button>
           {agentAccess !== undefined && (
             <button
@@ -862,66 +895,5 @@ function RowMenu({
         </div>
       )}
     </div>
-  );
-}
-
-function DeleteDialog({
-  name,
-  onClose,
-  onDelete,
-}: {
-  name: string;
-  onClose: () => void;
-  onDelete: () => Promise<void>;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  return (
-    <FormDialog
-      secondary
-      title={translate('settings.connRemoveTitle')}
-      busy={busy}
-      onClose={onClose}
-    >
-      <p className="text-sm leading-6">
-        {translate('settings.connRemoveHint')}
-      </p>
-      <p className="my-3 text-sm font-medium">{name}</p>
-      <div className="form-dialog-actions">
-        <button
-          type="button"
-          autoFocus
-          className="host-secondary-button min-h-10 rounded-lg border px-3 text-[13px] sm:min-h-9"
-          disabled={busy}
-          onClick={onClose}
-        >
-          {translate('settings.connCancel')}
-        </button>
-        <button
-          type="button"
-          className="min-h-10 rounded-lg border border-[var(--status-danger-border,var(--status-danger-fg))] bg-[var(--status-danger-bg,transparent)] px-3 text-[13px] font-semibold text-[var(--status-danger-fg)] disabled:opacity-40 sm:min-h-9"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            setError('');
-            onDelete()
-              .catch((e: unknown) =>
-                setError(
-                  connectionErrorMessage(
-                    e,
-                    translate('settings.connRemoveFailed'),
-                  ),
-                ),
-              )
-              .finally(() => setBusy(false));
-          }}
-        >
-          {busy
-            ? translate('settings.connRemoving')
-            : translate('settings.connRemoveHere')}
-        </button>
-        {error && !busy && <ErrorMark message={error} />}
-      </div>
-    </FormDialog>
   );
 }

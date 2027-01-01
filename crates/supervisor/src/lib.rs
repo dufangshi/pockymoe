@@ -23,6 +23,8 @@ mod local_passcode_tests;
 mod management;
 mod mcp;
 mod message_sender;
+mod model_admin;
+mod model_catalog;
 mod model_proxy;
 mod notifications;
 mod owner_trust;

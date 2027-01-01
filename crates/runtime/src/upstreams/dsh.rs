@@ -4,7 +4,7 @@ use super::*;
 use serde_yaml::Value as Yaml;
 const KEY_REF: &str = "REMOTE_CODEX_DSH_API_KEY"; // Legacy managed reference remains importable.
 pub(super) const DEFAULT_PROFILE: &str = "web";
-fn provider_id(p: &Profile) -> String {
+pub(super) fn provider_id(p: &Profile) -> String {
     // Each consumer profile belongs to one connection and keeps its identity
     // across model switches. Leave the old shared slot intact for session resume.
     format!("remote-codex-{}", p.id)
@@ -524,6 +524,129 @@ fn project(p: &Profile, credentials: &mut Yaml, rows: &mut Vec<Yaml>) -> Result<
         set_entry(rows, id, json!({"provider":provider,"model":p.model}))?;
     }
     Ok(())
+}
+
+/// Both patch files an activation may have written.
+pub(super) fn patch_paths(root: &Path) -> [PathBuf; 2] {
+    ["web", "acp"].map(|name| root.join("profiles").join(name).join("cordis.patch.yml"))
+}
+
+pub(super) struct Removed {
+    pub text: String,
+    /// Model and provider ids the patch no longer has.
+    pub models: BTreeSet<String>,
+    pub providers: BTreeSet<String>,
+}
+
+/// A patch without the routes of these profiles: their pi-ai providers, and the
+/// official entry when it uses one of their keys (back to `official`, the
+/// native values). None when nothing of theirs is there.
+pub(super) fn without_profiles(
+    text: &str,
+    profiles: &[&Profile],
+    official: &Value,
+) -> Result<Option<Removed>> {
+    let mut patch: Yaml = serde_yaml::from_str(text)
+        .map_err(|_| anyhow!("Existing DSH YAML is invalid; repair it first"))?;
+    let rows = patch
+        .as_sequence_mut()
+        .ok_or_else(|| anyhow!("DSH profile patch must be a YAML sequence"))?;
+    let providers: Vec<_> = profiles.iter().map(|p| provider_id(p)).collect();
+    let refs: Vec<_> = profiles.iter().map(|p| credential_ref(p)).collect();
+    let ids = |entry: Option<&Yaml>| -> Vec<String> {
+        entry
+            .and_then(Yaml::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|model| model.get("id")?.as_str().map(str::to_owned))
+            .collect()
+    };
+    let mut models = BTreeSet::new();
+    let mut gone = BTreeSet::new();
+    let mut changed = false;
+    for row in rows.iter_mut() {
+        let id = row.get("id").and_then(Yaml::as_str).map(str::to_owned);
+        let Some(config) = row.get_mut("config").and_then(Yaml::as_mapping_mut) else {
+            continue;
+        };
+        match id.as_deref() {
+            Some("llm-pi-ai") => {
+                let Some(map) = config.get_mut("providers").and_then(Yaml::as_mapping_mut) else {
+                    continue;
+                };
+                for provider in &providers {
+                    if let Some(route) = map.remove(provider.as_str()) {
+                        models.extend(ids(route.get("models")));
+                        gone.insert(provider.clone());
+                    }
+                }
+            }
+            Some("llm-deepseek")
+                if config
+                    .get("apiKeyEnv")
+                    .and_then(Yaml::as_str)
+                    .is_some_and(|key| refs.iter().any(|own| own == key)) =>
+            {
+                models.extend(ids(config.get("models")));
+                for key in ["baseURL", "apiKeyEnv", "models"] {
+                    match official.get(key).filter(|value| !value.is_null()) {
+                        Some(value) => {
+                            config.insert(key.into(), serde_yaml::to_value(value)?);
+                        }
+                        None => {
+                            config.remove(key);
+                        }
+                    }
+                }
+                gone.insert("deepseek-official".to_owned());
+            }
+            _ => {}
+        }
+    }
+    for row in rows.iter_mut() {
+        if !matches!(
+            row.get("id").and_then(Yaml::as_str),
+            Some("acp" | "agent-default-model")
+        ) {
+            continue;
+        }
+        let Some(config) = row.get_mut("config").and_then(Yaml::as_mapping_mut) else {
+            continue;
+        };
+        let default = config.get("provider").and_then(Yaml::as_str);
+        if default.is_some_and(|provider| {
+            gone.contains(provider) || providers.iter().any(|own| own == provider)
+        }) {
+            config.remove("provider");
+            config.remove("model");
+            changed = true;
+        }
+    }
+    if !changed && gone.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Removed {
+        text: serde_yaml::to_string(&patch)?,
+        models,
+        providers: gone,
+    }))
+}
+
+/// The credentials file without these profiles' keys, or None when unchanged.
+pub(super) fn without_credentials(text: &str, profiles: &[&Profile]) -> Result<Option<String>> {
+    let mut credentials: Yaml = serde_yaml::from_str(text)
+        .map_err(|_| anyhow!("Existing DSH YAML is invalid; repair it first"))?;
+    let Some(refs) = credentials.get_mut("refs").and_then(Yaml::as_mapping_mut) else {
+        return Ok(None);
+    };
+    let before = refs.len();
+    for profile in profiles {
+        refs.remove(credential_ref(profile).as_str());
+    }
+    let changed = refs.len() != before;
+    Ok(changed
+        .then(|| serde_yaml::to_string(&credentials))
+        .transpose()?)
 }
 
 pub fn capture(root: &Path) -> Result<Value> {

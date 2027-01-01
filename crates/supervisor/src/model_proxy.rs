@@ -103,7 +103,7 @@ fn ensure_may_call(state: &Supervisor, requester: AgentRequester<'_>) -> Result<
 }
 
 /// The connection named by id or exact name, if this caller may use it.
-async fn connection(
+pub(crate) async fn connection(
     state: &Supervisor,
     requester: AgentRequester<'_>,
     wanted: &str,
@@ -115,16 +115,7 @@ async fn connection(
         saved::with_agent_access(&dir(state))?
     };
     let owner = requester == AgentRequester::Owner;
-    let mut matches = all
-        .into_iter()
-        .filter(|(c, _)| c.id == wanted || c.name.eq_ignore_ascii_case(wanted));
-    let (found, access) = matches
-        .next()
-        .with_context(|| format!("not_found: no saved connection named {wanted}"))?;
-    ensure!(
-        matches.next().is_none(),
-        "conflict: several connections are named {wanted}; use the id"
-    );
+    let (found, access) = crate::model_admin::pick(all, wanted)?;
     ensure!(
         owner || access,
         "forbidden: the owner has not let agents call this connection (Settings > Upstreams, or `pockymoe model allow`)"
@@ -132,7 +123,22 @@ async fn connection(
     Ok(found)
 }
 
-/// `modelList`, `modelAccess` and `modelComplete` of the local CLI.
+/// This device's address and the caller's model key, for its own programs.
+fn sdk_access(state: &Supervisor, requester: AgentRequester<'_>) -> Result<(String, String)> {
+    let root = state
+        .interaction
+        .context
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|context| context.url.clone())
+        .context("the local CLI is not configured")?;
+    Ok((root, model_token(state, requester)?))
+}
+
+/// The model operations of the local CLI that reach an upstream or hand out a
+/// key. `modelList` carries that key and stays only for older CLIs: the
+/// catalog (`model_catalog`) and `modelEnv` replaced it.
 pub(crate) async fn cli(
     state: &Arc<Supervisor>,
     input: &Value,
@@ -141,14 +147,7 @@ pub(crate) async fn cli(
     match input["operation"].as_str().unwrap_or("") {
         "modelList" => {
             ensure_may_call(state, requester)?;
-            let root = state
-                .interaction
-                .context
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|context| context.url.clone())
-                .context("the local CLI is not configured")?;
+            let (root, key) = sdk_access(state, requester)?;
             let owner = requester == AgentRequester::Owner;
             let all = {
                 let _gate = state.upstream_gate.lock().await;
@@ -164,7 +163,7 @@ pub(crate) async fn cli(
             let mut result = json!({
                 "connections": connections,
                 // Every base URL above takes this key, in each SDK's usual place.
-                "apiKey": model_token(state, requester)?,
+                "apiKey": key,
                 "guide": "pockymoe guide models",
             });
             if !owner && closed > 0 {
@@ -172,19 +171,28 @@ pub(crate) async fn cli(
             }
             Ok(result)
         }
-        "modelAccess" => {
-            ensure!(
-                requester == AgentRequester::Owner,
-                "Only the computer's owner decides which connections agents can call"
-            );
-            let wanted = input["connectionId"]
-                .as_str()
-                .context("connection required")?;
-            let enabled = input["enabled"].as_bool().context("enabled required")?;
-            let found = connection(state, requester, wanted).await?;
-            let _gate = state.upstream_gate.lock().await;
-            let summary = saved::set_agent_access(&dir(state), &found.id, enabled)?;
-            Ok(json!({"id": found.id, "name": found.name, "agentAccess": summary["agentAccess"]}))
+        // The one answer that contains a key, so a caller has to ask for it.
+        "modelEnv" => {
+            ensure_may_call(state, requester)?;
+            let (c, access) = match input["connectionId"].as_str() {
+                Some(wanted) => (connection(state, requester, wanted).await?, true),
+                None => {
+                    let _gate = state.upstream_gate.lock().await;
+                    saved::migrate(&dir(state))?;
+                    let mut open: Vec<_> = saved::with_agent_access(&dir(state))?
+                        .into_iter()
+                        .filter(|(_, access)| requester == AgentRequester::Owner || *access)
+                        .collect();
+                    ensure!(
+                        open.len() == 1,
+                        "{} connections are open to you; name one (see `pockymoe model list`)",
+                        open.len()
+                    );
+                    open.remove(0)
+                }
+            };
+            let (root, key) = sdk_access(state, requester)?;
+            Ok(json!({"connection": agent_proxy::agent_view(&c, access, &root), "apiKey": key}))
         }
         "modelComplete" => {
             let wanted = input["connectionId"]

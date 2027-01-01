@@ -125,6 +125,7 @@ pub(crate) async fn cli(
         "transcript",
         "backends",
         "models",
+        "modelCatalog",
         "modes",
         "capabilities",
         "templates",

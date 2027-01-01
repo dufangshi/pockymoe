@@ -58,7 +58,13 @@ pub(crate) async fn setup() -> Fixture {
             codex_home: dir.path().join("codex"),
             grok_home: dir.path().join("grok"),
             claude_home: dir.path().join("claude"),
-        }),
+        })
+        // Connection tests edit harness files; never the real ones.
+        .with_upstream_homes(
+            pockymoe_runtime::upstreams::native::HARNESSES
+                .map(|harness| (harness.to_owned(), dir.path().join("homes").join(harness)))
+                .into(),
+        ),
     );
     state.spawn_live_item_persister();
     state.configure_cli("http://127.0.0.1:0".into());

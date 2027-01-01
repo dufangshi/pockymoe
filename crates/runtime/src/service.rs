@@ -22,6 +22,7 @@ pub use side_chat::{SideChatCreated, SideChatInput};
 mod import_sync;
 mod inbox_reminder;
 mod live_plan;
+pub mod model_options;
 pub(crate) mod peer_work;
 mod queue_pause;
 pub use queue_pause::ALL_PAUSED;
@@ -547,6 +548,11 @@ impl Supervisor {
             &config.database_url,
         ));
         crate::acp::rpc::discard_context_traces(&context_inspection.root);
+        if let Err(error) =
+            crate::upstreams::removal::recover(&crate::upstreams::directory(&config.database_url))
+        {
+            tracing::warn!(%error, "could not finish an interrupted connection deletion");
+        }
         let supervisor = Self {
             environments: Arc::new(crate::environment::EnvironmentManager::new(
                 &config.database_url,
@@ -5671,8 +5677,7 @@ impl Supervisor {
         } else {
             provider.as_str()
         });
-        let include_sources =
-            matches!(key, "codex" | "claude") && crate::interaction::launch_profile().is_none();
+        let include_sources = Self::offers_thread_sources(key);
         let models = match discovered {
             Ok(models) => models,
             Err(_)
@@ -5686,7 +5691,13 @@ impl Supervisor {
             }
             Err(error) => return Err(error),
         };
-        self.prepare_models(provider, agent_id, models, include_sources)
+        let models = self.prepare_models(provider, agent_id, models, include_sources)?;
+        if session_id.is_none() && crate::interaction::launch_profile().is_none() {
+            if let Err(error) = self.remember_models(key, cwd, &models) {
+                tracing::warn!(%error, agent = key, "could not remember a model list");
+            }
+        }
+        Ok(models)
     }
 
     fn prepare_models(
@@ -5849,7 +5860,17 @@ impl Supervisor {
             .await?;
         if catalog["models"].is_array() {
             let models = serde_json::from_value(catalog["models"].take())?;
-            catalog["models"] = json!(self.prepare_models(provider, agent_id, models, false)?);
+            let key = agent_id.unwrap_or(if provider == Provider::Acp {
+                "codex"
+            } else {
+                provider.as_str()
+            });
+            catalog["models"] = json!(self.prepare_models(
+                provider,
+                agent_id,
+                models,
+                Self::offers_thread_sources(key),
+            )?);
         }
         Ok(catalog)
     }

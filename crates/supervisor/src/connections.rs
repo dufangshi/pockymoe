@@ -1,17 +1,19 @@
 //! Owner-managed API connections and explicitly authorized, encrypted device pulls.
 use crate::{
     auth::PeerCaller,
+    model_admin,
     owner_trust::{self, BrowserPrincipal, EncryptedOwnerRequest},
 };
 use anyhow::{anyhow, ensure, Result};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::Response,
     Extension, Json,
 };
 use pockymoe_runtime::{
-    upstreams::{self, connections as saved},
+    interaction::AgentRequester,
+    upstreams::{self, connections as saved, diagnosis::Diagnosis},
     Supervisor,
 };
 use serde::Deserialize;
@@ -125,6 +127,7 @@ pub async fn list(State(s): State<Arc<Supervisor>>) -> Result<Json<Value>, Failu
     result["deviceId"] = json!(identity.as_ref().map(|i| &i.device_id));
     result["catalogAvailable"] = json!(false);
     result["modelPoliciesSupported"] = json!(true);
+    result["agentManagement"] = json!(model_admin::management_enabled(&s));
     result["routeUsage"] = crate::model_proxy::usage(&s);
     result["harnessProtocols"] = json!({"codex":["openai_responses"],"claude":["anthropic"],"gemini":["gemini"],"grok":["openai_responses","openai_chat"],"deepseek":["anthropic","openai_chat","openai_responses"]});
     if s.relay_connected.load(std::sync::atomic::Ordering::SeqCst) {
@@ -236,7 +239,7 @@ pub async fn save(
 }
 /// Inspects a saved connection's upstream and records the result. Returns the
 /// updated summary, or None when the connection changed meanwhile.
-async fn refresh_catalog(s: &Supervisor, id: &str) -> Result<Option<Value>> {
+pub(crate) async fn refresh_catalog(s: &Supervisor, id: &str) -> Result<Option<Value>> {
     let c = {
         let _g = s.upstream_gate.lock().await;
         saved::get(&dir(s), id)?
@@ -283,23 +286,43 @@ fn catalog_view(catalog: &saved::Catalog, pricing: &Value) -> Value {
     enrich_catalog_view(&mut view, pricing);
     view
 }
-pub async fn remove(
+/// What deleting a connection changes, before anything is deleted.
+pub async fn removal(
     State(s): State<Arc<Supervisor>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Failure> {
-    let _g = s.upstream_gate.lock().await;
-    if let Some(plugin) = s.plugin_using_connection(&id).map_err(failure)? {
-        return Err((
+    model_admin::removal_plan(&s, &id, AgentRequester::Owner)
+        .await
+        .map(Json)
+        .map_err(failure)
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Remove {
+    /// Restore the defaults of everything that uses the connection.
+    #[serde(default)]
+    force: bool,
+    /// The `impact` of the preview the person confirmed.
+    impact: Option<String>,
+}
+pub async fn remove(
+    State(s): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+    Query(input): Query<Remove>,
+) -> Result<Json<Value>, Failure> {
+    let requester = AgentRequester::Owner;
+    match model_admin::delete(&s, &id, input.force, input.impact.as_deref(), requester)
+        .await
+        .map_err(failure)?
+    {
+        model_admin::Deletion::Done(result) => Ok(Json(result)),
+        model_admin::Deletion::Refused(refusal) => Err((
             StatusCode::CONFLICT,
-            Json(json!({
-                "code": "plugin_connection_in_use",
-                "message": format!("The {plugin} plugin uses this connection. Change its connection or disable the plugin before deleting it.")
-            })),
-        ));
+            Json(
+                json!({"code":refusal.code,"message":refusal.message,"details":{"plan":refusal.plan}}),
+            ),
+        )),
     }
-    saved::remove(&dir(&s), &id).map_err(failure)?;
-    announce(&s);
-    Ok(Json(json!({"ok":true})))
 }
 pub async fn models(
     State(s): State<Arc<Supervisor>>,
@@ -333,6 +356,27 @@ pub struct ModelInput {
     #[serde(default)]
     model: String,
 }
+/// A passed test, or a failure that names the stage it stopped at.
+fn tested(report: Diagnosis) -> Result<Json<Value>, Failure> {
+    if report.ok {
+        return Ok(Json(json!(report)));
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(
+            json!({"code":"connection_test_failed","message":report.message,"details":{"diagnosis":report}}),
+        ),
+    ))
+}
+async fn probe_plane(c: &saved::Connection) -> Result<Json<Value>, Failure> {
+    let start = std::time::Instant::now();
+    pockymoe_runtime::plugins::plane::probe_connection(c)
+        .await
+        .map_err(failure)?;
+    Ok(Json(
+        json!({"ok":true,"latencyMs":start.elapsed().as_millis()}),
+    ))
+}
 pub async fn test(
     State(s): State<Arc<Supervisor>>,
     Path(id): Path<String>,
@@ -342,27 +386,10 @@ pub async fn test(
         let _g = s.upstream_gate.lock().await;
         saved::get(&dir(&s), &id).map_err(failure)?
     };
-    let start = std::time::Instant::now();
     if !saved::is_model_protocol(&c.protocol) {
-        pockymoe_runtime::plugins::plane::probe_connection(&c)
-            .await
-            .map_err(failure)?;
-        return Ok(Json(
-            json!({"ok":true,"latencyMs":start.elapsed().as_millis()}),
-        ));
+        return probe_plane(&c).await;
     }
-    saved::complete(
-        &c,
-        &input.model,
-        "Reply briefly.",
-        "Reply OK",
-        saved::CONNECTION_PROBE_MAX_TOKENS,
-    )
-    .await
-    .map_err(failure)?;
-    Ok(Json(
-        json!({"ok":true,"latencyMs":start.elapsed().as_millis(),"model":if input.model.is_empty(){&c.model}else{&input.model}}),
-    ))
+    tested(model_admin::test(&s, &c, &input.model).await)
 }
 /// A one-off text completion for the owner's own tools, such as the desktop pet's
 /// spoken summaries. The key stays here; only the answer goes back.
@@ -431,27 +458,19 @@ pub async fn test_draft(
         let _g = s.upstream_gate.lock().await;
         saved::prepare(&dir(&s), draft(&s, input)?).map_err(failure)?
     };
-    let start = std::time::Instant::now();
     if !saved::is_model_protocol(&c.protocol) {
-        pockymoe_runtime::plugins::plane::probe_connection(&c)
-            .await
-            .map_err(failure)?;
-        return Ok(Json(
-            json!({"ok":true,"latencyMs":start.elapsed().as_millis()}),
-        ));
+        return probe_plane(&c).await;
     }
-    saved::complete(
-        &c,
-        "",
-        "Reply briefly.",
-        "Reply OK",
-        saved::CONNECTION_PROBE_MAX_TOKENS,
-    )
-    .await
-    .map_err(failure)?;
-    Ok(Json(
-        json!({"ok":true,"latencyMs":start.elapsed().as_millis(),"model":c.model}),
-    ))
+    tested(upstreams::diagnosis::diagnose(&c, "").await)
+}
+/// The owner's switch for agents and other devices that manage connections.
+pub async fn agent_management(
+    State(s): State<Arc<Supervisor>>,
+    Json(input): Json<AgentAccessInput>,
+) -> Result<Json<Value>, Failure> {
+    model_admin::set_management(&s, input.enabled)
+        .map(Json)
+        .map_err(failure)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -632,7 +651,7 @@ pub struct Authorize {
     target_device_id: String,
     revision: String,
 }
-fn verified_device(s: &Supervisor) -> Result<String> {
+pub(crate) fn verified_device(s: &Supervisor) -> Result<String> {
     let cert = owner_trust::device_certificate(s)?.ok_or_else(|| {
         anyhow!("Bind this device to the account before synchronizing credentials")
     })?;
@@ -667,16 +686,60 @@ pub async fn authorize(
     if c.revision != input.revision {
         return Err(failure("Connection version conflict: refresh the list"));
     }
+    let (token, expires) = store_grant(
+        &s,
+        &c,
+        &input.target_device_id,
+        json!({"browserId":owner.browser_id,"accountKeyId":owner.account_key_id}),
+    )
+    .map_err(failure)?;
+    Ok(Json(json!({"token":token,"expiresAt":expires})))
+}
+/// A grant without a browser, for `pockymoe model sync`. Unless the owner runs
+/// it here (`owner_cli`), it stands on this device's own management switch,
+/// checked again when the key is read.
+pub(crate) fn issue_device_grant(
+    s: &Supervisor,
+    c: &saved::Connection,
+    target: &str,
+    owner_cli: bool,
+) -> Result<String> {
+    verified_device(s)?;
+    ensure!(
+        s.peer_access_enabled(),
+        "Enable device-to-device access on the source device before synchronizing"
+    );
+    ensure!(
+        !owner_trust::device_revoked(s, target)?,
+        "forbidden: that device was removed from the account"
+    );
+    Ok(store_grant(
+        s,
+        c,
+        target,
+        json!({"authority":"device","ownerCli":owner_cli}),
+    )?
+    .0)
+}
+fn store_grant(
+    s: &Supervisor,
+    c: &saved::Connection,
+    target: &str,
+    authority: Value,
+) -> Result<(String, i64)> {
     let token = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
     let expires = owner_trust::now() + 120_000;
-    let grant = json!({"connectionId":id,"revision":c.revision,"targetDeviceId":input.target_device_id,"expiresAt":expires,"browserId":owner.browser_id,"accountKeyId":owner.account_key_id});
+    let mut grant = json!({"connectionId":c.id,"revision":c.revision,"targetDeviceId":target,"expiresAt":expires});
+    for (key, value) in authority.as_object().into_iter().flatten() {
+        grant[key] = value.clone();
+    }
     s.db.with(|db|{
         db.execute("DELETE FROM kv WHERE key LIKE 'upstream-transfer:%' AND CAST(json_extract(value,'$.expiresAt') AS INTEGER) < ?1",[owner_trust::now()])?;
         let count:i64=db.query_row("SELECT COUNT(*) FROM kv WHERE key LIKE 'upstream-transfer:%'",[],|r|r.get(0))?;
         ensure!(count<64,"Too many pending credential transfers");
         db.execute("INSERT INTO kv(key,value) VALUES(?1,?2)",rusqlite::params![format!("upstream-transfer:{}",owner_trust::hash(&token)),grant.to_string()])?;Ok(())
-    }).map_err(failure)?;
-    Ok(Json(json!({"token":token,"expiresAt":expires})))
+    })?;
+    Ok((token, expires))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -723,6 +786,13 @@ fn consume_grant(
         let raw:String=tx.query_row("SELECT value FROM kv WHERE key=?1",[&key],|r|r.get(0))?;
         let g:Value=serde_json::from_str(&raw)?;
         ensure!(g["targetDeviceId"]==target && g["connectionId"]==id && g["revision"]==revision && input.revision==revision && g["expiresAt"].as_i64().is_some_and(|t|t>owner_trust::now()),"Invalid transfer authorization");
+        if g["authority"]=="device" {
+            // The owner may have turned the switch off since.
+            let on:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE key=?1 AND value='true')",[model_admin::MANAGEMENT],|r|r.get(0))?;
+            ensure!(on || g["ownerCli"]==true,"Owner authority expired");
+            tx.execute("DELETE FROM kv WHERE key=?1",[key])?;tx.commit()?;
+            return Ok(());
+        }
         // Re-evaluate owner authority at consumption, including browser revocation.
         let browser=BrowserPrincipal{browser_id:g["browserId"].as_str().unwrap_or("").into(),account_key_id:g["accountKeyId"].as_str().unwrap_or("").into(),grantee_user_id:None};
         // This function already holds a database transaction; validate against its tables.
@@ -744,38 +814,58 @@ pub async fn sync(
     Path(id): Path<String>,
     Json(input): Json<Sync>,
 ) -> Result<Json<Value>, Failure> {
-    let self_id = verified_device(&s).map_err(failure)?;
-    uuid::Uuid::parse_str(&id).map_err(|_| failure("Invalid connection ID"))?;
-    uuid::Uuid::parse_str(&input.source_device_id).map_err(|_| failure("Invalid source device"))?;
-    if self_id == input.source_device_id || input.token.len() > 256 {
+    pull(
+        &s,
+        &input.source_device_id,
+        &id,
+        &input.revision,
+        &input.token,
+        input.expected_revision.as_deref(),
+    )
+    .await
+    .map(Json)
+}
+/// Copies one revision of a connection from another device. Saves it; never
+/// applies it or opens it to agents.
+pub(crate) async fn pull(
+    s: &Supervisor,
+    source: &str,
+    id: &str,
+    revision: &str,
+    token: &str,
+    expected: Option<&str>,
+) -> Result<Value, Failure> {
+    let self_id = verified_device(s).map_err(failure)?;
+    uuid::Uuid::parse_str(id).map_err(|_| failure("Invalid connection ID"))?;
+    uuid::Uuid::parse_str(source).map_err(|_| failure("Invalid source device"))?;
+    if self_id == source || token.len() > 256 {
         return Err(failure("Invalid credential transfer"));
     }
     let raw = crate::peer_link::request_json(
-        &s,
-        &input.source_device_id,
+        s,
+        source,
         &format!("/api/peer/connections/{id}/export"),
-        &json!({"token":input.token,"revision":input.revision}),
+        &json!({"token":token,"revision":revision}),
     )
     .await
     .map_err(failure)?;
     let c: saved::Connection =
         serde_json::from_value(raw).map_err(|_| failure("Invalid remote connection"))?;
-    if c.id != id || c.revision != input.revision {
+    if c.id != id || c.revision != revision {
         return Err(failure("Connection version conflict: refresh the list"));
     }
     let value = {
         let _g = s.upstream_gate.lock().await;
-        let value =
-            saved::import(&dir(&s), c, input.expected_revision.as_deref()).map_err(failure)?;
-        announce(&s);
+        let value = saved::import(&dir(s), c, expected).map_err(failure)?;
+        announce(s);
         value
     };
     if value["catalog"].is_null() {
-        if let Ok(Some(refreshed)) = refresh_catalog(&s, &id).await {
-            return Ok(Json(refreshed));
+        if let Ok(Some(refreshed)) = refresh_catalog(s, id).await {
+            return Ok(refreshed);
         }
     }
-    Ok(Json(value))
+    Ok(value)
 }
 
 #[cfg(test)]

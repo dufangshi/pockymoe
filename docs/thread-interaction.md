@@ -25,7 +25,7 @@ pockymoe thread ask parent --subject "Which key?" --text "May I use the staging 
 pockymoe inbox wait --in-reply-to QUESTION_ID
 pockymoe inbox wait --from-thread DEVICE/THREAD_ID --kind result --kind question --wake
 pockymoe model list
-pockymoe model ask CONNECTION "question" --model MODEL
+pockymoe model call CONNECTION "question" --model MODEL
 pockymoe transcript THREAD_ID --view summary
 pockymoe transcript THREAD_ID --view summary --before-turn TURN_ID --limit 10
 pockymoe transcript THREAD_ID

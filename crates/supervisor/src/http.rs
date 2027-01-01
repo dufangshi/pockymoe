@@ -334,6 +334,14 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
                     axum::routing::delete(crate::connections::remove),
                 )
                 .route(
+                    "/api/management/connections/{id}/removal",
+                    get(crate::connections::removal),
+                )
+                .route(
+                    "/api/management/connections/agent-management",
+                    put(crate::connections::agent_management),
+                )
+                .route(
                     "/api/management/connections/{id}/models",
                     post(crate::connections::models),
                 )
@@ -369,6 +377,7 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
                     "/api/management/connections/{id}/sync",
                     post(crate::connections::sync),
                 )
+                .route("/api/peer/model-sync", post(crate::model_admin::peer_sync))
                 .route(
                     "/api/peer/connections/{id}/export",
                     post(crate::connections::export),
@@ -1635,12 +1644,26 @@ async fn agent_harness(
     Path(provider): Path<String>,
     Query(query): Query<AgentQuery>,
     State(state): State<AppState>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
 ) -> Result<Json<Value>, ApiErr> {
     let provider = parse_provider(&provider)?;
-    let catalog = state
+    let mut catalog = state
         .harness_catalog(provider, query.agent_id.as_deref(), query.cwd.as_deref())
         .await
         .map_err(map_err)?;
+    // The same list, with the same owner-only sources, as `agent_models`.
+    if let Ok(models) = serde_json::from_value::<Vec<_>>(catalog["models"].clone()) {
+        let harness = query
+            .agent_id
+            .as_deref()
+            .unwrap_or(if provider == Provider::Acp {
+                "codex"
+            } else {
+                provider.as_str()
+            });
+        let owner = !principal.is_some_and(|user| !user.0.is_owner());
+        catalog["models"] = model_options(&state, harness, models, owner, None).0;
+    }
     Ok(Json(catalog))
 }
 

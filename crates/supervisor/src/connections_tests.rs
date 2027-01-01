@@ -371,33 +371,39 @@ async fn plugin_connection_checks_follow_thread_and_plane_source_settings() {
     state
         .save_thread_plugin_settings(&thread, quality, settings.clone())
         .unwrap();
-    assert_eq!(state.plugin_using_connection(&connection.id).unwrap(), None);
+    assert_eq!(
+        state.plugins_using_connection(&connection.id).unwrap(),
+        [""; 0]
+    );
     settings.revision = 1;
     settings.enabled = Some(true);
     state
         .save_thread_plugin_settings(&thread, quality, settings)
         .unwrap();
     assert_eq!(
-        state.plugin_using_connection(&connection.id).unwrap(),
-        Some("Content Quality")
+        state.plugins_using_connection(&connection.id).unwrap(),
+        ["Content Quality"]
     );
     state.set_plugin_enabled(quality, false).unwrap();
-    assert_eq!(state.plugin_using_connection(&connection.id).unwrap(), None);
+    assert_eq!(
+        state.plugins_using_connection(&connection.id).unwrap(),
+        [""; 0]
+    );
 
     let write_id = uuid::Uuid::new_v4().to_string();
     state.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
     let mut plane = state.plugin_settings(PLANE_PLUGIN_ID).unwrap();
     plane.values["writeConnectionId"] = json!(write_id);
     plane = state.save_plugin_settings(PLANE_PLUGIN_ID, plane).unwrap();
-    assert_eq!(state.plugin_using_connection(&write_id).unwrap(), None);
+    assert_eq!(state.plugins_using_connection(&write_id).unwrap(), [""; 0]);
     plane.values["source"] = json!("bridge");
     state.save_plugin_settings(PLANE_PLUGIN_ID, plane).unwrap();
     assert_eq!(
-        state.plugin_using_connection(&write_id).unwrap(),
-        Some("Plane")
+        state.plugins_using_connection(&write_id).unwrap(),
+        ["Plane"]
     );
     state.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
-    assert_eq!(state.plugin_using_connection(&write_id).unwrap(), None);
+    assert_eq!(state.plugins_using_connection(&write_id).unwrap(), [""; 0]);
 }
 #[test]
 fn catalog_merges_replicas_without_conflating_name_or_versions() {
