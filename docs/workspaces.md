@@ -51,3 +51,18 @@ list of a device's workspaces: the Workspaces page, the new-thread window's
 workspace field (which also preselects the first workspace in this order) and
 the split/thread picker's workspace rows (`lib/workspaceOrder.ts`). The
 sidebar's thread list keeps its own drag order.
+
+## Removing a workspace
+
+Removing a workspace (`DELETE /api/workspaces/{id}`) deletes the threads that
+work in it, as if each were deleted alone: running turns stop, harnesses are
+released, the history goes in the background and usage stays in the statistics
+([harness lifecycle](harness-lifecycle.md#deleting-a-thread)). Files on disk are
+not touched.
+
+An agent thread belongs to the workspace it works in, not to its conversation's.
+One that works in another workspace is kept with its transcript. When its parent
+is deleted it moves under its nearest remaining ancestor; without one it becomes
+a top-level thread of its own workspace, its agent threads stay under it, and it
+takes a copy of the conversation's task board. The change is made in the same
+transaction as the removal (`crates/runtime/src/service/workspace_delete.rs`).

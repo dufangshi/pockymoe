@@ -1847,7 +1847,10 @@ async fn delete_workspace(
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    state.delete_workspace(&id).map_err(map_err)?;
+    state
+        .delete_workspace_releasing(&id)
+        .await
+        .map_err(map_err)?;
     Ok(Json(json!({ "id": id })))
 }
 
