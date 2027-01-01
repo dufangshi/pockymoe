@@ -6333,15 +6333,32 @@ impl Supervisor {
     }
 
     /// Counts a detached thread about to be created on another device against
-    /// the same budget, or refuses it.
-    pub fn take_remote_detach(&self, creator: &str) -> Result<()> {
-        self.ensure_detach_allowed(creator)?;
+    /// the same budget, or refuses it. A request that is repeated until it is
+    /// done names its `request` and counts once. Returns what it took, for
+    /// `return_remote_detach`.
+    pub fn take_remote_detach(
+        &self,
+        creator: &str,
+        request: Option<&str>,
+    ) -> Result<Option<String>> {
         let root = self.get_thread(creator)?;
         let root = root.root_thread_id.unwrap_or(root.id);
-        self.db.set_kv(
-            &format!("peer:detached:{root}:{}", Uuid::new_v4()),
-            &now_rfc3339(),
-        )
+        let request = request.map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+        let key = format!("peer:detached:{root}:{request}");
+        if self.db.get_kv(&key)?.is_some() {
+            return Ok(None);
+        }
+        self.ensure_detach_allowed(creator)?;
+        self.db.set_kv(&key, &now_rfc3339())?;
+        Ok(Some(key))
+    }
+
+    /// Gives back a slot of the budget whose thread was not created.
+    pub fn return_remote_detach(&self, taken: &str) -> Result<()> {
+        self.db.with(|conn| {
+            conn.execute("DELETE FROM kv WHERE key=?1", [taken])?;
+            Ok(())
+        })
     }
 
     /// Descendants of `root` that still hold a slot. Counting *unfinished* rather than
