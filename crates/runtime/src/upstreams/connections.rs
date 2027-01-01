@@ -474,6 +474,7 @@ fn from_profile(p: &Profile) -> Connection {
 }
 /// Caller serializes mutations with Supervisor.upstream_gate. Never touches native files.
 pub fn migrate(dir: &Path) -> Result<()> {
+    removal::recover(dir)?;
     let mut store = read(dir)?;
     let old = load(dir)?;
     let mut changed = false;
@@ -696,6 +697,127 @@ pub fn upsert(dir: &Path, c: Connection) -> Result<Value> {
     write(dir, &s)?;
     Ok(s.summary(&c))
 }
+/// Everything on this device that refers to one connection.
+pub(super) struct Uses {
+    pub name: String,
+    pub revision: String,
+    /// Harnesses whose default is this connection.
+    pub defaults: BTreeSet<String>,
+    /// Harnesses whose default groups this connection with another primary one.
+    pub groups: BTreeSet<String>,
+    /// Harnesses that offer it as an extra source for single threads.
+    pub thread_sources: BTreeSet<String>,
+    /// Native profiles generated from it, including earlier applications.
+    pub consumers: BTreeSet<String>,
+    /// Backups that would bring it back when restored.
+    pub backups: BTreeSet<String>,
+}
+pub(super) fn uses(dir: &Path, id: &str) -> Result<Uses> {
+    let s = read(dir)?;
+    let connection = s
+        .connections
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("Connection not found"))?;
+    let old = load(dir)?;
+    let bindings = effective_bindings(dir, &s)?;
+    let harnesses = |keep: &dyn Fn(&Binding) -> bool| -> BTreeSet<String> {
+        bindings
+            .iter()
+            .filter(|(_, binding)| keep(binding))
+            .map(|(harness, _)| harness.clone())
+            .collect()
+    };
+    let consumers: BTreeSet<String> = old
+        .profiles
+        .iter()
+        .filter(|p| {
+            p.id == id
+                || s.applied
+                    .get(&p.id)
+                    .is_some_and(|binding| binding.connection_id == id)
+        })
+        .map(|p| p.id.clone())
+        .collect();
+    let refers =
+        |binding: &Binding| binding.connection_id == id || binding.sources.contains_key(id);
+    let backups = old
+        .backups
+        .iter()
+        .filter(|backup| {
+            backup
+                .active
+                .as_ref()
+                .is_some_and(|active| consumers.contains(active))
+                || s.backup_bindings
+                    .get(&backup.id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(refers)
+        })
+        .map(|backup| backup.id.clone())
+        .collect();
+    Ok(Uses {
+        name: connection.name.clone(),
+        revision: connection.revision.clone(),
+        defaults: harnesses(&|binding| binding.connection_id == id),
+        groups: harnesses(&|binding| {
+            binding.connection_id != id && binding.sources.contains_key(id)
+        }),
+        thread_sources: s
+            .thread_sources
+            .iter()
+            .filter(|(_, sources)| sources.contains_key(id))
+            .map(|(harness, _)| harness.clone())
+            .collect(),
+        consumers,
+        backups,
+    })
+}
+/// `connections.json` once the connection and everything in `uses` is gone.
+pub(super) fn without_connection(dir: &Path, id: &str, uses: &Uses) -> Result<String> {
+    let mut s = read(dir)?;
+    s.connections.retain(|c| c.id != id);
+    s.agent_access.remove(id);
+    s.bindings.retain(|_, binding| binding.connection_id != id);
+    s.applied.retain(|_, binding| binding.connection_id != id);
+    for binding in s.bindings.values_mut().chain(s.applied.values_mut()) {
+        binding.sources.remove(id);
+    }
+    s.backup_bindings
+        .retain(|backup, _| !uses.backups.contains(backup));
+    for sources in s.thread_sources.values_mut() {
+        sources.remove(id);
+    }
+    s.prune_routes();
+    Ok(serde_json::to_string_pretty(&s)?)
+}
+/// The connection behind each DSH provider Pockymoe wrote.
+pub fn dsh_providers(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let s = read(dir)?;
+    let old = load(dir)?;
+    let active = old.active.get("deepseek");
+    Ok(old
+        .profiles
+        .iter()
+        .filter(|p| p.harness == "deepseek")
+        // The official entry has one endpoint: the active profile's.
+        .filter(|p| p.api_type != "anthropic" || active == Some(&p.id))
+        .filter_map(|p| {
+            let connection = match s.applied.get(&p.id) {
+                Some(binding) => &binding.connection_id,
+                None => &s.connections.iter().find(|c| c.id == p.id)?.id,
+            };
+            Some((selected_provider(p), connection.clone()))
+        })
+        .collect())
+}
+/// The extra thread sources of `harness`, by connection id and revision.
+pub fn thread_sources_of(dir: &Path, harness: &str) -> Result<BTreeMap<String, String>> {
+    Ok(read(dir)?
+        .thread_sources
+        .remove(harness)
+        .unwrap_or_default())
+}
 /// Lets this device's agents call the connection, or stops them.
 pub fn set_agent_access(dir: &Path, id: &str, enabled: bool) -> Result<Value> {
     let mut s = read(dir)?;
@@ -727,6 +849,8 @@ pub fn with_agent_access(dir: &Path) -> Result<Vec<(Connection, bool)>> {
         .map(|c| (c.clone(), s.agent_access.contains(&c.id)))
         .collect())
 }
+/// Forgets a connection nothing on this device uses. `removal` also handles
+/// the ones in use.
 pub fn remove(dir: &Path, id: &str) -> Result<()> {
     let mut s = read(dir)?;
     if s.thread_sources
@@ -947,7 +1071,7 @@ pub fn import(dir: &Path, c: Connection, expected: Option<&str>) -> Result<Value
 
 /// Transport for direct text clients such as Content Quality; no harness activation.
 /// Request body for one completion; images follow the user text.
-fn completion_body(
+pub(super) fn completion_body(
     protocol: &str,
     model: &str,
     system: &str,
@@ -1125,7 +1249,16 @@ pub async fn complete_with_images(
     }
     let v: Value =
         serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid upstream response"))?;
-    let text = match c.protocol.as_str() {
+    let text = response_text(&c.protocol, &v)?;
+    if text.trim().is_empty() || text.len() > 128 * 1024 || text.contains(&c.api_key) {
+        bail!("Upstream returned invalid or sensitive text");
+    }
+    Ok(text)
+}
+
+/// The answer in one non-streaming response of `protocol`.
+pub(super) fn response_text(protocol: &str, v: &Value) -> Result<String> {
+    Ok(match protocol {
         "openai_chat" => {
             if v["choices"][0]["finish_reason"]
                 .as_str()
@@ -1180,16 +1313,12 @@ pub async fn complete_with_images(
                 .collect::<Vec<_>>()
                 .join("")
         }
-        _ => unreachable!(),
-    };
-    if text.trim().is_empty() || text.len() > 128 * 1024 || text.contains(&c.api_key) {
-        bail!("Upstream returned invalid or sensitive text");
-    }
-    Ok(text)
+        _ => bail!("Unsupported connection protocol"),
+    })
 }
 
 /// Where one request in `protocol`'s wire format goes for this base URL.
-fn endpoint(base_url: &str, protocol: &str, model: &str) -> Result<String> {
+pub(super) fn endpoint(base_url: &str, protocol: &str, model: &str) -> Result<String> {
     let base = base_url.trim_end_matches('/');
     Ok(match protocol {
         "openai_chat" => format!(
@@ -1252,7 +1381,7 @@ pub(super) fn auth_headers(c: &Connection, protocol: &str) -> Vec<(String, Strin
     headers.extend(c.headers.iter().map(|(k, v)| (k.clone(), v.clone())));
     headers
 }
-fn authorize(
+pub(super) fn authorize(
     req: reqwest::RequestBuilder,
     c: &Connection,
     protocol: &str,

@@ -566,26 +566,38 @@ fn migrate(s: &mut Store, harness: &str, root: &Path) -> Result<()> {
     if s.native.get(harness).is_some_and(|n| n.root == root) {
         return Ok(());
     }
+    // Claude/Gemini/Grok login files were never overwritten or backed up.
+    if let Some(n) = from_backup(s, harness, root)? {
+        if usable(harness, root, &n)? {
+            s.native.insert(harness.into(), n);
+        }
+    }
+    Ok(())
+}
+
+/// The native state in the backup taken before the first managed activation,
+/// whether or not it can still sign in.
+fn from_backup(s: &Store, harness: &str, root: &Path) -> Result<Option<NativeState>> {
     let Some(backup) = s
         .backups
         .iter()
         .find(|b| b.harness == harness && b.active.is_none())
     else {
-        return Ok(());
+        return Ok(None);
     };
     // Parse historical bytes in an isolated directory; never restore an old
     // whole-file backup over current user files just to discover a fragment.
     let temp = tempfile::tempdir()?;
     for f in &backup.files {
         let Ok(relative) = f.path.strip_prefix(root) else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(content) = &f.content {
             private_write(&temp.path().join(relative), content.as_bytes())?;
         }
     }
     let Ok(mut n) = capture(harness, temp.path()) else {
-        return Ok(());
+        return Ok(None);
     };
     n.root = root.to_owned();
     if harness == "claude" && nonempty(&json_doc(&root.join("settings.json"))?["apiKeyHelper"]) {
@@ -597,11 +609,71 @@ fn migrate(s: &mut Store, harness: &str, root: &Path) -> Result<()> {
     {
         n.kind = "oauth".into();
     }
-    // Claude/Gemini/Grok login files were never overwritten or backed up.
-    if usable(harness, root, &n)? {
-        s.native.insert(harness.into(), n);
+    Ok(Some(n))
+}
+
+/// Puts `harness` back on its native default because its managed upstream is
+/// going away, even when that default still needs a sign-in. Updates `s` and
+/// returns the file edits with whether the default can be used right away.
+pub(super) fn fall_back(
+    s: &mut Store,
+    harness: &str,
+    root: &Path,
+) -> Result<(Vec<(PathBuf, String)>, bool)> {
+    migrate(s, harness, root)?;
+    let mut state = match s.native.get(harness).filter(|n| n.root == root) {
+        Some(n) => n.clone(),
+        None => from_backup(s, harness, root)?
+            // A leftover managed slot is not a native default.
+            .filter(|n| n.fragment["model_provider"] != "remote_codex")
+            .map_or_else(|| empty(harness, root), Ok)?,
+    };
+    let mut ready = usable(harness, root, &state)?;
+    if !ready && harness == "codex" {
+        // Signed in since the upstream was applied: keep that account.
+        let current = credentials(&root.join("auth.json"))?;
+        if codex_oauth(&current) {
+            state.kind = "oauth".into();
+            state.fragment = empty(harness, root)?.fragment;
+            ready = usable(harness, root, &state)?;
+        }
     }
-    Ok(())
+    let files = edits(s, harness, root, &state)?;
+    if harness == "codex" {
+        state.auth = Some(codex_auth(root, &state)?);
+    }
+    state.selected = true;
+    if ready {
+        s.native.insert(harness.into(), state);
+    } else {
+        s.native.remove(harness);
+    }
+    if harness == "grok" {
+        s.grok_models.clear();
+    }
+    s.active.remove(harness);
+    Ok((files, ready))
+}
+
+/// The harness as its own installer leaves it: no provider fields at all.
+fn empty(harness: &str, root: &Path) -> Result<NativeState> {
+    let temp = tempfile::tempdir()?;
+    let mut state = capture(harness, temp.path())?;
+    state.root = root.to_owned();
+    if harness == "deepseek" {
+        // The shared slot of old versions still serves their threads.
+        state.fragment["llm-pi-ai"] = capture_dsh(root)?["llm-pi-ai"].clone();
+    }
+    Ok(state)
+}
+
+/// The native values of DSH's official provider entry, `null` where unset.
+pub(super) fn dsh_official(s: &Store, root: &Path) -> Value {
+    s.native
+        .get("deepseek")
+        .filter(|n| n.root == root)
+        .map(|n| n.fragment["llm-deepseek"].clone())
+        .unwrap_or(Value::Null)
 }
 
 fn status(s: &Store, harness: &str, root: &Path) -> Result<Value> {

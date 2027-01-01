@@ -26,6 +26,7 @@ const REMOTE_OPERATIONS: &[&str] = &[
     "agents",
     "backends",
     "models",
+    "modelCatalog",
     "modes",
     "capabilities",
     "templates",
@@ -127,6 +128,13 @@ async fn resolve_device(state: &Supervisor, target: &str) -> Result<Device> {
 
 fn sender<'a>(caller: Option<&'a str>, input: &'a Value) -> Option<&'a str> {
     caller.or_else(|| input["fromThreadId"].as_str())
+}
+
+/// The relay id of another device, by id or name.
+pub(crate) async fn remote_device(state: &Supervisor, target: &str) -> Result<String> {
+    let device = resolve_device(state, target).await?;
+    ensure!(!device.local, "{target} is this device; name another one");
+    Ok(device.id)
 }
 
 /// `None` leaves the operation to the local handler. A refusal because this
@@ -288,6 +296,11 @@ async fn intercept_remote(
     }
     if operation == "send" {
         return Ok(Some(send(state, device.id, request).await?));
+    }
+    if operation == "modelCatalog" {
+        return Ok(Some(
+            crate::model_catalog::remote(state, &device.id, &request, caller, retryable).await?,
+        ));
     }
     ensure!(
         input.get("attachments").is_none(),

@@ -338,4 +338,68 @@ mod tests {
         assert!(get("--help").contains("--group"));
         assert!(!get("--help").contains("--token"));
     }
+
+    #[test]
+    fn every_daily_command_has_an_accurate_short_form() {
+        use std::collections::BTreeSet;
+        let mut cli = command();
+        cli.build();
+        let mut leaves = vec![];
+        daily(&cli, "", &mut leaves);
+        for path in leaves {
+            let mut cmd = &cli;
+            for name in path.split_ascii_whitespace() {
+                cmd = cmd.find_subcommand(name).unwrap();
+            }
+            let visible: BTreeSet<_> = cmd
+                .get_arguments()
+                .filter(|arg| !arg.is_hide_set() && !arg.is_hide_short_help_set())
+                .filter_map(|arg| arg.get_long())
+                .filter(|name| !matches!(*name, "version" | "help"))
+                .collect();
+            let common = common_options(&path)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>();
+            assert_eq!(visible, common, "{path}");
+            let mut cmd = cmd.clone();
+            let full = cmd.render_long_help().to_string();
+            for flag in common {
+                assert!(
+                    full.contains(&format!("--{flag}")),
+                    "{path} missing --{flag}"
+                );
+            }
+            assert!(!full.contains("pockymoe guide "), "{path}");
+            assert!(!full.contains("POCKYMOE_TOKEN"), "{path}");
+        }
+    }
+
+    #[test]
+    fn discovery_never_lists_internal_services_or_retired_adapters() {
+        let mut rows = Vec::new();
+        for section in [Section::Extra, Section::Admin, Section::Service] {
+            index(&Cli::command(), "", section, &mut rows);
+        }
+        for name in [
+            "fs",
+            "pr",
+            "issue",
+            "command",
+            "sandbox",
+            "host-guardian",
+            "internal-update",
+            "container-run",
+            "device-run",
+            "runtime-maintenance",
+        ] {
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.split_ascii_whitespace().next() == Some(name)),
+                "{name}"
+            );
+        }
+    }
 }

@@ -138,6 +138,7 @@ pub(crate) async fn cli(
         "agents",
         "backends",
         "models",
+        "modelCatalog",
         "modes",
         "capabilities",
         "templates",

@@ -11,9 +11,22 @@ In Settings > Upstreams, manage saved connections first. Adding a connection
 does not require selecting or installing a harness. To change the device default,
 choose a harness and a compatible saved connection, then explicitly apply it.
 Plugins select from the same saved connections in their own settings.
-Connection tests request only a brief answer but allow 1,024 output tokens for
-models that use part of that budget for reasoning. Incomplete responses still
-fail the test.
+
+### Testing a connection
+
+A test checks the saved settings first and sends nothing when they are invalid.
+Then it sends **one real request** with a fixed short prompt to one model, never
+anything from a conversation. The upstream may bill it, so nothing tests a
+connection by itself: **Test connection** in Settings and `pockymoe model test
+CONNECTION [--model MODEL]` say so and are the only triggers. It asks for a brief
+answer but allows 1,024 output tokens, for models that spend part of that budget on
+reasoning; an incomplete answer still fails.
+
+A failure names the stage it stopped at (`configuration`, `network`, `tls`,
+`authentication`, `protocol`, `model`, `limits`, `response`), a stable `code`, the
+HTTP status, the time taken and what to do next. It never repeats what the upstream
+said. A pass covers the tested model only. The last result for the current revision
+is remembered and shown as `health` in `pockymoe model list`.
 
 `POST /api/management/connections/{id}/complete` runs one text completion with a
 saved connection and returns only `{"text","model"}`. It takes `system`, `user` and
@@ -180,14 +193,14 @@ opens each connection to agents separately. It is off until then.
   (`deny` turns it off). The row then carries an **Agents** mark. The choice
   belongs to this device: it is stored beside the connections, is not
   synchronized, and stays with the connection when it is edited.
-- **What an agent sees:** `pockymoe model list` gives each open connection's id,
-  name, wire formats, default model, declared models and a base URL per SDK. It
-  never includes the key, custom headers or the upstream's address.
-- **How it calls:** any OpenAI, Anthropic or Gemini client pointed at the listed
-  base URL, with the **model key** that `model list` returns as its API key.
-  `eval "$(pockymoe model env CONNECTION)"` sets the OpenAI and Anthropic SDK
-  variables. `pockymoe model ask CONNECTION TEXT` prints one answer
-  (`pockymoe guide models`).
+- **What an agent sees:** `pockymoe model list` ([below](#the-model-catalog)) gives
+  each source's id, name, formats and models. It never includes a key, a custom
+  header or the upstream's address.
+- **How it calls:** `pockymoe model call CONNECTION TEXT` prints one answer
+  (`model ask` is the same command under its earlier name). For an SDK,
+  `eval "$(pockymoe model env CONNECTION)"` sets the OpenAI and Anthropic variables:
+  the base URL and a **model key**. Only `model env` prints that key
+  (`pockymoe model --help`).
 - **The model key** (`pmk_…`) belongs to one thread and opens only the model
   proxy: it cannot send messages, create threads or read files, so a script or a
   config file may hold it. It is signed with a device key in
@@ -220,6 +233,89 @@ connection. Requests arriving through the Relay or from another device are
 refused. A share recipient who can prompt a
 thread can make its agent spend an open connection's quota, as with the harness's
 own model: open only connections you accept that for.
+
+## The model catalog
+
+`pockymoe model list` answers "which models exist on this device, who serves them,
+and how do I use each one" from one place. The model menus, thread creation and
+template checks use the same sources, so a model offered here can be chosen there.
+
+- `--agent AGENT` lists what one agent can select and reads its current models.
+  Without it nothing is started: each harness shows its remembered list, with
+  `status` (`live`, `remembered`, `outdated`, `configured`, `notProbed` or `failed`)
+  and `checkedAt`.
+- `--workspace WORKSPACE` applies that workspace's configuration. Inside a thread the
+  default is the thread's own.
+- `--device DEVICE` asks another of your devices. When it is offline the last answer
+  is shown with the time it was taken; such a list is for reading, and creating a
+  thread checks again. A device with an older version answers with what it has.
+
+Each source is a saved connection, a harness's own sign-in (`native`) or a saved
+profile. It carries `callable` (agents may call it directly), `defaultFor`,
+`groupFor` and `threadSourceFor` (the harnesses it serves), `health`, and `models`.
+A model has two separate identities:
+
+- `modelId` is the upstream's name for it, for `model call --model`.
+- `selectableBy[].selectionId` is what `thread create --model` takes for that agent.
+  The two can differ, and sources that serve the same model stay separate entries.
+
+`reasons` says why a source cannot be used. Listing never sends a paid request. A
+thread others can control sees only what it may use. Older CLIs keep the previous
+`modelList` operation.
+
+## Managing connections from an agent
+
+Being allowed to call a connection includes testing it, but never changing one.
+Creating, editing, synchronizing and removing connections, and deciding which ones
+agents may call, is off for an agent's thread until the owner turns on **Let agents and other devices manage upstreams** in Settings >
+Upstreams, or runs `pockymoe model allow --manage` with the computer's own CLI
+credential (`deny --manage` turns it off). It is one switch per device, it is not
+synchronized, and no agent can turn it on. Shared threads, guest turns, threads
+others can control, org sandboxes and requests from other devices never manage
+connections. The computer's own CLI credential always can.
+
+| Command | What it does |
+| --- | --- |
+| `model create` | Saves a connection. It serves nothing until applied, and agents cannot call it until allowed |
+| `model update CONNECTION` | Changes the given fields only. `--revision` refuses when it changed meanwhile |
+| `model test CONNECTION` | [One real request](#testing-a-connection) |
+| `model delete CONNECTION [--force]` | [Removes it](#removing-a-connection) |
+| `model sync CONNECTION --from-device DEVICE` / `--to-device DEVICE` | Copies it, with its key, between two of your devices |
+| `model allow` / `deny CONNECTION` | Whether this device's agents may call it |
+
+- Keys come from a hidden prompt, `--api-key-stdin` or `--api-key-env VARIABLE`, and
+  custom headers from a file. There is no option that takes a key as text, and no
+  command prints a saved key or header value.
+- Changing the address or the API format requires the key again (and the custom
+  headers, or `--clear-headers`), so a saved key only ever goes to the endpoint it
+  was entered for.
+- Editing a connection does not change a harness that uses it. The answer lists the
+  harnesses still on the previous version.
+
+## Removing a connection
+
+Settings and `pockymoe model delete` show the same plan before anything changes: the
+harnesses whose default or group uses the connection, thread upstreams, a DeepSeek
+route an open session still runs on, commit and PR text, the affected sessions, and
+the templates that name it. Nothing else counts as use: agent access, closed sessions and
+templates do not keep a connection.
+
+- **Not in use:** it is removed.
+- **In use:** it stays, unless the owner confirms **Force remove and restore
+  defaults** or passes `--force`. Then each harness that had it as its default, alone
+  or in a group, returns to its [own sign-in or configuration](#harness-local-sign-in-and-native-configuration).
+  The plan says beforehand when that harness needs signing in. Where it was only an
+  extra thread upstream, just that entry goes and the default stays. Commit and PR text
+  asks for another connection.
+- **Used by a plugin:** it stays even with `--force`. Change the plugin's connection or
+  turn the plugin off first.
+- **While a session is running on it:** nothing changes, and the refusal says so.
+
+Removal is refused when the plan changed since it was shown (`impact_changed`). All
+files change together: a failure restores them, and an interrupted removal is undone
+at the next start. Sessions, templates and schedules that name the removed source
+report it as missing; they are never sent to another upstream instead. Copies on other
+devices stay, and removing a copy does not revoke the provider's API key.
 
 ## Local storage and migration
 
@@ -423,14 +519,19 @@ Same-revision imports are idempotent. A source revision change requires refreshi
 and authorizing the new version. The relay can withhold or misrepresent directory
 metadata, but cannot replace certified device identities or authorize an export.
 
-Removing a local copy withdraws that device's advertisement and leaves other
-copies intact. Applied harnesses, enabled thread sources and enabled plugins
-protect their connections. A plugin conflict names Content Quality (including
+`pockymoe model sync` uses the same exchange between two of your devices without a
+browser. The other device must have **Let agents and other devices manage upstreams**
+on: its own owner setting, not the peer certificate, permits handing out or storing a
+key. A copy that differs is kept unless `--replace` is given, for the exact revision
+that was shown. The copy is not applied to a harness, and the permission for agents to
+call it is not copied.
+
+[Removing a local copy](#removing-a-connection) withdraws that device's advertisement
+and leaves other copies intact. A plugin conflict names Content Quality (including
 an enabled override in an open thread) or Plane (including the bridge's write
 connection). Disabling a plugin on the device releases its references. Its
 saved selection stays in place, so select a replacement before using it again
-if you deleted that connection. Removing copies does not revoke a
-provider-issued API key. Local-only operation works without a relay or account and
+if you deleted that connection. Local-only operation works without a relay or account and
 only cross-device discovery and synchronization require the relay.
 
 ## HTTP interface
@@ -443,11 +544,13 @@ cannot list connections, apply them, or authorize transfers. Responses use
 | --- | --- |
 | `GET /api/management/connections` | Local connections, bindings, harness-local native availability, and account discovery metadata |
 | `POST /api/management/connections` | Save connection; never apply |
-| `DELETE /api/management/connections/{id}` | Remove this device's unreferenced copy |
+| `GET /api/management/connections/{id}/removal` | What [removing it](#removing-a-connection) changes, with an opaque `impact` |
+| `DELETE /api/management/connections/{id}?force=&impact=` | Remove this device's copy. Without `force`, only when nothing uses it; a stale `impact` is refused. A 409 carries the current plan in `details.plan` |
+| `PUT /api/management/connections/agent-management` | `{enabled}`: whether agents and the owner's other devices manage connections |
 | `POST /api/management/connections/models` | Gather an unsaved draft's metadata without saving it |
 | `POST /api/management/connections/test` | Test an unsaved draft with a small text request |
 | `POST /api/management/connections/{id}/models` | Gather metadata using saved credentials and record it |
-| `POST /api/management/connections/{id}/test` | Test saved connection, optionally overriding `model` |
+| `POST /api/management/connections/{id}/test` | Test saved connection, optionally overriding `model`. A failure is a 400 with the stage, code and advice in `details.diagnosis` |
 | `POST /api/management/connections/{id}/apply` | Apply `{harness, model?, revision?, sources?}`. For a group, `sources` maps each additional connection ID to its expected revision. |
 | `POST /api/management/upstreams/native/{harness}/activate` | Restore this harness's native option; body `{revision?}` |
 | `POST /api/management/connections/{id}/transfer-authorizations` | Source owner authorizes `{targetDeviceId, revision}` |

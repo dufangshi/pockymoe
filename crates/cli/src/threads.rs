@@ -892,8 +892,18 @@ impl Client {
         body: Option<String>,
     ) -> Result<(u16, String)> {
         let url = format!(
-            "{}/api/agent-models/{connection}/{}",
+            "{}/api/agent-models/{}/{}",
             self.url.trim_end_matches('/'),
+            // A name may hold spaces or slashes.
+            connection
+                .bytes()
+                .map(|byte| match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                        char::from(byte).to_string()
+                    }
+                    _ => format!("%{byte:02X}"),
+                })
+                .collect::<String>(),
             path.trim_start_matches('/')
         );
         let request = match body {

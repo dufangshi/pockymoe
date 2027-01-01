@@ -1101,6 +1101,7 @@ it('opens the row menu as a keyboard menu and confirms removal with Cancel focus
   server(({ path, method }) => {
     if (path === 'api/management/connections' && method === 'GET')
       return catalog([local()]);
+    if (path.endsWith('/removal')) return plan();
     throw Error(`unexpected ${method} ${path}`);
   });
   renderPage();
@@ -1110,8 +1111,8 @@ it('opens the row menu as a keyboard menu and confirms removal with Cancel focus
   fireEvent.click(trigger);
   const menu = screen.getByRole('menu', { name: 'More actions for Work API' });
   const items = within(menu).getAllByRole('menuitem');
-  expect(items.map((item) => item.textContent)).toEqual([
-    'Edit',
+  expect(items.map((item) => item.getAttribute('aria-label') ?? item.textContent)).toEqual([
+    'Edit Work API',
     'Test connection',
     'Remove from this device',
   ]);
@@ -1392,6 +1393,209 @@ it('lets the owner open a connection to agents from its menu, where the device s
     within(screen.getByRole('listitem', { name: 'Beta' })).getByRole('button', { name: 'More actions for Beta' }),
   );
   expect(screen.queryByRole('menuitemcheckbox')).toBeNull();
+});
+
+function openMenu(name: string) {
+  fireEvent.click(
+    within(screen.getByRole('listitem', { name })).getByRole('button', {
+      name: `More actions for ${name}`,
+    }),
+  );
+}
+function plan(extra: Record<string, unknown> = {}) {
+  return {
+    connectionId: 'alpha',
+    name: 'Alpha',
+    revision: 'r1',
+    inUse: false,
+    dependencies: [],
+    plugins: [],
+    threads: [],
+    moreThreads: 0,
+    templates: [],
+    impact: 'impact-1',
+    ...extra,
+  };
+}
+
+it('shows what a removal changes and carries out exactly that plan', async () => {
+  let saved = [local({ id: 'alpha', name: 'Alpha' })];
+  let current = plan({
+    inUse: true,
+    dependencies: [
+      { kind: 'default', harness: 'codex', action: 'restoreNative', signInRequired: true, blocking: true },
+      { kind: 'threadSource', harness: 'claude', action: 'removeSource', blocking: true },
+      { kind: 'setting', setting: 'textGeneration', action: 'chooseAgain', blocking: true },
+    ],
+    threads: [
+      { threadId: 't1', title: 'Fix login', harness: 'codex', status: 'idle', pinned: false },
+      { threadId: 't2', title: 'Review', harness: 'claude', status: 'idle', pinned: true },
+    ],
+    moreThreads: 3,
+    templates: ['Nightly'],
+  });
+  server(({ path, method }) => {
+    if (path === 'api/management/connections' && method === 'GET') return catalog(saved);
+    if (path === 'api/management/connections/alpha/removal') return current;
+    if (method === 'DELETE') {
+      if (path.endsWith('impact=impact-1')) {
+        current = plan({ ...current, impact: 'impact-2' });
+        throw new (ApiError as unknown as new (s: number, p: unknown) => Error)(409, {
+          code: 'impact_changed',
+          message: 'changed',
+          details: { plan: current },
+        });
+      }
+      saved = [];
+      return { ok: true };
+    }
+    throw Error(`unexpected ${method} ${path}`);
+  });
+  renderPage();
+  await screen.findByRole('listitem', { name: 'Alpha' });
+  openMenu('Alpha');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from this device' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Remove connection from this device?' });
+  expect(
+    await within(dialog).findByText('Back to its own default; sign-in needed'),
+  ).toBeVisible();
+  expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+  expect(within(dialog).getByText('Claude Agent')).toBeVisible();
+  expect(within(dialog).getByText('Removed from thread upstreams')).toBeVisible();
+  expect(within(dialog).getByText('Commit and PR text')).toBeVisible();
+  expect(within(dialog).getByText('Affected sessions (5)')).toBeVisible();
+  expect(within(dialog).getByText('Needs another model')).toBeVisible();
+  expect(within(dialog).getByText('3 more')).toBeVisible();
+  expect(within(dialog).getByText(/missing source: Nightly/)).toBeVisible();
+  const force = () =>
+    within(dialog).getByRole('button', { name: 'Force remove and restore defaults' });
+  fireEvent.click(force());
+  // Something changed in between: nothing is removed until the new plan is agreed to.
+  expect(await within(dialog).findByText('What uses it changed. Review it again.')).toBeInTheDocument();
+  fireEvent.click(force());
+  expect(
+    await screen.findByText('Alpha was removed from this device. Codex needs sign-in.'),
+  ).toBeVisible();
+  expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual([
+    'api/management/connections/alpha?force=true&impact=impact-1',
+    'api/management/connections/alpha?force=true&impact=impact-2',
+  ]);
+});
+
+it('removes an unused connection plainly, and not at all while a plugin uses it', async () => {
+  let saved = [local({ id: 'alpha', name: 'Alpha' }), local({ id: 'beta', name: 'Beta' })];
+  server(({ path, method }) => {
+    if (path === 'api/management/connections' && method === 'GET') return catalog(saved);
+    if (path.endsWith('/alpha/removal')) return plan();
+    if (path.endsWith('/beta/removal')) return plan({ name: 'Beta', plugins: ['Plane'] });
+    if (path === 'api/management/connections/alpha?force=false&impact=impact-1') {
+      saved = saved.filter((c) => c.id !== 'alpha');
+      return { ok: true };
+    }
+    throw Error(`unexpected ${method} ${path}`);
+  });
+  renderPage();
+  await screen.findByRole('listitem', { name: 'Beta' });
+  openMenu('Beta');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from this device' }));
+  let dialog = await screen.findByRole('dialog', { name: 'Remove connection from this device?' });
+  expect(await within(dialog).findByText(/The Plane plugin uses it\./)).toBeVisible();
+  expect(within(dialog).getByRole('button', { name: 'Remove from this device' })).toBeDisabled();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  openMenu('Alpha');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from this device' }));
+  dialog = await screen.findByRole('dialog', { name: 'Remove connection from this device?' });
+  expect(await within(dialog).findByText(/No harness or plugin uses it/)).toBeVisible();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Remove from this device' }));
+  expect(await screen.findByText('Alpha was removed from this device.')).toBeVisible();
+});
+
+it('keeps the plain removal on a Supervisor that cannot list what uses a connection', async () => {
+  server(({ path, method }) => {
+    if (path === 'api/management/connections' && method === 'GET')
+      return catalog([local({ id: 'alpha', name: 'Alpha' })]);
+    if (path.endsWith('/removal')) throw fail(404);
+    if (method === 'DELETE') throw fail(409, 'connection_in_use');
+    throw Error(`unexpected ${method} ${path}`);
+  });
+  renderPage();
+  await screen.findByRole('listitem', { name: 'Alpha' });
+  // Nor does it offer to let agents manage connections.
+  expect(screen.queryByRole('switch')).toBeNull();
+  openMenu('Alpha');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from this device' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Remove connection from this device?' });
+  expect(await within(dialog).findByText(/plugins using it must switch first/)).toBeVisible();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Remove from this device' }));
+  await waitFor(() => expect(calls.at(-1)).toMatchObject({ method: 'DELETE', path: 'api/management/connections/alpha' }));
+  await waitFor(() =>
+    expect(within(dialog).getByRole('button', { name: 'Remove from this device' })).toBeEnabled(),
+  );
+  expect(screen.getByRole('dialog', { name: 'Remove connection from this device?' })).toBeVisible();
+});
+
+it('says a test may be billed, which model answered, and where a failure stopped', async () => {
+  let ok = true;
+  server(({ path, method }) => {
+    if (path === 'api/management/connections' && method === 'GET')
+      return catalog([local({ id: 'alpha', name: 'Alpha' })]);
+    if (path.endsWith('/alpha/test')) {
+      if (ok) return { ok: true, code: 'ok', model: 'model-a', latencyMs: 12 };
+      throw new (ApiError as unknown as new (s: number, p: unknown) => Error)(400, {
+        code: 'connection_test_failed',
+        message: 'The upstream rejected the credentials (HTTP 401).',
+        details: {
+          diagnosis: { ok: false, stage: 'authentication', code: 'credentials_rejected', status: 401, latencyMs: 30, model: 'model-a' },
+        },
+      });
+    }
+    throw Error(`unexpected ${method} ${path}`);
+  });
+  renderPage();
+  const row = await screen.findByRole('listitem', { name: 'Alpha' });
+  openMenu('Alpha');
+  const item = screen.getByRole('menuitem', { name: 'Test connection' });
+  expect(item).toHaveAccessibleDescription(/may bill it/);
+  // Nothing is sent before the owner asks for it.
+  expect(calls.filter((c) => c.path.endsWith('/test'))).toEqual([]);
+  fireEvent.click(item);
+  expect(
+    await within(row).findByText('Alpha answered with model-a (12 ms). Other models were not tested.'),
+  ).toBeVisible();
+  ok = false;
+  openMenu('Alpha');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Test connection' }));
+  expect(
+    await within(row).findByText(
+      'The upstream rejected the credentials (HTTP 401 · model-a · 30 ms). Check the API key and the authentication type.',
+    ),
+  ).toBeInTheDocument();
+});
+
+it('lets the owner hand connection management to agents, and take it back', async () => {
+  let enabled = false;
+  let refuse = true;
+  server(({ path, method, body }) => {
+    if (path === 'api/management/connections' && method === 'GET')
+      return { ...catalog([local({ id: 'alpha', name: 'Alpha' })]), agentManagement: enabled };
+    if (path === 'api/management/connections/agent-management' && method === 'PUT') {
+      if (refuse) throw fail(500, undefined, 'disk full');
+      enabled = body.enabled === true;
+      return { agentManagement: enabled };
+    }
+    throw Error(`unexpected ${method} ${path}`);
+  });
+  renderPage();
+  const toggle = await screen.findByRole('switch', { name: 'Let agents and other devices manage upstreams' });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  expect(await screen.findByText('disk full')).toBeInTheDocument();
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  refuse = false;
+  fireEvent.click(toggle);
+  await waitFor(() => expect(enabled).toBe(true));
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(screen.queryByText('disk full')).toBeNull();
 });
 
 it('saves a Plane credential without a model or headers and never offers it to agents', async () => {
