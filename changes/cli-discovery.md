@@ -1,4 +1,52 @@
-Changed: The CLI opens with seven everyday command groups. Use `pockymoe help extra` for additional tools, `pockymoe help admin` for configuration, and `pockymoe skill` for a short introduction. Use `-h` for common options or `--help` for details.
-Changed: The `pr`, `issue`, `command`, `sandbox` (including `env` and `environment`) and `fs` CLI entries have been retired. The Git panel, persistent sandboxes, automation and peer transfers remain available.
-New: Run `pockymoe thread status` without an ID for your current thread. Use `thread capabilities --view agents` to discover harnesses and `--view modes` for plugin modes.
-New: Use `pockymoe thread list --children` for the IDs, titles and states of your direct delegates across devices. Agents are instructed to start managed Pockymoe children unless you explicitly request a native subagent or standalone harness.
+Summary: Managed teams across devices and long-term previews
+New: **Start a team.** Use `pockymoe thread create --template NAME --count 5` for five
+  idle helpers or `--tasks-file PATH` for tasks you assign. Each member reports its
+  own result. Repeat the same command with its `--request-id` to resume safely.
+New: Run `thread status` for your current thread, `thread capabilities --view agents`
+  for harness IDs and `--view modes` for plugin modes.
+New: **Find your delegates.** `thread list --children` shows the IDs, titles, names
+  and states of your direct children across devices. Add `--all` to include closed ones.
+  Agents are instructed to start managed Pockymoe children unless you explicitly
+  request native subagents or a standalone harness.
+New: A delegate created with `--device` has the same parent controls as a local one.
+  When its device goes offline its state is unverified until the device answers.
+  The depth and 20-thread limits apply across devices. An unavailable root
+  device leaves a partial list and prevents new delegations in its tree.
+New: `thread send ID TEXT` informs, `--task` queues work, `--now` corrects the current
+  turn, and `thread ask ID QUESTION` waits for an answer. `thread wait` returns
+  questions, instructions for replying, and results. A child whose parent times out
+  is told to continue within its existing authority.
+New: **Device templates** can carry a preset prompt for the first task. Edit individual
+  fields or sync from another device. A name collision adds the device name
+  to the copy. Missing harnesses, models and DSH modes are reported before creation.
+New: **Keep a port mapping** with the pin in Port mappings, `preview create --persistent`
+  or `preview promote`. Public and passphrase links now last until revoked unless
+  you set an expiry. The count shows usable mappings. If a different service takes
+  a kept port, forwarding pauses until you confirm it with Bind again or `preview rebind`.
+New: **Discover models** with `model list`. Filter by agent, device or workspace.
+  Listings omit keys and addresses. Scripts that need an SDK configuration should
+  use `model env`. `model call` replaces `model ask`, which still works.
+New: Manage upstreams from the CLI. Enable agent management in Settings > Upstreams.
+  Test a connection on demand, review dependencies before deleting it and restore
+  harness defaults with **Force remove and restore defaults**. A connection test
+  may incur upstream charges.
+Changed: The CLI starts with seven command groups. See `pockymoe help extra`,
+  `pockymoe help admin` and `pockymoe skill`. Use `-h` for common options or `--help`
+  for details. Create a child directly with `thread create --agent codex "TASK"`
+  or pass `-` to read a task from standard input. Existing message options still work.
+Changed: The `pr`, `issue`, `command`, `sandbox` (including `env` and `environment`)
+  and `fs` CLI entries have been retired. The Git panel, persistent sandboxes,
+  automation and peer transfers remain available.
+Fixed: A correction could reach the next Codex turn. Unconfirmed corrections are
+  now reported and the same request never sends them twice.
+Fixed: Reading a question no longer answers it. A reply that arrives before a
+  wake is registered is returned immediately. Expired questions never wake a parent.
+Fixed: Extra thread upstreams in the model menu now appear in the agent's model
+  choices. The template menu responds to clicks and keyboard navigation in Settings.
+Known limits: Mid-turn question notices require supported native sessions (Codex
+  0.178.0+ or Claude Code 2.1.356+). Other sessions get questions at their next
+  wait or when idle. The Web thread list remains local to its device.
+  Update both devices for cross-device delegation or template sync.
+Known limits: Long-term mappings keep the address. Run the service separately.
+  Automatic recovery of a restarted process requires a verified systemd service.
+  Update both the device and Relay for long-term guest links.
