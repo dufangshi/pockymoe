@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../lib/api';
-import type { ContextInspectionSnapshotDto, ThreadDetailDto } from '../../../../packages/shared/src/index';
+import type { ContextInspectionSnapshotDto, ThreadDetailDto, ThreadDto } from '../../../../packages/shared/src/index';
 import {
   appendManualCompaction,
   resolveThreadContextUsage,
@@ -9,6 +9,7 @@ import {
   mergeMonotonicThreadDetail,
   mergePendingRequests,
   mergeThreadContextUsage,
+  mergeThreadGroup,
   requestIsGone,
   latestLivePlan,
 } from './threadDetailModel';
@@ -276,4 +277,21 @@ it('keeps one manual compaction on a finished turn without reviving the old cont
   });
   expect(resolveThreadContextUsage(once)?.availability).toBe('unavailable');
   expect(resolveThreadContextUsage(once)?.details).toBeUndefined();
+});
+
+describe('mergeThreadGroup', () => {
+  const thread = (id: string, rootThreadId: string | null = null, parentThreadId = rootThreadId) => ({ id, rootThreadId, parentThreadId }) as ThreadDto;
+  const list = [thread('root'), thread('a', 'root'), thread('b', 'root'), thread('a1', 'root', 'a'), thread('other')];
+  const shape = (threads: ThreadDto[]) => Object.fromEntries(threads.map((entry) => [entry.id, [entry.rootThreadId, entry.parentThreadId]]));
+  it('replaces the conversation it read and keeps the others', () => {
+    expect(shape(mergeThreadGroup(list, [thread('root'), thread('a', 'root')], 'root')))
+      .toEqual({ root: [null, null], a: ['root', 'root'], other: [null, null] });
+  });
+  it('keeps siblings and the real root when only an agent thread was read', () => {
+    expect(shape(mergeThreadGroup(list, [thread('a'), thread('a1', 'a')], 'a'))).toEqual(shape(list));
+  });
+  it('takes the read as it is when nothing else is known', () => {
+    const read = [thread('a'), thread('a1', 'a')];
+    expect(mergeThreadGroup([], read, 'a')).toEqual(read);
+  });
 });

@@ -208,6 +208,7 @@ import {
   mergePendingRequestIntoDetail,
   mergePendingRequests,
   latestLivePlan,
+  mergeThreadGroup,
   mergeThreadIntoList,
   mergeTurnTokenUsage,
   normalizeGoalHistory,
@@ -1992,8 +1993,18 @@ export function ThreadDetailPage() {
       // (socket open, recovery) must not start the same bundle again.
       pageContextProviderRef.current = provider;
 
+      // Without the whole list (a share, a lost read) only this conversation is
+      // read, or only this thread: that updates the list and never replaces it.
+      const readGroup = async (groupId: string) => ({ threads: await fetchThreadGroup(groupId), groupId });
+      const readThreads = fetchThreads(true).then(
+        (list) => ({ threads: list, groupId: null }),
+        (error: unknown) => {
+          if (!threadId) throw error;
+          return readGroup(seedThread?.rootThreadId ?? threadId).catch(() => readGroup(threadId));
+        },
+      );
       const [threadResult, statusResult, modelResult, agentResult, capabilityResult] = await Promise.allSettled([
-        fetchThreads(true).catch(() => threadId ? fetchThreadGroup(seedThread?.rootThreadId ?? threadId).catch(() => fetchThreadGroup(threadId)) : []),
+        readThreads,
         statusRequest,
         modelRequest,
         agentRequest,
@@ -2009,12 +2020,12 @@ export function ThreadDetailPage() {
       }
 
       if (threadResult.status === 'fulfilled') {
-        threadListRef.current.markFresh();
-        setThreads(
-          seedThread
-            ? mergeThreadIntoList(threadResult.value, seedThread)
-            : threadResult.value,
-        );
+        const { threads: read, groupId } = threadResult.value;
+        if (groupId === null) threadListRef.current.markFresh();
+        setThreads((current) => {
+          const next = groupId === null ? read : mergeThreadGroup(current, read, groupId);
+          return seedThread ? mergeThreadIntoList(next, seedThread) : next;
+        });
       } else if (seedThread) {
         setThreads((current) => mergeThreadIntoList(current, seedThread));
       }

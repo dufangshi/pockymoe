@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ThreadDetailDto, ThreadEventEnvelope } from '@pockymoe/shared';
+import type { ThreadDetailDto, ThreadDto, ThreadEventEnvelope } from '@pockymoe/shared';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { getThreadCaches, rememberThreadDetail } from './threadCaches';
 import * as api from '../lib/api';
@@ -93,8 +93,11 @@ const mockWorkbenchNavigation = {
   workspaces: [],
   currentKey: '',
   workspacePath: '/tmp/repo',
+  workspaceLabel: () => undefined,
   onThreadRemoved: vi.fn(),
 };
+/** The thread list the page gave its tabs and sidebar last. */
+let navigationThreads: ThreadDto[] = [];
 const mockWorkbenchReference = {
   detail: null,
   retry: vi.fn(),
@@ -105,7 +108,10 @@ const mockThreadView = { socketOpened: vi.fn() };
 
 vi.mock('./useWorkbenchNavigation', async (original) => ({
   ...(await original<typeof import('./useWorkbenchNavigation')>()),
-  useWorkbenchNavigation: () => mockWorkbenchNavigation,
+  useWorkbenchNavigation: (_detail: unknown, threads: ThreadDto[]) => {
+    navigationThreads = threads;
+    return mockWorkbenchNavigation;
+  },
 }));
 vi.mock('./useWorkbenchReference', () => ({
   useWorkbenchReference: () => mockWorkbenchReference,
@@ -301,6 +307,41 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('ThreadDetailPage thread list', () => {
+  it('keeps the whole conversation listed when only the opened closed agent thread can be read', async () => {
+    const at = '2026-12-01T00:10:00.000Z';
+    const root = makeDetail({ id: 'root', updatedAt: at, text: 'ROOT' });
+    const agents = Array.from({ length: 23 }, (_, index) => {
+      const agent = makeDetail({ id: `agent-${index}`, updatedAt: at, text: `AGENT-${index}` });
+      return { ...agent, thread: { ...agent.thread, parentThreadId: 'root', rootThreadId: 'root', ...(index < 13 ? { closedAt: at } : {}) } };
+    });
+    const details = new Map([root, ...agents].map(detail => [detail.thread.id, detail]));
+    vi.mocked(api.fetchThreadDetail).mockImplementation(async id => details.get(id)!);
+    vi.mocked(api.resumeThread).mockImplementation(async id => details.get(id)!);
+    vi.mocked(api.fetchThreads).mockResolvedValueOnce([...details.values()].map(detail => detail.thread));
+    const family = () => navigationThreads.filter(thread => thread.rootThreadId === 'root');
+    const view = mountPage('/threads/root');
+    await waitFor(() => expect(family()).toHaveLength(23));
+
+    // The device's list and the conversation's group are lost; the thread's own group answers.
+    vi.mocked(api.fetchThreads).mockRejectedValue(new Error('no answer'));
+    vi.mocked(api.fetchThreadGroup).mockImplementation(async id => {
+      if (id === 'root') throw new Error('no answer');
+      return [{ ...details.get(id)!.thread, parentThreadId: null, rootThreadId: null }];
+    });
+    await act(async () => { navRef!('/threads/agent-3'); });
+    await waitFor(() => expect(api.fetchThreadGroup).toHaveBeenCalledWith('agent-3'));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(screen.getByText('AGENT-3')).toBeTruthy();
+    expect(family()).toHaveLength(23);
+    expect(family().filter(thread => thread.closedAt)).toHaveLength(13);
+    expect(navigationThreads.some(thread => thread.id === 'root')).toBe(true);
+    view.unmount();
+    vi.mocked(api.fetchThreads).mockResolvedValue([]);
+    vi.mocked(api.fetchThreadGroup).mockResolvedValue([]);
+  });
 });
 
 describe('ThreadDetailPage freshness and parallel resume', () => {
