@@ -659,7 +659,7 @@ async fn sync(
     let (device, outgoing) = match (input["fromDevice"].as_str(), input["toDevice"].as_str()) {
         (Some(device), None) => (device, false),
         (None, Some(device)) => (device, true),
-        _ => bail!("choose one device: --from or --to"),
+        _ => bail!("choose one device: --from-device or --to-device"),
     };
     let device = peer_send::remote_device(state, device).await?;
     let own = connections::verified_device(state)?;
