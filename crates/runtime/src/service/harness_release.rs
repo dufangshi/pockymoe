@@ -1254,7 +1254,7 @@ impl Supervisor {
 
     /// Before deleting or closing: stop a running turn, then release only this
     /// thread's session (a process shared with another thread stays).
-    async fn release_for_removal(&self, thread: &ThreadDto, reason: ReleaseReason) {
+    pub(super) async fn release_for_removal(&self, thread: &ThreadDto, reason: ReleaseReason) {
         let Some(session) = thread.provider_session_id.as_deref() else {
             return;
         };

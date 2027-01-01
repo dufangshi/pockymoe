@@ -1088,6 +1088,7 @@ async fn report(
         let mut row = json!({
             "index": index + 1,
             "name": member.name,
+            "title": live.and_then(|row| row["title"].as_str()),
             "threadId": if exists { member.thread_id.clone() } else { None },
             "createStatus": create_status,
             "sendStatus": send_status,

@@ -502,6 +502,8 @@ pub enum ThreadCommand {
     Create(Box<crate::thread_create::CreateArgs>),
     /// Wait for outcomes, blockers or a timeout.
     #[command(after_long_help = r#"Rules:
+  - lastTurn covers the latest turn. For several tasks on one delegate, send each
+    with --notify-on-complete and also check results. Use inbox ack ID... after handling.
   - Block here when you will act on the result; your shell may return early, so keep
     waiting on the same command.
   - --wake returns immediately. Handle questions or results in the response.
@@ -1208,6 +1210,8 @@ pub enum InboxCommand {
     },
     /// Wait for matching mail, or register a one-time wake.
     #[command(after_long_help = r#"Rules:
+  - lastTurn covers the latest turn. For several tasks on one delegate, send each
+    with --notify-on-complete and also check results. Use inbox ack ID... after handling.
   - Block here when you will act on the mail now; include --kind question while
     waiting on results so a producer that needs your answer can reach you.
   - With --wake, process any matching mail returned now. If registered is true,

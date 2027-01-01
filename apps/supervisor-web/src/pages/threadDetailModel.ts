@@ -387,6 +387,26 @@ export function mergeThreadIntoList(existing: ThreadDto[], thread: ThreadDto) {
   return [thread, ...remaining];
 }
 
+/**
+ * A list with one conversation read again on its own (`/group`), when the whole
+ * list could not be read. The answer names only `groupId` and its descendants,
+ * as if `groupId` were a root: threads outside it stay listed, and an agent
+ * thread stays in the conversation it is known to belong to.
+ */
+export function mergeThreadGroup(existing: ThreadDto[], group: ThreadDto[], groupId: string) {
+  const known = new Map(existing.map((thread) => [thread.id, thread]));
+  const read = new Set(group.map((thread) => thread.id));
+  return [
+    ...group.map((thread) => {
+      const before = known.get(thread.id);
+      return before?.rootThreadId && before.rootThreadId !== groupId
+        ? { ...thread, parentThreadId: before.parentThreadId ?? null, rootThreadId: before.rootThreadId }
+        : thread;
+    }),
+    ...existing.filter((thread) => !read.has(thread.id) && thread.id !== groupId && thread.rootThreadId !== groupId),
+  ];
+}
+
 function parseTimestampMs(value: string | null | undefined): number {
   if (!value) return Number.NaN;
   const parsed = Date.parse(value);

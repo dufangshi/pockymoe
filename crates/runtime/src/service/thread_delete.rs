@@ -125,14 +125,25 @@ impl Supervisor {
     /// The first step: the thread is gone from every list and route when this
     /// returns.
     pub(crate) fn begin_thread_deletion(&self, id: &str) -> Result<()> {
-        off_worker(|| {
+        let kept = off_worker(|| {
             self.db.with(|conn| {
                 let tx = conn.unchecked_transaction()?;
+                let has_children: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM threads WHERE parent_thread_id=?1 OR root_thread_id=?1)",
+                    [id], |row| row.get(0),
+                )?;
+                let kept = if has_children {
+                    super::workspace_delete::keep_lineages(&tx, &HashSet::from([id.to_owned()]))?
+                } else {
+                    Vec::new()
+                };
                 queue_thread_deletion(&tx, id)?;
                 tx.commit()?;
-                Ok(())
+                Ok(kept)
             })
         })?;
+        self.notify_lineage_changes(kept);
+        self.revoke_cli_thread_token(id);
         self.context_steps.remove(id);
         // Its quick asks went with it (ON DELETE CASCADE); stop their answers.
         self.quick_asks.cancel_thread(id);

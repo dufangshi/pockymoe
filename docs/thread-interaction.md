@@ -114,7 +114,7 @@ The result has one row per entry and, when something failed, exit status 1:
 | `members[].createStatus` | `created`, `failed`, `pending`, or `unknown` after an interruption |
 | `members[].sendStatus` | `none` (idle by request), `accepted`, `failed`, `notSent` (no thread), `skipped`, `unknown`, `pending` |
 | `members[].state`, `outcome` | The thread now (`idle`, `queued`, `running`, `blocked`, …, `deleted`). `accepted` only means queued |
-| `members[].threadId`, `name`, `messageId`, `error`, `next` | `next` is what the caller may do about this member |
+| `members[].threadId`, `name`, `title`, `messageId`, `error`, `next` | `next` is what the caller may do about this member |
 | `failed[]` | `index`, `name`, `threadId`, `stage` (`input`, `create`, `send`) and `error` |
 
 **Repeating it.** `--request-id ID` makes a create repeatable, for a single TASK too. Without it the CLI generates one, prints it on stderr and keeps it in `~/.remote-codex/pending-batches/` (without the tasks) until the outcome is known. Running the same command again with the ID:
@@ -149,7 +149,7 @@ When asked to start a thread or delegate work, use `pockymoe thread create --age
 
 `thread send ID TEXT` is passive inbox mail: it starts and interrupts nothing. `--task` assigns work for after the receiver's current turn, `--now` corrects the running one, and `thread ask` waits for an answer ([Sending and asking](#sending-and-asking)). The receiver sees the sender's Pockymoe thread ID and can use the same CLI to reply. `--request-id KEY` makes retries of the same send return the original receipt; reusing a key with different content is rejected. A send receipt does not mean execution has completed.
 
-`--notify-on-complete` is optional per executable send. It requires a caller identity. When that receiving turn ends, the Supervisor stores a passive inbox result with the peer/turn IDs and completed, failed or interrupted status. It does not immediately wake the caller or queue a turn. Multiple opted-in messages steered into one turn keep independent subscriptions; cancelling an unconsumed queued prompt removes its subscription.
+`--notify-on-complete` is optional per executable send. It requires a caller identity. When that receiving turn ends, the Supervisor stores a passive inbox result with the peer/turn IDs and completed, failed or interrupted status. It does not immediately wake the caller or queue a turn. For several queued tasks on one delegate, use this flag on each send. Inspect both `results` and `threads[].lastTurn` in `thread wait`. Earlier completion notifications retain their text. Local notifications include `turnId` so only a notification for the latest turn can be folded into its closing message. Multiple opted-in messages steered into one turn keep independent subscriptions; cancelling an unconsumed queued prompt removes its subscription.
 
 An agent can explicitly mail usable intermediate batches independently of the automatic turn-end option. Avoid duplicate completion reports, reflexive acknowledgement replies and notifying peers that do not depend on the change. See the bundled skill for handoff and waiting rules.
 
@@ -405,7 +405,7 @@ lists them. `--kind task` without a timing is refused by a running receiver
 accepts any recipient. Combining them with a `TEXT` argument, `--task` or `--reason`
 is an error, never a guess. `thread create` sends its initial prompt with `queue`.
 
-`inbox` / `inbox list` returns bounded unread previews; `inbox read ID` expands one message; `inbox ack ID...` marks handled messages while retaining history for 30 days after acknowledgement. `--thread ID` selects a mailbox. Listing and reading never trigger turns or mark messages processed. `status` includes `unreadMessageCount`. Mail uses namespaced records in the existing KV store, with partial indexes for unacknowledged mail and indexed reply lookups.
+`inbox` / `inbox list` returns bounded previews of unacknowledged messages; `inbox read ID` expands one message; `inbox ack ID...` marks handled messages while retaining history for 30 days after acknowledgement. `--thread ID` selects a mailbox. Listing and reading never trigger turns or mark messages processed. `thread status` reports `unreadMessageCount` and `unacknowledgedMessageCount`. Reading a message removes it from the first count. It remains in the second until acknowledged or superseded. Mail uses namespaced records in the existing KV store, with partial indexes for unacknowledged mail and indexed reply lookups.
 
 Since 0.12.48, completion subscriptions on executable messages always deliver to the passive inbox; `--notify-delivery queue` is rejected before acceptance. Still-pending legacy subscriptions also deliver to inbox, never waking or queuing the caller. Already-enqueued input is preserved. Parents actively inspect inbox/status/transcript at checkpoints. Passive mail rejects completion subscriptions because there is no corresponding receiving turn.
 
@@ -1118,11 +1118,7 @@ right after it recent conversations elsewhere; each part scrolls on its own. The
 fixed footer keeps **Manage devices** (local mode: **All workspaces**) beside
 **Thread map** as the lists scroll. There is no Chat button
 in the drawer: Terminal and Files in the top bar toggle back to the conversation.
-The desktop sidebar lists the same way, with the thread map on its rail. The tab bar and **This workspace**
-list the conversations started in the current workspace, each with all its agent
-threads wherever they work. The sidebar heading names the workspace once, so its rows there carry no subtitle; a row names a workspace only when its thread works elsewhere. With no shortcuts, the Shortcuts section is one line: a star and "Starred threads appear here". Row menus are ⋯ everywhere. An agent thread working here for a conversation started
-elsewhere belongs to that workspace; while it is open it shows inside its
-conversation. Shortcuts keep the account's own order:
+The desktop sidebar lists the same way, with the thread map on its rail. **This workspace** lists a conversation wherever its root or any of its agent threads works. Expand the root to see all visible members, including closed ones. A thread working elsewhere shows its workspace label. The same conversation takes only one open tab across workspaces. A workspace share lists only the threads available to that reader. With no shortcuts, the Shortcuts section is one line with a star and "Starred threads appear here". Row menus are ⋯ everywhere. Shortcuts keep the account's own order:
 drag one with the mouse, long-press and drag on touch, or press Alt+↑/↓ on a
 focused shortcut. The order is saved with the account (relay
 `PUT /relay/account/workbench/shortcuts`, `favoriteOrder` in the workbench
@@ -1133,8 +1129,14 @@ last.
 On the desktop the tabs are the conversations the reader opened, like an
 editor's files: opening one adds its tab after the active one; ✕ (or a middle
 click) closes it, and closing the open one moves to its neighbour (or home when
-it was the last). They are kept in this browser (`pockymoe.open-tabs.v1`, up to
-40) and can be dragged into another order. Deleting a conversation closes its
+it was the last). They are kept in this browser (`pockymoe.open-tabs.v2`),
+however many there are, and can be dragged into another order. Every window of
+the browser shows the same tabs: a change is made to what the windows last
+saved, and a change that a save in the same instant overwrote is made again
+(`apps/supervisor-web/src/lib/openTabs.ts`). The list of earlier versions
+(`pockymoe.open-tabs.v1`) is read, never written: its tabs are taken over once,
+and one closed since does not come back. [Folders](#tab-folders) keep tabs
+together. Deleting a conversation closes its
 tab, with its agent threads, everywhere on the page at once; deleting the open
 one moves on as closing its tab does (to the workspace's list when it was the
 last), and deleting an agent thread from inside its conversation returns to the
@@ -1165,6 +1167,30 @@ on its edge (200–420px, Arrow keys on the focused edge, double-click resets;
 `pockymoe.sidebar-width`). Its lists scroll against the very edge, rows are
 compact, and each row's menu is a vertical ⋯ shown when the row is pointed at
 (always shown without hover). Phones keep the tabs of the current workspace.
+
+#### Tab folders
+
+A folder holds open conversations of any device and takes one place in the
+strip: its name, how many it holds and one status mark for all of them (waiting,
+then running, failed, unread). Clicking, right-clicking or the menu key opens
+its menu: the conversations, each opened with a click and closed with ✕, a middle
+click or Delete, with its agent threads folded under it (→ and ←), then **Rename
+folder** and **Ungroup folder**. The open conversation's tab and its file tabs
+stand beside the folder while it is open and go back when another opens.
+
+A tab's menu has **Add to folder** (the folders, and **New folder**), for a
+conversation in one **Move to another folder** and **Remove from folder**.
+Ungrouping closes and deletes nothing, and a folder whose last tab was closed
+stays. Folders are one level deep and are dragged like tabs; a tab is filed from
+its menu, not by dragging. A conversation is filed by its device and root
+thread, so a new title or agent thread does not move it. One opened from a
+conversation in a folder gets its tab beside the folder. **Close other tabs** and
+**Close tabs to the right** act on the tabs kept together (one folder's, or those
+in none), and closing the open conversation moves to its neighbour there first.
+
+On a phone the folders are sections of **Open threads** in the thread sheet, the
+open conversation's unfolded; each section's ⋯ renames or ungroups it, and a
+row's ⋯ files its conversation.
 
 This workspace's conversations keep an order of their own, the same in the
 sidebar's **This workspace**, the phone's tab bar and its thread sheet: a mouse drags

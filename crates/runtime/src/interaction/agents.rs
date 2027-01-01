@@ -679,7 +679,7 @@ impl Supervisor {
                     } else if blocked {
                         "A delegate is blocked: answer its question (`questions` has its text and `answerCommand`) or resolve its approval, then wait again."
                     } else if done {
-                        "Read each settled thread's closingMessage; check artifacts before acting on them. Close delegates you no longer need with `pockymoe thread close NAME`."
+                        "Read results for earlier tasks and each settled thread's lastTurn.closingMessage; check artifacts before acting on them. Close delegates you no longer need with `pockymoe thread close NAME`."
                     } else {
                         "Still running. Wait again, or continue other work and check `pockymoe thread tree`."
                     },
@@ -742,7 +742,9 @@ impl Supervisor {
             state["role"] = json!(row.3);
             state["worktreePath"] = json!(row.4);
             state["updatedAt"] = json!(row.6);
-            state["unreadMessages"] = json!(self.inbox_unread_count(&id)?);
+            let (unread, unacknowledged) = self.inbox_counts(&id)?;
+            state["unreadMessages"] = json!(unread);
+            state["unacknowledgedMessages"] = json!(unacknowledged);
             state["currentTask"] = self.current_task(root, &id)?;
             threads.push(state);
         }

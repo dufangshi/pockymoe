@@ -35,6 +35,7 @@ pub fn store_inbound(conn: &Connection, mail: InboundMail<'_>) -> Result<()> {
         mail.text,
         mail.created_at,
         inbox::Envelope {
+            turn_id: None,
             subject: mail.subject,
             kind: mail.kind,
             in_reply_to: mail.in_reply_to,

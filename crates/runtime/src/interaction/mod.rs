@@ -750,6 +750,7 @@ impl Supervisor {
             }
             if delivery == "inbox" {
                 let envelope = inbox::Envelope {
+                    turn_id: None,
                     subject: derived_subject.as_deref(),
                     kind,
                     in_reply_to: input.in_reply_to.as_deref(),
@@ -917,7 +918,8 @@ impl Supervisor {
                 |r| r.get(0),
             )?)
         })?;
-        let mut status = json!({"threadId":id,"name":thread.agent_name,"role":thread.agent_role,"parentThreadId":thread.parent_thread_id,"rootThreadId":thread.root_thread_id,"createdByThreadId":thread.created_by_thread_id,"worktreePath":thread.worktree_path,"closedAt":thread.closed_at,"title":thread.title,"workspaceId":thread.workspace_id,"provider":thread.provider,"agentId":thread.agent_id,"model":thread.model,"reasoningEffort":thread.reasoning_effort,"status":thread.status,"activeTurnId":thread.active_turn_id,"updatedAt":thread.updated_at,"lastError":thread.last_error,"waitingForInput":!pending.is_empty(),"queuedCount":queued,"unreadMessageCount":self.inbox_unread_count(id)?});
+        let (unread, unacknowledged) = self.inbox_counts(id)?;
+        let mut status = json!({"threadId":id,"name":thread.agent_name,"role":thread.agent_role,"parentThreadId":thread.parent_thread_id,"rootThreadId":thread.root_thread_id,"createdByThreadId":thread.created_by_thread_id,"worktreePath":thread.worktree_path,"closedAt":thread.closed_at,"title":thread.title,"workspaceId":thread.workspace_id,"provider":thread.provider,"agentId":thread.agent_id,"model":thread.model,"reasoningEffort":thread.reasoning_effort,"status":thread.status,"activeTurnId":thread.active_turn_id,"updatedAt":thread.updated_at,"lastError":thread.last_error,"waitingForInput":!pending.is_empty(),"queuedCount":queued,"unreadMessageCount":unread,"unacknowledgedMessageCount":unacknowledged});
         // The coordination view `thread wait` reports: `state` adds stalled and
         // blocked to `status`, `outcome` says how the last turn ended.
         if let Ok(member) = self.member_state(id).await {
@@ -1122,6 +1124,7 @@ pub(crate) fn finish_notification(
                     &text,
                     now,
                     inbox::Envelope {
+                        turn_id: Some(turn),
                         subject: Some(&subject),
                         kind: "result",
                         in_reply_to: None,

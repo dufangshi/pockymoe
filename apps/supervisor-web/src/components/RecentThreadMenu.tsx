@@ -3,9 +3,9 @@ import { narrationQuery } from '../lib/transcriptPreferences';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, ExternalLink, MoreHorizontal, Pencil, Share2, Star, Trash2, TriangleAlert, X } from 'lucide-react';
+import { Check, ChevronRight, Copy, ExternalLink, Folder, FolderInput, FolderOutput, FolderPlus, MoreHorizontal, Pencil, Share2, Star, Trash2, TriangleAlert, X } from 'lucide-react';
 import type { ThreadDetailDto, ThreadGlanceDto } from '@pockymoe/shared';
-import { copyText, StatusMark, ThreadGlanceDetails, navigationStatusLabel, useMenuKeyboard, type ThreadMenuContext, type ThreadRowActions, type WorkbenchThread } from '@pockymoe/thread-ui';
+import { copyText, StatusMark, ThreadGlanceDetails, navigationStatusLabel, useMenuKeyboard, type TabFolderActions, type ThreadMenuContext, type ThreadRowActions, type WorkbenchThread } from '@pockymoe/thread-ui';
 import { fetchRelayAccess, isInvisibleThreadError, relayModeActive, request } from '../lib/api';
 import { RenameDialog } from './RenameDialog';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -26,6 +26,26 @@ function MenuGlance({ thread }: { thread: WorkbenchThread }) {
     <div className="thread-glance-line"><StatusMark status={thread.status} label="" /><span>{[navigationStatusLabel(thread.status), thread.subtitle].filter(Boolean).join(' · ')}</span></div>
     {glance ? <ThreadGlanceDetails glance={glance} /> : null}
   </div>;
+}
+
+/** An open conversation's folder: into one, into another, or out. The folders open
+    in place, under the item; with none yet, the item makes the first. */
+function FolderItems({ folders, onDone }: { folders: TabFolderActions; onDone: () => void }) {
+  const [open, setOpen] = useState(false);
+  const run = (action: () => void) => () => { onDone(); action(); };
+  const create = <button role="menuitem" onClick={run(folders.create)}><FolderPlus data-icon="new-folder" size={15} />{translate("workbench.newTabFolder")}</button>;
+  return <>
+    {folders.list.length === 0 ? create : <>
+      <button role="menuitem" aria-expanded={open} onClick={() => setOpen(!open)}><FolderInput data-icon="move-to-folder" size={15} />
+        {translate(folders.current ? "workbench.moveTabToFolder" : "workbench.addTabToFolder")}<ChevronRight className="recent-thread-menu-expand" aria-hidden="true" size={13} /></button>
+      {open && <div role="group" className="recent-thread-menu-folders" aria-label={translate("workbench.addTabToFolder")}>
+        {folders.list.map(folder => <button key={folder.key} role="menuitemradio" aria-checked={folder.key === folders.current} disabled={folder.key === folders.current} title={folder.name}
+          onClick={run(() => folders.moveTo(folder.key))}>{folder.key === folders.current ? <Check size={15} /> : <Folder data-icon="folder" size={15} />}<span>{folder.name}</span></button>)}
+        {create}
+      </div>}
+    </>}
+    {folders.moveOut && <button role="menuitem" onClick={run(folders.moveOut)}><FolderOutput data-icon="remove-from-folder" size={15} />{translate("workbench.removeTabFromFolder")}</button>}
+  </>;
 }
 
 /** A thread's menu. With `context` it opens where the thread was right-clicked
@@ -160,6 +180,11 @@ export function RecentThreadMenu({ thread, onFavorite, onRenamed, onRemoved, onN
       {detail?.thread.providerSessionId && (detail.thread.agentId === 'codex' || detail.thread.provider === 'codex') && copyItem('codex', translate("workbench.copyCodexDeeplink"), `codex://threads/${encodeURIComponent(detail.thread.providerSessionId)}`)}
       {shareTarget && <button role="menuitem" onClick={() => { setNotice(''); setPosition(null); setSharing(true); }}><Share2 data-icon="share" size={15} />{translate("sharing.shareThread")}</button>}
       {owner && <button role="menuitem" onClick={() => { setTitle(detail?.thread.title ?? thread.title); setNotice(''); setPosition(null); setRenaming(true); }}><Pencil data-icon="rename" size={15} />{translate("workbench.renameThread")}</button>}
+      {/* An open conversation, on a tab or in a phone's list: which folder holds it. */}
+      {(context?.tab?.folders ?? row?.folders) && <>
+        <div role="separator" className="recent-thread-menu-separator" />
+        <FolderItems folders={(context?.tab?.folders ?? row?.folders)!} onDone={() => setPosition(null)} />
+      </>}
       {/* From an editor tab: close it or its neighbours, kept apart from Delete. */}
       {context?.tab && <>
         <div role="separator" className="recent-thread-menu-separator" />

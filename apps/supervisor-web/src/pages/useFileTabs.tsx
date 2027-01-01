@@ -4,7 +4,8 @@ import { relativeWorkspacePath, type ThreadGraphWorkspacePanelProps, type Workbe
 import { translate } from '@pockymoe/thread-ui/i18n';
 import { ThreadFiles } from '../components/ThreadFiles';
 import { threadIdFromPath } from '../lib/relayRoutes';
-import { fileTabHref, type OpenFileTab, type useWorkbenchNavigation } from './useWorkbenchNavigation';
+import type { OpenFileTab } from '../lib/openTabs';
+import { fileTabHref, type useWorkbenchNavigation } from './useWorkbenchNavigation';
 
 /** Tabs kept as they were (scroll, view) while another is read; ones with unsaved edits always are. */
 const KEPT_FILES = 5;

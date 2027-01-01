@@ -94,6 +94,7 @@ fn key(thread: &str, id: &str) -> String {
     format!("{}{id}", prefix(thread))
 }
 pub(crate) struct Envelope<'a> {
+    pub turn_id: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub kind: &'a str,
     pub in_reply_to: Option<&'a str>,
@@ -139,7 +140,7 @@ pub(crate) fn store(
             .optional()?,
         _ => None,
     };
-    conn.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", params![key(thread,id),json!({"id":id,"threadId":thread,"fromThreadId":from,"text":text,"createdAt":now,"acknowledgedAt":null,"readAt":null,"remindAfter":remind_after.to_rfc3339(),"remindedAt":null,"subject":envelope.subject,"kind":envelope.kind,"inReplyTo":envelope.in_reply_to,"topicKey":envelope.topic_key,"supersededBy":superseded_by}).to_string()])?;
+    conn.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", params![key(thread,id),json!({"id":id,"threadId":thread,"fromThreadId":from,"text":text,"createdAt":now,"acknowledgedAt":null,"readAt":null,"remindAfter":remind_after.to_rfc3339(),"remindedAt":null,"turnId":envelope.turn_id,"subject":envelope.subject,"kind":envelope.kind,"inReplyTo":envelope.in_reply_to,"topicKey":envelope.topic_key,"supersededBy":superseded_by}).to_string()])?;
     Ok(())
 }
 /// Mail a built-in plugin sent on its own behalf (`fromPlugin`).
@@ -644,7 +645,20 @@ impl Supervisor {
     }
 
     pub fn inbox_unread_count(&self, thread: &str) -> Result<i64> {
-        self.db.with(|c| Ok(c.query_row("SELECT count(*) FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.acknowledgedAt') IS NULL AND json_extract(value,'$.supersededBy') IS NULL",params![format!("{}*",prefix(thread))],|r|r.get(0))?))
+        Ok(self.inbox_counts(thread)?.0)
+    }
+
+    /// Unread mail and all outstanding mail (including read but not acknowledged).
+    pub(super) fn inbox_counts(&self, thread: &str) -> Result<(i64, i64)> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FILTER (WHERE json_extract(value,'$.readAt') IS NULL), count(*)
+             FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.acknowledgedAt') IS NULL
+             AND json_extract(value,'$.supersededBy') IS NULL",
+                [format!("{}*", prefix(thread))],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
     }
     pub fn inbox_list(&self, thread: &str, query: &Value) -> Result<Value> {
         self.get_thread(thread)?;
@@ -823,6 +837,7 @@ mod mailbox_tests {
         let (_dir, db) = database();
         db.with(|conn| {
             let result = |kind| Envelope {
+                turn_id: None,
                 subject: Some("done"),
                 kind,
                 in_reply_to: None,

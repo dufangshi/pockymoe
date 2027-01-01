@@ -36,7 +36,7 @@ describe('account thread navigation', () => {
     expect(result.current.workspaceThreads.map(thread => thread.key)).toEqual(['laptop:root', 'laptop:worker']);
     expect(result.current.workspaceThreads[0]?.subtitle).toBe('App');
     rerender({ workspace: { id: 'docs', label: 'Docs' } as WorkspaceDto });
-    expect(result.current.workspaceThreads.map(thread => thread.key)).toEqual(['laptop:other']);
+    expect(result.current.workspaceThreads.map(thread => thread.key)).toEqual(['laptop:other', 'laptop:root', 'laptop:worker']);
     expect(result.current.currentKey).toBe('laptop:');
     unmount();
   });
@@ -269,7 +269,7 @@ describe('account thread navigation', () => {
     expect(result.current.workspaceThreads.map(t => t.key)).toEqual(['wsl:first', 'wsl:second']);
     unmount();
   });
-  it('keeps another workspace\'s thread family out of the tabs, even when one of its agent threads works here', async () => {
+  it('lists the whole visible family in every workspace where a member works', async () => {
     vi.mocked(request).mockResolvedValue({ threads: [], notifications: [] });
     const detail = { thread: { id: 'here', workspaceId: 'elagente', title: 'Here', status: 'idle', createdAt: '2026-10-01' }, workspace: { label: 'ElAgente' } } as ThreadDetailDto;
     const slack = { id: 'slack', workspaceId: 'slack', title: 'slack', status: 'idle', createdAt: '2026-10-02' } as ThreadDto;
@@ -280,16 +280,74 @@ describe('account thread navigation', () => {
       { ...slack, id: 'here-elsewhere', parentThreadId: 'here', rootThreadId: 'here', createdAt: '2026-10-05' } as ThreadDto];
     const { result, unmount } = renderHook(() => useWorkbenchNavigation(detail, threads, 'wsl'));
     await waitFor(() => expect(result.current.navigationReady).toBe(true));
-    // slack-worker works here but belongs to slack's conversation.
-    expect(result.current.workspaceThreads.map(t => t.key)).toEqual(['wsl:here', 'wsl:here-elsewhere']);
+    // The worker is discoverable even before anyone has opened it.
+    const expected = ['wsl:here', 'wsl:slack', 'wsl:slack-worker', 'wsl:slack-helper', 'wsl:here-elsewhere'];
+    expect(result.current.workspaceThreads.map(t => t.key)).toEqual(expected);
+    expect(result.current.openTabs.map(t => t.key)).not.toContain('wsl:slack');
     unmount();
-    // Open, it shows inside its conversation.
+    // Open, its whole conversation shows, so the agent count stays the same.
     const open = { ...detail, thread: threads[2]! } as ThreadDetailDto;
     const opened = renderHook(() => useWorkbenchNavigation(open, threads, 'wsl'));
     await waitFor(() => expect(opened.result.current.navigationReady).toBe(true));
-    expect(opened.result.current.workspaceThreads.map(t => t.key)).toEqual(['wsl:here', 'wsl:slack', 'wsl:slack-worker', 'wsl:here-elsewhere']);
+    expect(opened.result.current.workspaceThreads.map(t => t.key)).toEqual(expected);
     expect(opened.result.current.workspaceThreads[2]!.rootKey).toBe('wsl:slack');
     opened.unmount();
+  });
+  it('counts every agent thread of a conversation while one of them, closed and working in another workspace, is open', async () => {
+    vi.mocked(request).mockImplementation(async url => {
+      if (url === 'relay/account/workbench') return { threads: [], notifications: [] };
+      if (String(url).endsWith('/api/workspaces')) return [];
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    const root = { id: 'root', workspaceId: 'main', title: 'Root', status: 'idle', createdAt: '2026-12-01' } as ThreadDto;
+    const agents = Array.from({ length: 23 }, (_, index) => ({
+      ...root, id: `agent-${index}`, title: `Agent ${index}`, workspaceId: `worktree-${index}`,
+      parentThreadId: index === 22 ? 'agent-0' : 'root', rootThreadId: 'root',
+      ...(index < 13 ? { closedAt: '2026-12-02T00:00:00Z' } : {}),
+    } as ThreadDto));
+    const neighbour = { ...root, id: 'neighbour', workspaceId: 'worktree-3' } as ThreadDto;
+    const stranger = { ...neighbour, id: 'stranger', workspaceId: 'main', parentThreadId: 'neighbour-elsewhere', rootThreadId: 'neighbour-elsewhere' } as ThreadDto;
+    const list = [root, ...agents, neighbour, stranger];
+    const detailOf = (thread: ThreadDto) => ({ thread, workspace: { id: thread.workspaceId, label: thread.workspaceId } }) as ThreadDetailDto;
+    const { result, rerender, unmount } = renderHook(({ detail, route }) => useWorkbenchNavigation(detail, list, 'count-device', route), {
+      initialProps: { detail: detailOf(root) as ThreadDetailDto | null, route: 'root' },
+    });
+    const counts = () => [result.current.workspaceThreads, result.current.openTabs].map(rows => {
+      const children = rows.filter(row => row.rootKey === 'count-device:root');
+      return [children.length, children.filter(row => row.closedAt).length];
+    });
+    const whole = [[23, 13], [23, 13]];
+    await waitFor(() => expect(counts()).toEqual(whole));
+    // The switch first renders with no detail, then with the closed thread's own.
+    rerender({ detail: null, route: 'agent-3' });
+    expect(counts()).toEqual(whole);
+    rerender({ detail: detailOf(agents[3]!), route: 'agent-3' });
+    expect(counts()).toEqual(whole);
+    expect(result.current.workspaceThreads.map(row => row.key)).toContain('count-device:neighbour');
+    expect(result.current.workspaceThreads.map(row => row.key)).not.toContain('count-device:stranger');
+    rerender({ detail: detailOf(root), route: 'root' });
+    expect(counts()).toEqual(whole);
+    unmount();
+    // Opened from its address, on a fresh page.
+    const direct = renderHook(() => useWorkbenchNavigation(detailOf(agents[3]!), list, 'count-device', 'agent-3'));
+    expect(direct.result.current.workspaceThreads.filter(row => row.rootKey === 'count-device:root')).toHaveLength(23);
+    expect(direct.result.current.openTabs.filter(row => row.rootKey === 'count-device:root')).toHaveLength(23);
+    direct.unmount();
+  });
+  it('reads the whole family when the page\'s own list holds only the opened agent thread', async () => {
+    const root = { id: 'root', workspaceId: 'main', title: 'Root', status: 'idle', createdAt: '2026-12-01' } as ThreadDto;
+    const agents = Array.from({ length: 23 }, (_, index) => ({ ...root, id: `agent-${index}`, parentThreadId: 'root', rootThreadId: 'root', closedAt: '2026-12-02T00:00:00Z' } as ThreadDto));
+    vi.mocked(request).mockImplementation(async url => {
+      if (url === 'relay/account/workbench') return { threads: [{ deviceId: 'partial-device', threadId: 'agent-3', title: 'Agent', workspaceLabel: 'Main', favorite: false }], notifications: [] };
+      if (url === 'relay/devices/partial-device/api/threads/root/group') return [root, ...agents];
+      if (String(url).endsWith('/api/workspaces')) return [];
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    // After a reload the opened thread's detail arrives before the device's list.
+    const detail = { thread: agents[3]!, workspace: { id: 'main', label: 'Main' } } as ThreadDetailDto;
+    const { result, unmount } = renderHook(() => useWorkbenchNavigation(detail, [agents[3]!], 'partial-device', 'agent-3', { sharesDeviceThreads: true }));
+    await waitFor(() => expect(result.current.openTabs.filter(row => row.rootKey === 'partial-device:root')).toHaveLength(23));
+    unmount();
   });
   it('labels each tab with its own workspace, read from the device when nothing else names it', async () => {
     const calls: string[] = [];
@@ -572,7 +630,7 @@ it('uses the shell index for owned sidebar threads without another device read',
   const thread = { id: 'indexed-thread', workspaceId: 'app', title: 'Live indexed thread', status: 'running', deviceId: 'indexed-device', key: 'indexed-device:indexed-thread' } as DesktopIndex['threads'][number];
   let index = { devices: [{ id: 'indexed-device', connected: true }], threads: [thread], syncedDeviceIds: ['indexed-device'] } as unknown as DesktopIndex;
   let notify = () => {};
-  const focusDevices = vi.fn((_ids: Iterable<string>) => () => {});
+  const focusDevices = vi.fn<DesktopIndexStore["focusDevices"]>(() => () => {});
   const store = { getSnapshot: () => index, subscribe: (listener: () => void) => { notify = listener; return () => {}; }, focusDevices } as unknown as DesktopIndexStore;
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async url => {
@@ -590,20 +648,20 @@ it('uses the shell index for owned sidebar threads without another device read',
 });
 
 describe('open tabs of deleted threads', () => {
-  const OPEN_TABS = 'pockymoe.open-tabs.v1';
+  const OPEN_TABS = 'pockymoe.open-tabs.v2';
   const thread = (id: string, extra: Partial<ThreadDto> = {}) => ({ id, workspaceId: 'research', title: id, status: 'idle', createdAt: `2026-10-0${id.length}`, ...extra }) as ThreadDto;
   const tab = (device: string, id: string) => ({ key: `${device}:${id}`, title: id, subtitle: 'Research', href: `/devices/${device}/threads/${id}` });
-  const stored = () => (JSON.parse(localStorage.getItem(OPEN_TABS) ?? '[]') as { key: string }[]).map(entry => entry.key);
+  const stored = () => (JSON.parse(localStorage.getItem(OPEN_TABS) ?? '{"items":[]}').items as { key: string }[]).map(entry => entry.key);
   const answer = (summary: (url: string) => unknown) => vi.mocked(request).mockImplementation(async url => {
     if (url === 'relay/account/workbench') return { threads: [], notifications: [] };
     return summary(String(url));
   });
 
   it('keeps the devices of open tabs live in the account index, and only those', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'f1'), tab('mac', 'f2'), tab('wsl', 'f3'), tab('local', 'f4')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'f1'), tab('mac', 'f2'), tab('wsl', 'f3'), tab('local', 'f4')] }));
     answer(() => { throw new Error('no device reads'); });
     const release = vi.fn();
-    const focusDevices = vi.fn((_ids: Iterable<string>) => release);
+    const focusDevices = vi.fn<DesktopIndexStore["focusDevices"]>(() => release);
     const index = { devices: [], threads: [], syncedDeviceIds: [] } as unknown as DesktopIndex;
     const store = { getSnapshot: () => index, subscribe: () => () => {}, focusDevices } as unknown as DesktopIndexStore;
     const page = renderHook(() => useWorkbenchNavigation(null, [], 'wsl', 'f1'), {
@@ -631,11 +689,11 @@ describe('open tabs of deleted threads', () => {
 
   it('keeps the files opened from a conversation with its tab, through a rename, and drops them with it', async () => {
     const files = [{ thread: '/devices/wsl/threads/f1', path: 'src/cart.js' }, { broken: true }];
-    localStorage.setItem(OPEN_TABS, JSON.stringify([{ ...tab('wsl', 'fa'), files }, tab('wsl', 'fb')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [{ ...tab('wsl', 'fa'), files }, tab('wsl', 'fb')] }));
     answer(() => { throw new Error('no device reads'); });
     const list = [thread('fa', { title: 'Renamed' }), thread('fb')];
     const page = renderHook(() => useWorkbenchNavigation(null, list, 'wsl', 'fa'));
-    const saved = () => (JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; title: string; files?: unknown }[]);
+    const saved = () => (JSON.parse(localStorage.getItem(OPEN_TABS)!).items as { key: string; title: string; files?: unknown }[]);
     await waitFor(() => expect(saved()[0]).toMatchObject({ title: 'Renamed', files: [files[0]] }));
     act(() => page.result.current.updateOpenFiles(open => [...open, { thread: '/devices/wsl/threads/fa', path: 'docs/a b.md' }]));
     expect(page.result.current.openTabs[0]!.files).toEqual([
@@ -650,7 +708,7 @@ describe('open tabs of deleted threads', () => {
   });
 
   it('removes the tab in every navigation on the page and never adds it back while a stale list names it', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'a2'), tab('wsl', 'b2')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'a2'), tab('wsl', 'b2')] }));
     answer(() => { throw new Error('no device reads'); });
     const list = [thread('a2'), thread('b2'), thread('b2-agent', { parentThreadId: 'b2', rootThreadId: 'b2' })];
     const page = renderHook(() => useWorkbenchNavigation(null, list, 'wsl', 'b2'));
@@ -666,7 +724,7 @@ describe('open tabs of deleted threads', () => {
   });
 
   it('says where deleting the open thread leads, as closing its tab does', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'a3'), tab('wsl', 'b3'), tab('wsl', 'c3')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'a3'), tab('wsl', 'b3'), tab('wsl', 'c3')] }));
     answer(() => { throw new Error('no device reads'); });
     const list = [thread('a3'), thread('b3'), thread('c3'), thread('b3-agent', { parentThreadId: 'b3', rootThreadId: 'b3' })];
     const { result, rerender, unmount } = renderHook(({ route }) => useWorkbenchNavigation(null, list, 'wsl', route), { initialProps: { route: 'b3' } });
@@ -680,7 +738,7 @@ describe('open tabs of deleted threads', () => {
     expect(result.current.hrefAfterRemoving('wsl:b3-agent')).toBe('/devices/wsl/threads/b3');
     expect(result.current.hrefAfterRemoving('wsl:b3')).toBe('/devices/wsl/threads/c3');
     unmount();
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'a3')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'a3')] }));
     const only = renderHook(() => useWorkbenchNavigation(null, list, 'wsl', 'a3'));
     expect(only.result.current.hrefAfterRemoving('wsl:a3')).toBe('/devices/wsl/threads?workspaceId=research');
     only.unmount();
@@ -689,8 +747,35 @@ describe('open tabs of deleted threads', () => {
     workspace.unmount();
   });
 
+  it('keeps a conversation\'s folder across its agent threads and its title, and goes to its neighbour there when it is deleted', () => {
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'x6'), { folder: 'f', name: 'Work', tabs: [tab('wsl', 'a6'), tab('mac', 'b6')] }, tab('wsl', 'y6')] }));
+    answer(() => { throw new Error('no device reads'); });
+    const list = [thread('x6'), thread('a6', { title: 'Renamed' }), thread('a6-agent', { parentThreadId: 'a6', rootThreadId: 'a6' }), thread('y6'), thread('new6')];
+    const { result, rerender, unmount } = renderHook(({ route }) => useWorkbenchNavigation(null, list, 'wsl', route), { initialProps: { route: 'a6-agent' } });
+    const folders = () => result.current.tabFolders;
+    expect(folders().order).toEqual(['wsl:x6', 'folder:f', 'wsl:y6']);
+    expect(folders().list).toEqual([{ key: 'folder:f', name: 'Work', tabs: ['wsl:a6', 'mac:b6'] }]);
+    expect(result.current.openTabs.map(entry => entry.key)).toEqual(['wsl:x6', 'wsl:a6', 'wsl:a6-agent', 'mac:b6', 'wsl:y6']);
+    expect(result.current.hrefAfterRemoving('wsl:a6')).toBe('/devices/mac/threads/b6');
+    // A conversation opened from there stands beside the folder.
+    rerender({ route: 'new6' });
+    expect(folders().order).toEqual(['wsl:x6', 'folder:f', 'wsl:new6', 'wsl:y6']);
+    act(() => folders().onMove('wsl:new6', 'folder:f'));
+    act(() => folders().onRename('folder:f', 'Research'));
+    act(() => folders().onCreate('Other', 'wsl:y6'));
+    expect(folders().list.map(({ name, tabs }) => ({ name, tabs }))).toEqual([{ name: 'Research', tabs: ['wsl:a6', 'mac:b6', 'wsl:new6'] }, { name: 'Other', tabs: ['wsl:y6'] }]);
+    act(() => result.current.onReorderOpenTabs(['folder:f', 'wsl:x6']));
+    expect(folders().order.slice(0, 2)).toEqual(['folder:f', 'wsl:x6']);
+    // Closing the open one takes it out at once, before the next page opens.
+    act(() => result.current.onCloseTab('wsl:new6'));
+    expect(result.current.openTabs.map(entry => entry.key)).not.toContain('wsl:new6');
+    act(() => folders().onDissolve('folder:f'));
+    expect(result.current.openTabs.map(entry => entry.key)).toEqual(['wsl:a6', 'wsl:a6-agent', 'mac:b6', 'wsl:x6', 'wsl:y6']);
+    unmount();
+  });
+
   it('drops tabs of threads deleted elsewhere once their device confirms, keeping unreachable ones and the open one', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'live4'), tab('wsl', 'gone4'), tab('wsl', 'offline4'), tab('wsl', 'open4'), tab('away', 'unlisted4')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'live4'), tab('wsl', 'gone4'), tab('wsl', 'offline4'), tab('wsl', 'open4'), tab('away', 'unlisted4')] }));
     const reads: string[] = [];
     answer(url => {
       reads.push(url);
@@ -714,7 +799,7 @@ describe('open tabs of deleted threads', () => {
     vi.mocked(relayModeActive).mockReturnValue(false);
     const reference = (threadId: string) => ({ deviceId: null, threadId, title: threadId, workspaceLabel: 'Research', favorite: false, visitedAt: '2026-11-19T00:00:00Z' });
     localStorage.setItem('remote-codex.local-workbench.v1', JSON.stringify({ threads: [reference('live5'), reference('gone5')], notifications: [] }));
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('local', 'live5'), tab('local', 'gone5')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('local', 'live5'), tab('local', 'gone5')] }));
     const reads: string[] = [];
     vi.mocked(request).mockImplementation(async url => {
       if (url === 'api/account/notifications/events') return [];
@@ -732,7 +817,7 @@ describe('open tabs of deleted threads', () => {
   });
 
   it('keeps stored open-tab agent keys while workbench references load ahead of device thread lists, then updates them', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([{ ...tab('wsl', 'ag1'), agent: 'antigravity' }]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [{ ...tab('wsl', 'ag1'), agent: 'antigravity' }] }));
     vi.mocked(request).mockImplementation(async url => {
       if (url === 'relay/account/workbench') {
         return { threads: [{ deviceId: 'wsl', threadId: 'ag1', title: 'ag1', workspaceLabel: 'Research', favorite: false }], notifications: [] };
@@ -744,10 +829,10 @@ describe('open tabs of deleted threads', () => {
     { initialProps: { list: [] as ThreadDto[] } });
     await waitFor(() => expect(result.current.navigationReady).toBe(true));
     expect(result.current.openTabs.find(entry => entry.key === 'wsl:ag1')?.agent).toBe('antigravity');
-    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; agent?: string }[])[0]?.agent).toBe('antigravity');
+    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!).items as { key: string; agent?: string }[])[0]?.agent).toBe('antigravity');
     rerender({ list: [thread('ag1', { provider: 'acp', agentId: 'qwen' })] });
     await waitFor(() => expect(result.current.openTabs.find(entry => entry.key === 'wsl:ag1')?.agent).toBe('qwen'));
-    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; agent?: string }[])[0]?.agent).toBe('qwen');
+    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!).items as { key: string; agent?: string }[])[0]?.agent).toBe('qwen');
     unmount();
   });
 });

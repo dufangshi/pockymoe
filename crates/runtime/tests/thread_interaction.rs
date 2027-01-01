@@ -816,12 +816,16 @@ async fn inbox_is_passive_bounded_durable_and_acknowledged_explicitly() {
         .inbox_read(&b, &json!({"messageId":id,"textOffset":8192}))
         .unwrap();
     assert_eq!(tail["text"].as_str().unwrap().chars().count(), 3808);
-    assert_eq!(state.inbox_unread_count(&b).unwrap(), 1);
+    let status = state.interaction_status(&b).await.unwrap();
+    assert_eq!(status["unreadMessageCount"], 0);
+    assert_eq!(status["unacknowledgedMessageCount"], 1);
     assert!(state.inbox_read(&a, &json!({"messageId":id})).is_err());
     assert!(state
         .inbox_ack(&b, &json!({"messageIds":[id,"missing"]}))
         .is_err());
-    assert_eq!(state.inbox_unread_count(&b).unwrap(), 1);
+    let status = state.interaction_status(&b).await.unwrap();
+    assert_eq!(status["unreadMessageCount"], 0);
+    assert_eq!(status["unacknowledgedMessageCount"], 1);
     let db = rusqlite::Connection::open(&state.config.database_url).unwrap();
     assert_eq!(
         db.query_row(
@@ -985,6 +989,37 @@ async fn pre_policy_retry_receipts_keep_the_original_fingerprint_and_route() {
         .unwrap_err()
         .to_string()
         .contains("conflict: clientRequestId"));
+}
+
+#[tokio::test]
+async fn wait_keeps_earlier_completion_reports_from_the_same_delegate() {
+    let (_dir, state) = setup();
+    let a = thread(&state, Provider::Codex).await;
+    let b = thread(&state, Provider::Acp).await;
+    state.start_interaction_worker();
+    for (n, task) in ["first", "second"].into_iter().enumerate() {
+        let mut input = send(&a, task, true, task);
+        input.delivery = "queue".into();
+        input.notify_delivery = "inbox".into();
+        state.send_to_thread(&b, input).unwrap();
+        until(|| state.inbox_unread_count(&a).unwrap() == n as i64 + 1).await;
+    }
+    let wait = state
+        .wait_threads_for(Some(&a), &[b], false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    let last = &wait["threads"][0]["lastTurn"]["turnId"];
+    let results = wait["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let earlier = results.iter().find(|r| r["turnId"] != *last).unwrap();
+    assert!(earlier["text"]
+        .as_str()
+        .unwrap()
+        .contains(earlier["turnId"].as_str().unwrap()));
+    assert!(results
+        .iter()
+        .any(|r| r["turnId"] == *last && r["sameAsClosingMessage"] == true));
+    assert_eq!(state.inbox_unread_count(&a).unwrap(), 0);
 }
 
 #[tokio::test]
@@ -1327,7 +1362,7 @@ async fn inbox_reminder_read_ack_and_wait_cancel_without_losing_history() {
         .unwrap();
     assert_eq!(reminder_queue_count(&state, &b), 0);
     assert_eq!(
-        state.inbox_unread_count(&b).unwrap(),
+        state.interaction_status(&b).await.unwrap()["unacknowledgedMessageCount"],
         2,
         "reading is not handling"
     );

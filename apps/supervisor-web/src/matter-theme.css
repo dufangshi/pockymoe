@@ -178,6 +178,16 @@
 .recent-thread-menu > button[data-copy-state='failed'] { color: var(--theme-danger, #c2410c); }
 .recent-thread-menu > .recent-thread-delete { color: var(--status-danger-fg); }
 .recent-thread-menu > .recent-thread-menu-separator { height: 1px; margin: 4px 6px; background: var(--theme-border); }
+.recent-thread-menu-expand { margin-left: auto; transition: transform 140ms ease; }
+.recent-thread-menu > [aria-expanded='true'] > .recent-thread-menu-expand { transform: rotate(90deg); }
+/* The folders to choose from: a menu of their own, in place. */
+.recent-thread-menu-folders { max-height: 216px; overflow: hidden auto; margin-left: 15px; padding-left: 8px; border-left: 1px solid var(--theme-border); }
+.recent-thread-menu-folders > button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 36px; padding: 8px; border: 0; border-radius: 7px; font-size: 12px; text-align: left; }
+.recent-thread-menu-folders > button > svg { flex: none; }
+.recent-thread-menu-folders > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-thread-menu-folders > button:active:not(:disabled) { background: var(--theme-hover); }
+@media (hover: hover) { .recent-thread-menu-folders > button:hover:not(:disabled) { background: var(--theme-hover); } }
+@media (prefers-reduced-motion: reduce) { .recent-thread-menu-expand { transition: none; } }
 .recent-thread-menu-spacer { flex: none; width: 15px; }
 .recent-thread-menu :focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: -2px; }
 .recent-thread-menu > p { padding: 8px; font-size: 11px; line-height: 1.5; color: var(--theme-fg-muted); }
@@ -190,6 +200,6 @@
 @media (max-width: 639px) {
   .product-page-header.product-page-header { padding-block: 20px 16px; }
   .product-page .product-row { padding: 14px 12px; }
-  .recent-thread-menu > button { min-height: 44px; }
+  .recent-thread-menu > button, .recent-thread-menu-folders > button { min-height: 44px; }
   .recent-thread-actions { width: 32px; height: 36px; }
 }

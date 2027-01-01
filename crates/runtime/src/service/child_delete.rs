@@ -617,8 +617,91 @@ mod tests {
                 .record_step(thread, "turn", &now_rfc3339(), None, usage, 0, 0)
                 .unwrap();
         }
-        s.delete_workspace(&gone.id).unwrap();
+        s.delete_workspace_releasing(&gone.id).await.unwrap();
         assert!(s.context_steps.list(&threads[0]).is_empty());
         assert_eq!(s.context_steps.list(&threads[1]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn removing_a_workspace_keeps_agent_threads_working_elsewhere_findable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let db = Database::open(&config.database_url).unwrap();
+        let s = Arc::new(Supervisor::new(config, db, vec![]));
+        let workspace = |label: &str| {
+            let path = dir.path().join(label);
+            std::fs::create_dir_all(&path).unwrap();
+            s.create_workspace(CreateWorkspaceInput {
+                abs_path: Some(path.to_string_lossy().into()),
+                git_url: None,
+                label: Some(label.into()),
+            })
+            .unwrap()
+        };
+        let (gone, kept) = (workspace("gone"), workspace("kept"));
+        let root = insert_thread(&s, &gone.id, "codex", None, "codex::root", "idle");
+        let local = insert_thread(&s, &gone.id, "codex", Some(&root), "codex::local", "idle");
+        let child = insert_thread(&s, &kept.id, "codex", Some(&root), "codex::child", "idle");
+        let grandchild = insert_thread(&s, &kept.id, "codex", Some(&child), "codex::gc", "idle");
+        s.db.with(|conn| {
+            conn.execute(
+                "UPDATE threads SET root_thread_id=?1,lineage_depth=2 WHERE id=?2",
+                params![root, grandchild],
+            )?;
+            conn.execute(
+                "INSERT INTO agent_tasks(root_thread_id,number,title,status,owner_thread_id,created_at,updated_at)
+                 VALUES(?1,1,'finish','in_progress',?2,'now','now')",
+                params![root, child],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let turns_counted = |id: &str| {
+            s.db.with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM all_turn_accounting WHERE thread_id=?1",
+                    [id],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+        };
+        assert_eq!(turns_counted(&root), 1);
+
+        s.delete_workspace_releasing(&gone.id).await.unwrap();
+
+        // The workspace's own threads are gone, history included; what they
+        // used stays in the statistics, as after deleting one thread.
+        for id in [&root, &local] {
+            assert!(s.get_thread(id).is_err());
+            assert_eq!(row_counts(&s, id), (0, 0, 0));
+            assert_eq!(turns_counted(id), 1);
+        }
+        // The thread working elsewhere is a conversation of its own now, with
+        // its transcript, its own agent thread and its task.
+        let listed = s.list_threads(Some(&kept.id), false).unwrap();
+        assert_eq!(
+            listed.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            [child.as_str()]
+        );
+        assert_eq!(listed[0].root_thread_id, None);
+        assert_eq!(listed[0].descendant_count, Some(1));
+        assert_eq!(row_counts(&s, &child), (1, 1, 1));
+        let below = s.get_thread(&grandchild).unwrap();
+        assert_eq!(below.parent_thread_id.as_deref(), Some(child.as_str()));
+        assert_eq!(below.root_thread_id.as_deref(), Some(child.as_str()));
+        assert_eq!(below.lineage_depth, 1);
+        let task =
+            s.db.with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT title FROM agent_tasks WHERE root_thread_id=?1 AND owner_thread_id=?1",
+                    [&child],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(task, "finish");
+        // Files stay.
+        assert!(dir.path().join("gone").is_dir());
     }
 }

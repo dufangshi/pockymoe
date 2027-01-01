@@ -43,6 +43,7 @@ mod usage_limit;
 use crate::upstreams::thread_sources;
 pub(crate) use usage_limit::is_limit as is_usage_limit_error;
 mod watches;
+mod workspace_delete;
 mod workspace_opens;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1500,30 +1501,6 @@ impl Supervisor {
             Ok(())
         })?;
         self.get_workspace(id)
-    }
-
-    pub fn delete_workspace(&self, id: &str) -> Result<()> {
-        if let Some(host) = self.thread_host.get() {
-            let mut threads = self.list_threads(Some(id), true)?;
-            threads.sort_by_key(|t| std::cmp::Reverse(t.lineage_depth));
-            for thread in threads {
-                host.before_delete(&thread)?;
-            }
-        }
-        let threads = self.db.with(|conn| {
-            let threads = conn
-                .prepare("SELECT id FROM threads WHERE workspace_id=?1")?
-                .query_map(params![id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            conn.execute("DELETE FROM threads WHERE workspace_id=?1", params![id])?;
-            conn.execute("DELETE FROM workspaces WHERE id=?1", params![id])?;
-            Ok(threads)
-        })?;
-        // Diagnostic records go with their threads, as when one is deleted.
-        for thread in threads {
-            self.context_steps.remove(&thread);
-        }
-        Ok(())
     }
 
     pub fn workspace_tree(&self, id: &str, rel: &str) -> Result<Vec<ThreadWorkspaceTreeNodeDto>> {
