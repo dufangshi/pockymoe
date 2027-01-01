@@ -71,6 +71,7 @@ import { useModelPickerSource } from './useModelPickerSource';
 import { composerAgentLabel } from './threadAgentLabel';
 import { ThreadSubagentsControl } from '../components/ThreadSubagentsControl';
 import { PortMappingsControl } from '../components/PortMappingsControl';
+import { announcePortsChanged } from '../lib/portMappingCount';
 import { VsCodeOpenLink } from '../components/VsCodeOpenLink';
 import { startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
@@ -2555,6 +2556,11 @@ export function ThreadDetailPage() {
       // Account allowance is device-wide: any thread's harness report refreshes it.
       if (event.type === 'runtime.subscription.updated') {
         refreshSubscriptionUsage(relayRouteDeviceId, event.payload.provider);
+        return;
+      }
+      // Device-wide too: the Ports count and an open manager read again.
+      if (event.type === 'device.ports.changed') {
+        announcePortsChanged(relayRouteDeviceId);
         return;
       }
       // The list is also the source for the sidebar and open tabs. Refresh it

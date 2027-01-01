@@ -141,7 +141,7 @@ pub(crate) async fn open_panel(
         let _guard = lock_panels().lock().await;
         // The previous run's mapping, on a port the service no longer uses.
         for stale in crate::ports::snapshot(state) {
-            if stale.label == label && stale.port != service.port {
+            if stale.label == label && stale.port != service.port && !stale.persistent {
                 remove_mapping(state, &stale.id);
             }
         }

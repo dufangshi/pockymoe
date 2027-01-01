@@ -937,6 +937,12 @@ fn reset_in(tx: &Connection) -> Result<()> {
             )
             .unwrap_or(true)
         });
+        // Guest links outlive a restart, not the account that answers for them.
+        for mapping in &mut mappings {
+            if let Some(mapping) = mapping.as_object_mut() {
+                mapping.remove("guest");
+            }
+        }
         tx.execute(
             "UPDATE kv SET value=?1 WHERE key='devicePortMappings'",
             [serde_json::to_string(&mappings)?],

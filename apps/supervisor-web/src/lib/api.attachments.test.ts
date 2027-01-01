@@ -55,6 +55,17 @@ it('announces a fresh live connection so mounted failed images can recover', () 
   } finally { window.removeEventListener('pockymoe-images-reconnected', recovered); }
 });
 
+it('passes on the events of threads and the notice that the device ports changed', () => {
+  class Socket extends EventTarget { constructor(_url: string) { super(); } }
+  vi.stubGlobal('WebSocket', Socket);
+  const seen: string[] = [];
+  const socket = connectSupervisorEvents(event => seen.push(event.type));
+  for (const type of ['thread.updated', 'device.ports.changed', 'shell.output']) {
+    socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type, threadId: '', payload: {} }) }));
+  }
+  expect(seen).toEqual(['thread.updated', 'device.ports.changed']);
+});
+
 it('never gives the image fallback credentials for external URLs or non-image APIs', async () => {
   const before = vi.mocked(encryptedBrowserFetch).mock.calls.length;
   for (const src of ['https://external.example/api/threads/t/assets/image?path=a.png', '/relay/devices/d/api/workspaces', 'blob:expired']) {

@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PortMappingsControl, parseLocalPreviewLink } from './PortMappingsControl';
 import { AppShellNavContext, type AppShellNavContextValue } from './AppShellNavContext';
 import { ApiError, fetchRuntimeConfig, request } from '../lib/api';
+import { announcePortsChanged } from '../lib/portMappingCount';
 import { clearDeviceResourceCache } from '../lib/useDeviceResource';
 
 vi.mock('../lib/api', () => ({
@@ -63,14 +64,16 @@ describe('device port mappings', () => {
   it('only shares on explicit submission, separates addresses and revokes without stopping', async () => {
     const mapping = { id: 'a'.repeat(32), port: 4013, label: 'Site', health: 'online', sharing: { canShare: true, mode: 'private' } };
     const guest = `https://p-${'b'.repeat(32)}.example.test/`;
+    let listed: object[] = [mapping];
     vi.mocked(request).mockImplementation(async (url, init) => {
       if (String(url).endsWith('/config')) return { available: true, baseUrl: 'https://example.test/' };
-      if (String(url).endsWith('/check')) return { stopped: true };
+      if (String(url).endsWith('/check')) { listed = []; return { stopped: true }; }
       if (String(url).endsWith('/share')) {
         const { mode } = JSON.parse(String(init?.body));
-        return mode === 'private' ? mapping : { ...mapping, sharing: { canShare: true, mode, url: guest } };
+        listed = [mode === 'private' ? mapping : { ...mapping, sharing: { canShare: true, mode, url: guest } }];
+        return listed[0];
       }
-      return { mappings: [mapping] };
+      return { mappings: listed };
     });
     render(<PortMappingsControl deviceId="sample" embedded />);
     fireEvent.click(await screen.findByRole('button', { name: 'Private' }));
@@ -126,5 +129,130 @@ describe('device port mappings', () => {
     expect(await screen.findByText('Update the device to enable port mappings.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Enable' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Why it is unavailable' })).toBeNull();
+  });
+
+  const site = {
+    id: 'a'.repeat(32), port: 4013, label: 'Site', createdAt: 'now', source: 'cli', health: 'online', forwarding: 'online', active: true,
+    persistent: false, paused: null, sharing: { canShare: true, durable: true, mode: 'private' },
+  };
+  const guest = `https://p-${'b'.repeat(32)}.example.test/`;
+  /** A device that answers each operation with `answers`, and lists what it last answered. */
+  function device(first: object, answers: Record<string, (body: Record<string, unknown>) => object>) {
+    let current = first;
+    const sent: [string, Record<string, unknown>][] = [];
+    vi.mocked(request).mockImplementation(async (url, init) => {
+      const operation = String(url).split('/').pop()!;
+      if (operation === 'config') return { available: true, baseUrl: 'https://example.test/' };
+      if (init?.method !== 'POST') return { mappings: [current] };
+      const body = init.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      sent.push([operation, body]);
+      const result = answers[operation]!(body);
+      if (!('confirmationRequired' in result)) current = result;
+      return result;
+    });
+    return sent;
+  }
+  const grant = (body: Record<string, unknown>) => body.mode === 'private' ? site : {
+    ...site, persistent: body.expiresInSeconds === null,
+    sharing: { ...site.sharing, mode: body.mode, url: guest, expiresAt: body.expiresInSeconds === null ? null : Date.now() + Number(body.expiresInSeconds) * 1000 },
+  };
+  async function choose(label: string, option: string) {
+    fireEvent.click(screen.getByRole('combobox', { name: label }));
+    fireEvent.click(await screen.findByRole('option', { name: option }));
+  }
+
+  it('shares without an end unless one is chosen, says what that keeps, and changes only the date', async () => {
+    const sent = device(site, { grant });
+    render(<PortMappingsControl deviceId="device-1" embedded />);
+    expect(await screen.findByText('Temporary')).toBeVisible();
+    expect(screen.getByText('From the CLI')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Private' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Public' }));
+    expect(screen.getByText(/until you revoke it, and this mapping becomes long-term/)).toBeVisible();
+    expect(sent).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Create guest link' }));
+    expect(await screen.findByRole('link')).toHaveAttribute('href', guest);
+    expect(sent).toEqual([['grant', { mode: 'public', expiresInSeconds: null }]]);
+    expect(screen.getByText('Long-term')).toBeVisible();
+    expect(screen.getAllByText('Guests until revoked')).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Passphrase' }));
+    fireEvent.change(screen.getByLabelText(/at least 8/), { target: { value: 'temporary secret' } });
+    await choose('Lasts', 'Custom…');
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Duration' }), { target: { value: '0' } });
+    expect(screen.getByRole('button', { name: 'Replace guest link' })).toBeDisabled();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Duration' }), { target: { value: '3' } });
+    await choose('Unit', 'days');
+    fireEvent.click(screen.getByRole('button', { name: 'Replace guest link' }));
+    await waitFor(() => expect(sent[1]).toEqual(['grant', { mode: 'password', password: 'temporary secret', expiresInSeconds: 259200 }]));
+    // The passphrase stays when it is left blank.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save access' })).toBeEnabled());
+    await choose('Lasts', '7 days');
+    fireEvent.click(screen.getByRole('button', { name: 'Save access' }));
+    await waitFor(() => expect(sent[2]).toEqual(['grant', { mode: 'password', expiresInSeconds: 604800 }]));
+  });
+
+  it.each([{ durable: undefined, words: /Update the device to choose/ }, { durable: false, words: /Update the Relay to choose/ }])('asks an older end ($durable) only for the eight hours it knows', async ({ durable, words }) => {
+    const older = { ...site, sharing: { canShare: true, mode: 'private', ...(durable === undefined ? {} : { durable }) } };
+    const sent = device(older, { share: () => older });
+    render(<PortMappingsControl deviceId="device-1" embedded />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Private' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Public' }));
+    expect(screen.queryByRole('combobox', { name: 'Lasts' })).toBeNull();
+    expect(screen.getByText(/Valid for 8 hours/)).toBeVisible();
+    expect(screen.getByText(words)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Create guest link' }));
+    await waitFor(() => expect(sent).toEqual([['share', { mode: 'public' }]]));
+  });
+
+  it('keeps a temporary mapping long-term in place', async () => {
+    const sent = device(site, { promote: () => ({ ...site, persistent: true }) });
+    render(<PortMappingsControl deviceId="device-1" embedded />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Keep long-term' }));
+    expect(await screen.findByText('Long-term')).toBeVisible();
+    expect(sent).toEqual([['promote', {}]]);
+    expect(screen.queryByRole('button', { name: 'Keep long-term' })).toBeNull();
+  });
+
+  const paused = {
+    ...site, persistent: true, active: false, health: 'unreachable', forwarding: 'paused', paused: { reason: 'serviceChanged', since: 1 },
+    sharing: { ...site.sharing, mode: 'public', url: guest, expiresAt: null },
+  };
+  it('binds a paused mapping again only after showing the new service and what opens', async () => {
+    const resumed = { ...paused, active: true, health: 'online', forwarding: 'online', paused: null };
+    const sent = device(paused, {
+      rebind: body => body.confirm ? resumed : {
+        confirmationRequired: true, confirm: 'token', service: { port: 4013, unit: null, processes: [{ pid: 42, name: 'node' }] },
+        restores: { sharing: paused.sharing },
+      },
+    });
+    render(<PortMappingsControl deviceId="device-1" embedded />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Paused' }));
+    expect(screen.getByText(/Another service or process took this port/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Bind again' }));
+    let dialog = await screen.findByRole('dialog', { name: 'Bind to the service running now?' });
+    expect(dialog).toHaveTextContent('127.0.0.1:4013 is now served by node (PID 42).');
+    expect(dialog).toHaveTextContent('The existing guest link (Public, until revoked) will open this service at once');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Bind again' })).toBeEnabled());
+    expect(sent).toEqual([['rebind', {}]]);
+    fireEvent.click(screen.getByRole('button', { name: 'Bind again' }));
+    dialog = await screen.findByRole('dialog', { name: 'Bind to the service running now?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Bind again' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Bind again' })).toBeNull());
+    expect(sent.slice(1)).toEqual([['rebind', {}], ['rebind', { confirm: 'token' }]]);
+  });
+
+  it('follows the device while open, and does not show an old state as the present one', async () => {
+    device(site, {});
+    render(<PortMappingsControl deviceId="device-1" embedded />);
+    expect(await screen.findByText('Online')).toBeVisible();
+    vi.mocked(request).mockResolvedValue({ mappings: [paused] });
+    act(() => announcePortsChanged('device-1'));
+    expect(await screen.findByRole('button', { name: 'Bind again' })).toBeVisible();
+    vi.mocked(request).mockRejectedValue(new Error('offline'));
+    act(() => announcePortsChanged('device-1'));
+    expect(await screen.findByText('Unknown')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Bind again' })).toBeNull();
   });
 });

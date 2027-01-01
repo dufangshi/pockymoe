@@ -1378,6 +1378,11 @@ relay's shares and grants alone decide this, as they decide who may use any
 lease the relay forwards. Details:
 [port previews](port-previews.md#who-can-open-a-mapping).
 
+Guest links do not use these leases. A link granted from the Web names the owner
+browser that granted it and ends when that browser is removed, and
+`pockymoe bind --reset` removes every guest link of the device while local mappings
+stay ([guest links](port-previews.md#guest-links)).
+
 ## Web origin
 
 The Web code holds passwords and keys, so the public service serves it from a

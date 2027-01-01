@@ -11,7 +11,32 @@ export interface PortMapping {
   id: string; port: number; label: string; createdAt: string; threadId?: string; embed?: boolean;
   health?: 'online' | 'unreachable' | 'starting' | 'checking';
   checkedAt?: number | null;
-  sharing?: { canShare: boolean; mode: PreviewAccess; url?: string; expiresAt?: number };
+  /** From here on absent before long-term mappings (docs/port-previews.md). */
+  persistent?: boolean;
+  source?: 'cli' | 'web' | 'panel' | null;
+  forwarding?: 'online' | 'paused' | 'unreachable' | 'starting' | 'checking';
+  paused?: { reason: PortPauseReason; since: number } | null;
+  /** It can be used now: reachable, confirmed and read a moment ago. */
+  active?: boolean;
+  managed?: boolean;
+  sharing?: {
+    canShare: boolean; mode: PreviewAccess; url?: string;
+    /** `null`: until it is revoked. */
+    expiresAt?: number | null;
+    /** Links can have any end or none. `false`: the Relay only knows eight hours;
+        absent: the device does. */
+    durable?: boolean;
+  };
+}
+export type PortPauseReason = 'serviceStopped' | 'serviceChanged' | 'identityUnknown' | 'notConfirmed' | 'deviceChanged';
+export interface PortMappingList { mappings: PortMapping[]; activeCount?: number | null }
+
+/** What binding a paused mapping again would do; nothing changed yet. */
+export interface PortRebindProposal {
+  confirmationRequired: true;
+  confirm: string;
+  service: { port: number; unit?: string | null; processes: { pid: number; name?: string | null }[] };
+  restores: { sharing: NonNullable<PortMapping['sharing']> };
 }
 
 /** The first Supervisor that reports `health` and `sharing` on its mappings. */
@@ -38,7 +63,7 @@ export function privatePreviewUrl(base: string | undefined, id: string) {
 }
 
 export function fetchPortMappings(deviceId: string, signal?: AbortSignal) {
-  return request<{ mappings: PortMapping[] }>(`relay/devices/${encodeURIComponent(deviceId)}/api/port-mappings`, signal ? { signal } : {});
+  return request<PortMappingList>(`relay/devices/${encodeURIComponent(deviceId)}/api/port-mappings`, signal ? { signal } : {});
 }
 
 export function loadPortMappings(deviceId: string, signal: AbortSignal) {

@@ -2485,7 +2485,8 @@ function isThreadEventEnvelope(
 ): event is ThreadEventEnvelope {
   return (
     'threadId' in event &&
-    event.type.startsWith('thread.') &&
+    // The device's own notice that its ports changed has an empty thread.
+    (event.type.startsWith('thread.') || event.type === 'device.ports.changed') &&
     typeof event.payload === 'object' &&
     event.payload !== null
   );

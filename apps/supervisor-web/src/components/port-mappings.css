@@ -12,6 +12,14 @@
 .port-entry { padding-block: 12px; border-bottom: 1px solid var(--theme-border); }
 .port-row { display: grid; grid-template-columns: minmax(0, 1fr) 7rem 8rem auto; align-items: center; gap: 6px; }
 .port-title { display: grid; gap: 3px; min-width: 0; }
+.port-details { display: flex; flex-wrap: wrap; column-gap: 6px; min-width: 0; }
+.port-details > span { white-space: nowrap; }
+.port-details > span:not(:last-child)::after { content: '·'; margin-inline-start: 6px; }
+.port-rebind { display: flex; align-items: center; gap: 4px; margin-top: 8px; }
+.port-rebind > .host-secondary-button { min-height: 36px; padding-inline: 12px; border-width: 1px; border-radius: 8px; font-weight: 600; }
+.port-duration { display: flex; flex-wrap: wrap; gap: 8px; }
+.port-duration > .port-select { flex: 1 1 6.5rem; min-height: 40px; }
+.port-duration > input:where([type='number']) { flex: 0 1 5rem; width: 5rem; }
 .port-actions, .port-status { display: flex; align-items: center; }
 .port-actions { grid-column: 4; justify-self: end; }
 .port-tool, .port-manager .copy-button {
@@ -41,19 +49,22 @@
 .port-update > span { flex: 1 1 180px; min-width: 0; }
 .port-update > button { min-height: 36px; margin-inline-start: auto; padding: 0 10px; border-radius: 8px; color: var(--theme-accent-strong); font-weight: 600; white-space: nowrap; }
 .port-update > button:active { background: var(--theme-hover); }
-:root[data-theme-preset='terminal'] :is(.port-update, .port-update > button, .port-editor, .port-tool, .port-manager .copy-button, .port-editor .product-segmented, .port-editor .product-segment) { border-radius: 0; }
+:root[data-theme-preset='terminal'] :is(.port-update, .port-update > button, .port-editor, .port-tool, .port-manager .copy-button, .port-editor .product-segmented, .port-editor .product-segment, .port-rebind > .host-secondary-button) { border-radius: 0; }
 @media (hover: hover) {
   .port-update > button:hover { background: var(--theme-hover); }
   .port-tool:hover:not(:disabled), .port-manager .copy-button:hover { background: var(--theme-hover); }
 }
 @container (max-width: 540px) {
   .port-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+  /* The details get the full width under the name and the status. */
+  .port-title { display: contents; }
+  .port-details { grid-column: 1 / -1; grid-row: 2; }
   .port-status { justify-self: end; }
-  .port-actions { grid-column: 2; grid-row: 2; }
-  .port-access { grid-row: 2; grid-column: 1; }
+  .port-actions { grid-column: 2; grid-row: 3; }
+  .port-access { grid-row: 3; grid-column: 1; }
   .port-tool, .port-manager .copy-button { min-width: 42px; min-height: 42px; }
   .port-editor { padding: 10px; }
-  .port-update > button { min-height: 42px; }
+  .port-update > button, .port-rebind > .host-secondary-button { min-height: 42px; }
 }
 @container (max-width: 320px) {
   .port-create { grid-template-columns: 1fr auto; }

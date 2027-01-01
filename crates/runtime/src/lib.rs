@@ -74,7 +74,11 @@ mod usage;
 mod harness_processes;
 mod native_subagents;
 mod port_listeners;
-pub use port_listeners::listener_identity;
+pub use port_listeners::{
+    listener_identity, listener_processes, ListenerIdentity, ListenerProcess,
+};
+mod port_services;
+pub use port_services::{managed_service, ManagedService};
 mod usage_history;
 
 mod pricing;
