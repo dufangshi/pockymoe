@@ -49,6 +49,24 @@ async function delegationScenario({ binary, threadId, betaWorkspace, workspaceId
     }
     const self = run(['thread', 'status']);
     assert.equal(self.threadId ?? self.id, threadId);
+    // Use the same CLI and Supervisor that supply instructions to the agent.
+    const skill = spawnSync(binary, ['skill'], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(skill.status, 0);
+    assert(skill.stdout.includes('pockymoe thread create --agent codex "TASK"'));
+    assert(skill.stdout.includes('thread list --children'));
+    const models = run(['thread', 'capabilities', '--agent', 'codex', '--view', 'models']);
+    const catalog = run(['model', 'list', '--agent', 'codex']);
+    const choices = catalog.sources.flatMap(s => s.models).flatMap(m => m.selectableBy)
+      .filter(o => o.agent === 'codex').map(o => o.selectionId);
+    assert(choices.includes('ios-e2e-stream'));
+    assert.deepEqual(new Set(choices), new Set(models.filter(m => !m.hidden).map(m => m.model)));
+    const helper = run(['thread', 'create', '--agent', 'codex', 'Check a citation']);
+    const entry = run(['thread', 'list', '--children']).threads.find(t => t.threadId === helper.threadId);
+    assert(entry?.title, 'an unnamed Codex child needs a title');
+    assert(!run(['thread', 'wait', helper.threadId, '--timeout', '15']).timedOut);
+    run(['thread', 'close', helper.threadId]);
+    assert(!run(['thread', 'list', '--children']).threads.some(t => t.threadId === helper.threadId));
+    assert(run(['thread', 'list', '--children', '--all']).threads.some(t => t.threadId === helper.threadId));
     // Exercise the management grant with a synthetic key and no model calls.
     const secret = (await import('node:crypto')).randomBytes(20).toString('hex');
     const createGateway = ['model', 'create', '--name', 'Paper', '--protocol', 'openai_chat', '--base-url', 'https://example.invalid/v1', '--model', 'fixture', '--api-key-stdin'];

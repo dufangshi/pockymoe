@@ -83,6 +83,18 @@ impl Device {
             .await;
         assert_eq!(sent["delivery"], "queued", "{sent}");
     }
+    /// Slots threads below `root` hold, on every device.
+    fn slots(&self, root: &str) -> i64 {
+        let local = self.state().list_threads(None, true).unwrap();
+        let local = local
+            .iter()
+            .filter(|t| t.root_thread_id.as_deref() == Some(root));
+        let remote = self.state().remote_members().unwrap();
+        let remote = remote
+            .iter()
+            .filter(|m| m.open && m.root_here.as_deref() == Some(root));
+        local.count() as i64 + remote.map(|m| m.slots).sum::<i64>()
+    }
     fn mail(&self, thread: &str) -> Vec<Value> {
         self.state()
             .inbox_list(thread, &json!({"all":true}))
@@ -862,4 +874,136 @@ async fn a_repeated_request_finds_the_same_thread_and_a_batch_is_checked_first()
     // Nothing was left behind by any of them.
     let tree = a.ok(&lead, json!({"operation":"tree"})).await;
     assert_eq!(names(&tree), ["-", "worker"], "{tree}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_on_another_device_makes_delegates_once() {
+    let (a, b) = (device("Desk").await, device("Server").await);
+    let lead = thread(a.state(), &a.f.open).await;
+    a.delegate(&lead, &b, "taken").await;
+    let request = json!({"operation":"createBatch","deviceId":b.id,"workspaceId":b.f.open,
+        "provider":"codex","model":"default","approvalMode":"guarded","clientRequestId":"team",
+        "members":[{"name":"one","task":"Say hi"},{"name":"taken","task":"Say hi"},{"task":"Say hi"}]});
+    let receipt = a.ok(&lead, request.clone()).await;
+    assert_eq!(
+        (
+            receipt["complete"].as_bool(),
+            receipt["createdCount"].as_i64()
+        ),
+        (Some(true), Some(2)),
+        "{receipt}"
+    );
+    assert_eq!(receipt["failed"][0]["index"], 2, "{receipt}");
+    assert_eq!(receipt["deviceId"], b.id.as_str());
+    // Each member is a delegate with a parent, a name and its task.
+    let tree = a.ok(&lead, json!({"operation":"tree"})).await;
+    let mut listed = names(&tree);
+    listed.sort();
+    assert_eq!(listed, ["-", "agent-1", "one", "taken"], "{tree}");
+    assert_eq!(a.slots(&lead), 3, "the failed one's slot is free");
+    let mut ids = vec![];
+    for name in ["one", "agent-1"] {
+        let found = a
+            .ok(&lead, json!({"operation":"resolve","name":name}))
+            .await;
+        let id = found["threadId"].as_str().unwrap().to_owned();
+        assert!(b
+            .state()
+            .remote_lineage(&id)
+            .unwrap()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .is(&a.id, &lead));
+        ids.push(id);
+    }
+    let waited = a
+        .ok(
+            &lead,
+            json!({"operation":"wait","threadIds":ids,"timeoutSeconds":20}),
+        )
+        .await;
+    assert_eq!(waited["done"], true, "{waited}");
+    assert!(
+        waited["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["outcome"]["kind"] == "completed"),
+        "{waited}"
+    );
+    // Repeated, it creates nothing; once the name is free, only what failed.
+    let again = a.ok(&lead, request.clone()).await;
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(b.state().list_threads(None, true).unwrap().len(), 3);
+    a.ok(&lead, json!({"operation":"close","threadId":a.ok(&lead, json!({"operation":"resolve","name":"taken"})).await["threadId"]})).await;
+    let mut retry = request;
+    retry["attempt"] = json!("second");
+    let receipt = a.ok(&lead, retry).await;
+    assert_eq!(receipt["createdCount"], 3, "{receipt}");
+    assert_eq!(b.state().list_threads(None, true).unwrap().len(), 4);
+    assert_eq!(a.slots(&lead), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_nobody_follows_is_reconciled_when_it_ends() {
+    let (a, b) = (device("Desk").await, device("Server").await);
+    let lead = thread(a.state(), &a.f.open).await;
+    let request = json!({"operation":"createBatch","deviceId":b.id,"workspaceId":b.f.open,
+        "provider":"codex","model":"default","approvalMode":"guarded","clientRequestId":"idle",
+        "count":4,"waitSeconds":0});
+    let first = a.ok(&lead, request.clone()).await;
+    assert_eq!(first["complete"], false, "{first}");
+    assert_eq!(a.slots(&lead), 4, "its slots are held");
+    eventually("the batch is recorded", async || {
+        let tree = a.ok(&lead, json!({"operation":"tree"})).await;
+        (names(&tree).len() == 5 && !tree.to_string().contains("creating")).then_some(())
+    })
+    .await;
+    assert_eq!(b.state().list_threads(None, true).unwrap().len(), 4);
+
+    // Lost on the way back, the same request finds what it made.
+    let mut lost = request;
+    lost["clientRequestId"] = json!("lost");
+    lost["count"] = json!(2);
+    lost["waitSeconds"] = json!(20);
+    set_line(&b.id, Line::RepliesLost);
+    a.refused(&lead, lost.clone()).await;
+    set_line(&b.id, Line::Up);
+    let receipt = a.ok(&lead, lost).await;
+    assert_eq!(receipt["createdCount"], 2, "{receipt}");
+    assert_eq!(b.state().list_threads(None, true).unwrap().len(), 6);
+    assert_eq!(a.slots(&lead), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_batch_of_a_remote_delegate_joins_the_root_elsewhere() {
+    let (a, b) = (device("Desk").await, device("Server").await);
+    let lead = thread(a.state(), &a.f.open).await;
+    // The name a batch would generate first is in use on the root's device.
+    a.ok(&lead, json!({"operation":"create","workspaceId":a.f.open,"provider":"codex","model":"default","approvalMode":"guarded","name":"agent-1"})).await;
+    let worker = a.delegate(&lead, &b, "worker").await;
+    let receipt = b
+        .ok(
+            &worker,
+            json!({"operation":"createBatch","workspaceId":b.f.open,"provider":"codex",
+            "model":"default","approvalMode":"guarded","clientRequestId":"local","count":2}),
+        )
+        .await;
+    assert_eq!(receipt["createdCount"], 2, "{receipt}");
+    let tree = a.ok(&lead, json!({"operation":"tree"})).await;
+    let mut listed = names(&tree);
+    let count = listed.len();
+    listed.sort();
+    listed.dedup();
+    assert_eq!((count, listed.len()), (5, 5), "{tree}");
+    assert_eq!(a.slots(&lead), 4);
+    let error = b
+        .refused(
+            &worker,
+            json!({"operation":"createBatch","workspaceId":b.f.open,"provider":"codex",
+            "model":"default","clientRequestId":"many","count":17}),
+        )
+        .await;
+    assert!(error.contains("limit of 20"), "{error}");
 }

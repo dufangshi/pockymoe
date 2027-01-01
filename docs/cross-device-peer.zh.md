@@ -232,6 +232,7 @@ KV `peer:outbox:{id}`：
 | `peer:lineage:{thread}` | 子线程所在（目标） | 委派 ID、全部上级 `{deviceId, threadId}`（最近的在前，最后一个是根）、父线程名 |
 | `peer:delegate:{委派}[:{thread}]` | 父线程所在和根所在 | 子线程的名字、占用的名额、最近一次确认的状态；没有 thread 时是创建中的预留 |
 | `peer:delegation:{委派}` | 目标 | 一次创建的结果，30 天 |
+| `peer:delegation-thread:{委派}:{thread}` | 目标 | 和线程在同一事务中写入，回执丢失后用于确认实际创建了哪些成员，保留 30 天 |
 | `peer:ask:{提问者}:{请求 ID}` | 提问者所在 | 一个问题、期限和唯一结局，30 天 |
 
 - 发起 device 的身份由传输证明（§3、§17）。创建时目标要求父线程就在发起 device 上，并记录完整的上级链；此后每个控制请求都按**这份记录**核对 `deviceId + threadId`。请求自称的来源、同名 thread、知道 thread UUID 都不给任何权限，兄弟 thread 也没有。
