@@ -219,7 +219,7 @@ async fn remote_delegates_share_the_slots_and_names_of_the_local_root() {
 async fn only_the_recorded_device_and_thread_are_above_a_delegate() {
     let lab = Lab::new();
     let scope = Delegation::new(from(vec![there("parent"), here("root")]), 1, vec![]);
-    let child = with_delegation(scope, lab.thread()).await;
+    let child = with_delegation(scope, Arc::new(()), lab.thread()).await;
     let plain = lab.thread().await;
     let controls = |device: &str, thread: &str, id: &str| {
         lab.state
@@ -413,4 +413,33 @@ async fn the_tree_lists_each_delegate_below_its_parent() {
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(rows, ["first", "first-child", "second", "second-child"]);
+}
+
+#[tokio::test]
+async fn a_background_creation_keeps_its_delegation_until_it_ends() {
+    let lab = Arc::new(Lab::new());
+    let running = Arc::new(());
+    let watch = Arc::downgrade(&running);
+    let scope = Delegation::new(from(vec![there("parent")]), 1, vec![]);
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let task = with_delegation(scope, running, async {
+        let lab = lab.clone();
+        tokio::spawn(inherit_delegation(async move {
+            wait.await.unwrap();
+            lab.thread().await
+        }))
+    })
+    .await;
+    assert!(watch.upgrade().is_some(), "the task goes on");
+    go.send(()).unwrap();
+    let thread = task.await.unwrap();
+    assert!(watch.upgrade().is_none());
+    assert_eq!(lab.state.delegated_threads("d1").unwrap(), [thread]);
+
+    // For a local parent the thread has no lineage of its own to show it.
+    let made = with_local_delegation("d2", Arc::new(()), lab.thread()).await;
+    let plain = inherit_delegation(lab.thread()).await;
+    assert!(lab.state.remote_lineage(&made).unwrap().is_none());
+    assert_eq!(lab.state.delegated_threads("d2").unwrap(), [made]);
+    assert_ne!(lab.state.delegated_threads("d1").unwrap(), [plain]);
 }

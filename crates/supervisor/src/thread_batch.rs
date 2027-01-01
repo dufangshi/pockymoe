@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use pockymoe_protocol::now_rfc3339;
-use pockymoe_runtime::interaction::remote::{current_delegation, with_delegation};
+use pockymoe_runtime::interaction::remote::{current_delegation, inherit_delegation};
 use pockymoe_runtime::{
     interaction::{validate_name, AgentRequester, RemoteSender, SendInput},
     service::{MAX_LINEAGE_DEPTH, MAX_OPEN_AGENT_THREADS},
@@ -534,15 +534,10 @@ fn join_or_start(
         (state.clone(), key.to_owned(), batch.clone(), origin.clone());
     // A spawned task does not inherit Tokio task locals. Each member
     // must use the same verified parent, names and remaining slots.
-    let delegation = current_delegation();
-    tokio::spawn(async move {
-        let future = execute(&state, &key, &batch, &origin, ledger, fingerprint);
-        let result = match delegation {
-            Some(grant) => with_delegation(grant, future).await,
-            None => future.await,
-        };
+    tokio::spawn(inherit_delegation(async move {
+        let result = execute(&state, &key, &batch, &origin, ledger, fingerprint).await;
         let _ = finish.send(Some(result.map_err(|error| format!("{error:#}"))));
-    });
+    }));
     Ok((done, reused))
 }
 
