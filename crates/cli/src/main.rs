@@ -8,6 +8,7 @@ mod models;
 mod plane;
 mod plugins;
 mod projects;
+mod send;
 mod source_control;
 mod threads;
 mod worktrees;
@@ -264,16 +265,13 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Ask { id, timeout, .. },
+            command: threads::ThreadCommand::Ask(send::AskArgs { id, timeout, .. }),
         } = cli.command
         else {
             panic!("expected ask")
         };
         assert_eq!((id.as_str(), timeout), ("parent", 600));
-        // A question needs a subject and text.
-        assert!(
-            Cli::try_parse_from(["pockymoe", "thread", "ask", "parent", "--text", "x"]).is_err()
-        );
+        // A question needs text; its first line names it without a subject.
         assert!(
             Cli::try_parse_from(["pockymoe", "thread", "ask", "parent", "--subject", "x"]).is_err()
         );
@@ -322,8 +320,8 @@ mod tests {
         assert!(matches!(
             cli.command,
             Commands::Thread {
-                command: threads::ThreadCommand::Send { body, .. }
-            } if body.retry_failed
+                command: threads::ThreadCommand::Send(send)
+            } if send.retry_failed
         ));
     }
 
@@ -514,7 +512,7 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Send { body, .. },
+            command: threads::ThreadCommand::Send(body),
         } = cli.command
         else {
             panic!("expected send")
@@ -537,7 +535,7 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Send { body, .. },
+            command: threads::ThreadCommand::Send(body),
         } = cli.command
         else {
             panic!("expected send")
@@ -702,7 +700,7 @@ mod tests {
         ])
         .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Send { attach, .. },
+            command: threads::ThreadCommand::Send(send::SendArgs { attach, .. }),
         } = cli.command
         else {
             panic!("expected send")

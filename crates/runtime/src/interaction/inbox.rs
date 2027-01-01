@@ -444,6 +444,49 @@ pub(super) fn store_from_peer(
     Ok(())
 }
 impl Supervisor {
+    /// A reply goes back to whoever sent the message it answers: `message`
+    /// must be in `me`'s inbox, sent by `thread` (on `device`, when that is
+    /// another one). Both the names a message gives its sender are accepted:
+    /// `fromThreadId` with `fromDeviceId`, and a project sender's `replyTo`.
+    pub fn ensure_reply_to_sender(
+        &self,
+        me: &str,
+        message: &str,
+        thread: &str,
+        device: Option<&str>,
+        project: bool,
+    ) -> Result<()> {
+        let question = self
+            .db
+            .with(|c| get(c, me, message))
+            .map_err(|_| anyhow::anyhow!("conflict: message {message} is not in your inbox, so there is nothing to reply to. Use the ID of the message you received (`pockymoe inbox list --all`). Nothing was sent."))?;
+        let from = question["fromThreadId"].as_str();
+        let from_device = question["fromDeviceId"].as_str();
+        let matches = if project {
+            let target = format!("project:{}/{thread}", device.unwrap_or_default());
+            from.is_some_and(|from| from.eq_ignore_ascii_case(&target))
+        } else {
+            question["fromProject"].is_null()
+                && from == Some(thread)
+                && match (from_device, device) {
+                    (None, None) => true,
+                    (Some(from), Some(to)) => from.eq_ignore_ascii_case(to),
+                    _ => false,
+                }
+        };
+        if matches {
+            return Ok(());
+        }
+        let sender = question["replyTo"].as_str().or(from);
+        anyhow::bail!(
+            "conflict: message {message} is not from that thread, so it cannot be answered there. {} Nothing was sent.",
+            match sender {
+                Some(sender) => format!("Reply to its sender, {sender}."),
+                None => "It names no thread to reply to.".to_string(),
+            }
+        )
+    }
+
     /// Waiting questions and tasks first, so newer status cannot hide a blocker.
     /// Showing what is waiting is what makes a passive inbox workable: a bare count
     /// tells an agent nothing about whether looking now is worth interrupting itself.

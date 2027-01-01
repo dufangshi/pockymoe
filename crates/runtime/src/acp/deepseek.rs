@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use super::modes::ProductSessionPolicy;
+use crate::actor::{SteerMode, SteerOutcome, Unconfirmed};
 
 /// DSH reads its process-wide sandbox default from this variable at boot.
 pub(super) const PERMISSION_ENV: &str = "DSH_PERMISSION_MODE";
@@ -654,7 +655,7 @@ fn usage_report(message: &Value) -> Option<Value> {
     Some(report)
 }
 
-type Pending = std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>;
+type Pending = std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>;
 type FailureWatches = std::sync::Mutex<HashMap<(String, String), oneshot::Sender<String>>>;
 
 pub(super) struct TurnWatch {
@@ -734,10 +735,12 @@ impl Bridge {
                 };
                 if let Some(id) = message.get("id").and_then(Value::as_u64) {
                     let result = match message.get("error") {
-                        Some(error) => Err(error["message"]
-                            .as_str()
-                            .unwrap_or("DSH bridge call failed")
-                            .to_string()),
+                        Some(error) => Err(anyhow!(
+                            "{}",
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("DSH bridge call failed")
+                        )),
                         None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                     };
                     if let Some(sender) = pending.lock().unwrap().remove(&id) {
@@ -766,7 +769,7 @@ impl Bridge {
             closed.store(true, Ordering::SeqCst);
             failures.lock().unwrap().clear();
             for (_, sender) in pending.lock().unwrap().drain() {
-                let _ = sender.send(Err("DSH bridge disconnected".into()));
+                let _ = sender.send(Err(Unconfirmed("DSH bridge disconnected".into()).into()));
             }
             let _ = events.send(BridgeEvent::Closed);
             let _ = writer.lock().await.shutdown().await;
@@ -779,7 +782,8 @@ impl Bridge {
         let mut writer = self.writer.lock().await;
         tokio::time::timeout(CALL_TIMEOUT, writer.write_all(&line))
             .await
-            .map_err(|_| anyhow!("DSH bridge write timed out"))??;
+            .map_err(|_| Unconfirmed("DSH bridge write timed out".into()))?
+            .map_err(|error| Unconfirmed(format!("DSH bridge write failed: {error}")))?;
         Ok(())
     }
 
@@ -804,26 +808,41 @@ impl Bridge {
                 .await?;
             tokio::time::timeout(timeout, receiver)
                 .await
-                .map_err(|_| anyhow!("DSH bridge {method} timed out"))?
-                .map_err(|_| anyhow!("DSH bridge disconnected"))?
-                .map_err(|error| anyhow!("{error}"))
+                .map_err(|_| Unconfirmed(format!("DSH bridge {method} timed out")))?
+                .map_err(|_| Unconfirmed("DSH bridge disconnected".into()))?
         }
         .await;
         self.pending.lock().unwrap().remove(&id);
         result
     }
 
-    pub async fn steer(&self, session_id: &str, turn_id: &str, prompt: &str) -> Result<()> {
+    pub async fn steer(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        prompt: &str,
+    ) -> Result<SteerOutcome> {
         let result = self
             .call(
                 "steer",
                 json!({"sessionId":session_id,"turnId":turn_id,"prompt":prompt}),
             )
             .await?;
-        if matches!(result["outcome"].as_str(), Some("injected" | "awakened")) {
-            return Ok(());
+        match result["outcome"].as_str() {
+            Some("injected") => Ok(SteerOutcome::acknowledged(SteerMode::Injected)),
+            Some("awakened") => Ok(SteerOutcome::acknowledged(SteerMode::Awakened)),
+            Some("promptRequired") => bail!(
+                "conflict: DSH did not take the message: {}",
+                match result["reason"].as_str() {
+                    Some("turnChanged") => "it is working on another turn",
+                    _ => "the turn is no longer running",
+                }
+            ),
+            _ => Err(Unconfirmed(format!(
+                "conflict: DSH did not confirm steering delivery: {result}"
+            ))
+            .into()),
         }
-        bail!("conflict: DSH did not confirm steering delivery: {result}")
     }
 
     pub async fn command(&self, session_id: &str, line: &str) -> Result<Value> {
@@ -1555,20 +1574,26 @@ mod tests {
             }
         });
         let (bridge, _) = launch.connect().await.unwrap();
-        bridge.steer("session", "turn", "correction").await.unwrap();
-        bridge.steer("session", "turn", "correction").await.unwrap();
-        assert!(bridge
+        for mode in [SteerMode::Injected, SteerMode::Awakened] {
+            assert_eq!(
+                bridge.steer("session", "turn", "correction").await.unwrap(),
+                SteerOutcome::acknowledged(mode)
+            );
+        }
+        // Refused by DSH is known not to be delivered; an answer that says
+        // neither is not.
+        let refused = bridge
             .steer("session", "turn", "correction")
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("noRunningTurn"));
-        assert!(bridge
+            .unwrap_err();
+        assert!(refused.to_string().contains("no longer running"));
+        assert!(!refused.is::<Unconfirmed>());
+        let unclear = bridge
             .steer("session", "turn", "correction")
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("queued"));
+            .unwrap_err();
+        assert!(unclear.to_string().contains("queued"));
+        assert!(unclear.is::<Unconfirmed>());
         native.await.unwrap();
         assert!(bridge.steer("session", "turn", "correction").await.is_err());
     }

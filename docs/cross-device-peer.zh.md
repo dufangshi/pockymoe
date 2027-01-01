@@ -164,7 +164,7 @@ KV `peer:outbox:{id}`：
  "createdAt":"...","attempts":0,"nextAttemptAt":"...","lastError":null,"expiresAt":"createdAt+7d"}
 ```
 
-- 只有 inbox/queue 的 `send` 且错误 `retryable()` 时进入 outbox，回执为 `{"delivery":"outboxed","outboxId",...}`；direct、steer、create 和其他错误直接失败。
+- 只有 inbox/queue 的 `send` 且错误 `retryable()` 时进入 outbox，回执为 `{"delivery":"outboxed","outboxId",...}`；direct、steer、create 和其他错误直接失败。direct、steer 的错误说明结果：目标离线或中继未连接时为“未发送”，超时为“是否送达未知”，并给出可安全重试的 `clientRequestId`。目标设备返回的回执带有 `steering`，含义与本机相同（[thread-interaction.md](thread-interaction.md#what-a-corrections-receipt-says)）。带 `replyToSender` 的 `send` 在发送端核对原消息的发件 device 和 thread，此字段不转发。
 - 投递：每 5 s 扫描到期记录；先上传附件再发送；重试间隔 5 s、15 s、60 s、5 min，之后每 15 min。成功后删除记录及暂存目录。
 - 过期或遇到不可重试错误时删除，并在本机发件 thread（若存在）的 inbox 里放一条 kind `status` 的失败说明。`peer_source_shared` 不可重试：直接发送时 CLI 立即报错，已在 outbox 里的记录下次投递时失败并通知发件 thread。共享给他人操控的 device 上的完成通知（§10）因此也送不回其他 device；发起方改用 `status`/`transcript` 查看。
 - runtime（§10 完成通知）只写记录，投递由 supervisor 的 worker 负责。

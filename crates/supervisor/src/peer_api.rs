@@ -185,16 +185,7 @@ pub(crate) async fn cli(
             let mut receipt = state
                 .send_to_thread_from_peer(id, body, sender)
                 .map_err(map_err)?;
-            if receipt["delivery"] == "steer" {
-                let pending = receipt["pendingSteerId"].as_str().unwrap();
-                match state.steer_pending_prompt(id, pending).await {
-                    Ok(_) => receipt["delivery"] = json!("steered"),
-                    Err(error) => {
-                        receipt["delivery"] = json!("held");
-                        receipt["error"] = json!(error.to_string());
-                    }
-                }
-            }
+            state.settle_steer(id, &mut receipt).await;
             Ok(Json(receipt))
         }
         _ => {

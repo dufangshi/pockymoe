@@ -31,6 +31,7 @@ mod rewind;
 mod search;
 mod session_resume;
 mod side_chat;
+pub(crate) mod steer;
 mod storage;
 pub mod text_generation;
 pub(crate) mod thread_delete;
@@ -4265,8 +4266,9 @@ impl Supervisor {
             )?;
             if removed > 0 {
                 tx.execute(
-                    "DELETE FROM kv WHERE key IN (?1,?2,?3,?4)",
+                    "DELETE FROM kv WHERE key IN (?1,?2,?3,?4,?5)",
                     params![
+                        steer::unconfirmed_key(pending_steer_id),
                         format!("cli:notify:pending:{pending_steer_id}"),
                         format!("cli:peer-work:pending:{pending_steer_id}"),
                         thread_summary::prompt_sender_key(pending_steer_id),
@@ -4308,20 +4310,33 @@ impl Supervisor {
         thread_id: &str,
         pending_steer_id: &str,
     ) -> Result<ThreadDetailDto> {
+        self.steer_pending(thread_id, pending_steer_id, false)
+            .await?;
+        self.thread_action_detail(thread_id).await
+    }
+
+    /// Delivers a pending prompt into the running turn, once. With
+    /// `keep_unconfirmed`, a delivery the harness did not confirm is recorded,
+    /// and the message is then never sent again (`steer::unconfirmed`).
+    pub(crate) async fn steer_pending(
+        &self,
+        thread_id: &str,
+        pending_steer_id: &str,
+        keep_unconfirmed: bool,
+    ) -> Result<steer::Delivered> {
         let lock = self.prompt_lock(thread_id, pending_steer_id).await;
         let _delivery_guard = lock.lock().await;
-        let delivered = self.db.with(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT 1 FROM thread_history_items WHERE thread_id=?1 AND item_id=?2 LIMIT 1",
-                    params![thread_id, format!("steer:{pending_steer_id}")],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some())
+        let (delivered, unconfirmed) = self.db.with(|conn| {
+            Ok((
+                steer::delivered(conn, thread_id, pending_steer_id)?,
+                steer::unconfirmed(conn, pending_steer_id)?,
+            ))
         })?;
-        if delivered {
-            return self.thread_action_detail(thread_id).await;
+        if let Some(delivered) = delivered {
+            return Ok(delivered);
+        }
+        if let Some(error) = unconfirmed {
+            return Err(crate::actor::Unconfirmed(error).into());
         }
         let thread = self.get_thread(thread_id)?;
         let pending = self
@@ -4362,13 +4377,34 @@ impl Supervisor {
                 thread_summary::prompt_sender(conn, &pending.id)?,
             ))
         })?;
-        runtime
+        // An open approval or question holds the turn, so the model reads the
+        // message only after it is answered, whatever the harness reports.
+        let awaiting_answer = !runtime.pending_requests(thread_id).await.is_empty();
+        let outcome = match runtime
             .send_input(
                 provider_session_id,
                 active_turn_id,
                 &thread_summary::guarded_prompt(sender.as_ref(), &pending.submitted_prompt),
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if keep_unconfirmed && error.is::<crate::actor::Unconfirmed>() {
+                    self.db.with(|conn| {
+                        steer::record_unconfirmed(conn, &pending.id, &error.to_string())
+                    })?;
+                }
+                return Err(error);
+            }
+        };
+        let delivered = steer::Delivered {
+            turn_id: active_turn_id.into(),
+            steering: serde_json::to_value(steer::Steering {
+                outcome,
+                awaiting_answer,
+            })?,
+        };
 
         // The harness acknowledgement does not echo a user-message event.
         // Move the delivered prompt into durable history before removing its
@@ -4392,6 +4428,8 @@ impl Supervisor {
         if let Some(sender) = sender {
             item.extra.insert("sender".into(), sender);
         }
+        item.extra
+            .insert("steering".into(), delivered.steering.clone());
         self.db.with(|conn| {
             let tx=conn.unchecked_transaction()?;
             let conn=&tx;
@@ -4422,7 +4460,7 @@ impl Supervisor {
                 "previousTurnId": pending.turn_id
             }),
         });
-        self.thread_action_detail(thread_id).await
+        Ok(delivered)
     }
 
     pub async fn interrupt(&self, thread_id: &str) -> Result<ThreadDetailDto> {

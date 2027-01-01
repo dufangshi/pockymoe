@@ -1554,7 +1554,7 @@ kept apart:
 | Command | Does |
 | --- | --- |
 | `pockymoe project threads [--project ID]` | The reachable threads: `{threads: [{target, deviceId, deviceName, owner, projectId, projectName, fromProjectId, threadId, title, workspaceLabel}], unreachable: [{deviceId, deviceName, reason}]}`; `target` is what `thread send` takes |
-| `pockymoe thread send project:DEVICE/THREAD --text T [--kind status\|result\|question] [--subject S] [--in-reply-to ID]` | One passive inbox message, from the calling thread (or `--from THREAD` with the machine credential); `--delivery` other than `inbox`, `--attach` and `--notify-on-complete` are refused |
+| `pockymoe thread send project:DEVICE/THREAD TEXT [--kind status\|result\|question] [--subject S] [--in-reply-to ID]` | One passive inbox message, from the calling thread (or `--from THREAD` with the machine credential); `--task`, `--now`, `--attach` and `--notify-on-complete` are refused, and a reply goes only to the thread that sent the message |
 
 `DEVICE` is the relay device ID or its name in the directory. The sending
 project is the one whose attachment covers the calling thread's workspace and

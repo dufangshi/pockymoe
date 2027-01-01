@@ -294,6 +294,7 @@ DSH bridge 在检测到原生 agent loop 时声明 steer 能力。主代理和�
 主代理运行时，文本 steer 通过 `inject` 进入下一步输入。主代理空闲但当前轮次
 仍有运行中的子代理时，bridge 调用主代理原生的 `steer` 唤醒它。两种情况
 都由同一个 Pockymoe 轮次接收后续输出，避免重复提交 ACP `session/prompt`。
+发送方的回执把前者记为 `injected`，后者记为 `awakened`，只有这两种结果算作已确认。
 bridge 在同一次同步操作中核对会话、轮次和运行状态。整棵会话树已空闲、
 轮次已变更或原生方法缺失时明确拒绝。queue 仍由 Supervisor 在当前轮次结束后
 启动后续轮次。

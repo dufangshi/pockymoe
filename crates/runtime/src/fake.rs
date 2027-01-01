@@ -19,7 +19,7 @@ use crate::acp::{adapter_for, NegotiatedCaps};
 use crate::actor::{
     AgentRuntime, EventBus, GoalState, ImportSessionMeta, LoadedSession, ReleaseScope,
     SessionLifecycle, SessionSettings, StartSessionInput, StartSessionResult, StartTurnInput,
-    TurnRunning,
+    SteerMode, SteerOutcome, TurnRunning, Unconfirmed,
 };
 use crate::auto_review;
 use crate::import_id::session_ids_match;
@@ -986,9 +986,25 @@ impl AgentRuntime for FakeRuntime {
         Ok(())
     }
 
-    async fn send_input(&self, session_id: &str, _turn_id: &str, prompt: &str) -> Result<()> {
+    async fn send_input(
+        &self,
+        session_id: &str,
+        _turn_id: &str,
+        prompt: &str,
+    ) -> Result<SteerOutcome> {
+        // A refusal before delivery, and an answer that never came after it.
+        if prompt.contains("fake:steer-refused") {
+            anyhow::bail!("conflict: the fake harness refused the message");
+        }
         record_prompt(session_id, prompt);
-        Ok(())
+        if prompt.contains("fake:steer-unconfirmed") {
+            return Err(Unconfirmed("the fake harness did not answer".into()).into());
+        }
+        Ok(if prompt.contains("fake:steer-deferred") {
+            SteerOutcome::written(SteerMode::Deferred)
+        } else {
+            SteerOutcome::acknowledged(SteerMode::Injected)
+        })
     }
 
     async fn pending_requests(&self, thread: &str) -> Vec<ThreadActionRequestDto> {

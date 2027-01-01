@@ -1380,3 +1380,159 @@ async fn a_wake_on_the_same_delegates_is_registered_once() {
     s.register_wake(&lead, std::slice::from_ref(&a)).unwrap();
     assert_eq!(wake_count(&s), 2);
 }
+
+fn prompts_to(s: &Supervisor, thread: &str) -> usize {
+    let session = s.get_thread(thread).unwrap().provider_session_id.unwrap();
+    model_prompts(&session).len()
+}
+
+#[tokio::test]
+async fn a_correction_s_receipt_says_what_the_harness_did_and_a_repeat_never_sends_it_twice() {
+    let (_dir, s, _fake) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let worker = named(&s, &ws, &lead, "worker").await;
+    set_running(&s, &worker, 1);
+    for (text, delivery, outcome, sent) in [
+        ("use 2026", "steered", "injected", true),
+        ("fake:steer-deferred", "steered", "deferred", true),
+        ("fake:steer-refused", "held", "notDelivered", false),
+        ("fake:steer-unconfirmed", "held", "unknown", true),
+    ] {
+        let before = prompts_to(&s, &worker);
+        let correction = || SendInput {
+            client_request_id: Some(text.into()),
+            ..mail(&lead, "direct", "task", text)
+        };
+        let mut receipt = s.send_to_thread(&worker, correction()).unwrap();
+        s.settle_steer(&worker, &mut receipt).await;
+        assert_eq!(receipt["delivery"], delivery, "{receipt}");
+        assert_eq!(receipt["steering"]["outcome"], outcome, "{receipt}");
+        assert_eq!(prompts_to(&s, &worker) - before, usize::from(sent));
+        if delivery == "steered" {
+            assert_eq!(receipt["steering"]["turnId"], format!("{worker}-turn-1"));
+            assert_eq!(receipt["steering"]["acknowledged"], outcome == "injected");
+        }
+        let mut repeated = s.send_to_thread(&worker, correction()).unwrap();
+        s.settle_steer(&worker, &mut repeated).await;
+        assert_eq!(repeated, receipt, "the same request has one outcome");
+        assert_eq!(prompts_to(&s, &worker) - before, usize::from(sent));
+    }
+    // What was not delivered waits for nobody: it is listed, and never runs.
+    let listed = s.queued_messages(&worker, Some(&lead)).unwrap();
+    let held: Vec<_> = listed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["state"] == "held")
+        .collect();
+    assert_eq!(held.len(), 2, "{listed}");
+    assert!(held[0].get("deliveryUnknown").is_none());
+    assert!(held[1]["deliveryUnknown"].is_string());
+
+    // Withdrawn, a repeat of the request says so instead of sending it.
+    let id = held[1]["messageId"].as_str().unwrap().to_owned();
+    s.remove_queued_messages(&worker, &[id], false, Some(&lead))
+        .await
+        .unwrap();
+    let before = prompts_to(&s, &worker);
+    let mut repeated = s
+        .send_to_thread(
+            &worker,
+            SendInput {
+                client_request_id: Some("fake:steer-unconfirmed".into()),
+                ..mail(&lead, "direct", "task", "fake:steer-unconfirmed")
+            },
+        )
+        .unwrap();
+    s.settle_steer(&worker, &mut repeated).await;
+    assert_eq!(repeated["delivery"], "withdrawn", "{repeated}");
+    assert_eq!(prompts_to(&s, &worker), before);
+    let marks: i64 =
+        s.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM kv WHERE key GLOB 'cli:steer-unconfirmed:*'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(marks, 0, "the mark goes with the message");
+}
+
+#[tokio::test]
+async fn a_correction_to_a_turn_that_just_ended_is_held_and_never_joins_the_next_one() {
+    let (_dir, s, _fake) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let worker = named(&s, &ws, &lead, "worker").await;
+    set_running(&s, &worker, 1);
+    let before = prompts_to(&s, &worker);
+    let mut receipt = s
+        .send_to_thread(&worker, mail(&lead, "direct", "task", "use 2026"))
+        .unwrap();
+    s.db.with(|c| {
+        c.execute(
+            "UPDATE thread_turns SET status='completed' WHERE thread_id=?1",
+            [&worker],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    add_turn(&s, &worker, 2, "inProgress", None);
+    s.settle_steer(&worker, &mut receipt).await;
+    assert_eq!(receipt["delivery"], "held", "{receipt}");
+    assert_eq!(receipt["steering"]["outcome"], "notDelivered");
+    assert_eq!(prompts_to(&s, &worker), before);
+}
+
+#[tokio::test]
+async fn queued_work_says_what_is_ahead_of_it_and_that_an_idle_thread_had_nothing_to_correct() {
+    let (_dir, s, _fake) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let worker = named(&s, &ws, &lead, "worker").await;
+    let receipt = s
+        .send_to_thread(&worker, mail(&lead, "direct", "task", "first"))
+        .unwrap();
+    assert_eq!(receipt["requestedDelivery"], "direct");
+    assert_eq!(receipt["delivery"], "queued");
+    assert!(receipt["note"].as_str().unwrap().contains("was idle"));
+    assert!(receipt.get("queuedAhead").is_none());
+    let receipt = s
+        .send_to_thread(&worker, mail(&lead, "queue", "task", "second"))
+        .unwrap();
+    assert_eq!(receipt["queuedAhead"], 1);
+}
+
+#[tokio::test]
+async fn a_reply_goes_only_to_the_thread_that_sent_the_message() {
+    let (_dir, s, _fake) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let worker = named(&s, &ws, &lead, "worker").await;
+    let other = named(&s, &ws, &lead, "other").await;
+    let question = s
+        .send_to_thread(&lead, mail(&worker, "inbox", "question", "which year?"))
+        .unwrap()["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let check = |me: &str, to: &str, device: Option<&str>, project: bool| {
+        s.ensure_reply_to_sender(me, &question, to, device, project)
+            .map_err(|e| e.to_string())
+    };
+    check(&lead, &worker, None, false).unwrap();
+    let wrong = check(&lead, &other, None, false).unwrap_err();
+    assert!(
+        wrong.contains(&worker) && wrong.contains("Nothing was sent"),
+        "{wrong}"
+    );
+    // The same thread ID on another device or in a project is someone else.
+    assert!(check(&lead, &worker, Some("device-a"), false).is_err());
+    assert!(check(&lead, &worker, Some("device-a"), true).is_err());
+    // Only the thread that received it answers it.
+    assert!(check(&other, &worker, None, false)
+        .unwrap_err()
+        .contains("not in your inbox"));
+}

@@ -666,7 +666,7 @@ impl Supervisor {
                                 .is_some_and(|from| agents::is_descendant(&tx, from, id).unwrap_or(false));
                         ensure!(
                             own_delegate || input.interrupt_reason.is_some(),
-                            "peer direct/steer to a thread that is not your delegate requires interruptReason (--interrupt-reason): explain why waiting for the next checkpoint would cause harm or wasted work; otherwise use inbox, or send the task with --after-turn"
+                            "peer direct/steer to a thread that is not your delegate requires interruptReason (--reason, or --interrupt-reason with --text): explain why waiting for the next checkpoint would cause harm or wasted work; otherwise use inbox, or queue the task with --task"
                         );
                     }
                     _ => {}
@@ -695,7 +695,7 @@ impl Supervisor {
                     && kind == "task"
                     && input.delivery == "queue"
                     && input.from_thread_id.is_some()),
-                "conflict: the thread is running a turn, so say when it should get this task. --now: it corrects, adds to or replaces what the thread is doing now, and is delivered into the running turn. --after-turn: it is separate work, and starts only after the whole current turn ends, which can be much later. Nothing was sent."
+                "conflict: the thread is running a turn, so say when it should get this task. --now: it corrects, adds to or replaces what the thread is doing now, and is delivered into the running turn. --task (--after-turn with --text): it is separate work, and starts only after the whole current turn ends, which can be much later. Nothing was sent."
             );
             let delivery = if input.delivery == "direct" {
                 match status.as_str() {
@@ -716,7 +716,7 @@ impl Supervisor {
                     thread.provider_session_id.as_deref().is_some_and(|session| {
                         runtime.session_negotiated_caps(thread.agent_id.as_deref(), session).turns.steer
                     }),
-                    "conflict: this thread's harness does not support steering, so it cannot take a message during a turn. Send it with --after-turn to run when the turn ends, or, for your own delegate on the wrong path, `thread stop` it and send again"
+                    "conflict: this thread's harness does not support steering, so it cannot take a message during a turn. Nothing was sent. Queue it with --task to run when the turn ends, or, for your own delegate on the wrong path, `thread stop` it and send again"
                 );
             }
             let mut receipt = json!({"threadId":id,"pendingSteerId":if delivery == "inbox" {None} else {Some(&pending_id)},"clientRequestId":input.client_request_id,"delivery":if delivery == "queue" {"queued"} else {delivery},"requestedDelivery":input.delivery,"acceptedAt":now,"messageId":pending_id,"kind":kind});
@@ -727,6 +727,19 @@ impl Supervisor {
                 // Queued is acceptance only; say plainly how far away reading is.
                 receipt["waitsForTurn"] = json!(active_turn);
                 receipt["note"] = json!("The thread is running. It reads this only after its whole current turn ends. If this changes what it is doing now, withdraw it with `thread unqueue` and send it again with --now.");
+            } else if delivery == "queue" && input.delivery == "direct" {
+                receipt["note"] = json!("The thread was idle, so there was no running turn to correct: this is queued as its next work.");
+            }
+            if delivery == "queue" {
+                // Work accepted earlier runs first; `paused` and `held` never do.
+                let ahead: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM thread_pending_steers WHERE thread_id=?1 AND delivery IN ('continuation','update-resume')",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if ahead > 0 {
+                    receipt["queuedAhead"] = json!(ahead);
+                }
             }
             if delivery == "inbox" {
                 let envelope = inbox::Envelope {

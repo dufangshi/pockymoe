@@ -68,6 +68,33 @@ fn workspace_top_level(threads: Vec<ThreadDto>, workspace: &str) -> Vec<ThreadDt
         .collect()
 }
 
+/// `thread send ID --in-reply-to MESSAGE_ID TEXT` sets `replyToSender`: the
+/// answer may only go to the thread the message came from. `device` is the
+/// target's device when it is another one.
+pub(crate) fn ensure_reply_target(
+    state: &Supervisor,
+    caller: Option<&str>,
+    input: &Value,
+    device: Option<&str>,
+    project: bool,
+) -> anyhow::Result<()> {
+    if input["replyToSender"] != true {
+        return Ok(());
+    }
+    let me = caller
+        .or_else(|| input["fromThreadId"].as_str().filter(|id| !id.is_empty()))
+        .context("a reply needs the replying thread's identity; run it from a managed thread or pass --from ID")?;
+    state.ensure_reply_to_sender(
+        me,
+        input["inReplyTo"]
+            .as_str()
+            .context("replyToSender requires inReplyTo")?,
+        input["threadId"].as_str().context("threadId is required")?,
+        device,
+        project,
+    )
+}
+
 /// Roles are looked up from the caller's workspace, or the default root.
 fn caller_cwd(state: &Supervisor, from: Option<&str>) -> anyhow::Result<String> {
     Ok(match from {
@@ -343,6 +370,7 @@ async fn run_as(
         }
         "send" => {
             drive(id)?;
+            ensure_reply_target(state, caller.as_deref(), &input, None, false)?;
             let mut body = serde_json::from_value::<SendInput>(input.clone())?;
             if let Some(caller) = &caller {
                 anyhow::ensure!(
@@ -373,18 +401,7 @@ async fn run_as(
             } else {
                 send(state, id, body)?
             };
-            if receipt["delivery"] == "steer" {
-                let pending = receipt["pendingSteerId"].as_str().unwrap();
-                match state.steer_pending_prompt(id, pending).await {
-                    Ok(_) => receipt["delivery"] = json!("steered"),
-                    Err(error) => {
-                        // Kept as an explicitly held pending message; the
-                        // background continuation worker never runs it.
-                        receipt["delivery"] = json!("held");
-                        receipt["error"] = json!(error.to_string());
-                    }
-                }
-            }
+            state.settle_steer(id, &mut receipt).await;
             Ok(receipt)
         }
         // A thread stops and unqueues only under itself, and only its own
@@ -976,6 +993,48 @@ mod tests {
             filtered["timedOut"], true,
             "only replies to that message count"
         );
+    }
+
+    #[tokio::test]
+    async fn a_strict_reply_answers_only_the_sender_of_the_message() {
+        let f = setup().await;
+        let asker = thread(&f.state, &f.open).await;
+        let (answerer, other) = (
+            thread(&f.state, &f.open).await,
+            thread(&f.state, &f.open).await,
+        );
+        let asked = cli(
+            &f,
+            Some(&asker),
+            json!({"operation":"send","threadId":answerer,"text":"Which year?","kind":"question"}),
+        )
+        .await
+        .unwrap();
+        let reply = |to: &str, strict: bool| json!({"operation":"send","threadId":to,"text":"2026","inReplyTo":asked["messageId"],"replyToSender":strict});
+        let error = cli(&f, Some(&answerer), reply(&other, true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&asker), "{error}");
+        assert_eq!(f.state.inbox_unread_count(&other).unwrap(), 0);
+        let error = cli(&f, None, reply(&asker, true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--from"), "{error}");
+        // To another device, the sender's device must match as well; it is
+        // checked before the message leaves.
+        let mut remote = reply(&asker, true);
+        remote["deviceId"] = json!(uuid::Uuid::new_v4());
+        let error = crate::peer_send::intercept(&f.state, Some(&answerer), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not from that thread"), "{error}");
+        let receipt = cli(&f, Some(&answerer), reply(&asker, true)).await.unwrap();
+        assert_eq!(receipt["delivery"], "inbox");
+        // The older syntax keeps accepting any target.
+        assert!(cli(&f, Some(&answerer), reply(&other, false)).await.is_ok());
     }
 
     fn create(extra: Value) -> Value {

@@ -223,13 +223,21 @@ async fn steering_is_acknowledged_and_processed_before_the_active_turn_finishes(
         "idle-race-steer",
         "detached-steer",
     ] {
+        // The turn may have taken the message only where the harness did not
+        // say that it refused it.
+        let unknown = matches!(prompt, "unknown-steer" | "detached-steer");
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             runtime.send_input(&session_id, "steered-turn", prompt),
         )
         .await
         .expect("steering response must not wait for turn completion");
-        assert!(result.is_err(), "must not report accepted for {prompt}");
+        let error = result.expect_err(prompt);
+        assert_eq!(
+            error.is::<pockymoe_runtime::actor::Unconfirmed>(),
+            unknown,
+            "{prompt}: {error}"
+        );
         assert!(
             !task.is_finished(),
             "failed steering must not end the active turn"

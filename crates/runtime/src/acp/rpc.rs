@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::actor::Unconfirmed;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -501,14 +502,16 @@ impl AcpProcess {
                         Ok(result) => result,
                         Err(_) => {
                             guard.remove().await;
-                            return Err(anyhow!("ACP request timeout ({method})"));
+                            return Err(
+                                Unconfirmed(format!("ACP request timeout ({method})")).into()
+                            );
                         }
                     }
                 } else {
                     rx.await
                 };
                 guard.disarm();
-                result.map_err(|_| anyhow!("ACP request dropped"))?
+                result.map_err(|_| Unconfirmed("ACP request dropped".into()))?
             }),
         ))
     }
@@ -562,7 +565,7 @@ impl AcpProcess {
             self.host_guard.clone(),
             self.id.clone(),
         ));
-        Err(anyhow!(reason))
+        Err(Unconfirmed(reason).into())
     }
 
     /// Whether the process has exited. It never waits: the exit is published
@@ -780,7 +783,7 @@ async fn close_rpc_state(state: &Arc<Mutex<RpcState>>, reason: String) {
         std::mem::take(&mut state.pending)
     };
     for (_, pending) in pending {
-        let _ = pending.tx.send(Err(anyhow!(reason.clone())));
+        let _ = pending.tx.send(Err(Unconfirmed(reason.clone()).into()));
     }
 }
 

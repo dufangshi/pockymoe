@@ -245,6 +245,20 @@ async fn intercept_remote(
             }));
         }
         "send" | "create" | "createConfigured" => {
+            if operation == "send" {
+                // Checked here, where the message was received.
+                crate::interaction::ensure_reply_target(
+                    state,
+                    caller,
+                    input,
+                    Some(&device.id),
+                    false,
+                )?;
+                request
+                    .as_object_mut()
+                    .context("CLI input must be an object")?
+                    .remove("replyToSender");
+            }
             if let Some(from) = from {
                 state.get_thread(from)?;
                 crate::peer_api::note_contact(state, &device.id, from)?;
@@ -459,7 +473,25 @@ async fn send(state: &Supervisor, target: String, mut request: Value) -> Result<
         }
         Err(error) => {
             cleanup_staging(state, &record.id);
-            Err(error)
+            // A correction is about the turn running now, so it is not kept
+            // for later: say whether it may have arrived.
+            let note = match error.downcast_ref::<peer_link::PeerError>() {
+                Some(peer_link::PeerError::Timeout(_)) => Some(format!(
+                    "It is unknown whether the message arrived, and it is not kept for later. Read the thread's transcript, or repeat it with --request-id {}, which never delivers it twice.",
+                    record.request["clientRequestId"].as_str().unwrap_or_default()
+                )),
+                Some(peer_link::PeerError::Offline(_) | peer_link::PeerError::RelayUnavailable) => {
+                    Some("Nothing was sent, and a correction is not kept for later.".into())
+                }
+                _ => None,
+            };
+            Err(match note {
+                Some(note) => {
+                    let text = format!("{error}. {note}");
+                    error.context(text)
+                }
+                None => error,
+            })
         }
     }
 }
@@ -896,6 +928,7 @@ mod tests {
         for delivery in ["direct", "steer"] {
             let error = intercept(&state, None, &json!({"operation":"send","deviceId":remote,"threadId":thread,"text":"hello","delivery":delivery})).await.unwrap_err();
             assert!(retryable(&error));
+            assert!(error.to_string().contains("Nothing was sent"), "{error}");
         }
         let receipt = intercept(&state, None, &json!({"operation":"send","deviceId":remote,"threadId":thread,"text":"default inbox","clientRequestId":"user-key"})).await.unwrap().unwrap();
         assert_eq!(receipt["clientRequestId"], "user-key");
