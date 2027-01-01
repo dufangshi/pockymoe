@@ -4,7 +4,8 @@ import { localTemplate, templateChanges, templateUpToDate, type ThreadTemplate }
 const item: ThreadTemplate = { id: 'a', name: 'Research', description: '', prompt: '', provider: 'acp', agentId: 'codex', model: 'default', reasoningEffort: null, runMode: null };
 
 it('treats an absent field from an older device as not set', () => {
-  const { prompt: _prompt, ...older } = item;
+  const older = { ...item };
+  delete older.prompt;
   expect(templateChanges(older, item)).toEqual({});
   expect(templateChanges({ ...item, prompt: 'x', model: 'm' }, item)).toEqual({ prompt: null, model: 'default' });
 });

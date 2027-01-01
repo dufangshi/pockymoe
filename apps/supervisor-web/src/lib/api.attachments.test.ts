@@ -43,8 +43,7 @@ it('reinitializes relay media routing on recovery, keeping the original device a
 });
 
 it('announces a fresh live connection so mounted failed images can recover', () => {
-  class Socket extends EventTarget { constructor(_url: string) { super(); } }
-  vi.stubGlobal('WebSocket', Socket);
+  vi.stubGlobal('WebSocket', class extends EventTarget {});
   const recovered = vi.fn();
   window.addEventListener('pockymoe-images-reconnected', recovered);
   try {
@@ -56,8 +55,7 @@ it('announces a fresh live connection so mounted failed images can recover', () 
 });
 
 it('passes on the events of threads and the notice that the device ports changed', () => {
-  class Socket extends EventTarget { constructor(_url: string) { super(); } }
-  vi.stubGlobal('WebSocket', Socket);
+  vi.stubGlobal('WebSocket', class extends EventTarget {});
   const seen: string[] = [];
   const socket = connectSupervisorEvents(event => seen.push(event.type));
   for (const type of ['thread.updated', 'device.ports.changed', 'shell.output']) {
