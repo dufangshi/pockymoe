@@ -82,7 +82,7 @@ fn kept_lineages(nodes: &HashMap<String, Node>, removed: &HashSet<String>) -> Ve
 
 /// Re-roots the kept threads in the caller's transaction, before the rows of
 /// `removed` go. Returns the ids it changed.
-fn keep_lineages(conn: &Connection, removed: &HashSet<String>) -> Result<Vec<String>> {
+pub(super) fn keep_lineages(conn: &Connection, removed: &HashSet<String>) -> Result<Vec<String>> {
     let nodes = conn
         .prepare("SELECT id,parent_thread_id,root_thread_id FROM threads")?
         .query_map([], |row| {
@@ -165,6 +165,11 @@ impl Supervisor {
         for thread in &threads {
             self.discard_side_chat_store(thread).await;
         }
+        self.notify_lineage_changes(kept);
+        Ok(())
+    }
+
+    pub(super) fn notify_lineage_changes(&self, kept: Vec<String>) {
         for thread_id in kept {
             self.bus.emit(ThreadEventEnvelope {
                 event_type: ThreadEventType::ThreadUpdated,
@@ -173,7 +178,6 @@ impl Supervisor {
                 payload: json!({"reason":"lineage_changed"}),
             });
         }
-        Ok(())
     }
 }
 

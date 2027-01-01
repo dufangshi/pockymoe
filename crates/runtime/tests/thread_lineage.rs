@@ -605,3 +605,23 @@ async fn messages_without_a_subject_still_summarise_and_bad_kinds_are_refused() 
         "an oversized subject defeats the point of a one-line summary"
     );
 }
+
+#[tokio::test]
+async fn deleting_one_thread_keeps_the_remaining_conversation_reachable() {
+    let (_dir, s) = setup();
+    let ws = workspace(&s);
+    let root = spawn(&s, &ws, None).await;
+    let middle = spawn(&s, &ws, Some(&root.id)).await;
+    let leaf = spawn(&s, &ws, Some(&middle.id)).await;
+    s.delete_thread_releasing(&middle.id).await.unwrap();
+    let moved = s.get_thread(&leaf.id).unwrap();
+    assert_eq!(moved.parent_thread_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(moved.lineage_depth, 1);
+    s.delete_thread_releasing(&root.id).await.unwrap();
+    let visible = s.list_threads(Some(&ws), false).unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, leaf.id);
+    assert!(visible[0].parent_thread_id.is_none());
+    assert!(visible[0].root_thread_id.is_none());
+    assert_eq!(visible[0].lineage_depth, 0);
+}

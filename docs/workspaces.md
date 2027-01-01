@@ -66,3 +66,21 @@ is deleted it moves under its nearest remaining ancestor; without one it becomes
 a top-level thread of its own workspace, its agent threads stay under it, and it
 takes a copy of the conversation's task board. The change is made in the same
 transaction as the removal (`crates/runtime/src/service/workspace_delete.rs`).
+
+## Closing and deleting threads
+
+The device stores workspace and thread records in SQLite. A thread has a
+`workspace_id` and separate `parent_thread_id` and `root_thread_id` links.
+A worktree can therefore have a different workspace from its parent.
+**This workspace** shows a conversation wherever a visible member works.
+If an old thread points to a missing root, the Web list can show the surviving
+thread directly. Opening the list does not rewrite its history.
+
+- `thread close` releases the delegate and retains its data. Use
+  `thread list --children --all` to include closed delegates.
+- `thread delete` only removes an eligible direct child. It refuses a child
+  with queued work, a running turn or children of its own.
+- Deleting an individual thread from the Web removes its side chats too.
+  Remaining local delegates follow the same rule as workspace removal.
+  When several become independent roots, each task board is a separate copy.
+  Their original creator IDs remain part of their history.
