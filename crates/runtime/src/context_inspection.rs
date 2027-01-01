@@ -60,6 +60,9 @@ impl InspectionState {
             .filter(|v| usable_snapshot(v))
             .cloned()
     }
+    pub fn invalidate(&self, session: &str) {
+        self.snapshots.lock().unwrap().remove(session);
+    }
     pub fn store(&self, session: &str, snapshot: Value) {
         self.snapshots
             .lock()

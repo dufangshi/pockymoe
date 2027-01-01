@@ -72,6 +72,7 @@ import type {
   SupervisorSocketClientEnvelope,
   SupervisorSocketServerEnvelope,
   ThreadDetailDto,
+  ThreadHistoryItemDto,
   ThreadTurnDto,
   ThreadExportTurnOptionsDto,
   ThreadOutlineTurnDto,
@@ -2127,7 +2128,7 @@ export function updateThreadSettings(
 }
 
 export function compactThread(id: string) {
-  return request<ThreadDto>(`api/threads/${id}/compact`, {
+  return request<ThreadDto & { compactionItem?: ThreadHistoryItemDto | null }>(`api/threads/${id}/compact`, {
     method: 'POST',
   });
 }

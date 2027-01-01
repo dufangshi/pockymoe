@@ -67,7 +67,7 @@ independently released bootstrap; see AGENTS.md for its release boundary.
 ## History payloads and compression
 
 Thread history is served in three shapes: `GET /api/threads/{id}?view=summary`
-(user messages, the final reply and background anchors per completed turn),
+(user messages, the final reply, manual compaction notices and background anchors per completed turn),
 `?view=full` and `GET /api/threads/{id}/turns/{turnId}/detail`. Every shape
 defers `commandExecution` and `fileChange` output: the item carries
 `hasDeferredDetail: true` instead of `detailText`, and the UI loads it from

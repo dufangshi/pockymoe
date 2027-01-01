@@ -1,5 +1,6 @@
 import { useBrowserStateKey } from './browserStateScope';
 import { useEffect } from 'react';
+import { themeAgentKey } from '@pockymoe/thread-ui';
 import type { ThreadDto } from '@pockymoe/shared';
 
 export type TabState = 'working' | 'waiting' | 'unread' | 'idle' | 'failed' | 'interrupted' | 'unknown';
@@ -28,11 +29,26 @@ const iconShapes: Record<TabState, string> = {
   interrupted: '<rect x="10" y="10" width="12" height="12" rx="2" fill="#e9ab3c"/>',
 };
 
+// Read the same local SVG tile as AgentChip. Only embed an image, never
+// interpolate theme-provided markup into the favicon document.
+function agentTile(agent: string | undefined) {
+  if (!agent) return null;
+  const probe = document.createElement('span');
+  probe.hidden = true;
+  probe.dataset.agent = agent;
+  document.body.append(probe);
+  const css = getComputedStyle(probe).getPropertyValue('--theme-agent-avatar').trim();
+  probe.remove();
+  const url = /^url\(["']?(data:image\/svg\+xml,[^"<>]+?)["']?\)$/.exec(css)?.[1];
+  return url?.replaceAll(' ', '%20').replaceAll('&', '&amp;');
+}
+
 export function useThreadTabStatus(thread: ThreadDto | null, waiting = false) {
   const seenKey = useBrowserStateKey(`remote-codex:thread-seen:${window.location.pathname}`);
   useEffect(() => {
     if (!thread || !window.location.pathname.endsWith('/' + thread.id)) return;
     const key = seenKey;
+    const tile = agentTile(themeAgentKey(thread.agentId ?? thread.provider));
     const completed = Date.parse(thread.lastTurnCompletedAt ?? '') || 0;
     let memorySeen = 0;
     const icons = Array.from(
@@ -78,7 +94,9 @@ export function useThreadTabStatus(thread: ThreadDto | null, waiting = false) {
       icon.href =
         'data:image/svg+xml,' +
         encodeURIComponent(
-          `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#171713"/>${iconShapes[state]}</svg>`,
+          `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">${tile
+            ? `<image width="32" height="32" href="${tile}"/>${state === 'idle' ? '' : `<circle cx="24" cy="24" r="8" fill="#171713"/><g transform="translate(14 14) scale(.625)">${iconShapes[state]}</g>`}`
+            : `<rect width="32" height="32" rx="7" fill="#171713"/>${iconShapes[state]}`}</svg>`,
         );
     }
     update();
@@ -96,5 +114,5 @@ export function useThreadTabStatus(thread: ThreadDto | null, waiting = false) {
         document.head.append(old);
       });
     };
-  }, [seenKey, thread?.id, thread?.title, thread?.status, thread?.lastTurnCompletedAt, waiting]);
+  }, [seenKey, thread?.agentId, thread?.provider, thread?.id, thread?.title, thread?.status, thread?.lastTurnCompletedAt, waiting]);
 }

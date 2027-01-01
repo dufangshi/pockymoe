@@ -779,11 +779,12 @@ impl Supervisor {
                     Ok(())
                 }),
                 "thread.context.updated" => supervisor.db.with(|conn| {
-                    if let Some(context) = event
-                        .payload
-                        .get("contextUsage")
-                        .filter(|v| v["availability"] == "available")
-                    {
+                    if let Some(context) = event.payload.get("contextUsage").filter(|v| {
+                        matches!(
+                            v["availability"].as_str(),
+                            Some("available" | "unavailable")
+                        )
+                    }) {
                         // A snapshot this event carries describes a model request;
                         // one merely kept from before (below) does not.
                         if let Some(details) = context.get("details") {
@@ -794,7 +795,9 @@ impl Supervisor {
                             );
                         }
                         let mut context = context.clone();
-                        if context.get("details").is_none() {
+                        if context["availability"] == "available"
+                            && context.get("details").is_none()
+                        {
                             let previous: Option<String> = conn
                                 .query_row(
                                     "SELECT context_usage_json FROM threads WHERE id=?1",
@@ -1913,7 +1916,20 @@ impl Supervisor {
             self.apply_loaded_flag(&mut thread);
             (thread, active, usage_read.then_some(usage))
         };
-        if thread.context_usage.is_none() || thread.source == "local_codex_import" {
+        // Imported turn counts usually win over a saved snapshot. A reading
+        // taken *after* the last completed turn (e.g. /compact) is newer.
+        let prefer_import = thread.source == "local_codex_import"
+            && !thread
+                .context_usage
+                .as_ref()
+                .and_then(|usage| usage["updatedAt"].as_str())
+                .is_some_and(|time| {
+                    thread
+                        .last_turn_completed_at
+                        .as_deref()
+                        .is_none_or(|end| time > end)
+                });
+        if thread.context_usage.is_none() || prefer_import {
             // Read with the row, unless the stored snapshot exists but does not parse.
             let raw = match usage {
                 Some(raw) => raw,
@@ -3296,6 +3312,7 @@ impl Supervisor {
                COALESCE(json_extract(item_json, '$.createdAt'), created_at),
                COALESCE(json_extract(item_json, '$.updatedAt'), json_extract(item_json, '$.createdAt'), created_at),
                CASE WHEN json_extract(item_json, '$.kind') IN ('userMessage', 'agentMessage')
+                    OR item_id GLOB 'manual-compact:*'
                     OR json_extract(item_json, '$.origin') IN ('nativeBackgroundWait', 'nativeTaskNotification')
                  THEN item_json END
              FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2
@@ -5095,7 +5112,10 @@ impl Supervisor {
         ))
     }
 
-    pub async fn compact_thread(&self, id: &str) -> Result<ThreadDto> {
+    pub async fn compact_thread(
+        &self,
+        id: &str,
+    ) -> Result<(ThreadDto, Option<ThreadHistoryItemDto>)> {
         let _harness = self.hold_harness(id).await;
         let thread = self.get_thread(id)?;
         self.ensure_thread_profile(&thread)?;
@@ -5103,12 +5123,75 @@ impl Supervisor {
             .provider_session_id
             .clone()
             .ok_or_else(|| anyhow!("thread has no provider session"))?;
-        self.runtime(thread.provider)?
+        anyhow::ensure!(
+            thread.active_turn_id.is_none(),
+            "conflict: The session is busy."
+        );
+        let turn: Option<String> = self.db.with(|conn| {
+            let query =
+                "SELECT id FROM thread_turns WHERE thread_id=?1 ORDER BY ordinal DESC LIMIT 1";
+            Ok(conn.query_row(query, [id], |row| row.get(0)).optional()?)
+        })?;
+        let runtime = self.runtime(thread.provider)?;
+        runtime
             .compact_session(&session, id, self.bus.clone())
             .await?;
         // Compaction can drop the context; the next turn delivers it again.
         self.db.set_kv(&harness_context_key(id), "")?;
-        self.get_thread(id)
+        // Attach to the preceding turn, without creating an extra user prompt,
+        // billing record or a turn that can be resumed/forked.
+        let item = turn.map(|turn_id| {
+            let now = now_rfc3339();
+            let item = ThreadHistoryItemDto {
+                id: format!("manual-compact:{}", Uuid::new_v4()),
+                kind: pockymoe_protocol::ThreadItemKind::ContextCompaction,
+                text: "Context compacted".into(),
+                status: Some("completed".into()),
+                source_turn_id: Some(turn_id.clone()),
+                created_at: Some(now.clone()),
+                preview_text: None,
+                detail_text: None,
+                artifact: None,
+                sequence: None,
+                extra: Default::default(),
+            };
+            self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
+                event_type: pockymoe_protocol::ThreadEventType::ThreadItemCompleted,
+                thread_id: id.into(),
+                timestamp: now,
+                payload: json!({"turnId":turn_id,"item":item}),
+            });
+            item
+        });
+        let agent = thread
+            .agent_id
+            .as_deref()
+            .unwrap_or(thread.provider.as_str());
+        if agent == "claude" {
+            if let Ok(Some(snapshot)) = runtime.inspect_context(&session, "summary").await {
+                crate::context_inspection::emit(
+                    &self.context_inspection,
+                    &session,
+                    id,
+                    &self.bus,
+                    snapshot,
+                );
+            }
+        }
+        let updated = self.get_thread(id)?;
+        if updated.context_usage == thread.context_usage && updated.active_turn_id.is_none() {
+            // No new measurement. Don't resurrect the previous turn's usage.
+            self.context_inspection.invalidate(&session);
+            let now = now_rfc3339();
+            self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
+                event_type: pockymoe_protocol::ThreadEventType::ThreadContextUpdated,
+                thread_id: id.into(), timestamp: now.clone(),
+                payload: json!({"contextUsage":{"availability":"unavailable","updatedAt":now,
+                    "tokensInContextWindow":null,"modelContextWindow":null,"remainingPercent":null}}),
+            });
+            return Ok((self.get_thread(id)?, item));
+        }
+        Ok((updated, item))
     }
 
     /// Whether this harness session already holds the Pockymoe context.
@@ -6507,6 +6590,10 @@ mod get_thread_tests {
         assert_eq!(used(&s.get_thread(&id).unwrap()), Some(json!(9)));
         sql("UPDATE threads SET source='local_codex_import' WHERE id=?1");
         assert_eq!(used(&s.get_thread(&id).unwrap()), Some(json!(250)));
+        sql(
+            r#"UPDATE threads SET last_turn_completed_at='2026-12-30T12:00:00.000Z',context_usage_json='{"tokensInContextWindow":8,"updatedAt":"2026-12-30T12:00:01.000Z"}' WHERE id=?1"#,
+        );
+        assert_eq!(used(&s.get_thread(&id).unwrap()), Some(json!(8)));
         sql("UPDATE threads SET source='supervisor' WHERE id=?1");
 
         // A snapshot that does not parse falls back as before.

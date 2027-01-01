@@ -406,6 +406,7 @@ pub fn summarize_completed_turn(mut turn: ThreadTurnDto, keep_narration: bool) -
     let mut index = 0;
     turn.items.retain(|item| {
         let keep = item.kind == "userMessage"
+            || (item.kind == "contextCompaction" && item.id.starts_with("manual-compact:"))
             || Some(index) == final_agent_index
             || background_anchor(item)
             || ((has_background || keep_narration)
@@ -438,6 +439,21 @@ mod tests {
             "items": items,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn manual_compact_stays_visible_outside_folded_work() {
+        let summary = summarize_completed_turn(
+            turn(json!([
+                {"id":"automatic","kind":"contextCompaction","text":"Context compacted"},
+                {"id":"reply","kind":"agentMessage","text":"Done"},
+                {"id":"manual-compact:abc","kind":"contextCompaction","text":"Context compacted"}
+            ])),
+            false,
+        );
+        assert_eq!(summary.items.len(), 2);
+        assert_eq!(summary.items[1].id, "manual-compact:abc");
+        assert_eq!(summary.deferred_item_count, Some(1));
     }
 
     #[test]

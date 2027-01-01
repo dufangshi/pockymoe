@@ -487,7 +487,22 @@ export function apply(ctx, config) {
         if (!name || !registered.some(command => command.name === name)) {
           throw new Error(`DSH has no command ${line.split(/\s/)[0] || line}`);
         }
-        return invoker.invoke('commands', 'execute', { agentId: params.sessionId, line, submittedAttachments: [] });
+        const response = await invoker.invoke('commands', 'execute', { agentId: params.sessionId, line, submittedAttachments: [] });
+        if (line === '/compact' && response?.result?.kind === 'success') {
+          // Basic occupancy needs no event history, token meter or detailed inspection.
+          try {
+            const session = liveRoot(params.sessionId).session;
+            const pressure = ctx.get('sessionProjections')?.snapshot(session, ['contextPressure'])?.values?.contextPressure;
+            const used = pressure?.projectedTokens;
+            const size = pressure?.contextWindow;
+            if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(size) && size > 0) {
+              return { ...response, contextUsage: { used, size } };
+            }
+          } catch {
+            // A missing projection cannot undo an already completed command.
+          }
+        }
+        return response;
       }
       case 'selectPreset': {
         const agent = liveRoot(params.sessionId);

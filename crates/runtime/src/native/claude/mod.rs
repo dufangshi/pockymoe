@@ -1295,6 +1295,8 @@ impl AgentRuntime for ClaudeRuntime {
         }
         // Claude is done, but a check without a verdict still waits for the owner.
         let mut held = false;
+        let manual_compact = input.hidden && input.prompt == "/compact";
+        let mut compact_failure = None;
         let outcome: Result<bool> = async {
             s.process.write(json!({"type":"user","uuid":prompt_id,"session_id":s.raw,"parent_tool_use_id":null,"message":{"role":"user","content":blocks}})).await?;
             if !input.hidden { s.context_delivered.store(true,Ordering::SeqCst); }
@@ -1338,6 +1340,18 @@ impl AgentRuntime for ClaudeRuntime {
                     }
                     message = events.recv() => message.context(ExecutionUncertain("Claude stream closed mid-turn".into()))?
                 };
+                if manual_compact && message["type"] == "system" {
+                    if message["compact_result"] == "failed" {
+                        compact_failure = Some(message["compact_error"].as_str().unwrap_or("Claude compaction failed").to_owned());
+                    }
+                    // Only the boundary counts. The synthetic result and the
+                    // summary request are not the remaining context.
+                    if message["subtype"] == "compact_boundary" {
+                        if let (Some(size), Some(used)) = (mapper.window(), message["compact_metadata"]["post_tokens"].as_u64()) {
+                            crate::acp::runtime::emit_context(&bus,&input.thread_id,&json!({"used":used,"size":size}));
+                        }
+                    }
+                }
                 s.completion.lock().unwrap().record(&message);
                 s.observe(&message);
                 if message["type"]=="system" && message["subtype"]=="init" {
@@ -1514,6 +1528,13 @@ impl AgentRuntime for ClaudeRuntime {
         }
         crate::native::turn_events::finished(&bus, &input, &outcome, interrupted, Some(&mut items));
         outcome?;
+        if let Some(reason) = compact_failure {
+            anyhow::bail!("{reason}");
+        }
+        ensure!(
+            !manual_compact || !interrupted,
+            "Claude compaction interrupted"
+        );
         Ok(items)
     }
     async fn interrupt(&self, id: &str, turn: &str) -> Result<()> {

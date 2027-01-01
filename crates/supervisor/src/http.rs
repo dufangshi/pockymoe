@@ -3166,9 +3166,12 @@ async fn thread_compact(
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
-    Ok(Json(
-        serde_json::to_value(state.compact_thread(&id).await.map_err(map_err)?).unwrap(),
-    ))
+    // Keep the original thread fields for older clients. The caller can
+    // reconcile the same history item even if it missed the socket event.
+    let (thread, item) = state.compact_thread(&id).await.map_err(map_err)?;
+    let mut result = serde_json::to_value(thread).unwrap();
+    result["compactionItem"] = json!(item);
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]

@@ -478,6 +478,26 @@ async fn replay_api_errors_fail_with_claudes_message_and_keep_the_process() {
 }
 
 #[tokio::test]
+async fn manual_compact_only_emits_retained_context() {
+    let r = replay("compact", "guarded").await;
+    run(&r, "hello", "hello", ignore).await;
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    r.runtime
+        .compact_session(&r.session, "thread", bus)
+        .await
+        .unwrap();
+    let mut used = None;
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event.event_type, "thread.item.completed");
+        if event.event_type == "thread.context.updated" {
+            used = event.payload["contextUsage"]["tokensInContextWindow"].as_u64();
+        }
+    }
+    assert_eq!(used, Some(8352));
+}
+
+#[tokio::test]
 async fn replay_compaction_is_a_compaction_item_with_its_summary() {
     let r = replay("compact", "guarded").await;
     run(&r, "hello", "hello", ignore).await;

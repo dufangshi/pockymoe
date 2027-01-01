@@ -63,6 +63,7 @@ test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreEr
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
+    localStorage.setItem('pockymoe.onboarding.v1:' + JSON.stringify([location.origin, 'local:owner']), JSON.stringify({ welcomeDismissed: true, completed: [] }));
     localStorage.setItem('remote-codex.locale', 'zh-CN');
     localStorage.setItem('remote-codex-theme-mode', 'light');
   });
@@ -229,4 +230,73 @@ test('a sent prompt leaves the composer at once and returns only if sending fail
   await expect(input.locator('[data-segment-type=attachment]')).toHaveCount(1);
   await expect(inTranscript).toHaveCount(0);
   await expect(pane.getByRole('button', { name: '发送提示词', exact: true })).not.toHaveAttribute('aria-busy', 'true');
+});
+
+test('manual compact shows progress and persists one history event without a new prompt', async ({ request, page }) => {
+  const { a } = await fixture(request, page);
+  await page.goto(`/threads/${a.id}`);
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  await page.route(`**/api/threads/${a.id}/compact`, async route => {
+    await gate;
+    await route.continue();
+  });
+  await editor(page.getByTestId('primary-pane')).click();
+  await page.getByRole('button', { name: '打开斜杠工具箱' }).click();
+  await page.locator('[data-toolbox-action="compact"]').click();
+  try {
+    await expect(page.getByTestId('composer-operation')).toContainText('正在压缩上下文');
+  } finally {
+    finish();
+  }
+  // This fake harness returns no measurement. Do not claim the old usage is current.
+  await expect(page.getByText('上下文已压缩，等待新的用量数据。')).toBeVisible();
+  const event = page.locator('[data-kind="contextCompaction"]');
+  await expect(event).toBeVisible();
+  await page.reload();
+  await expect(event).toBeVisible();
+  const detail = await (await request.get(`${api}/api/threads/${a.id}`)).json();
+  expect(detail.turns).toHaveLength(1);
+  expect(detail.thread.contextUsage.availability).toBe('unavailable');
+});
+
+test('manual compact refreshes the meter as soon as the harness returns a reading', async ({ page, request }) => {
+  const { a } = await fixture(request, page);
+  await page.route(`**/api/threads/${a.id}/compact`, route => route.fulfill({ json: {
+    ...a, contextUsage: {
+      availability: 'available', updatedAt: new Date().toISOString(),
+      tokensInContextWindow: 5, modelContextWindow: 100, remainingPercent: 95,
+    },
+  } }));
+  await page.goto(`/threads/${a.id}`);
+  await editor(page.getByTestId('primary-pane')).click();
+  const meter = page.getByTestId('composer-context-meter');
+  await expect(meter).toHaveAttribute('data-empty', 'true');
+  await page.getByRole('button', { name: '打开斜杠工具箱' }).click();
+  await page.locator('[data-toolbox-action="compact"]').click();
+  await expect(meter).toHaveAccessibleName(/上下文已用 5%/);
+});
+
+test('new thread keeps the model trigger anchored across long names and effort changes', async ({ page, request }) => {
+  const { a } = await fixture(request, page);
+  const longModel = 'kimi-k3.2-flash-extra-long-model-for-testing-wide-ui';
+  const models = ['mini', longModel].map(model => ({
+    id: model, model, displayName: model, defaultReasoningEffort: 'low',
+    supportedReasoningEfforts: ['low', 'medium'].map(reasoningEffort => ({ reasoningEffort, description: reasoningEffort })),
+  }));
+  await page.route('**/api/agent-runtimes/*/models*', route => route.fulfill({ json: models }));
+  await page.goto(`/threads/${a.id}`);
+  await page.getByRole('button', { name: '新建线程', exact: true }).first().click();
+  const dialog = page.getByTestId('create-thread-dialog');
+  const chip = dialog.getByTestId('model-chip');
+  await expect(chip).toContainText('mini');
+  await chip.click();
+  const before = await chip.boundingBox();
+  await page.getByText(longModel, { exact: true }).click();
+  await expect(chip).toContainText(longModel);
+  expect(await chip.boundingBox()).toEqual(before);
+  await page.getByRole('slider').press('ArrowRight');
+  await expect(chip).toContainText('中');
+  expect(await chip.boundingBox()).toEqual(before);
+  expect(await dialog.locator('form').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
 });

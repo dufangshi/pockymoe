@@ -781,7 +781,7 @@ export function ThreadCreateForm({
         className="host-form-control new-thread-title h-10 w-full rounded-lg border px-3 text-sm outline-none transition"
       />
 
-      {/* Everything else is one row of small buttons with their values. */}
+      {/* Keep each picker in a stable slot as its displayed value changes. */}
       <div className="option-chips" data-testid="thread-create-options">
         {deviceField}
         {loading ? (
