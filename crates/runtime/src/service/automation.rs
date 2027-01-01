@@ -1651,6 +1651,7 @@ fn dispatch_runs(
                     &text,
                     now,
                     crate::interaction::inbox::Envelope {
+                        turn_id: None,
                         subject: Some(subject),
                         kind: message_kind,
                         in_reply_to: None,
@@ -2119,6 +2120,7 @@ fn finish_command(
             ),
             now,
             crate::interaction::inbox::Envelope {
+                turn_id: None,
                 subject: Some("Controlled command result"),
                 kind: "result",
                 in_reply_to: None,

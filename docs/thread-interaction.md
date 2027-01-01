@@ -114,7 +114,7 @@ The result has one row per entry and, when something failed, exit status 1:
 | `members[].createStatus` | `created`, `failed`, `pending`, or `unknown` after an interruption |
 | `members[].sendStatus` | `none` (idle by request), `accepted`, `failed`, `notSent` (no thread), `skipped`, `unknown`, `pending` |
 | `members[].state`, `outcome` | The thread now (`idle`, `queued`, `running`, `blocked`, …, `deleted`). `accepted` only means queued |
-| `members[].threadId`, `name`, `messageId`, `error`, `next` | `next` is what the caller may do about this member |
+| `members[].threadId`, `name`, `title`, `messageId`, `error`, `next` | `next` is what the caller may do about this member |
 | `failed[]` | `index`, `name`, `threadId`, `stage` (`input`, `create`, `send`) and `error` |
 
 **Repeating it.** `--request-id ID` makes a create repeatable, for a single TASK too. Without it the CLI generates one, prints it on stderr and keeps it in `~/.remote-codex/pending-batches/` (without the tasks) until the outcome is known. Running the same command again with the ID:
@@ -149,7 +149,7 @@ When asked to start a thread or delegate work, use `pockymoe thread create --age
 
 `thread send ID TEXT` is passive inbox mail: it starts and interrupts nothing. `--task` assigns work for after the receiver's current turn, `--now` corrects the running one, and `thread ask` waits for an answer ([Sending and asking](#sending-and-asking)). The receiver sees the sender's Pockymoe thread ID and can use the same CLI to reply. `--request-id KEY` makes retries of the same send return the original receipt; reusing a key with different content is rejected. A send receipt does not mean execution has completed.
 
-`--notify-on-complete` is optional per executable send. It requires a caller identity. When that receiving turn ends, the Supervisor stores a passive inbox result with the peer/turn IDs and completed, failed or interrupted status. It does not immediately wake the caller or queue a turn. Multiple opted-in messages steered into one turn keep independent subscriptions; cancelling an unconsumed queued prompt removes its subscription.
+`--notify-on-complete` is optional per executable send. It requires a caller identity. When that receiving turn ends, the Supervisor stores a passive inbox result with the peer/turn IDs and completed, failed or interrupted status. It does not immediately wake the caller or queue a turn. For several queued tasks on one delegate, use this flag on each send. Inspect both `results` and `threads[].lastTurn` in `thread wait`. Earlier completion notifications retain their text. Local notifications include `turnId` so only a notification for the latest turn can be folded into its closing message. Multiple opted-in messages steered into one turn keep independent subscriptions; cancelling an unconsumed queued prompt removes its subscription.
 
 An agent can explicitly mail usable intermediate batches independently of the automatic turn-end option. Avoid duplicate completion reports, reflexive acknowledgement replies and notifying peers that do not depend on the change. See the bundled skill for handoff and waiting rules.
 
@@ -405,7 +405,7 @@ lists them. `--kind task` without a timing is refused by a running receiver
 accepts any recipient. Combining them with a `TEXT` argument, `--task` or `--reason`
 is an error, never a guess. `thread create` sends its initial prompt with `queue`.
 
-`inbox` / `inbox list` returns bounded unread previews; `inbox read ID` expands one message; `inbox ack ID...` marks handled messages while retaining history for 30 days after acknowledgement. `--thread ID` selects a mailbox. Listing and reading never trigger turns or mark messages processed. `status` includes `unreadMessageCount`. Mail uses namespaced records in the existing KV store, with partial indexes for unacknowledged mail and indexed reply lookups.
+`inbox` / `inbox list` returns bounded previews of unacknowledged messages; `inbox read ID` expands one message; `inbox ack ID...` marks handled messages while retaining history for 30 days after acknowledgement. `--thread ID` selects a mailbox. Listing and reading never trigger turns or mark messages processed. `thread status` reports `unreadMessageCount` and `unacknowledgedMessageCount`. Reading a message removes it from the first count. It remains in the second until acknowledged or superseded. Mail uses namespaced records in the existing KV store, with partial indexes for unacknowledged mail and indexed reply lookups.
 
 Since 0.12.48, completion subscriptions on executable messages always deliver to the passive inbox; `--notify-delivery queue` is rejected before acceptance. Still-pending legacy subscriptions also deliver to inbox, never waking or queuing the caller. Already-enqueued input is preserved. Parents actively inspect inbox/status/transcript at checkpoints. Passive mail rejects completion subscriptions because there is no corresponding receiving turn.
 

@@ -332,11 +332,15 @@ pub(super) fn collect(
                 "id": id, "threadId": member, "name": state["name"], "subject": mail["subject"],
                 "inReplyTo": mail["inReplyTo"],
             });
-            // The turn notification and a mailed copy of the closing message
-            // say what `lastTurn` already does.
-            if text.starts_with(inbox::TURN_NOTIFICATION)
-                || closing.is_some_and(|closing| closing.trim() == text.trim())
-            {
+            // Queued assignments can finish before a single wait. Only fold
+            // notifications for the exact turn reported in lastTurn.
+            let duplicate = if let Some(turn) = mail["turnId"].as_str() {
+                entry["turnId"] = json!(turn);
+                state["lastTurn"]["turnId"] == turn
+            } else {
+                closing.is_some_and(|closing| closing.trim() == text.trim())
+            };
+            if duplicate {
                 entry["sameAsClosingMessage"] = json!(true);
             } else {
                 entry["text"] = json!(clip(text, 4000));

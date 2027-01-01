@@ -429,8 +429,9 @@ async fn inbox_wait_new_ignores_the_entire_backlog_without_hiding_new_mail() {
     assert_eq!(got["timedOut"], false, "{got}");
     assert_eq!(got["messages"].as_array().unwrap().len(), 1);
     assert_eq!(got["messages"][0]["kind"], "question");
+    assert_eq!(s.inbox_unread_count(&root).unwrap(), 220);
     assert_eq!(
-        s.inbox_unread_count(&root).unwrap(),
+        s.interaction_status(&root).await.unwrap()["unacknowledgedMessageCount"],
         221,
         "wait/read never ack old mail"
     );

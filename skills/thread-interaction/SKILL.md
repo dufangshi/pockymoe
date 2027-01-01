@@ -25,6 +25,9 @@ Use `thread wait` and check each outcome. Closing can stop services.
 
 ## Delivery and discovery
 
+- For multiple tasks on one delegate, send each with `--notify-on-complete`.
+  Check `results` and `lastTurn` in `thread wait`. Use `inbox ack ID...` after handling mail.
+
 - Reply using `thread send ID --in-reply-to QID TEXT`. After a parent timeout,
   continue within existing authority.
 - Publish finished files and revisions via `files publish PATH --show preview`

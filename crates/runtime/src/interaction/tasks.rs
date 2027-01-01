@@ -107,6 +107,7 @@ fn notify(
         text,
         &now_rfc3339(),
         inbox::Envelope {
+            turn_id: None,
             subject: Some(subject),
             kind,
             in_reply_to: None,

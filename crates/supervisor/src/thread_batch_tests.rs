@@ -156,6 +156,7 @@ async fn idle_members_get_usable_names_and_no_work() {
         assert!(member["next"].as_str().unwrap().contains("--task"));
         let created = f.state.get_thread(&id(&receipt, index)).unwrap();
         assert_eq!(created.title, format!("codex-{}", index + 1));
+        assert_eq!(member["title"], created.title);
         assert!(prompts(&f.state, &created.id).is_empty());
     }
     // The next batch continues past the names in use.
