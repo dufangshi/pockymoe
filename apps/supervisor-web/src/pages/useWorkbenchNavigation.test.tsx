@@ -285,13 +285,69 @@ describe('account thread navigation', () => {
     expect(result.current.workspaceThreads.map(t => t.key)).toEqual(expected);
     expect(result.current.openTabs.map(t => t.key)).not.toContain('wsl:slack');
     unmount();
-    // Open, it shows inside its conversation.
+    // Open, its whole conversation shows, so the agent count stays the same.
     const open = { ...detail, thread: threads[2]! } as ThreadDetailDto;
     const opened = renderHook(() => useWorkbenchNavigation(open, threads, 'wsl'));
     await waitFor(() => expect(opened.result.current.navigationReady).toBe(true));
     expect(opened.result.current.workspaceThreads.map(t => t.key)).toEqual(expected);
     expect(opened.result.current.workspaceThreads[2]!.rootKey).toBe('wsl:slack');
     opened.unmount();
+  });
+  it('counts every agent thread of a conversation while one of them, closed and working in another workspace, is open', async () => {
+    vi.mocked(request).mockImplementation(async url => {
+      if (url === 'relay/account/workbench') return { threads: [], notifications: [] };
+      if (String(url).endsWith('/api/workspaces')) return [];
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    const root = { id: 'root', workspaceId: 'main', title: 'Root', status: 'idle', createdAt: '2026-12-01' } as ThreadDto;
+    const agents = Array.from({ length: 23 }, (_, index) => ({
+      ...root, id: `agent-${index}`, title: `Agent ${index}`, workspaceId: `worktree-${index}`,
+      parentThreadId: index === 22 ? 'agent-0' : 'root', rootThreadId: 'root',
+      ...(index < 13 ? { closedAt: '2026-12-02T00:00:00Z' } : {}),
+    } as ThreadDto));
+    const neighbour = { ...root, id: 'neighbour', workspaceId: 'worktree-3' } as ThreadDto;
+    const stranger = { ...neighbour, id: 'stranger', workspaceId: 'main', parentThreadId: 'neighbour-elsewhere', rootThreadId: 'neighbour-elsewhere' } as ThreadDto;
+    const list = [root, ...agents, neighbour, stranger];
+    const detailOf = (thread: ThreadDto) => ({ thread, workspace: { id: thread.workspaceId, label: thread.workspaceId } }) as ThreadDetailDto;
+    const { result, rerender, unmount } = renderHook(({ detail, route }) => useWorkbenchNavigation(detail, list, 'count-device', route), {
+      initialProps: { detail: detailOf(root) as ThreadDetailDto | null, route: 'root' },
+    });
+    const counts = () => [result.current.workspaceThreads, result.current.openTabs].map(rows => {
+      const children = rows.filter(row => row.rootKey === 'count-device:root');
+      return [children.length, children.filter(row => row.closedAt).length];
+    });
+    const whole = [[23, 13], [23, 13]];
+    await waitFor(() => expect(counts()).toEqual(whole));
+    // The switch first renders with no detail, then with the closed thread's own.
+    rerender({ detail: null, route: 'agent-3' });
+    expect(counts()).toEqual(whole);
+    rerender({ detail: detailOf(agents[3]!), route: 'agent-3' });
+    expect(counts()).toEqual(whole);
+    expect(result.current.workspaceThreads.map(row => row.key)).toContain('count-device:neighbour');
+    expect(result.current.workspaceThreads.map(row => row.key)).not.toContain('count-device:stranger');
+    rerender({ detail: detailOf(root), route: 'root' });
+    expect(counts()).toEqual(whole);
+    unmount();
+    // Opened from its address, on a fresh page.
+    const direct = renderHook(() => useWorkbenchNavigation(detailOf(agents[3]!), list, 'count-device', 'agent-3'));
+    expect(direct.result.current.workspaceThreads.filter(row => row.rootKey === 'count-device:root')).toHaveLength(23);
+    expect(direct.result.current.openTabs.filter(row => row.rootKey === 'count-device:root')).toHaveLength(23);
+    direct.unmount();
+  });
+  it('reads the whole family when the page\'s own list holds only the opened agent thread', async () => {
+    const root = { id: 'root', workspaceId: 'main', title: 'Root', status: 'idle', createdAt: '2026-12-01' } as ThreadDto;
+    const agents = Array.from({ length: 23 }, (_, index) => ({ ...root, id: `agent-${index}`, parentThreadId: 'root', rootThreadId: 'root', closedAt: '2026-12-02T00:00:00Z' } as ThreadDto));
+    vi.mocked(request).mockImplementation(async url => {
+      if (url === 'relay/account/workbench') return { threads: [{ deviceId: 'partial-device', threadId: 'agent-3', title: 'Agent', workspaceLabel: 'Main', favorite: false }], notifications: [] };
+      if (url === 'relay/devices/partial-device/api/threads/root/group') return [root, ...agents];
+      if (String(url).endsWith('/api/workspaces')) return [];
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    // After a reload the opened thread's detail arrives before the device's list.
+    const detail = { thread: agents[3]!, workspace: { id: 'main', label: 'Main' } } as ThreadDetailDto;
+    const { result, unmount } = renderHook(() => useWorkbenchNavigation(detail, [agents[3]!], 'partial-device', 'agent-3', { sharesDeviceThreads: true }));
+    await waitFor(() => expect(result.current.openTabs.filter(row => row.rootKey === 'partial-device:root')).toHaveLength(23));
+    unmount();
   });
   it('labels each tab with its own workspace, read from the device when nothing else names it', async () => {
     const calls: string[] = [];

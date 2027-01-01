@@ -468,7 +468,9 @@ export function useWorkbenchNavigation(
           const familyUpdates: Record<string, ThreadDto[]> = {};
           const pendingGroups = [...groups.values()].filter(root => reachable(unreachable, root.deviceId!)).filter(root => {
             const list = deviceSnapshots.get(root.deviceId!);
-            if (!list) return true;
+            // Right after a reload the page's own list may hold only the opened
+            // agent thread: without its root it cannot stand for the family.
+            if (!list || (root.deviceId === sharedDevice && !list.some(thread => thread.id === root.threadId))) return true;
             familyUpdates[referenceKey(root)] = list.filter(thread => thread.id === root.threadId || thread.rootThreadId === root.threadId);
             return false;
           });
