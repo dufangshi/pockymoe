@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { RuntimeConfigDto, ThreadDetailDto } from '@pockymoe/shared';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
+import type { TabFolderActions } from '@pockymoe/thread-ui';
 import { RecentThreadMenu } from './RecentThreadMenu';
 import { HostCapabilitiesProvider } from '../lib/hostCapabilities';
 import { ApiError, fetchRelayAccess, fetchRuntimeConfig, request } from '../lib/api';
@@ -95,6 +96,33 @@ it('is a menu, and from an editor tab it closes the tab or its neighbours apart 
   fireEvent.click(screen.getByRole('menuitem', { name: 'Close other tabs' }));
   expect(closeOthers).toHaveBeenCalledTimes(1);
   expect(close).not.toHaveBeenCalled();
+});
+it('files an open conversation: the folders open in place, and one already in a folder can also leave it', async () => {
+  const folders = { current: null as string | null, list: [] as { key: string; name: string }[], moveTo: vi.fn(), create: vi.fn() };
+  const show = (extra: Partial<TabFolderActions>) => render(<HostCapabilitiesProvider scope="local"><RecentThreadMenu thread={thread} currentKey={thread.key} onFavorite={vi.fn()} onRenamed={vi.fn()} onRemoved={vi.fn()} onNavigate={vi.fn()}
+    context={{ x: 10, y: 10, onClose: vi.fn(), tab: { close: vi.fn(), folders: { ...folders, ...extra } } }} /></HostCapabilitiesProvider>);
+  const first = show({});
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'New folder' }));
+  expect(folders.create).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('menu')).toBeNull();
+  first.unmount();
+  const list = [{ key: 'folder:f', name: 'Work' }, { key: 'folder:g', name: 'Later' }];
+  const second = show({ list });
+  const add = await screen.findByRole('menuitem', { name: 'Add to folder' });
+  expect(screen.queryByRole('menuitemradio')).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: 'Remove from folder' })).toBeNull();
+  fireEvent.click(add);
+  expect(add).toHaveAttribute('aria-expanded', 'true');
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Later' }));
+  expect(folders.moveTo).toHaveBeenCalledWith('folder:g');
+  second.unmount();
+  const moveOut = vi.fn();
+  show({ list, current: 'folder:f', moveOut });
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Move to another folder' }));
+  expect(screen.getByRole('menuitemradio', { name: 'Work' })).toBeChecked();
+  expect(screen.getByRole('menuitemradio', { name: 'Work' })).toBeDisabled();
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from folder' }));
+  expect(moveOut).toHaveBeenCalledTimes(1);
 });
 it('from an open conversation\'s row, its ⋯ takes it off the open list, apart from Delete', async () => {
   const close = vi.fn();

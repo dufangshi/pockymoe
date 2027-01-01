@@ -3,7 +3,8 @@ import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { useState } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ThreadGraphWorkspacePanelProps, WorkbenchThread } from '@pockymoe/thread-ui';
-import { fileTabHref, type OpenFileTab } from './useWorkbenchNavigation';
+import type { OpenFileTab } from '../lib/openTabs';
+import { fileTabHref } from './useWorkbenchNavigation';
 import { useFileTabs } from './useFileTabs';
 
 type FileTab = NonNullable<ThreadGraphWorkspacePanelProps['fileTab']>;

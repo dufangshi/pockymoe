@@ -648,17 +648,17 @@ it('uses the shell index for owned sidebar threads without another device read',
 });
 
 describe('open tabs of deleted threads', () => {
-  const OPEN_TABS = 'pockymoe.open-tabs.v1';
+  const OPEN_TABS = 'pockymoe.open-tabs.v2';
   const thread = (id: string, extra: Partial<ThreadDto> = {}) => ({ id, workspaceId: 'research', title: id, status: 'idle', createdAt: `2026-10-0${id.length}`, ...extra }) as ThreadDto;
   const tab = (device: string, id: string) => ({ key: `${device}:${id}`, title: id, subtitle: 'Research', href: `/devices/${device}/threads/${id}` });
-  const stored = () => (JSON.parse(localStorage.getItem(OPEN_TABS) ?? '[]') as { key: string }[]).map(entry => entry.key);
+  const stored = () => (JSON.parse(localStorage.getItem(OPEN_TABS) ?? '{"items":[]}').items as { key: string }[]).map(entry => entry.key);
   const answer = (summary: (url: string) => unknown) => vi.mocked(request).mockImplementation(async url => {
     if (url === 'relay/account/workbench') return { threads: [], notifications: [] };
     return summary(String(url));
   });
 
   it('keeps the devices of open tabs live in the account index, and only those', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'f1'), tab('mac', 'f2'), tab('wsl', 'f3'), tab('local', 'f4')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'f1'), tab('mac', 'f2'), tab('wsl', 'f3'), tab('local', 'f4')] }));
     answer(() => { throw new Error('no device reads'); });
     const release = vi.fn();
     const focusDevices = vi.fn<DesktopIndexStore["focusDevices"]>(() => release);
@@ -689,11 +689,11 @@ describe('open tabs of deleted threads', () => {
 
   it('keeps the files opened from a conversation with its tab, through a rename, and drops them with it', async () => {
     const files = [{ thread: '/devices/wsl/threads/f1', path: 'src/cart.js' }, { broken: true }];
-    localStorage.setItem(OPEN_TABS, JSON.stringify([{ ...tab('wsl', 'fa'), files }, tab('wsl', 'fb')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [{ ...tab('wsl', 'fa'), files }, tab('wsl', 'fb')] }));
     answer(() => { throw new Error('no device reads'); });
     const list = [thread('fa', { title: 'Renamed' }), thread('fb')];
     const page = renderHook(() => useWorkbenchNavigation(null, list, 'wsl', 'fa'));
-    const saved = () => (JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; title: string; files?: unknown }[]);
+    const saved = () => (JSON.parse(localStorage.getItem(OPEN_TABS)!).items as { key: string; title: string; files?: unknown }[]);
     await waitFor(() => expect(saved()[0]).toMatchObject({ title: 'Renamed', files: [files[0]] }));
     act(() => page.result.current.updateOpenFiles(open => [...open, { thread: '/devices/wsl/threads/fa', path: 'docs/a b.md' }]));
     expect(page.result.current.openTabs[0]!.files).toEqual([
@@ -708,7 +708,7 @@ describe('open tabs of deleted threads', () => {
   });
 
   it('removes the tab in every navigation on the page and never adds it back while a stale list names it', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'a2'), tab('wsl', 'b2')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'a2'), tab('wsl', 'b2')] }));
     answer(() => { throw new Error('no device reads'); });
     const list = [thread('a2'), thread('b2'), thread('b2-agent', { parentThreadId: 'b2', rootThreadId: 'b2' })];
     const page = renderHook(() => useWorkbenchNavigation(null, list, 'wsl', 'b2'));
@@ -724,7 +724,7 @@ describe('open tabs of deleted threads', () => {
   });
 
   it('says where deleting the open thread leads, as closing its tab does', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'a3'), tab('wsl', 'b3'), tab('wsl', 'c3')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'a3'), tab('wsl', 'b3'), tab('wsl', 'c3')] }));
     answer(() => { throw new Error('no device reads'); });
     const list = [thread('a3'), thread('b3'), thread('c3'), thread('b3-agent', { parentThreadId: 'b3', rootThreadId: 'b3' })];
     const { result, rerender, unmount } = renderHook(({ route }) => useWorkbenchNavigation(null, list, 'wsl', route), { initialProps: { route: 'b3' } });
@@ -738,7 +738,7 @@ describe('open tabs of deleted threads', () => {
     expect(result.current.hrefAfterRemoving('wsl:b3-agent')).toBe('/devices/wsl/threads/b3');
     expect(result.current.hrefAfterRemoving('wsl:b3')).toBe('/devices/wsl/threads/c3');
     unmount();
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'a3')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'a3')] }));
     const only = renderHook(() => useWorkbenchNavigation(null, list, 'wsl', 'a3'));
     expect(only.result.current.hrefAfterRemoving('wsl:a3')).toBe('/devices/wsl/threads?workspaceId=research');
     only.unmount();
@@ -747,8 +747,35 @@ describe('open tabs of deleted threads', () => {
     workspace.unmount();
   });
 
+  it('keeps a conversation\'s folder across its agent threads and its title, and goes to its neighbour there when it is deleted', () => {
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'x6'), { folder: 'f', name: 'Work', tabs: [tab('wsl', 'a6'), tab('mac', 'b6')] }, tab('wsl', 'y6')] }));
+    answer(() => { throw new Error('no device reads'); });
+    const list = [thread('x6'), thread('a6', { title: 'Renamed' }), thread('a6-agent', { parentThreadId: 'a6', rootThreadId: 'a6' }), thread('y6'), thread('new6')];
+    const { result, rerender, unmount } = renderHook(({ route }) => useWorkbenchNavigation(null, list, 'wsl', route), { initialProps: { route: 'a6-agent' } });
+    const folders = () => result.current.tabFolders;
+    expect(folders().order).toEqual(['wsl:x6', 'folder:f', 'wsl:y6']);
+    expect(folders().list).toEqual([{ key: 'folder:f', name: 'Work', tabs: ['wsl:a6', 'mac:b6'] }]);
+    expect(result.current.openTabs.map(entry => entry.key)).toEqual(['wsl:x6', 'wsl:a6', 'wsl:a6-agent', 'mac:b6', 'wsl:y6']);
+    expect(result.current.hrefAfterRemoving('wsl:a6')).toBe('/devices/mac/threads/b6');
+    // A conversation opened from there stands beside the folder.
+    rerender({ route: 'new6' });
+    expect(folders().order).toEqual(['wsl:x6', 'folder:f', 'wsl:new6', 'wsl:y6']);
+    act(() => folders().onMove('wsl:new6', 'folder:f'));
+    act(() => folders().onRename('folder:f', 'Research'));
+    act(() => folders().onCreate('Other', 'wsl:y6'));
+    expect(folders().list.map(({ name, tabs }) => ({ name, tabs }))).toEqual([{ name: 'Research', tabs: ['wsl:a6', 'mac:b6', 'wsl:new6'] }, { name: 'Other', tabs: ['wsl:y6'] }]);
+    act(() => result.current.onReorderOpenTabs(['folder:f', 'wsl:x6']));
+    expect(folders().order.slice(0, 2)).toEqual(['folder:f', 'wsl:x6']);
+    // Closing the open one takes it out at once, before the next page opens.
+    act(() => result.current.onCloseTab('wsl:new6'));
+    expect(result.current.openTabs.map(entry => entry.key)).not.toContain('wsl:new6');
+    act(() => folders().onDissolve('folder:f'));
+    expect(result.current.openTabs.map(entry => entry.key)).toEqual(['wsl:a6', 'wsl:a6-agent', 'mac:b6', 'wsl:x6', 'wsl:y6']);
+    unmount();
+  });
+
   it('drops tabs of threads deleted elsewhere once their device confirms, keeping unreachable ones and the open one', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'live4'), tab('wsl', 'gone4'), tab('wsl', 'offline4'), tab('wsl', 'open4'), tab('away', 'unlisted4')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('wsl', 'live4'), tab('wsl', 'gone4'), tab('wsl', 'offline4'), tab('wsl', 'open4'), tab('away', 'unlisted4')] }));
     const reads: string[] = [];
     answer(url => {
       reads.push(url);
@@ -772,7 +799,7 @@ describe('open tabs of deleted threads', () => {
     vi.mocked(relayModeActive).mockReturnValue(false);
     const reference = (threadId: string) => ({ deviceId: null, threadId, title: threadId, workspaceLabel: 'Research', favorite: false, visitedAt: '2026-11-19T00:00:00Z' });
     localStorage.setItem('remote-codex.local-workbench.v1', JSON.stringify({ threads: [reference('live5'), reference('gone5')], notifications: [] }));
-    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('local', 'live5'), tab('local', 'gone5')]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [tab('local', 'live5'), tab('local', 'gone5')] }));
     const reads: string[] = [];
     vi.mocked(request).mockImplementation(async url => {
       if (url === 'api/account/notifications/events') return [];
@@ -790,7 +817,7 @@ describe('open tabs of deleted threads', () => {
   });
 
   it('keeps stored open-tab agent keys while workbench references load ahead of device thread lists, then updates them', async () => {
-    localStorage.setItem(OPEN_TABS, JSON.stringify([{ ...tab('wsl', 'ag1'), agent: 'antigravity' }]));
+    localStorage.setItem(OPEN_TABS, JSON.stringify({ items: [{ ...tab('wsl', 'ag1'), agent: 'antigravity' }] }));
     vi.mocked(request).mockImplementation(async url => {
       if (url === 'relay/account/workbench') {
         return { threads: [{ deviceId: 'wsl', threadId: 'ag1', title: 'ag1', workspaceLabel: 'Research', favorite: false }], notifications: [] };
@@ -802,10 +829,10 @@ describe('open tabs of deleted threads', () => {
     { initialProps: { list: [] as ThreadDto[] } });
     await waitFor(() => expect(result.current.navigationReady).toBe(true));
     expect(result.current.openTabs.find(entry => entry.key === 'wsl:ag1')?.agent).toBe('antigravity');
-    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; agent?: string }[])[0]?.agent).toBe('antigravity');
+    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!).items as { key: string; agent?: string }[])[0]?.agent).toBe('antigravity');
     rerender({ list: [thread('ag1', { provider: 'acp', agentId: 'qwen' })] });
     await waitFor(() => expect(result.current.openTabs.find(entry => entry.key === 'wsl:ag1')?.agent).toBe('qwen'));
-    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; agent?: string }[])[0]?.agent).toBe('qwen');
+    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!).items as { key: string; agent?: string }[])[0]?.agent).toBe('qwen');
     unmount();
   });
 });

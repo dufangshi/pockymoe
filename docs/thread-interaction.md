@@ -1129,8 +1129,14 @@ last.
 On the desktop the tabs are the conversations the reader opened, like an
 editor's files: opening one adds its tab after the active one; ✕ (or a middle
 click) closes it, and closing the open one moves to its neighbour (or home when
-it was the last). They are kept in this browser (`pockymoe.open-tabs.v1`, up to
-40) and can be dragged into another order. Deleting a conversation closes its
+it was the last). They are kept in this browser (`pockymoe.open-tabs.v2`),
+however many there are, and can be dragged into another order. Every window of
+the browser shows the same tabs: a change is made to what the windows last
+saved, and a change that a save in the same instant overwrote is made again
+(`apps/supervisor-web/src/lib/openTabs.ts`). The list of earlier versions
+(`pockymoe.open-tabs.v1`) is read, never written: its tabs are taken over once,
+and one closed since does not come back. [Folders](#tab-folders) keep tabs
+together. Deleting a conversation closes its
 tab, with its agent threads, everywhere on the page at once; deleting the open
 one moves on as closing its tab does (to the workspace's list when it was the
 last), and deleting an agent thread from inside its conversation returns to the
@@ -1161,6 +1167,30 @@ on its edge (200–420px, Arrow keys on the focused edge, double-click resets;
 `pockymoe.sidebar-width`). Its lists scroll against the very edge, rows are
 compact, and each row's menu is a vertical ⋯ shown when the row is pointed at
 (always shown without hover). Phones keep the tabs of the current workspace.
+
+#### Tab folders
+
+A folder holds open conversations of any device and takes one place in the
+strip: its name, how many it holds and one status mark for all of them (waiting,
+then running, failed, unread). Clicking, right-clicking or the menu key opens
+its menu: the conversations, each opened with a click and closed with ✕, a middle
+click or Delete, with its agent threads folded under it (→ and ←), then **Rename
+folder** and **Ungroup folder**. The open conversation's tab and its file tabs
+stand beside the folder while it is open and go back when another opens.
+
+A tab's menu has **Add to folder** (the folders, and **New folder**), for a
+conversation in one **Move to another folder** and **Remove from folder**.
+Ungrouping closes and deletes nothing, and a folder whose last tab was closed
+stays. Folders are one level deep and are dragged like tabs; a tab is filed from
+its menu, not by dragging. A conversation is filed by its device and root
+thread, so a new title or agent thread does not move it. One opened from a
+conversation in a folder gets its tab beside the folder. **Close other tabs** and
+**Close tabs to the right** act on the tabs kept together (one folder's, or those
+in none), and closing the open conversation moves to its neighbour there first.
+
+On a phone the folders are sections of **Open threads** in the thread sheet, the
+open conversation's unfolded; each section's ⋯ renames or ungroups it, and a
+row's ⋯ files its conversation.
 
 This workspace's conversations keep an order of their own, the same in the
 sidebar's **This workspace**, the phone's tab bar and its thread sheet: a mouse drags
