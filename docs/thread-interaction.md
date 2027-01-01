@@ -16,8 +16,11 @@ pockymoe thread queue CHILD
 pockymoe thread unqueue CHILD MESSAGE_ID
 pockymoe thread stop CHILD --clear-queue --reason "wrong branch"
 pockymoe thread models --provider acp --agent grok
-pockymoe thread create --provider acp --agent grok \
-  --model grok-4.6 --reasoning-effort xhigh --title helper
+pockymoe thread create --agent grok --model grok-4.6 --reasoning-effort xhigh --title helper
+pockymoe thread create --name tests "Fix the flaky auth test"
+pockymoe thread create --name docs --worktree - < brief.md
+pockymoe thread create --template 研究者 --count 5
+pockymoe thread create --template 研究者 --tasks-file tasks.json
 pockymoe thread create --agent acp:claude --title helper   # claude runs natively; acp:claude uses its ACP adapter
 pockymoe thread send THREAD_ID --delivery queue --kind task --text-file task.txt --notify-on-complete
 pockymoe thread send CHILD --delivery queue --kind task --text-file retry.txt --retry-failed
@@ -38,7 +41,7 @@ pockymoe transcript THREAD_ID --turn TURN_ID --item ITEM_ID --raw
 
 `model` calls model APIs through the saved connections the owner opened to agents, without their keys; see [upstream connections](upstream-connections.md#agent-access).
 
-`thread create` also accepts `--text` / `--text-file` for an initial prompt. Without a managed caller, specify `--workspace`. Creation defaults to the caller's workspace, not its history or approval settings. New CLI threads use full access (`yolo`); there is no approval flag or template field. Existing threads and non-CLI creation are unchanged.
+`thread create [TASK]` starts the new thread on TASK (`-` reads stdin); without one the thread stays idle. The first message has no timing to choose, since a new thread has nothing to interrupt: it is queued and starts at once. An empty TASK is refused before anything is created. The earlier form (`--text` / `--text-file` with `--kind`, `--subject`, `--delivery`, `--now`, `--after-turn`, `--in-reply-to`, `--interrupt-reason`, `--topic-key`, `--retry-failed`, and `--provider`) keeps its behavior but is no longer shown in help; its message options cannot be combined with TASK, `--count` or `--tasks-file`. `-h` shows the everyday options, `--help` all current ones. Without a managed caller, specify `--workspace`. Creation defaults to the caller's workspace, not its history or approval settings. New CLI threads use full access (`yolo`); there is no approval flag or template field. Existing threads and non-CLI creation are unchanged.
 
 ### Device templates and harness discovery
 
@@ -47,7 +50,7 @@ pockymoe thread capabilities --agent deepseek
 pockymoe thread modes --agent deepseek
 pockymoe thread template create --name 研究者 --description 'Compare sources' --agent deepseek --model "$MODEL_ID" --reasoning-effort high --run-mode "$MODE_ID"
 pockymoe thread templates
-pockymoe thread create --template 研究者 --name research-1 --kind task --subject 'Compare sources' --text-file brief.txt
+pockymoe thread create --template 研究者 --name research-1 - < brief.txt
 ```
 
 The CLI and **Settings → Templates** share one Supervisor database. Names are unique on that device, not restricted to ASCII and separate from the thread title and lineage name. Descriptions are one line of discovery metadata, never prompt text. `thread template update` replaces the named configuration with all supplied fields; `thread template delete --name NAME` removes it without changing existing threads. Use either a template or explicit settings / a file role (`runMode` is supported in role front matter). A template stores only the name, description, provider, agent key, model, optional effort and optional DSH mode.
@@ -57,6 +60,41 @@ In Relay mode choose an online device you own under **Sync from another device**
 `thread capabilities` includes the models with input modalities and reasoning levels, effective harness controls, and modes. `thread modes` returns the mode IDs, default, descriptions and availability, including broken plugin modes. Both accept `--workspace` and `--device`. Use `--run-mode ID` with `--agent deepseek` or store it in the template. Creation checks the live mode and its session projection before publishing the thread or sending the task. Unknown, broken or unconfirmed modes fail closed; no default is substituted. Configured creates use a distinct CLI operation so an older Supervisor cannot ignore the requested settings.
 
 A thread credential always creates as itself: the new thread is the caller's child even when `fromThreadId` is omitted (for example an empty `POCKYMOE_THREAD_ID`), a `fromThreadId` naming another thread is refused with `forbidden:`, and a raw `parentThreadId` is replaced by the caller. The machine credential acts for the owner: it may name any thread with `--from`, or none for a top-level thread.
+
+### Creating several threads at once
+
+`--count N` creates N idle threads. `--tasks-file PATH` (`-` for stdin) creates one thread per entry and starts each on its own task; the calling agent writes the file:
+
+```json
+[{"name": "r1", "task": "Check the receipts."}, {"name": "r2", "task": "Check approvals."}]
+```
+
+A batch has 1 to 20 threads with one device, workspace, template (or harness and model) and set of options. It takes no `--name`, `--title`, `--worktree-branch` or `--detach` beyond a single thread. `name` is optional: a missing one is generated from the template's name or the harness (`codex-1`). With `--worktree` every thread has its own checkout.
+
+**Shared problems** (an unreadable or empty file, unknown workspace, template, model or mode, lineage depth, no repository for `--worktree`) refuse the whole batch before anything is created. **A member's problem** is its own: an empty task, an unknown field, an invalid or taken name, no open-thread slot left, a harness that does not start, a refused delivery. Members are created in file order, so the first usable entry keeps a repeated name and the first entries get the remaining slots. The others continue.
+
+The result has one row per entry and, when something failed, exit status 1:
+
+| Field | Meaning |
+| --- | --- |
+| `requestId`, `reused` | The batch's ID, and whether it existed before this command |
+| `complete` | `false`: not every member was tried yet |
+| `members[].createStatus` | `created`, `failed`, `pending`, or `unknown` after an interruption |
+| `members[].sendStatus` | `none` (idle by request), `accepted`, `failed`, `notSent` (no thread), `skipped`, `unknown`, `pending` |
+| `members[].state`, `outcome` | The thread now (`idle`, `queued`, `running`, `blocked`, …, `deleted`). `accepted` only means queued |
+| `members[].threadId`, `name`, `messageId`, `error`, `next` | `next` is what the caller may do about this member |
+| `failed[]` | `index`, `name`, `threadId`, `stage` (`input`, `create`, `send`) and `error` |
+
+**Repeating it.** `--request-id ID` makes a create repeatable, for a single TASK too. Without it the CLI generates one, prints it on stderr and keeps it in `~/.remote-codex/pending-batches/` (without the tasks) until the outcome is known. Running the same command again with the ID:
+
+- never creates or sends a member that succeeded again;
+- continues an interrupted batch, including after a Supervisor restart;
+- retries failed members. A member whose task was refused keeps its thread, and only the task is sent. If that thread was used or closed meanwhile, its task is `skipped`;
+- is refused (409) when the input differs. Two commands with equal input but no common ID are two batches.
+
+A retry reads the template again, so a corrected template applies to the members still to be created. An ID belongs to the calling thread (or the owner, or the calling device and its thread) and is remembered for 30 days after its last use.
+
+**How it works.** The CLI posts one `createBatch` operation (`crates/supervisor/src/thread_batch.rs`): `clientRequestId`, `attempt`, `count` or `members`, and the shared fields of `createConfigured`. The run is a task of its own, so a caller that times out does not cut it short. The Supervisor answers after at most 20 s (`waitSeconds`) with what there is, and the CLI posts the same request again until `complete`. `attempt` identifies one command: its polls only read, a later command also retries. Progress is a KV record, `thread-batch:CALLER:REQUEST_ID`, written before and after each step; it holds a fingerprint of the input, not the tasks. A member's thread ID is recorded before the thread is created, and its message uses the request ID `batch:ID:N`, so an interrupted step is checked before it is repeated. When neither the delivery record nor the thread's prompts prove an interrupted delivery, the member is `unknown` and nothing is sent. Every member goes through the ordinary `createConfigured` and `send` operations and their rules. An older Supervisor or device refuses `createBatch`, and the CLI says so instead of creating threads one by one.
 
 ### Detached threads
 
@@ -217,6 +255,7 @@ pockymoe thread list --device DEVICE
 pockymoe thread backends --device DEVICE
 pockymoe thread models --device DEVICE --workspace WORKSPACE_ID
 pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --title helper
+pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --tasks-file tasks.json
 pockymoe thread show DEVICE/THREAD_UUID
 pockymoe transcript DEVICE/THREAD_UUID --limit 1
 pockymoe transcript DEVICE/THREAD_UUID --view summary
@@ -257,7 +296,7 @@ durable outbox. Its worker scans every five seconds, retries after 5 s, 15 s, 60
 record and staged files; expiry or a permanent error mails a passive status failure
 to the local sender. See [the cross-device contract](cross-device-peer.zh.md).
 
-The JSON facade has `operation` values `info`, `skill`, `list`, `show`, `status`, `backends`, `models`, `create`, `send`, `transcript`, the inbox operations, and the coordination operations described below (`resolve`, `tree`, `wait`, `wake`, `close`, `roles`, `inboxWait`, `inboxWake`, `ask`, `task*`). It delegates to the existing runtime service; it does not connect directly to a provider app-server. Request DTOs use camelCase in `crates/protocol/src/interaction.rs`.
+The JSON facade has `operation` values `info`, `skill`, `list`, `show`, `status`, `backends`, `models`, `create`, `createConfigured`, `createBatch`, `send`, `transcript`, the inbox operations, and the coordination operations described below (`resolve`, `tree`, `wait`, `wake`, `close`, `roles`, `inboxWait`, `inboxWake`, `ask`, `task*`). It delegates to the existing runtime service; it does not connect directly to a provider app-server. Request DTOs use camelCase in `crates/protocol/src/interaction.rs`.
 
 Optional notification subscriptions and explicit retry receipts use the existing KV table. Retry records store a content hash rather than duplicate prompt text. Subscriptions bind to the consumed turn in the queue-consumption transaction; turn completion and notification enqueue commit together. A lightweight worker resumes pending continuations and checks terminal subscriptions. Harness setup failures leave the accepted prompt queued, expose `lastError` and back off before retrying. An in-progress external operation interrupted by a process crash is not automatically re-executed by this feature.
 

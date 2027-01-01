@@ -2163,7 +2163,17 @@ impl Supervisor {
             runtime_agent.as_deref(),
         )?;
         self.mark_profile_used(profile.as_deref());
-        let id = Uuid::new_v4().to_string();
+        let id = match &options.thread_id {
+            Some(id) => {
+                let id = Uuid::parse_str(id)?.to_string();
+                ensure!(
+                    self.get_thread(&id).is_err(),
+                    "conflict: thread {id} already exists"
+                );
+                id
+            }
+            None => Uuid::new_v4().to_string(),
+        };
         let _pending_profile = self.stage_thread_profile(&id, profile.as_deref());
         let worktree = match &options.worktree {
             Some(branch) => {

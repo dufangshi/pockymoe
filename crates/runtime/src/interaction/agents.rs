@@ -32,6 +32,9 @@ pub struct AgentOptions {
     /// `thread create --detach`: the creating thread, recorded as
     /// `createdByThreadId`. The new thread has no parent and is its own root.
     pub detached_from: Option<String>,
+    /// The ID the new thread gets, for a caller that records it before the
+    /// thread exists (a thread batch). Must not belong to a thread already.
+    pub thread_id: Option<String>,
 }
 
 pub struct RoleTemplate {

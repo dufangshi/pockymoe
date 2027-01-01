@@ -113,6 +113,7 @@ relay → 目标（沿用 `relay.request`，多一个只由 relay 写入的 `pee
 | `list` / `status` / `show` / `transcript` / `backends` | 去掉 `fromThreadId` 后调用 `interaction::run` |
 | `models` | 同上；可带 `workspaceId` 选择 cwd |
 | `create` | 去掉 `fromThreadId`、`parentThreadId`、`name`（远端不建 lineage）；必须带 `workspaceId`；`approvalMode` 不继承；支持 `role`、`worktree`。可选 KV `peer:origin:{threadId}` 记录来源 `{deviceId, deviceName, threadId}` |
+| `createBatch` | 一次创建多个 thread 并逐个派工（`thread_batch::from_peer`）。必须带 `workspaceId`。每个成员的创建规则同上，任务按 §10 以远程发件人身份排队。批次记录存在目标端 KV `thread-batch:peer:{deviceId}:{threadId}:{requestId}`，同一 device 的同一 thread 用相同请求 ID 重发时只续做未完成的成员。单次请求最多等 20 s，未完成时返回 `complete:false`，发起方重发同一请求继续等。成员带 `target`（`DEVICE/THREAD`）。字段见 [thread-interaction.md](thread-interaction.md#creating-several-threads-at-once) |
 | `send` | 见 §10 |
 | 其他 | 403 `peer_operation_forbidden` |
 
@@ -129,7 +130,7 @@ relay → 目标（沿用 `relay.request`，多一个只由 relay 写入的 `pee
 `peer_send::intercept` 处理：
 
 - `devices` → 目录（标注 `self`）；`peerAccess`（带 `enabled` 即设置，需 machine credential）；`peerTrust`（`{deviceId, reset:true}`，需 machine credential）；`outbox`（列出待投递记录）。
-- 带 `deviceId` 的操作：先按 relay device ID 或名字（不区分大小写、唯一匹配）解析；等于本机（relay id、hosts.id 或本机名）时去掉 `deviceId` 交给本地处理。远端：白名单 §9 的操作经 `request_json(…, "/api/peer/cli", …)` 转发；`send`/`create` 把调用方 thread（thread 凭据或 `--from`）填为 `fromThreadId`。其他操作报错 `not available across devices`。
+- 带 `deviceId` 的操作：先按 relay device ID 或名字（不区分大小写、唯一匹配）解析；等于本机（relay id、hosts.id 或本机名）时去掉 `deviceId` 交给本地处理。远端：白名单 §9 的操作经 `request_json(…, "/api/peer/cli", …)` 转发；`send`/`create` 把调用方 thread（thread 凭据或 `--from`）填为 `fromThreadId`。其他操作报错 `not available across devices`。`createBatch` 同样转发，不进 outbox；超时或断线时 CLI 提示用相同 `--request-id` 重试。目标端版本过旧（403 `peer_operation_forbidden`）时明确报不支持，不会改成逐个创建。
 - `send` 带 `attachments`（本机路径数组，≤ 20 个）：先 `peer_files::stage` 到 `{数据目录}/peer-outbox/{outboxId}/`，再 `peer_files::upload` 到目标 thread，最后发送消息。正文末尾附上目标端路径清单，请求体带结构化 `attachments`。
 - `fsList` / `fsGet`（`deviceId`、`workspaceId`、`path`、`out?`）→ `peer_files::fs_list` / `fs_get`；目标是本机时报错（直接用文件系统）。
 - 本地 `info` 增加 `relayDeviceId`、`deviceName`。
@@ -142,7 +143,7 @@ pockymoe device access [on|off]
 pockymoe device trust DEVICE --reset
 pockymoe device workspaces DEVICE
 pockymoe thread list|backends|models --device DEVICE ...
-pockymoe thread create --device DEVICE --workspace WS ...
+pockymoe thread create --device DEVICE --workspace WS ... [TASK | --count N | --tasks-file PATH]
 pockymoe thread status|show DEVICE/THREAD
 pockymoe transcript DEVICE/THREAD ...
 pockymoe thread send DEVICE/THREAD [--attach PATH ...] ...
