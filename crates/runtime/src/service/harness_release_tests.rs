@@ -1002,6 +1002,29 @@ async fn release_on_delete_and_close() {
 }
 
 #[tokio::test]
+async fn removing_a_workspace_does_not_delete_a_new_arrival_during_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = supervisor(dir.path());
+    let original = thread(&s, dir.path(), None).await;
+    let workspace = s.get_thread(&original).unwrap().workspace_id;
+    // Stop the release at the live-turn lookup, after the snapshot.
+    let held = s.live.lock().await;
+    let removal = s.delete_workspace_releasing(&workspace);
+    tokio::pin!(removal);
+    assert!(futures_util::poll!(&mut removal).is_pending());
+    drop(held);
+    let late = thread(&s, dir.path(), None).await;
+    assert!(removal
+        .await
+        .unwrap_err()
+        .to_string()
+        .starts_with("conflict:"));
+    for id in [original, late] {
+        assert_eq!(s.get_thread(&id).unwrap().workspace_id, workspace);
+    }
+}
+
+#[tokio::test]
 async fn release_when_the_workspace_is_removed() {
     let dir = tempfile::tempdir().unwrap();
     let s = supervisor(dir.path());

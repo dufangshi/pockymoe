@@ -84,3 +84,7 @@ thread directly. Opening the list does not rewrite its history.
   Remaining local delegates follow the same rule as workspace removal.
   When several become independent roots, each task board is a separate copy.
   Their original creator IDs remain part of their history.
+
+If a thread arrives during workspace shutdown, removal stops with a conflict.
+Review the updated list before retrying. Threads already stopped may need to
+be resumed.

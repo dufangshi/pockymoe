@@ -139,6 +139,7 @@ impl Supervisor {
                 .map(|thread| self.release_for_removal(thread, ReleaseReason::Deleted)),
         )
         .await;
+        let released: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
         let (removed, kept) = super::thread_delete::off_worker(|| {
             self.db.with(|conn| {
                 let tx = conn.unchecked_transaction()?;
@@ -147,6 +148,12 @@ impl Supervisor {
                     .prepare("SELECT id FROM threads WHERE workspace_id=?1")?
                     .query_map([id], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<HashSet<_>>>()?;
+                // Never delete a late arrival whose harness was not in the
+                // release pass. Its owner may already have started work.
+                anyhow::ensure!(
+                    removed.iter().all(|thread| released.contains(thread.as_str())),
+                    "conflict: a thread was added while removing the workspace; review its threads and try again"
+                );
                 let kept = keep_lineages(&tx, &removed)?;
                 for thread in &removed {
                     super::thread_delete::queue_thread_deletion(&tx, thread)?;
