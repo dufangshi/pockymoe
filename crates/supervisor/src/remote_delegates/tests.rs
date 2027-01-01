@@ -704,6 +704,10 @@ async fn an_older_device_gets_an_update_hint_and_never_an_orphan() {
         .await;
     assert!(error.contains("only your own"), "{error}");
     // Detached threads elsewhere share the hourly budget, and do not detach on.
+    // One that was not created costs nothing.
+    set_line(&b.id, Line::Offline);
+    a.refused(&lead, request.clone()).await;
+    set_line(&b.id, Line::Up);
     for _ in 0..9 {
         a.ok(&lead, request.clone()).await;
     }

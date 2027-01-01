@@ -454,7 +454,15 @@ async fn create(
             input["name"].is_null(),
             "--name addresses a thread within a lineage, and a detached thread starts its own; use --title"
         );
-        state.take_remote_detach(from)?;
+        // Only a batch is repeated while it runs.
+        let me = ThreadRef {
+            device_id: own_device(state)?,
+            thread_id: from.to_owned(),
+            here: true,
+        };
+        let request_id =
+            (input["operation"] == "createBatch").then(|| delegation_id(&me, device, input));
+        let taken = state.take_remote_detach(from, request_id.as_deref())?;
         let mut request = input.clone();
         let fields = request.as_object_mut().context("invalid request")?;
         for field in ["detach", "deviceId"] {
@@ -462,7 +470,13 @@ async fn create(
         }
         request["fromThreadId"] = json!(from);
         peer_api::note_contact(state, device, from)?;
-        let mut reply = peer_link::request_json(state, device, "/api/peer/cli", &request).await?;
+        let reply = call(state, device, &request).await;
+        if let (Err(error), Some(taken)) = (&reply, &taken) {
+            if !outcome_unknown(error) {
+                state.return_remote_detach(taken)?;
+            }
+        }
+        let mut reply = reply?;
         reply["deviceId"] = json!(device);
         reply["detached"] = json!(true);
         return Ok(Some(reply));
