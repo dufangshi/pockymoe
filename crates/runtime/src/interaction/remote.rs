@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    any::Any,
     collections::BTreeSet,
     future::Future,
     sync::{Arc, Mutex},
@@ -33,6 +34,9 @@ const FRESH: chrono::Duration = chrono::Duration::seconds(45);
 
 const MEMBER: &str = "peer:delegate:";
 const LINEAGE: &str = "peer:lineage:";
+/// `DELEGATION:THREAD`, for threads that have a local parent instead of a
+/// `peer:lineage:` record. Removed with the delegation's record.
+const MADE: &str = "peer:delegation-thread:";
 
 pub fn valid_name(name: &str) -> bool {
     super::agents::validate_name(name).is_ok()
@@ -212,7 +216,8 @@ impl Delegation {
         })
     }
 
-    pub(crate) fn name_free(&self, name: &str) -> bool {
+    /// Whether no open thread of the lineage, on any device, has `name`.
+    pub fn name_free(&self, name: &str) -> bool {
         !self.admission.lock().unwrap().taken.contains(name)
     }
 }
@@ -239,17 +244,66 @@ impl Drop for Admitted {
     }
 }
 
-tokio::task_local! { static DELEGATION: Delegation; }
-
-/// The delegation whose threads are being created in this task, if any.
-pub fn current_delegation() -> Option<Delegation> {
-    DELEGATION.try_with(Clone::clone).ok()
+/// What the threads created in a task belong to.
+#[derive(Clone)]
+struct Scope {
+    /// The remote parent's lineage they join.
+    delegation: Option<Delegation>,
+    /// The delegation a local parent creates them for, when its lineage's root
+    /// is on another device.
+    made_for: Option<String>,
+    /// Lives as long as any task of the creation.
+    _running: Arc<dyn Any + Send + Sync>,
 }
 
-/// Runs `future` as the creation a remote parent asked for. A task spawned
-/// inside does not inherit the scope: wrap it again with `current_delegation`.
-pub async fn with_delegation<T>(delegation: Delegation, future: impl Future<Output = T>) -> T {
-    DELEGATION.scope(delegation, future).await
+tokio::task_local! { static SCOPE: Scope; }
+
+/// The remote parent's delegation that threads are being created for in this
+/// task, if any.
+pub fn current_delegation() -> Option<Delegation> {
+    SCOPE.try_with(|s| s.delegation.clone()).ok().flatten()
+}
+
+/// Runs `future` as the creation a remote parent asked for. `running` is kept
+/// until the creation, with every task that inherits it, has ended.
+pub async fn with_delegation<T>(
+    delegation: Delegation,
+    running: Arc<dyn Any + Send + Sync>,
+    future: impl Future<Output = T>,
+) -> T {
+    let scope = Scope {
+        delegation: Some(delegation),
+        made_for: None,
+        _running: running,
+    };
+    SCOPE.scope(scope, future).await
+}
+
+/// Runs `future` as a local parent's creation for delegation `id`, and records
+/// each thread it makes.
+pub async fn with_local_delegation<T>(
+    id: &str,
+    running: Arc<dyn Any + Send + Sync>,
+    future: impl Future<Output = T>,
+) -> T {
+    let scope = Scope {
+        delegation: None,
+        made_for: Some(id.to_owned()),
+        _running: running,
+    };
+    SCOPE.scope(scope, future).await
+}
+
+/// Carries this task's creation into a task spawned from it, which does not
+/// inherit it by itself: `tokio::spawn(inherit_delegation(future))`.
+pub fn inherit_delegation<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let scope = SCOPE.try_with(Clone::clone).ok();
+    async move {
+        match scope {
+            Some(scope) => SCOPE.scope(scope, future).await,
+            None => future.await,
+        }
+    }
 }
 
 // ---- Records -----------------------------------------------------------------
@@ -294,6 +348,19 @@ pub(crate) fn record_lineage(
     conn.execute(
         "INSERT INTO kv(key,value) VALUES(?1,?2)",
         params![lineage_key(thread), serde_json::to_string(&record)?],
+    )?;
+    Ok(())
+}
+
+/// Notes a thread made for a delegation of a local parent, in the transaction
+/// that creates it.
+pub(crate) fn record_made(conn: &Connection, thread: &str) -> Result<()> {
+    let Some(delegation) = SCOPE.try_with(|s| s.made_for.clone()).ok().flatten() else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO kv(key,value) VALUES(?1,?2)",
+        params![format!("{MADE}{delegation}:{thread}"), now_rfc3339()],
     )?;
     Ok(())
 }
@@ -1225,13 +1292,21 @@ impl Supervisor {
     pub fn delegated_threads(&self, id: &str) -> Result<Vec<String>> {
         self.db.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT t.id FROM kv l JOIN threads t ON t.id=substr(l.key,?3)
-                 WHERE l.key GLOB ?1 AND json_extract(l.value,'$.delegationId')=?2
-                 ORDER BY t.created_at,t.rowid",
+                "SELECT id FROM threads WHERE id IN (
+                   SELECT substr(key,?3) FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.delegationId')=?2
+                   UNION ALL SELECT substr(key,?5) FROM kv WHERE key GLOB ?4)
+                 ORDER BY created_at,rowid",
             )?;
+            let made = format!("{MADE}{id}:");
             let ids = stmt
                 .query_map(
-                    params![format!("{LINEAGE}*"), id, LINEAGE.len() as i64 + 1],
+                    params![
+                        format!("{LINEAGE}*"),
+                        id,
+                        LINEAGE.len() as i64 + 1,
+                        format!("{made}*"),
+                        made.len() as i64 + 1
+                    ],
                     |r| r.get(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

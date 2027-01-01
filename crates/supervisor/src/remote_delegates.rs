@@ -755,7 +755,7 @@ async fn create_here(
         caller.map(str::to_owned),
     )
     .await;
-    let threads = target::local_threads(state, result.as_ref().ok())?;
+    let threads = target::threads(state, &plan.delegation)?;
     let running = result
         .as_ref()
         .is_ok_and(|reply| input["operation"] == "createBatch" && reply["complete"] != true);

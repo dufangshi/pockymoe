@@ -8,8 +8,8 @@ use futures_util::future::BoxFuture;
 use pockymoe_runtime::{
     interaction::{
         remote::{
-            with_delegation, CreatedMember, Delegation, RemoteLineage, RemoteMember, Reservation,
-            ThreadRef,
+            with_delegation, with_local_delegation, CreatedMember, Delegation, RemoteLineage,
+            RemoteMember, Reservation, ThreadRef,
         },
         AgentRequester, RemoteSender,
     },
@@ -124,9 +124,6 @@ struct Record {
     status: String,
     receipt: Option<Value>,
     error: Option<String>,
-    /// Threads without a remote lineage of their own (created here).
-    #[serde(default)]
-    threads: Vec<String>,
     updated_at: String,
 }
 
@@ -161,11 +158,16 @@ fn prune(state: &Supervisor) -> Result<()> {
                AND julianday(json_extract(value,'$.updatedAt')) < julianday('now')-?1",
             [RECORD_DAYS],
         )?;
+        c.execute(
+            "DELETE FROM kv WHERE key GLOB 'peer:delegation-thread:*'
+               AND julianday(value) < julianday('now')-?1",
+            [RECORD_DAYS],
+        )?;
         Ok(())
     })
 }
 
-/// Creations running now. One that a restart cut short is recorded as
+/// Creations running now, also after the call that started one returned. One that a restart cut short is recorded as
 /// `creating` but not here.
 type Running = Mutex<HashSet<(PathBuf, String)>>;
 fn running() -> &'static Running {
@@ -203,15 +205,11 @@ fn delegation(input: &Value) -> Result<&str> {
 }
 
 /// The threads of a delegation that exist, with their lineage.
-fn threads(state: &Supervisor, id: &str, record: Option<&Record>) -> Result<Vec<CreatedMember>> {
+pub(super) fn threads(state: &Supervisor, id: &str) -> Result<Vec<CreatedMember>> {
     let own = own_device(state)?;
-    let mut ids = state.delegated_threads(id)?;
-    for thread in record.into_iter().flat_map(|r| &r.threads) {
-        if !ids.contains(thread) && state.get_thread(thread).is_ok() {
-            ids.push(thread.clone());
-        }
-    }
-    ids.iter()
+    state
+        .delegated_threads(id)?
+        .iter()
         .map(|id| state.created_member(&own, id))
         .collect()
 }
@@ -219,7 +217,7 @@ fn threads(state: &Supervisor, id: &str, record: Option<&Record>) -> Result<Vec<
 /// What became of a delegation: `creating`, `created`, `failed` or `unknown`.
 pub(super) fn status(state: &Supervisor, id: &str) -> Result<Value> {
     let record = Record::load(state, id)?;
-    let threads = threads(state, id, record.as_ref())?;
+    let threads = threads(state, id)?;
     let status = match &record {
         _ if is_running(state, id) => "creating",
         Some(record) if record.status != "creating" => &record.status,
@@ -316,7 +314,6 @@ async fn create(state: &Arc<Supervisor>, input: Value, sender: RemoteSender) -> 
         status: "creating".into(),
         receipt: None,
         error: None,
-        threads: vec![],
         updated_at: String::new(),
     };
     let earlier = Record::load(state, &id)?;
@@ -333,7 +330,8 @@ async fn create(state: &Arc<Supervisor>, input: Value, sender: RemoteSender) -> 
         // A batch keeps its own record of every member and answers repeated
         // calls itself; here only its end matters.
         record.save(state)?;
-        let result = with_delegation(scope, creates(state, request, &sender)).await;
+        let job = Arc::new(Job::begin(state, &id));
+        let result = with_delegation(scope, job, creates(state, request, &sender)).await;
         match result {
             Ok(receipt) => {
                 if receipt["complete"] != false {
@@ -348,6 +346,9 @@ async fn create(state: &Arc<Supervisor>, input: Value, sender: RemoteSender) -> 
         }
         record.save(state)?;
         let mut reply = status(state, &id)?;
+        // The batch's own word: its last task may still be winding down.
+        reply["status"] = json!(record.status);
+        reply["error"] = json!(record.error);
         reply["receipt"] = json!(record.receipt);
         return Ok(reply);
     }
@@ -367,7 +368,8 @@ async fn create(state: &Arc<Supervisor>, input: Value, sender: RemoteSender) -> 
         let (state, sender) = (state.clone(), sender);
         // Its own task: a caller that stops waiting leaves no half-made thread.
         tokio::spawn(async move {
-            let result = with_delegation(scope, creates(&state, request, &sender)).await;
+            let running = Arc::new(());
+            let result = with_delegation(scope, running, creates(&state, request, &sender)).await;
             match result {
                 Ok(receipt) => {
                     if let Some(thread) = receipt["threadId"].as_str() {
@@ -429,14 +431,11 @@ pub(super) async fn record_local(
         status: "creating".into(),
         receipt: None,
         error: None,
-        threads: vec![],
         updated_at: String::new(),
     };
     record.save(state)?;
-    let job = Job::begin(state, id);
     let run: BoxFuture<'_, Result<Value>> = Box::pin(interaction::run(state, request, caller));
-    let result = run.await;
-    record.threads = thread_ids(result.as_ref().ok());
+    let result = with_local_delegation(id, Arc::new(Job::begin(state, id)), run).await;
     record.status = match &result {
         Ok(reply) if reply["complete"] == false => "creating",
         Ok(_) => "created",
@@ -445,33 +444,7 @@ pub(super) async fn record_local(
     .into();
     record.error = result.as_ref().err().map(|e| format!("{e:#}"));
     record.save(state)?;
-    drop(job);
     result
-}
-
-fn thread_ids(reply: Option<&Value>) -> Vec<String> {
-    let Some(reply) = reply else { return vec![] };
-    std::iter::once(&reply["threadId"])
-        .chain(
-            reply["members"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|m| &m["threadId"]),
-        )
-        .filter_map(|id| id.as_str().map(str::to_owned))
-        .collect()
-}
-
-pub(super) fn local_threads(
-    state: &Supervisor,
-    reply: Option<&Value>,
-) -> Result<Vec<CreatedMember>> {
-    let own = own_device(state)?;
-    thread_ids(reply)
-        .iter()
-        .map(|id| state.created_member(&own, id))
-        .collect()
 }
 
 // ---- Watching and control ----------------------------------------------------------

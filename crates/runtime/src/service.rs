@@ -2287,6 +2287,7 @@ impl Supervisor {
                     options.name.as_deref(),
                 )?;
             }
+            crate::interaction::remote::record_made(&tx, &id)?;
             tx.commit()?;
             Ok(())
         });
