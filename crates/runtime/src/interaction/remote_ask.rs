@@ -45,14 +45,6 @@ fn past(stamp: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     chrono::DateTime::parse_from_rfc3339(stamp).is_ok_and(|at| at <= now)
 }
 
-/// Whether `mail`, a question to its asker's parent, was answered or expired.
-pub(super) fn is_over(mail: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
-    !mail["askEndedAt"].is_null()
-        || mail["askExpiresAt"]
-            .as_str()
-            .is_some_and(|at| past(at, now))
-}
-
 fn key(asker: &str, request: &str) -> String {
     format!("{ASK}{asker}:{request}")
 }

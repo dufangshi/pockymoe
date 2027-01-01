@@ -169,7 +169,9 @@ pub(crate) async fn run_planned(
     let host = selected.map(|id| state.environments.host_process_context(id));
     pockymoe_runtime::execution::host_process::scope(
         host,
-        run_as(state, input, caller, false, plan),
+        // This dispatcher includes all CLI operations. Keep its largest future
+        // off the task stack, including when a peer creates a whole batch.
+        Box::pin(run_as(state, input, caller, false, plan)),
     )
     .await
 }
@@ -177,7 +179,7 @@ pub(crate) async fn run_planned(
 /// The read/create subset for requests from other devices, after `peer_api`
 /// removed the caller's `fromThreadId`.
 pub(crate) async fn run_from_peer(state: &Arc<Supervisor>, input: Value) -> anyhow::Result<Value> {
-    run_as(state, input, None, true, CreatePlan::default()).await
+    Box::pin(run_as(state, input, None, true, CreatePlan::default())).await
 }
 
 /// `run_from_peer` for one member of a batch.
@@ -186,7 +188,7 @@ pub(crate) async fn run_planned_from_peer(
     input: Value,
     plan: CreatePlan,
 ) -> anyhow::Result<Value> {
-    run_as(state, input, None, true, plan).await
+    Box::pin(run_as(state, input, None, true, plan)).await
 }
 
 /// Who an operation acts for, for agent isolation. The machine's own credential

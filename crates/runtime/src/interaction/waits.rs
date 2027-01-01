@@ -239,6 +239,15 @@ pub(super) fn collect(
             }
         }
     }
+    for member in super::remote::records(&tx)? {
+        if member.active_child_of(&member.device_id, caller) {
+            if let Some(id) = member.thread_id {
+                if !askers.iter().any(|(asker, _)| *asker == id) {
+                    askers.push((id, member.name));
+                }
+            }
+        }
+    }
     let mut questions = Vec::new();
     for (index, (asker, name)) in askers.iter().enumerate() {
         // A member that settled blocks on nothing; what it left is mail.
@@ -258,7 +267,7 @@ pub(super) fn collect(
             let id = &question.id;
             let mut entry = json!({
                 "id": id, "threadId": asker, "name": name, "subject": question.subject,
-                "answerCommand": answer_command(name.as_deref().unwrap_or(asker), id),
+                "answerCommand": answer_command(question.reply_to.as_deref().or(name.as_deref()).unwrap_or(asker), id),
             });
             if let Some(expires) = &question.expires_at {
                 entry["expiresAt"] = json!(expires);

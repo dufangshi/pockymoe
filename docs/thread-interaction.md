@@ -134,7 +134,7 @@ If no member has been created yet, fix a missing template and retry. Once a memb
 
 - It has no parent and is its own lineage root (`parentThreadId` and `rootThreadId` null, depth 0). It does not count toward the caller's depth limit or the 20 open threads per root, and it is not in the caller's `thread tree`. It is listed as a top-level thread.
 - The creator gets no ancestor powers over it: `thread stop`, `thread unqueue`, `thread close` and `thread delete` are refused as for an unrelated thread. It can still be read, waited for and sent work like any thread the caller can reach. Only the person (Web or machine credential) manages it.
-- The creator is recorded in `createdByThreadId` (column `threads.created_by_thread_id`, runtime migration 26) for audit. It appears in `thread show`/`status`, `thread list` and the thread DTO, and grants nothing.
+- The creator is recorded in `createdByThreadId` (column `threads.created_by_thread_id`, runtime migration 26) for audit. It appears in `thread status`, `thread list` and the thread DTO, and grants nothing.
 - The workspace defaults to the creator's; `--workspace` picks another, and [agent isolation](agent-isolation.md) applies as to any create. Like other CLI-created threads it starts with full access.
 - `--name` is refused with `--detach`: names are addresses within a lineage and a detached thread starts its own. Use `--title`, and address it by thread id. `--role` and `--worktree` work as for a child; the worktree stays until the thread or the person removes it, since the creator cannot `close --remove-worktree` it.
 - Budget: a lineage (the creator's root and every thread under it) may create at most 10 detached threads per rolling hour (`MAX_DETACHED_PER_HOUR`); the next is refused with `conflict:`. A lineage that was itself started with `--detach` cannot detach again (`forbidden:`), so detached threads cannot chain without bound.
@@ -296,7 +296,7 @@ pockymoe thread create --device DEVICE --workspace WORKSPACE_ID --tasks-file tas
 pockymoe thread wait helper
 pockymoe thread stop helper --reason 'wrong branch'
 pockymoe thread close helper
-pockymoe thread show DEVICE/THREAD_UUID
+pockymoe thread status DEVICE/THREAD_UUID
 pockymoe transcript DEVICE/THREAD_UUID --limit 1
 pockymoe transcript DEVICE/THREAD_UUID --view summary
 pockymoe thread send DEVICE/THREAD_UUID 'Review this' --attach ./file
@@ -315,8 +315,8 @@ Remote send supports all four delivery modes; completion results return to the
 sender's local passive inbox, and cross-device mail includes `replyTo` for replies.
 Task boards and inboxes remain local to their device.
 
-A thread created with `--device` is the caller's delegate, exactly like a local one:
-it has a name and `parent`, counts toward the same depth and 20-thread limits, appears
+A thread created by another thread with `--device` and a target workspace is a delegate by default.
+It has a name and `parent`, counts toward the same depth and 20-thread limits, appears
 in `thread tree`, and the same commands (`status`, `send`, `ask`, `wait`, `wait --wake`,
 `stop`, `queue`, `unqueue`, `close`, `delete`) control it under the same rules. What
 differs:

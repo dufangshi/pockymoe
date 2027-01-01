@@ -430,7 +430,7 @@ pub(super) fn descends(conn: &Connection, ancestor: &str, id: &str) -> Result<bo
     Ok(member(conn, id)?.is_some_and(|m| m.under(ancestor)))
 }
 
-fn records(conn: &Connection) -> Result<Vec<RemoteMember>> {
+pub(super) fn records(conn: &Connection) -> Result<Vec<RemoteMember>> {
     let mut stmt = conn.prepare("SELECT value FROM kv WHERE key GLOB ?1 ORDER BY key")?;
     let rows = stmt
         .query_map([format!("{MEMBER}*")], |r| r.get::<_, String>(0))?
@@ -540,7 +540,7 @@ fn undelivered_work(conn: &Connection, thread: &str) -> Result<i64> {
 /// Questions `thread` asked threads here that still want an answer: neither
 /// answered, acknowledged, nor past the deadline of a question to its parent.
 fn open_questions(conn: &Connection, thread: &str) -> Result<Vec<String>> {
-    let now = chrono::Utc::now();
+    let now = now_rfc3339();
     let mut stmt = conn.prepare(inbox::OPEN_QUESTIONS)?;
     let rows = stmt
         .query_map([thread], |r| {
@@ -553,7 +553,7 @@ fn open_questions(conn: &Connection, thread: &str) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut open = Vec::new();
     for (id, subject, to) in rows {
-        if !super::remote_ask::is_over(&inbox::get(conn, &to, &id)?, now) {
+        if !super::ask::is_over(&inbox::get(conn, &to, &id)?, &now) {
             open.push(format!("question {id} to {to}: {subject}"));
         }
     }

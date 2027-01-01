@@ -78,6 +78,7 @@ const QUESTION_EXCERPT: usize = 1500;
 /// A question to a caller that its asker still waits with.
 #[derive(Clone)]
 pub(super) struct OpenQuestion {
+    pub reply_to: Option<String>,
     pub id: String,
     pub subject: String,
     pub text: String,
@@ -100,7 +101,7 @@ pub(super) fn open_questions_to(
                 json_extract(q.value,'$.promptedAt') IS NOT NULL
                   OR json_extract(q.value,'$.readAt') IS NOT NULL
                   OR json_extract(q.value,'$.acknowledgedAt') IS NOT NULL,
-                json_extract(q.value,'$.askExpiresAt')
+                json_extract(q.value,'$.askExpiresAt'), json_extract(q.value,'$.replyTo')
          FROM kv q WHERE q.key GLOB ?1
            AND json_extract(q.value,'$.fromThreadId')=?2
            AND json_extract(q.value,'$.kind')='question'
@@ -128,6 +129,7 @@ pub(super) fn open_questions_to(
                     text: r.get(2)?,
                     shown: r.get(3)?,
                     expires_at: r.get(4)?,
+                    reply_to: r.get(5)?,
                 })
             },
         )?
@@ -926,7 +928,11 @@ impl Supervisor {
                     .or(s["threadId"].as_str())
                     .unwrap_or("ID");
                 for OpenQuestion {
-                    id, subject, text, ..
+                    id,
+                    subject,
+                    text,
+                    reply_to,
+                    ..
                 } in s["threadId"]
                     .as_str()
                     .and_then(|member| questions.get(member))
@@ -944,7 +950,7 @@ impl Supervisor {
                     let block = format!(
                         "\n  question {id} | {subject}:\n  {}\n  answer with: {}",
                         body.replace('\n', "\n  "),
-                        answer_command(target, id)
+                        answer_command(reply_to.as_deref().unwrap_or(target), id)
                     );
                     line.push_str(&block);
                     asked.push((id.clone(), block));

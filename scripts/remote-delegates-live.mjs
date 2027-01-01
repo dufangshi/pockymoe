@@ -107,8 +107,13 @@ await lab(async () => {
   step('control');
 
   // A lineage over three devices has one root, one set of names and one depth limit.
-  const grand = (await rc(beta, create(workspaceC, 'gamma', 'helper'), { from: worker })).json;
+  const grand = (await rc(beta, create(workspaceC, 'gamma', 'helper', '--title', 'Check the citations'), { from: worker })).json;
   assert.deepEqual(names(await as('thread', 'tree')), ['-', 'worker', 'helper']);
+  assert.deepEqual(names(await as('thread', 'list', '--children')), ['worker']);
+  const workers = (await rc(beta, ['thread', 'list', '--children'], { from: worker })).json;
+  assert.deepEqual(names(workers), ['helper']);
+  assert.equal(workers.threads[0].title, 'Check the citations');
+  assert.equal(workers.threads[0].threadId, grand.threadId);
   await refused(beta, create(workspaceC, 'gamma', 'worker'), worker, /already named/);
   const deepest = (await rc(gamma, ['thread', 'create', '--workspace', workspaceC, '--provider', 'codex', '--name', 'leaf'], { from: grand.threadId })).json;
   await refused(gamma, ['thread', 'create', '--workspace', workspaceC, '--provider', 'codex', '--name', 'below'], deepest.threadId, /nesting is limited/);
@@ -132,6 +137,10 @@ await lab(async () => {
   assert.equal(unknown.done, false);
   assert.equal(unknown.threads[0].state, 'unverified');
   assert(unknown.threads[0].lastConfirmedAt, 'when it was last confirmed');
+  const offline = (await as('thread', 'list', '--children')).threads[0];
+  assert.equal(offline.threadId, worker);
+  assert(offline.title, 'an offline child still has a title');
+  assert.equal(offline.state, 'unverified');
   await stop('alpha');
   await Promise.all([boot(alpha), boot(beta)]);
   const back = await as('thread', 'wait', 'worker', '--timeout', '30');
@@ -144,6 +153,8 @@ await lab(async () => {
   // Closing frees the name; a closed delegate gets new work by its ID and is open again.
   await as('thread', 'close', 'worker', '--remove-worktree');
   assert.deepEqual(names(await as('thread', 'tree')), ['-']);
+  assert.equal((await as('thread', 'list', '--children')).total, 0);
+  assert.deepEqual(names(await as('thread', 'list', '--children', '--all')), ['worker']);
   await refused(alpha, ['thread', 'status', 'worker'], lead, /no open thread named/);
   await as('thread', 'send', `beta/${worker}`, '--kind', 'task', '--text', SLOW);
   await until(async () => (await as('thread', 'status', 'worker')).status === 'running', 15000, 'running again');

@@ -266,7 +266,9 @@ pub(super) fn register(
     if let Some(at) = expiry {
         let expires = stamp(at);
         tx.execute(
-            "UPDATE kv SET value=json_set(value,'$.askExpiresAt',?2) WHERE key=?1",
+            "UPDATE kv SET value=json_set(value,'$.askExpiresAt',?2,'$.remindAfter',
+                CASE WHEN julianday(json_extract(value,'$.remindAfter')) < julianday(?2)
+                     THEN json_extract(value,'$.remindAfter') END) WHERE key=?1",
             [&key, &expires],
         )?;
         tx.execute(
@@ -276,6 +278,12 @@ pub(super) fn register(
                 json!({"to":recipient,"expiresAt":expires,"endedAt":null}).to_string()
             ],
         )?;
+        // An offline device may deliver a question long after the child
+        // resumed its work. Keep the history without prompting the parent.
+        if matches!(deadline, Deadline::Peer(_)) && at <= now {
+            end(tx, asker, recipient, message, None, &stamp(now))?;
+            return Ok(("passive", Some("the question arrived after its deadline")));
+        }
     }
     if !is_descendant(tx, recipient, asker)? {
         return Ok((
@@ -366,9 +374,7 @@ fn settled(tx: &Connection, recipient: &str, asker: &str, message: &str) -> Resu
         return Ok(true);
     }
     // Read, or carried by another Supervisor prompt (a mail wake's preview).
-    // Or its asker on another device no longer waits for it.
-    if super::remote_ask::is_over(&question, chrono::Utc::now())
-        || !question["acknowledgedAt"].is_null()
+    if !question["acknowledgedAt"].is_null()
         || !question["readAt"].is_null()
         || !question["promptedAt"].is_null()
     {
