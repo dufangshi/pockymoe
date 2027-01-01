@@ -248,7 +248,10 @@ template checks use the same sources, so a model offered here can be chosen ther
   default is the thread's own.
 - `--device DEVICE` asks another of your devices. When it is offline the last answer
   is shown with the time it was taken; such a list is for reading, and creating a
-  thread checks again. A device with an older version answers with what it has.
+  thread checks again. Only the caller that received an answer can read it back, and not
+  once others can control that thread. A device with an older version answers with what
+  it has. A thread on a person's profile gets no list from another device, because the
+  answer would name the owner's connections.
 
 Each source is a saved connection, a harness's own sign-in (`native`) or a saved
 profile. It carries `callable` (agents may call it directly), `defaultFor`,

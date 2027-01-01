@@ -524,8 +524,10 @@ fn build(
     Ok(sources)
 }
 
-fn snapshot_key(device: &str, request: &Value) -> String {
+/// A caller only ever reads back what it was itself answered.
+fn snapshot_key(device: &str, caller: Option<&str>, request: &Value) -> String {
     let scope = json!([
+        caller,
         request["agentId"],
         request["provider"],
         request["workspaceId"]
@@ -538,16 +540,24 @@ fn snapshot_key(device: &str, request: &Value) -> String {
 
 /// `modelCatalog` of another device. What it last answered is shown while it
 /// cannot be reached, marked as a snapshot: its choices may have changed.
+/// `caller` is the asking thread, already known not to run on a person's profile.
 pub(crate) async fn remote(
     state: &Supervisor,
     device: &str,
+    caller: Option<&str>,
     request: &Value,
     offline: impl Fn(&anyhow::Error) -> bool,
 ) -> Result<Value> {
-    let key = snapshot_key(device, request);
+    let key = snapshot_key(device, caller, request);
     let answer = match peer_link::request_json(state, device, "/api/peer/cli", request).await {
         Ok(answer) => answer,
         Err(error) if offline(&error) => {
+            // The device refuses a source others can control; nobody checks a snapshot there.
+            if let Some(caller) = caller {
+                if crate::grants::lineage_has_external_control(state, caller)? {
+                    return Err(error);
+                }
+            }
             let Some(saved) = state.db.get_kv(&key)? else {
                 return Err(error);
             };

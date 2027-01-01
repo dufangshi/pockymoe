@@ -380,6 +380,69 @@ async fn another_devices_catalog_survives_it_going_offline_as_a_snapshot() {
 }
 
 #[tokio::test]
+async fn another_devices_sources_stay_hidden_from_a_profile_and_between_callers() {
+    let (a, b) = (device().await, device().await);
+    let forward = link(&a, &b);
+    let c = save(&b.f, "Owner gateway", "openai_responses", "m");
+    offer(&b.f, "codex", &c);
+    let own = crate::isolation_tests::thread(&a.f.state, &a.f.open).await;
+    let other = crate::isolation_tests::thread(&a.f.state, &a.f.open).await;
+    let ask = |caller: Option<String>, operation: &'static str| {
+        let state = a.f.state.clone();
+        let input = json!({"operation":operation,"provider":"codex","agentId":"codex","deviceId":b.id,"workspaceId":b.f.open});
+        async move { peer_send::intercept(&state, caller.as_deref(), &input).await }
+    };
+    let profile = |thread: &str, user: Option<&str>| {
+        a.f.state
+            .db
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE threads SET profile_user_id=?2 WHERE id=?1",
+                    rusqlite::params![thread, user],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    // Reachable: the owner's own callers see it, a profile's thread is refused.
+    assert!(ask(None, "modelCatalog").await.is_ok());
+    let live = ask(Some(own.clone()), "modelCatalog").await.unwrap();
+    assert!(live.unwrap().to_string().contains("Owner gateway"));
+    profile(&own, Some("someone"));
+    for operation in ["modelCatalog", "models", "capabilities"] {
+        let error = ask(Some(own.clone()), operation).await.unwrap_err();
+        assert!(!error.to_string().contains("Owner gateway"), "{error}");
+        assert!(
+            a.f.state
+                .ensure_owner_connections_allowed(&own)
+                .unwrap_err()
+                .to_string()
+                == error.to_string(),
+            "{operation}: {error}"
+        );
+    }
+    forward.abort();
+    let _ = forward.await;
+    // Offline: neither its own earlier answer nor anyone else's.
+    assert!(ask(Some(own.clone()), "modelCatalog").await.is_err());
+    profile(&own, None);
+    assert!(ask(Some(own.clone()), "modelCatalog").await.is_ok());
+    assert!(ask(Some(other), "modelCatalog").await.is_err());
+    // A thread a guest has driven since reads no snapshot either.
+    a.f.state
+        .db
+        .with(|conn| {
+            conn.execute(
+                "INSERT INTO thread_turns(id,thread_id,ordinal,status,started_at,origin) VALUES('guest',?1,1,'completed','2026-01-01T00:00:00Z','guest')",
+                [&own],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(ask(Some(own), "modelCatalog").await.is_err());
+}
+
+#[tokio::test]
 async fn the_web_previews_and_forces_the_same_deletion() {
     let d = device().await;
     let owner = live_owner_for_device(&d.f.state, &d.id);
