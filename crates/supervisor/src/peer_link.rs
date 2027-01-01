@@ -24,6 +24,9 @@ pub(crate) struct RelayIdentity {
     pub device_name: String,
     pub port_preview_base_url: Option<String>,
     pub preview_sharing: bool,
+    /// The Relay keeps guest links of any length, or without an end
+    /// (`previewGrants` in its greeting; docs/port-previews.md).
+    pub preview_grants: bool,
     pub public_base_url: Option<String>,
     /// The owner's name on the relay (its username), for text that says whose
     /// device this is. Older relays do not send it.
@@ -463,6 +466,7 @@ pub(crate) mod tests {
             device_name: format!("Device {device_id}"),
             port_preview_base_url: None,
             preview_sharing: false,
+            preview_grants: false,
             public_base_url: None,
             owner_name: None,
         }));

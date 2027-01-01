@@ -18,12 +18,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use uuid::Uuid;
 
+mod guests;
+#[cfg(test)]
+mod kept_tests;
 mod lifecycle;
+mod long_term;
+pub(crate) use guests::{grant_endpoint, share, share_endpoint, Terms};
 pub(crate) use lifecycle::{
-    catalog, check_endpoint, monitor, pin_if_running, record_probe, share, share_endpoint, view,
+    active_count, catalog, check_endpoint, monitor, pin_if_running, record_probe, view,
 };
+pub(crate) use long_term::{promote, promote_endpoint, rebind, rebind_endpoint};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Mapping {
     pub id: String,
@@ -56,6 +62,39 @@ pub(crate) struct Mapping {
     pub listener: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed: bool,
+    /// Long-term: kept with its address until someone stops it. When its
+    /// service goes or changes it pauses instead of ending. A temporary mapping
+    /// with a dated guest link behaves the same until that date.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
+    /// Where it was created: `cli`, `web` or `panel`. Older records do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+
+    // The device's own state, in this record so that it ends with the mapping
+    // and an older Supervisor, which does not know it, drops it on its next
+    // write. `lifecycle::metadata` removes it from everything that leaves the
+    // device.
+    /// What makes `listener` unique (`ListenerIdentity::epoch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_epoch: Option<String>,
+    /// The systemd unit that served the port, which can vouch for a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<Service>,
+    /// When the wait for a long-term mapping's first listener began (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_at: Option<i64>,
+    /// The relay device a long-term mapping belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<guests::Guest>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Service {
+    pub unit: String,
+    pub fingerprint: String,
 }
 
 /// Mapping settings a local caller chooses. `None` keeps an existing mapping's
@@ -65,6 +104,10 @@ pub(crate) struct MappingOptions {
     pub managed: bool,
     pub preserve_origin: Option<bool>,
     pub embed: Option<bool>,
+    /// A new mapping starts long-term. An existing one changes only through
+    /// [`promote`], which checks its service.
+    pub persistent: bool,
+    pub source: Option<&'static str>,
 }
 
 /// Concurrent preview streams one mapping accepts. Reported to the Relay in
@@ -140,8 +183,8 @@ pub(crate) fn local_lease(state: &Supervisor, id: &str) -> Result<Option<Lease>>
     state.db.with(|c| Ok(c.query_row("SELECT lease_id,expires_at FROM preview_leases WHERE mapping_id=?1 AND browser_id IS NULL AND expires_at>?2", rusqlite::params![id,crate::owner_trust::now()], |r|Ok(Lease{lease_id:r.get(0)?,expires_at:r.get(1)?})).optional()?))
 }
 fn lease_live(state: &Supervisor, mapping: &str, lease: Option<&str>) -> bool {
-    if let Some(id) = lease.and_then(|value| value.strip_prefix("guest:")) {
-        return lifecycle::guest_live(state, mapping, id);
+    if let Some(key) = lease.and_then(|value| value.strip_prefix("guest:")) {
+        return guests::admits(state, mapping, key);
     }
     if !crate::owner_trust::strict(state) {
         return true;
@@ -220,7 +263,7 @@ pub(crate) async fn list(State(state): State<Arc<Supervisor>>) -> Json<Value> {
         .iter()
         .map(|mapping| lifecycle::view(&state, mapping))
         .collect();
-    Json(json!({"mappings":mappings}))
+    Json(json!({"activeCount":active_count(&state, &mappings),"mappings":mappings}))
 }
 
 #[derive(Deserialize)]
@@ -236,7 +279,7 @@ pub(crate) async fn create(
     forwarded: Option<Extension<crate::auth::TrustedRelayForward>>,
     Json(input): Json<Create>,
 ) -> Response {
-    match create_authorized_mapping(
+    match create_mapping(
         &state,
         input.port,
         &input.label,
@@ -245,6 +288,10 @@ pub(crate) async fn create(
             owner.as_ref().map(|p| &p.0),
         ),
         None,
+        MappingOptions {
+            source: Some("web"),
+            ..MappingOptions::default()
+        },
     ) {
         Ok(mapping) => match pin_if_running(&state, &mapping).await {
             Ok(saved) => Json(view(&state, &saved)).into_response(),
@@ -313,8 +360,9 @@ pub(crate) fn create_panel_mapping(
         None,
         MappingOptions {
             managed: true,
-            preserve_origin: None,
             embed: Some(true),
+            source: Some("panel"),
+            ..MappingOptions::default()
         },
     )
 }
@@ -357,6 +405,7 @@ pub(crate) fn active_connections(state: &Supervisor, id: &str) -> usize {
         })
 }
 
+#[cfg(test)]
 fn create_authorized_mapping(
     state: &Supervisor,
     port: u16,
@@ -411,8 +460,25 @@ fn create_mapping(
         )?;
         let mut mappings: Vec<Mapping> = serde_json::from_str(&saved)?;
         let mut local = local_mappings(&tx)?;
-        let mapping = if let Some(existing) = mappings.iter_mut().find(|m| m.port == port && m.environment_id.is_none()) {
+        // A panel's port is assigned by the system and can coincide with one a
+        // long-term address was kept for. That address must not show the panel,
+        // so the panel gets a mapping of its own.
+        let existing = mappings.iter().position(|m| m.port == port && m.environment_id.is_none()
+            && !(options.managed && !m.managed && lifecycle::kept(m)));
+        let mapping = if let Some(existing) = existing.map(|index| &mut mappings[index]) {
             if existing.managed && !options.managed { bail!("This port is reserved for a device panel"); }
+            // A port number is not a claim to what someone else keeps there.
+            if thread.is_some() && existing.thread_id.as_deref() != thread
+                && (options.persistent || lifecycle::kept(existing)) {
+                let holder = existing.thread_id.as_ref().map_or("the device owner".into(), |id| format!("thread {id}"));
+                bail!("conflict: port {port} has a {} mapping held by {holder}. Another thread cannot take it over; \
+                       use a different port, or ask its holder or the device owner.",
+                    if lifecycle::kept(existing) { "long-term or shared" } else { "preview" });
+            }
+            // Creating it again is the reservation a later first listener needs.
+            if existing.persistent && existing.listener.is_none() {
+                existing.reserved_at = Some(crate::owner_trust::now());
+            }
             if options.managed {
                 existing.managed = true;
                 existing.thread_id = None;
@@ -432,13 +498,20 @@ fn create_mapping(
         } else {
             if mappings.len() >= 32 { bail!("At most 32 port mappings can be enabled on a device"); }
             let mapping = Mapping {
-                id: Uuid::new_v4().simple().to_string(), port,environment_id:None,environment_generation:None,
+                id: Uuid::new_v4().simple().to_string(), port,
                 label: label.trim().to_string(), created_at: pockymoe_protocol::now_rfc3339(),
                 thread_id: thread.map(str::to_owned),
                 preserve_origin: options.preserve_origin.unwrap_or(false),
                 embed: options.embed.unwrap_or(false),
-                listener: None, managed: options.managed,
+                managed: options.managed,
+                persistent: options.persistent,
+                source: options.source.map(str::to_owned),
+                reserved_at: options.persistent.then(crate::owner_trust::now),
+                ..Mapping::default()
             };
+            if options.persistent && lifecycle::internal(&mapping) {
+                bail!("Labels starting with \"DSH console\" are reserved for device panels");
+            }
             mappings.push(mapping.clone());
             mapping
         };
@@ -519,7 +592,53 @@ pub(crate) fn close_unauthorized(state: &Supervisor) {
     });
 }
 
+/// Changes one stored mapping. Fails when it was stopped meanwhile.
+fn edit<T>(
+    state: &Supervisor,
+    id: &str,
+    change: impl FnOnce(&rusqlite::Connection, &mut Mapping) -> Result<T>,
+) -> Result<T> {
+    state.db.with(|conn| {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let saved: String = tx.query_row(
+            "SELECT COALESCE((SELECT value FROM kv WHERE key=?1),'[]')",
+            [KEY],
+            |row| row.get(0),
+        )?;
+        let mut mappings: Vec<Mapping> = serde_json::from_str(&saved)?;
+        let Some(entry) = mappings.iter_mut().find(|entry| entry.id == id) else {
+            return Err(Refusal::MappingStopped.into());
+        };
+        let result = change(&tx, entry)?;
+        tx.execute(
+            "UPDATE kv SET value=?1 WHERE key=?2",
+            [&serde_json::to_string(&mappings)?, KEY],
+        )?;
+        tx.commit()?;
+        Ok(result)
+    })
+}
+
+/// Ends a mapping's open connections: all of them, or only its guests'.
+fn close_connections(state: &Supervisor, id: &str, guests_only: bool) {
+    let mut active = active().lock().unwrap();
+    if let Some(handles) = active.get_mut(&(state.config.database_url.clone(), id.to_owned())) {
+        handles.retain(|entry| {
+            let guest = entry
+                .lease_id
+                .as_deref()
+                .is_some_and(|lease| lease.starts_with("guest:"));
+            if guest || !guests_only {
+                entry.handle.abort();
+            }
+            guests_only && !guest
+        });
+    }
+}
+
 pub(crate) fn refresh_owner_permissions(state: &Supervisor) {
+    guests::drop_ended(state);
     close_unauthorized(state);
     changed(state);
 }
@@ -665,6 +784,9 @@ pub(crate) enum Refusal {
     Busy,
     /// This host mode has previews turned off.
     PreviewsDisabled,
+    /// A kept mapping whose service changed or cannot be identified: the port
+    /// may answer, but nobody confirmed what does.
+    Paused,
 }
 impl Refusal {
     pub(crate) fn code(self) -> &'static str {
@@ -675,6 +797,7 @@ impl Refusal {
             Self::EnvironmentUnavailable => "environmentUnavailable",
             Self::Busy => "busy",
             Self::PreviewsDisabled => "previewsDisabled",
+            Self::Paused => "paused",
         }
     }
 }
@@ -877,6 +1000,9 @@ async fn connect_mapping(state: &Supervisor, mapping: &Mapping, ticket: &str) ->
     if mapping.environment_id.is_some() {
         return Err(Refusal::EnvironmentUnavailable.into());
     }
+    if let Some(pause) = lifecycle::paused(state, &mapping.id) {
+        return Err(pause.refusal().into());
+    }
     connect_target(
         state,
         mapping.port,
@@ -979,15 +1105,10 @@ mod owner_mapping_tests {
         let mapping = Mapping {
             id: "preview".into(),
             port: listener.local_addr().unwrap().port(),
-            label: String::new(),
-            created_at: String::new(),
             thread_id: Some("thread".into()),
             environment_id: Some("environment".into()),
             environment_generation: Some(1),
-            listener: None,
-            managed: false,
-            preserve_origin: false,
-            embed: false,
+            ..Mapping::default()
         };
         assert!(
             connect_mapping(&state, &mapping, &Uuid::new_v4().to_string())

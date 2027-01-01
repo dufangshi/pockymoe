@@ -94,6 +94,16 @@ fn describe(
     } else {
         "Run preview check after starting the service. Share openUrl for the device owner's browser login and access; no account token is needed in CLI output."
     };
+    let mut next_steps = vec![
+        "This reserves an address; it does not start the service. Bind an HTTP service to this port on loopback.",
+        "If the framework requires an allowlist, add only hostname (or origin for origin-based settings); never allow all hosts.",
+        open_step,
+    ];
+    if let Some(reason) = status["paused"]["reason"].as_str() {
+        next_steps = vec![paused_step(reason)];
+    } else if mapping.persistent {
+        next_steps.push("The address is kept; the application must be kept running separately, outside this thread's process tree (see `pockymoe preview create --help`).");
+    }
     Ok(
         json!({"leaseId":lease.as_ref().map(|l| &l.lease_id),"expiresAt":lease.as_ref().map(|l|l.expires_at),"id":mapping.id,"port":mapping.port,"label":mapping.label,"createdAt":mapping.created_at,
         "url":url.as_str(),"origin":preview_origin,"hostname":hostname,"openUrl":control.as_str(),
@@ -103,10 +113,37 @@ fn describe(
         "threadId":mapping.thread_id,
         "originMode":if mapping.preserve_origin { "preserve" } else { "loopback" },
         "embed":mapping.embed,
-        "nextSteps":["This reserves an address; it does not start the service. Bind an HTTP service to this port on loopback.",
-            "If the framework requires an allowlist, add only hostname (or origin for origin-based settings); never allow all hosts.",
-            open_step]}),
+        "persistent":mapping.persistent,"keptUntil":status["keptUntil"],"source":mapping.source,
+        "forwarding":status["forwarding"],"paused":status["paused"],"active":status["active"],
+        "nextSteps":next_steps}),
     )
+}
+
+/// What brings a paused mapping back.
+fn paused_step(reason: &str) -> &'static str {
+    match reason {
+        "serviceStopped" => "Paused: the service stopped. Start it again, then run `pockymoe preview rebind ID` and confirm it; the address and its access stay the same.",
+        "identityUnknown" => "Paused: this system does not say which process listens on the port, so the service cannot be confirmed.",
+        _ => "Paused: nobody confirmed the service now on this port. Run `pockymoe preview rebind ID` to see it and the access that would return, then confirm.",
+    }
+}
+
+/// The mapping with this ID, or the one on this port. A device panel can share
+/// a port number with a long-term mapping; the port then means the latter.
+fn find(state: &Supervisor, target: &str) -> Result<crate::ports::Mapping> {
+    let mut mappings = crate::ports::snapshot(state);
+    let port = target.parse::<u16>().ok();
+    let index = mappings
+        .iter()
+        .position(|m| m.id == target)
+        .or_else(|| {
+            mappings
+                .iter()
+                .position(|m| Some(m.port) == port && !m.managed)
+        })
+        .or_else(|| mappings.iter().position(|m| Some(m.port) == port))
+        .context("Port mapping not found; use preview create first")?;
+    Ok(mappings.swap_remove(index))
 }
 
 /// `caller` is the thread whose own CLI credential made the request (`None` for
@@ -120,13 +157,21 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 .filter(|mapping| {
                     caller.is_none_or(|thread| mapping.thread_id.as_deref() == Some(thread))
                 })
-                .map(|m| describe(state, m, requested_path))
-                .collect::<Result<Vec<_>>>()?;
+                // Without a Relay there is no address to give, but still a list.
+                .map(|m| {
+                    describe(state, m, requested_path)
+                        .unwrap_or_else(|_| crate::ports::view(state, m))
+                })
+                .collect::<Vec<_>>();
             Ok(
-                json!({"mappings":mappings,"relayConnected":state.relay_connected.load(Ordering::SeqCst),"available":crate::peer_link::relay_identity(state).and_then(|i| i.port_preview_base_url).is_some()}),
+                json!({"activeCount":crate::ports::active_count(state, &mappings),
+                    "scope":if caller.is_some() { "thread" } else { "device" },"mappings":mappings,"relayConnected":state.relay_connected.load(Ordering::SeqCst),"available":crate::peer_link::relay_identity(state).and_then(|i| i.port_preview_base_url).is_some()}),
             )
         }
-        "previewCreate" => {
+        // Its own name: a Supervisor without long-term mappings refuses it
+        // instead of making a temporary one.
+        create @ ("previewCreate" | "previewCreateLongTerm") => {
+            let persistent = create == "previewCreateLongTerm";
             if !state.relay_connected.load(Ordering::SeqCst) {
                 bail!("Relay is disconnected; reconnect before allocating a preview address");
             }
@@ -137,16 +182,8 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
             // Validate advertised configuration before persisting a mapping.
             let placeholder = crate::ports::Mapping {
                 id: "0".repeat(32),
-                listener: None,
-                managed: false,
-                environment_id: None,
-                environment_generation: None,
                 port,
-                label: String::new(),
-                created_at: String::new(),
-                thread_id: None,
-                preserve_origin: false,
-                embed: false,
+                ..Default::default()
             };
             let preserve_origin = match input["originMode"].as_str() {
                 None => None,
@@ -169,19 +206,23 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                     managed: false,
                     preserve_origin,
                     embed,
+                    persistent,
+                    source: Some("cli"),
                 },
             )?;
-            let mapping = crate::ports::pin_if_running(state, &mapping).await?;
+            let mut mapping = crate::ports::pin_if_running(state, &mapping).await?;
+            if persistent && !mapping.persistent {
+                crate::ports::promote(state, &mapping, crate::ports::MappingAuthority::Local)
+                    .await?;
+                mapping = find(state, &mapping.id)?;
+            }
             describe(state, &mapping, requested_path)
         }
         operation => {
             let target = input["target"]
                 .as_str()
                 .context("Mapping ID or port required")?;
-            let mapping = crate::ports::snapshot(state)
-                .into_iter()
-                .find(|m| m.id == target || target.parse::<u16>().ok() == Some(m.port))
-                .context("Port mapping not found; use preview create first")?;
+            let mapping = find(state, target)?;
             // A thread checks and stops the mappings it holds. Say whose it is
             // instead of "not found": the port is mapped, and `create` moves it.
             if caller.is_some_and(|thread| mapping.thread_id.as_deref() != Some(thread)) {
@@ -189,6 +230,12 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                     Some(holder) => format!("thread {holder}"),
                     None => "the device owner".into(),
                 };
+                if mapping.persistent || mapping.guest.is_some() {
+                    bail!(
+                        "conflict: port {} has a long-term or shared mapping held by {holder}. Only its holder or the device owner can check, change or stop it.",
+                        mapping.port
+                    );
+                }
                 bail!(
                     "conflict: port {port} is mapped by {holder}, so this thread cannot check or stop it. \
                      Run `pockymoe preview create --port {port}` to move the mapping to this thread (its address stays the same), then repeat the command.",
@@ -199,7 +246,29 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 crate::ports::remove_mapping(state, &mapping.id)?;
                 return Ok(json!({"id":mapping.id,"port":mapping.port,"stopped":true}));
             }
-            if operation == "previewShare" {
+            if operation == "previewPromote" {
+                let promoted =
+                    crate::ports::promote(state, &mapping, crate::ports::MappingAuthority::Local)
+                        .await?;
+                let mut result = describe(state, &find(state, &mapping.id)?, requested_path)?;
+                result["promoted"] = json!(promoted);
+                return Ok(result);
+            }
+            if operation == "previewRebind" {
+                return crate::ports::rebind(
+                    state,
+                    &mapping,
+                    input["confirm"].as_str(),
+                    crate::ports::MappingAuthority::Local,
+                )
+                .await;
+            }
+            if matches!(operation, "previewShare" | "previewGrant") {
+                let terms = if operation == "previewShare" {
+                    crate::ports::Terms::Legacy
+                } else {
+                    crate::ports::Terms::declared(input)?
+                };
                 anyhow::ensure!(
                     input["mode"] == "private" || state.relay_connected.load(Ordering::SeqCst),
                     "Relay disconnected"
@@ -208,6 +277,7 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                     state,
                     &mapping,
                     input,
+                    terms,
                     crate::ports::MappingAuthority::Local,
                 )
                 .await;
@@ -240,10 +310,18 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 .await?
                 .context("Service changed or stopped; create a new mapping")?;
             let status = crate::ports::view(state, &checked);
-            result["health"] = status["health"].clone();
-            result["checkedAt"] = status["checkedAt"].clone();
+            for field in ["health", "checkedAt", "forwarding", "paused", "active"] {
+                result[field] = status[field].clone();
+            }
+            if let Some(reason) = status["paused"]["reason"].as_str() {
+                result["nextSteps"] = json!([paused_step(reason)]);
+            }
             if operation == "previewShow" {
                 let thread = caller.context("Thread required")?;
+                anyhow::ensure!(
+                    status["forwarding"] == "online",
+                    "This mapping is paused; see `pockymoe preview rebind --help`"
+                );
                 anyhow::ensure!(
                     result["check"]["status"] == "httpReady"
                         && result["check"]["httpStatus"]
@@ -430,6 +508,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -472,6 +551,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -547,6 +627,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -627,6 +708,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -663,6 +745,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -707,6 +790,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));
@@ -796,6 +880,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             preview_sharing: true,
+            preview_grants: true,
             public_base_url: Some("https://remote.example.test".into()),
             owner_name: None,
         }));

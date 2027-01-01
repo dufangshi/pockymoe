@@ -44,6 +44,9 @@ enum Refusal {
     EnvironmentUnavailable,
     Busy,
     PreviewsDisabled,
+    /// The device keeps this address, but its service changed and nobody
+    /// confirmed the new one.
+    Paused,
     Unanswered,
     /// The Relay itself has no such mapping: the preview was stopped, or its
     /// device is offline or no longer reports it. The port is not known here.
@@ -62,6 +65,7 @@ impl Refusal {
             "environmentUnavailable" => Self::EnvironmentUnavailable,
             "busy" => Self::Busy,
             "previewsDisabled" => Self::PreviewsDisabled,
+            "paused" => Self::Paused,
             // A reason a newer device added: still an immediate, honest answer.
             _ => Self::Unanswered,
         }
@@ -74,6 +78,7 @@ impl Refusal {
             Self::EnvironmentUnavailable => "environment-unavailable",
             Self::Busy => "busy",
             Self::PreviewsDisabled => "previews-disabled",
+            Self::Paused => "paused",
             Self::Unanswered => "device-unavailable",
             Self::NotMapped => "not-mapped",
             Self::SignInRequired => "sign-in-required",
@@ -100,6 +105,7 @@ impl Refusal {
             Self::EnvironmentUnavailable => "The preview's environment is not running",
             Self::Busy => "This preview is busy",
             Self::PreviewsDisabled => "Previews are turned off on this device",
+            Self::Paused => "This preview is paused",
             Self::Unanswered => "The device did not answer",
             Self::NotMapped => "This preview is not available",
             Self::SignInRequired => "Open this preview again",
@@ -127,6 +133,11 @@ impl Refusal {
                 "Port {port} already serves as many connections as the device allows. Reload in a moment."
             ),
             Self::PreviewsDisabled => "This device does not serve web previews in its current mode.".into(),
+            Self::Paused => format!(
+                "The service on port {port} was replaced or could not be identified, so nothing is shown here. \
+                 The device's owner can confirm the service in Pockymoe under Port mappings, or have the agent run \
+                 `pockymoe preview rebind {port}`. The address stays the same."
+            ),
             Self::Unanswered => format!(
                 "The device did not open a connection to port {port} in time. Check that its Supervisor is online \
                  and up to date, and that the service on 127.0.0.1:{port} is running."
@@ -253,7 +264,7 @@ pub(super) struct Hub {
     mappings: StdMutex<HashMap<String, Mapping>>,
     launches: StdMutex<HashMap<String, Launch>>,
     sessions: StdMutex<HashMap<String, Grant>>,
-    guest_sessions: StdMutex<HashMap<String, Grant>>,
+    guest_sessions: StdMutex<HashMap<String, guest::Session>>,
     streams: StdMutex<HashMap<String, Stream>>,
     idle: StdMutex<IdlePool>,
     /// Signalled whenever a stream slot is freed, so requests over a limit
@@ -692,13 +703,19 @@ impl Hub {
     pub(super) fn usage(&self) -> (HashMap<String, (usize, usize)>, usize, usize) {
         let mut per_device: HashMap<String, (usize, usize)> = HashMap::new();
         let mut session_total = 0;
-        for store in [&self.sessions, &self.guest_sessions] {
-            let sessions = store.lock().unwrap_or_else(|error| error.into_inner());
-            for grant in sessions.values() {
-                per_device.entry(grant.device.clone()).or_default().0 += 1;
-            }
-            session_total += sessions.len();
-        }
+        let mut count = |device: &str| {
+            per_device.entry(device.to_owned()).or_default().0 += 1;
+            session_total += 1;
+        };
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.values().for_each(|grant| count(&grant.device));
+        drop(sessions);
+        let guests = self
+            .guest_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guests.values().for_each(|session| count(session.device()));
+        drop(guests);
         let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         for stream in streams.values() {
             per_device.entry(stream.grant.device.clone()).or_default().1 += 1;
@@ -1090,7 +1107,13 @@ pub(super) fn update(
             .is_some_and(|base| base.scheme() == "https")
         {
             if let Some(shared) = guest::alias(&mapping, &item["guest"]) {
-                catalog.entry(shared.id.clone()).or_insert(shared);
+                // A proven address belongs to this device, whatever another
+                // one claimed while this one was away.
+                if shared.guest.as_ref().is_some_and(guest::Access::proven) {
+                    catalog.insert(shared.id.clone(), shared);
+                } else {
+                    catalog.entry(shared.id.clone()).or_insert(shared);
+                }
             }
         }
         catalog.insert(id.into(), mapping);
@@ -1100,11 +1123,11 @@ pub(super) fn update(
         .guest_sessions
         .lock()
         .unwrap()
-        .retain(|_, grant| {
-            grant.device != device
+        .retain(|_, session| {
+            session.device() != device
                 || catalog
-                    .get(&grant.mapping)
-                    .is_some_and(|mapping| guest::matches(mapping, grant))
+                    .get(session.mapping())
+                    .is_some_and(|mapping| session.opens(mapping))
         });
     state.preview.streams.lock().unwrap().retain(|_, s| {
         let live = catalog.get(&s.mapping.id).is_some_and(|m| m == &s.mapping);
@@ -2940,6 +2963,121 @@ mod tests {
             .is_success());
     }
 
+    #[tokio::test]
+    async fn durable_guest_links_belong_to_their_device_and_end_when_it_says_so() {
+        let fixture = http_fixture("preview-durable", Duration::ZERO, |_| async move {
+            Ok("shared app".into_response())
+        })
+        .await;
+        let connection =
+            fixture.state.preview.mappings.lock().unwrap()[&fixture.mapping].connection;
+        let seed = "c".repeat(32);
+        let id = pockymoe_protocol::preview::guest_id("device", &seed);
+        let publish = |guest: Value| {
+            let items = json!([{"id":fixture.mapping,"port":4013,"guest":guest}]);
+            update(&fixture.state, "device", connection, &items, None);
+            let mappings = fixture.state.preview.mappings.lock().unwrap();
+            mappings.get(&id).cloned()
+        };
+        let link = |revision: &str, verifier: Option<&str>, expires: Value| {
+            json!({"id":id,"seed":seed,"revision":revision.repeat(16),"expiresAt":expires,
+                "mode":if verifier.is_some() { "password" } else { "public" },"verifier":verifier})
+        };
+        let request = || {
+            fixture
+                .browser
+                .get(format!("{}/asset", fixture.base))
+                .header(header::HOST, format!("p-{id}.preview.example.test"))
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // No end, and ends past what an older Supervisor could declare.
+        assert!(publish(link("a", None, Value::Null)).is_some());
+        assert_eq!(request().send().await.unwrap().status(), StatusCode::OK);
+        assert!(publish(link("a", None, json!(now + 90 * 86_400_000_i64))).is_some());
+        assert!(publish(link("a", None, json!(now - 1))).is_none(), "ended");
+        let mut silent = link("a", None, Value::Null);
+        silent.as_object_mut().unwrap().remove("expiresAt");
+        assert!(publish(silent).is_none(), "no end has to be said");
+        let mut old = link("a", None, json!(now + 10 * 3_600_000));
+        old.as_object_mut().unwrap().remove("seed");
+        old.as_object_mut().unwrap().remove("revision");
+        assert!(publish(old).is_none(), "an older device has nine hours");
+
+        // The device hears the terms the visitor was let in under.
+        let opened = publish(link("a", None, Value::Null)).unwrap();
+        let grant = |lease: &str| Grant {
+            mapping: id.clone(),
+            device: "device".into(),
+            session: String::new(),
+            lease: Some(lease.into()),
+            expires: std::time::Instant::now() + Duration::from_secs(60),
+        };
+        let first = grant(&format!("guest:{id}:{}", "a".repeat(16)));
+        assert!(guest::matches(&opened, &first));
+        assert!(!guest::matches(&opened, &grant(&format!("guest:{id}"))));
+        let replaced = publish(link("b", None, Value::Null)).unwrap();
+        assert!(!guest::matches(&replaced, &first), "revoked terms");
+
+        // Another device cannot serve the address, even while it is free.
+        publish(Value::Null);
+        let other_mapping = Uuid::new_v4().simple().to_string();
+        let stranger = Uuid::new_v4();
+        let claim = |guest: Value| {
+            let items = json!([{"id":other_mapping,"port":4013,"guest":guest}]);
+            update(&fixture.state, "other-device", stranger, &items, None);
+            let mappings = fixture.state.preview.mappings.lock().unwrap();
+            mappings.get(&id).map(|mapping| mapping.device.clone())
+        };
+        assert_eq!(claim(link("a", None, Value::Null)), None);
+        // The form without proof can only squat until the owner returns.
+        let legacy = json!({"id":id,"mode":"public","expiresAt":now + 60_000});
+        assert_eq!(claim(legacy).as_deref(), Some("other-device"));
+        let back = publish(link("b", None, Value::Null)).unwrap();
+        assert_eq!(back.device, "device");
+
+        // A new date keeps a visitor's passphrase session, a new passphrase
+        // ends it, and a browser that keeps visiting is not asked again.
+        let verifier = crate::node_scrypt_hash("example passphrase", &id).unwrap();
+        publish(link("d", Some(&verifier), Value::Null));
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let host = format!("p-{id}.preview.example.test");
+        let unlocked = client
+            .post(format!("{}/.pockymoe/preview-unlock?to=%2F", fixture.base))
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, format!("https://{host}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("password=example+passphrase")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unlocked.status(), StatusCode::SEE_OTHER);
+        let cookie = unlocked.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.ends_with("Max-Age=28800"), "{cookie}");
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let visit = || request().header(header::COOKIE, &cookie).send();
+        publish(link("e", Some(&verifier), json!(now + 30 * 86_400_000_i64)));
+        let fresh = visit().await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        assert!(!fresh.headers().contains_key(header::SET_COOKIE));
+        guest::tests::age_sessions(&fixture.state.preview, Duration::from_secs(5 * 3600));
+        let renewed = visit().await.unwrap();
+        let again = renewed.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(again.starts_with(&cookie) && again.ends_with("Max-Age=28800"));
+        let other = crate::node_scrypt_hash("another passphrase", &id).unwrap();
+        publish(link("f", Some(&other), Value::Null));
+        assert_eq!(visit().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        publish(link("g", Some(&verifier), Value::Null));
+        assert_eq!(
+            visit().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "an ended session does not come back"
+        );
+    }
+
     async fn warm_done(fixture: &HttpFixture) {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -4573,6 +4711,7 @@ mod tests {
                 "environment-unavailable",
             ),
             ("busy", StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            ("paused", StatusCode::SERVICE_UNAVAILABLE, "paused"),
             (
                 "previewsDisabled",
                 StatusCode::NOT_FOUND,

@@ -5078,6 +5078,8 @@ async fn handle_supervisor_with_timeout(
             "ownerName": owner_name,
             "portPreviewBaseUrl": state.preview.base.as_ref().map(url::Url::as_str),
             "previewSharing": state.preview.base.as_ref().is_some_and(|base| base.scheme() == "https"),
+            // Guest links of any length or without an end: see `preview::guest::alias`.
+            "previewGrants": state.preview.base.as_ref().is_some_and(|base| base.scheme() == "https"),
             "publicBaseUrl": state.oauth.public_base_url
         })
         .to_string()
@@ -5763,11 +5765,16 @@ async fn forward_server_message_to_client(
         return;
     };
     let event_thread = payload.get("threadId").and_then(Value::as_str);
-    if !pockymoe_protocol::access::outbound_event_in_scope(
-        configured_thread.as_deref(),
-        attached_shell.as_deref(),
-        payload,
-    ) {
+    // About the whole device, for its owner only: a page that shows one thread
+    // also shows how many of the device's ports work.
+    let ports_changed = payload.get("type").and_then(Value::as_str) == Some("device.ports.changed");
+    if !ports_changed
+        && !pockymoe_protocol::access::outbound_event_in_scope(
+            configured_thread.as_deref(),
+            attached_shell.as_deref(),
+            payload,
+        )
+    {
         return;
     }
     let terminal = terminal_event(payload);
@@ -5796,7 +5803,7 @@ async fn forward_server_message_to_client(
         if state.store.session(&session_token).await.is_some() {
             // A terminal event outside the grant is filtered without
             // interrupting other authorized events.
-            if !scope.permitted(&access) {
+            if !scope.permitted(&access) || (ports_changed && access.kind != "owner") {
                 return;
             }
             let text = payload.to_string();

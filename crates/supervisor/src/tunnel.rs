@@ -345,6 +345,7 @@ async fn run_connected_tunnel_with_deadline(
                                 device_name: message["deviceName"].as_str().unwrap_or("").into(),
                                 port_preview_base_url: message["portPreviewBaseUrl"].as_str().map(str::to_owned),
                                 preview_sharing: message["previewSharing"] == true,
+                                preview_grants: message["previewGrants"] == true,
                                 public_base_url: message["publicBaseUrl"].as_str().map(str::to_owned),
                                 owner_name: message["ownerName"].as_str().map(|n| n.chars().take(100).collect()),
                             });

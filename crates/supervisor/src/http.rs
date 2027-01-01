@@ -295,6 +295,18 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             post(crate::ports::share_endpoint),
         )
         .route(
+            "/api/port-mappings/{id}/grant",
+            post(crate::ports::grant_endpoint),
+        )
+        .route(
+            "/api/port-mappings/{id}/promote",
+            post(crate::ports::promote_endpoint),
+        )
+        .route(
+            "/api/port-mappings/{id}/rebind",
+            post(crate::ports::rebind_endpoint),
+        )
+        .route(
             "/api/port-mappings/{id}/lease",
             post(crate::ports::lease_endpoint),
         )

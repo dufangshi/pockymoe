@@ -192,11 +192,12 @@ export function useThreadInspector({
   const combinedAttention = schedulesAttention?.status;
 
   const portCount = usePortMappingCount(deviceId, {
-    enabled: allowPorts && !deviceOffline,
+    enabled: allowPorts,
+    offline: Boolean(deviceOffline),
     paused: shown === 'ports',
     refreshKey: thread?.status ?? '',
   });
-  const portsLabel = portCount
+  const portsLabel = portCount === null ? preferencesText('portsUnknown') : portCount
     ? preferencesText('portsCount').replace('{count}', String(portCount))
     : translate('devices.portMappings');
 
@@ -367,12 +368,14 @@ export function useThreadInspector({
   };
 }
 
-/** The Ports entry: how many the device has mapped, in the corner (the name says it too). */
-function PortsRailIcon({ count }: { count: number }) {
+/** The Ports entry: how many mappings can be used now, in the corner, or the
+    unknown mark when nobody can tell (the name says it too). */
+function PortsRailIcon({ count }: { count: number | null | undefined }) {
   return (
     <span className="inspector-rail-icon">
       <Network data-icon="ports" aria-hidden="true" />
-      {count ? <span className="inspector-rail-count" data-testid="ports-count" aria-hidden="true">{count > 99 ? '99+' : count}</span> : null}
+      {count === null ? <span className="inspector-attention-mark" data-testid="ports-unknown" aria-hidden="true"><StatusMark status="unknown" /></span>
+        : count ? <span className="inspector-rail-count" data-testid="ports-count" aria-hidden="true">{count > 99 ? '99+' : count}</span> : null}
     </span>
   );
 }

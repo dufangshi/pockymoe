@@ -81,10 +81,29 @@ impl Body {
         })
     }
 }
+/// What keeps an application running behind an address that is kept. Shown with
+/// every command that can keep one.
+macro_rules! keep_running {
+    () => {
+        r#"Keeping the application running:
+  A long-term mapping keeps the address, not the application. Run the application
+  on its own, for example in a `tmux` server that does not belong to this thread or
+  the Supervisor. Where `tmux` is missing and you may install software, install it;
+  you can reattach after a disconnect. A `tmux` started inside the same cleanup
+  scope can still end with the thread or the Supervisor. To start again after a
+  reboot, use a service with automatic start (systemd or an equivalent).
+
+  When the service stops or another one takes the port, the mapping pauses: nothing
+  is forwarded. It resumes by itself only for the same running listener, or when
+  systemd confirms the restarted unit's main process. Otherwise look and confirm
+  with `pockymoe preview rebind`."#
+    };
+}
+
 #[derive(Subcommand)]
 pub enum PreviewCommand {
     /// Reserve a stable private preview address BEFORE starting an HTTP service.
-    #[command(after_long_help = r#"Rules:
+    #[command(after_long_help = concat!(r#"Rules:
   - Reserve the address BEFORE starting the HTTP service; bind the service to 127.0.0.1
     on this port (Vite: --strictPort).
   - Add only the returned hostname/origin to a framework allowlist, and only if the
@@ -95,8 +114,10 @@ pub enum PreviewCommand {
     returned origin.
   - `--embed` lets only the Pockymoe Web show the app in a frame, replacing the
     app's own X-Frame-Options/frame-ancestors. Ordinary previews do not need it.
+  - The mapping is temporary and private. It ends when its service does, or if none
+    starts within five minutes. `--persistent` keeps it, still private.
 
-More: pockymoe guide preview"#)]
+"#, keep_running!(), "\n\nMore: pockymoe guide preview"))]
     Create {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
@@ -117,10 +138,29 @@ More: pockymoe guide preview"#)]
         /// Turn `--embed` off again: the app's own framing rules apply.
         #[arg(long)]
         no_embed: bool,
+        /// Keep the address until you stop it, also when the service or this thread
+        /// ends. Access stays private.
+        #[arg(long)]
+        persistent: bool,
     },
-    /// Show enabled mappings, exact allowlist hostnames and browser entry URLs.
+    /// Show mappings with their addresses, retention, state and guest access.
+    /// `activeCount` is how many can be used now (null: Relay not connected).
     List,
-    /// Issue an eight-hour guest URL for a running HTTP service, or revoke it.
+    /// Let guests open a running service without an account, or revoke that.
+    ///
+    /// Only when the user asked for it: guests reach every path, write operation
+    /// and WebSocket of the service. Without `--expires-in` the link has no end;
+    /// its mapping then becomes long-term. Repeating the same mode keeps the
+    /// guest address and ends open guest connections.
+    #[command(after_long_help = concat!(r#"Examples:
+  pockymoe preview share 4013 --mode public --expires-in 24h
+  pockymoe preview share 4013 --mode password --password-stdin < "$SECRET_FILE"
+  pockymoe preview share 4013 --mode private      # revoke at once, keep the mapping
+
+  Give guests `sharing.url`, never `openUrl`. When a dated link ends, a temporary
+  mapping is temporary again and a long-term one stays, private.
+
+"#, keep_running!()))]
     Share {
         /// Mapping ID or port. A thread may only share its own mapping.
         target: String,
@@ -130,6 +170,30 @@ More: pockymoe guide preview"#)]
         /// Read a passphrase from stdin, not command history (required for password mode).
         #[arg(long)]
         password_stdin: bool,
+        /// End guest access after this long: 30m, 24h, 7d (one minute to ten years).
+        /// Omitted: until revoked.
+        #[arg(long, value_parser = preview_lifetime)]
+        expires_in: Option<i64>,
+    },
+    /// Keep an existing mapping long-term: same ID, address and access.
+    ///
+    /// Does nothing when it already is. A thread can only keep its own mapping.
+    #[command(after_long_help = keep_running!())]
+    Promote {
+        /// Mapping ID or port.
+        target: String,
+    },
+    /// Show the service now on a paused mapping's port, then bind it with --confirm.
+    ///
+    /// Without `--confirm` nothing changes: the answer names the process that
+    /// listens, and the access (also public access) that returns with it. Check both,
+    /// then repeat the command with the returned `confirm` value.
+    Rebind {
+        /// Mapping ID or port.
+        target: String,
+        /// The `confirm` value from the first call. It fits only that service and access.
+        #[arg(long)]
+        confirm: Option<String>,
     },
     /// Probe local HTTP and optionally a known WebSocket/HMR endpoint.
     Check {
@@ -1073,11 +1137,15 @@ impl Client {
     }
     pub async fn preview(&self, command: PreviewCommand) -> Result<Value> {
         let mut input = preview_input(command);
-        if input["operation"] == "previewShare" {
+        if input.get("passwordStdin").is_some() {
             let password = input["mode"] == "password";
             ensure!(
                 password == (input["passwordStdin"] == true),
                 "Use --password-stdin only and always with --mode password"
+            );
+            ensure!(
+                input["mode"] != "private" || input["expiresInSeconds"].is_null(),
+                "--expires-in is for --mode public or password"
             );
             if password {
                 let mut secret = String::new();
@@ -1090,7 +1158,7 @@ impl Client {
         // refusal already says what is wrong.
         self.request(input).await.map_err(|error| {
             if format!("{error:#}").contains("unknown CLI operation") {
-                error.context("This Supervisor has no CLI preview support; update it")
+                error.context("This Supervisor does not support this preview command (long-term mappings and links need a newer one); nothing was changed. Update it, then try again")
             } else {
                 error
             }
@@ -1451,6 +1519,30 @@ impl Client {
     }
 }
 
+/// `30m`, `24h`, `7d`; seconds need their unit too, so that `8` is not a guess.
+fn preview_lifetime(value: &str) -> std::result::Result<i64, String> {
+    let usage = || "use a number with a unit, for example 30m, 24h or 7d".to_owned();
+    let unit = value.chars().last().ok_or_else(usage)?;
+    let scale = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 24 * 3600,
+        'w' => 7 * 24 * 3600,
+        _ => return Err(usage()),
+    };
+    let amount = &value[..value.len() - 1];
+    if amount.is_empty() || !amount.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(usage());
+    }
+    amount
+        .parse::<i64>()
+        .ok()
+        .and_then(|amount| amount.checked_mul(scale))
+        .filter(|seconds| (60..=3650 * 24 * 3600).contains(seconds))
+        .ok_or_else(|| "choose between one minute and ten years".to_owned())
+}
+
 fn preview_input(command: PreviewCommand) -> Value {
     match command {
         PreviewCommand::Create {
@@ -1460,18 +1552,40 @@ fn preview_input(command: PreviewCommand) -> Value {
             origin,
             embed,
             no_embed,
+            persistent,
         } => {
             // Absent keeps the mapping's setting.
             let embed = (embed || no_embed).then_some(embed);
-            json!({"operation":"previewCreate","port":port,"label":label,"path":path,"originMode":origin,"embed":embed})
+            // Another operation, not a flag an older Supervisor would ignore.
+            let operation = if persistent {
+                "previewCreateLongTerm"
+            } else {
+                "previewCreate"
+            };
+            json!({"operation":operation,"port":port,"label":label,"path":path,"originMode":origin,"embed":embed})
         }
         PreviewCommand::List => json!({"operation":"previewList"}),
         PreviewCommand::Share {
             target,
             mode,
             password_stdin,
+            expires_in,
         } => {
-            json!({"operation":"previewShare","target":target,"mode":mode,"passwordStdin":password_stdin})
+            // Revoking works with every Supervisor. A link always says how long
+            // it lasts; an older Supervisor refuses `previewGrant` instead of
+            // making an eight-hour link.
+            let operation = if mode == "private" {
+                "previewShare"
+            } else {
+                "previewGrant"
+            };
+            json!({"operation":operation,"target":target,"mode":mode,"passwordStdin":password_stdin,"expiresInSeconds":expires_in})
+        }
+        PreviewCommand::Promote { target } => {
+            json!({"operation":"previewPromote","target":target})
+        }
+        PreviewCommand::Rebind { target, confirm } => {
+            json!({"operation":"previewRebind","target":target,"confirm":confirm})
         }
         PreviewCommand::Show { target, path } => {
             json!({"operation":"previewShow","target":target,"path":path})
@@ -1520,6 +1634,62 @@ mod tests {
             "--no-embed"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn preview_links_say_how_long_they_last_and_never_reach_an_older_supervisor() {
+        use clap::Parser;
+        let input = |args: &[&str]| {
+            let args = ["pockymoe", "preview"].iter().chain(args);
+            let crate::Commands::Preview { command } = crate::Cli::try_parse_from(args)?.command
+            else {
+                panic!("preview expected")
+            };
+            Ok::<_, clap::Error>(preview_input(command))
+        };
+        let share = input(&["share", "4013", "--mode", "public"]).unwrap();
+        assert_eq!(share["operation"], "previewGrant");
+        assert!(share.as_object().unwrap().contains_key("expiresInSeconds"));
+        assert!(share["expiresInSeconds"].is_null());
+        for (text, seconds) in [
+            ("90s", 90),
+            ("30m", 1800),
+            ("24h", 86_400),
+            ("2w", 1_209_600),
+        ] {
+            let args = ["share", "4013", "--mode", "public", "--expires-in", text];
+            assert_eq!(input(&args).unwrap()["expiresInSeconds"], seconds, "{text}");
+        }
+        for text in [
+            "8",
+            "0h",
+            "1s",
+            "-5h",
+            "4000d",
+            "h",
+            "１h",
+            "9999999999999999999d",
+        ] {
+            let flag = format!("--expires-in={text}");
+            assert!(
+                input(&["share", "4013", "--mode", "public", &flag]).is_err(),
+                "{text}"
+            );
+        }
+        let revoke = input(&["share", "4013", "--mode", "private"]).unwrap();
+        assert_eq!(revoke["operation"], "previewShare");
+        let keep = input(&["create", "--port", "4013", "--persistent"]).unwrap();
+        assert_eq!(keep["operation"], "previewCreateLongTerm");
+        let plain = input(&["create", "--port", "4013"]).unwrap();
+        assert_eq!(plain["operation"], "previewCreate");
+        assert_eq!(
+            input(&["promote", "4013"]).unwrap()["operation"],
+            "previewPromote"
+        );
+        assert_eq!(
+            input(&["rebind", "4013", "--confirm", "abc"]).unwrap()["confirm"],
+            "abc"
+        );
     }
 
     #[test]

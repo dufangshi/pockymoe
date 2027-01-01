@@ -38,12 +38,35 @@ async fn shared_encrypted_socket_events_keep_thread_terminal_and_revocation_boun
             json!("terminal"),
         ),
         sealed("shell.output", json!("shared-thread"), Value::Null),
+        sealed("device.ports.changed", json!(""), Value::Null),
     ] {
         forward_server_message_to_client(&f.state, "device", connection_id, "viewer", &event).await;
         assert!(
             received.try_recv().is_err(),
             "out-of-scope/terminal event forwarded"
         );
+    }
+    // The owner's page of one thread hears that the device's ports changed.
+    let (tx, mut own) = crate::socket_queue::test_channel(8);
+    f.state.clients.write().await.insert(
+        "owner-page".into(),
+        ClientSocket {
+            tx,
+            device_id: "device".into(),
+            supervisor_connection_id: connection_id,
+            user_id: "owner".into(),
+            thread_id: Some("shared-thread".into()),
+            attached_shell_id: None,
+            session_token: f.tokens["owner"].clone(),
+        },
+    );
+    for (event, heard) in [
+        (sealed("device.ports.changed", json!(""), Value::Null), true),
+        (sealed("thread.updated", json!("other"), Value::Null), false),
+    ] {
+        forward_server_message_to_client(&f.state, "device", connection_id, "owner-page", &event)
+            .await;
+        assert_eq!(own.try_recv().is_ok(), heard);
     }
     let event = sealed("thread.turn.updated", json!("shared-thread"), Value::Null);
     for (device, connection) in [("other-device", connection_id), ("device", Uuid::new_v4())] {

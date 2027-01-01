@@ -179,11 +179,31 @@ async fn run_as(
         | "sandboxShow" | "sandboxStart" | "sandboxStop" | "sandboxRebuild" | "sandboxDelete" => {
             crate::environments::cli(state, &input, caller.as_deref(), peer).await
         }
-        "previewCreate" | "previewList" | "previewCheck" | "previewShow" | "previewStop"
-        | "previewShare" => {
+        "previewCreate"
+        | "previewList"
+        | "previewCheck"
+        | "previewShow"
+        | "previewStop"
+        | "previewShare"
+        | "previewCreateLongTerm"
+        | "previewGrant"
+        | "previewPromote"
+        | "previewRebind" => {
+            // Another device may look, and reserve an address that ends by
+            // itself; what guests reach and what stays is decided here.
             anyhow::ensure!(
-                !peer || input["operation"] != "previewShare",
-                "Sharing requires a local credential"
+                !peer
+                    || !matches!(
+                        input["operation"].as_str(),
+                        Some(
+                            "previewShare"
+                                | "previewCreateLongTerm"
+                                | "previewGrant"
+                                | "previewPromote"
+                                | "previewRebind"
+                        )
+                    ),
+                "Sharing and long-term mappings require a local credential"
             );
             // Only the authenticated credential names the thread, never `fromThreadId`.
             crate::preview_cli::run(state, &input, caller.as_deref()).await

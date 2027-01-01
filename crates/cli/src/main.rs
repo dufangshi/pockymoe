@@ -439,6 +439,9 @@ mod tests {
                 "--password-stdin",
             ],
             vec!["preview", "share", "4013", "--mode", "private"],
+            vec!["preview", "create", "--port", "4013", "--persistent"],
+            vec!["preview", "promote", "4013"],
+            vec!["preview", "rebind", "4013", "--confirm", "value"],
             vec!["preview", "stop", "4013"],
         ] {
             assert!(Cli::try_parse_from(std::iter::once("pockymoe").chain(args)).is_ok());

@@ -11,7 +11,7 @@ lease. The browser checks the current mapping and obtains its own launch. An
 ordinary mapping, a check and a list operation never request automatic display.
 
 On a computer, select **Port mappings** in the thread's tool rail. The number
-shows how many mappings are enabled on the device, not how many are responding.
+shows how many mappings of the device [can be used now](#what-the-count-means).
 On a phone, choose **More actions → Port mappings** in the bottom dock, or
 use Thread tools if the bottom dock is off. The panel opens beside the
 conversation on a computer and fills the workspace on a phone. Closing the
@@ -26,7 +26,8 @@ Enter an HTTP port and optional label, then enable and open it in a new tab. Cli
 link to `http://localhost:4013/...` or `http://127.0.0.1:4013/...` offers a
 confirmation before enabling and opening that port. Cancelling makes no change.
 Private mappings belong to the device and persist across Supervisor restarts
-while the same service remains available. Only the
+while the same service remains available. A
+[long-term mapping](#long-term-mappings) also stays when its service stops. Only the
 device's account owner can manage them from the Web. A mapping that a thread's
 agent creates with `pockymoe preview create` also opens for the people that
 thread is shared with ([who can open a mapping](#who-can-open-a-mapping)).
@@ -65,9 +66,10 @@ credential does.
 Mappings created with the machine CLI credential, from the Web, for a DSH
 console or for a plugin's [web panel](builtin-plugins.md#web-panels) record no
 thread and stay owner-only. For a port that is already
-enabled, a `preview create` from another thread moves the mapping to that thread
-and keeps its address; the machine credential and the Web keep the recorded
-thread. The device reports the thread in its heartbeat, and a change restarts
+enabled, a `preview create` from another thread moves a temporary mapping to that
+thread and keeps its address; the machine credential and the Web keep the recorded
+thread. A [kept mapping](#long-term-mappings) is not moved: another thread gets a
+`conflict`, and only the holder or the device owner manages it. The device reports the thread in its heartbeat, and a change restarts
 the mapping's open connections.
 
 The Relay checks this access for every launch, request and WebSocket upgrade,
@@ -81,14 +83,81 @@ does the Web's Port mappings button. After `leaseExpiresAt`, running
 `preview create` for the port again (by the thread's agent or the owner) renews
 the lease and prints a fresh `openUrl`.
 
+## Long-term mappings
+
+A mapping is **temporary** unless someone asks for more: it closes when its
+service stops or another one takes the port. A **long-term** mapping keeps its
+ID, address, holder and access until someone stops it.
+
+```sh
+pockymoe preview create --port 4013 --persistent   # reserve it long-term, private
+pockymoe preview promote 4013                      # keep an existing one, in place
+pockymoe preview rebind 4013                       # see what listens on a paused one
+```
+
+In the Web, press the pin in the mapping's row. `promote` changes only the
+lifetime, never the access, and repeating it does nothing. A thread can promote
+only its own mapping, so a port number is never a way to take over another
+thread's. Closing or deleting the thread leaves the mapping to the device owner.
+On a protected device a mapping made from the Web still ends with the browser that
+made it ([bound devices](#bound-devices)), long-term or not.
+DSH and plugin panels have addresses of their own and cannot be kept.
+
+Pockymoe keeps the address, not the app. Run a long-lived app outside the
+thread and the Supervisor, for example in a `tmux` server of its own or as a
+system service. `tmux` started inside a thread's process scope can still end
+with that thread. For a start after a reboot, use a service manager.
+
+### Pause and rebinding
+
+A mapping that is **kept** (long-term, or temporary with a dated guest link
+still running) is bound to one listener: on Linux its socket inodes together
+with the boot ID, on macOS and Windows its process IDs with their start times.
+When that listener is gone, replaced or cannot be identified, the device stops
+forwarding, closes the open connections and shows the mapping as paused with a
+reason. The address stays. Every new connection repeats the comparison after it
+reached the port and before it carries a byte, so a service that took the port
+is never shown, also right after a Supervisor restart.
+
+| `paused.reason` | Meaning |
+| --- | --- |
+| `serviceStopped` | The bound service no longer listens |
+| `serviceChanged` | Another process or a restarted service listens |
+| `identityUnknown` | The system does not say who listens |
+| `notConfirmed` | No service started within five minutes of the reservation |
+| `deviceChanged` | The device is now another device entry on the Relay; its guest access ended |
+
+Forwarding resumes by itself in two cases only: the same listener is seen again,
+or systemd vouches for the new one. The latter means that the listening process
+is the main process of the same `.service` unit as before, with an unchanged
+unit definition, and that it answers HTTP. A matching port, process name, PID or
+HTTP status is not enough. The Supervisor's own unit never counts.
+
+Anything else takes a person or agent with access to the mapping. `rebind`
+(**Bind again** in the Web) first changes nothing: it names the process or unit
+that listens now and the access that would return, with a `confirm` value.
+Repeating it with `--confirm VALUE` binds that service. The value fits only that
+listener and that access; if either changed meanwhile, look again.
+
+### What the count means
+
+The number on the Ports entry, the panel and the CLI's `activeCount` are the same
+sum: distinct mappings whose confirmed service answered within the last minute,
+private and shared alike. Starting, unreachable, paused and unchecked ones are
+not counted. Zero shows no number. When the device is offline or cannot be read,
+the entry shows the unknown mark (`activeCount` is `null`), not the last number.
+The Web reads again when the device announces a change (`device.ports.changed`),
+after each action, and periodically in case an announcement was lost.
+For a Supervisor without long-term mappings it counts `health: online`.
+
 ## Guest links
 
 The access rules above are for the private address. A new mapping is private.
 To grant additional access without Pockymoe accounts, expand **Private** on a
 running service and explicitly create a **Passphrase** or **Public** link. Use
 **Copy guest link**, not the private copy button. Choose **Private → Revoke guest
-link** to end guest access without closing the private mapping. Replacing a link
-also changes its hostname and disconnects existing guests.
+link** to end guest access without closing the private mapping; connected guests
+are disconnected.
 
 Everyone with a public link, or the protected link and its passphrase, can use
 the **entire** service, including writes, files, APIs and WebSockets. A random
@@ -99,26 +168,63 @@ untrusted clients. The Relay terminates TLS and enforces the passphrase.
 
 ```sh
 pockymoe preview share 4013 --mode password --password-stdin < "$SECRET_FILE"
-pockymoe preview share 4013 --mode public
+pockymoe preview share 4013 --mode public --expires-in 24h
 pockymoe preview share 4013 --mode private
 ```
 
 These are alternatives. Only `sharing.url` is the guest URL. `openUrl` stays
-private. Share links last up to eight hours and are not restored after a
-Supervisor restart. They require an updated HTTPS preview Relay, a verifiable
-listener and a responding HTTP service. Web changes require a registered owner
-browser on a protected device. DSH and plugin panels are excluded.
-Thread credentials can share only their own mappings; changing the holding
-thread revokes the guest link. A peer request cannot enable guest access.
+private.
 
-`POST /api/port-mappings/{id}/share` takes `mode` and, in password mode, a
-`password` of at least eight characters and at most 256 UTF-8 bytes. The device
-keeps an in-memory grant backed by its lease. Its catalog sends the Relay a
-fresh random alias, expiry and optional salted scrypt verifier, not the password
-or owner lease. The guest host never accepts a private login ticket. Password
-unlock is a same-origin form POST, limited to eight attempts per minute per
-link; a successful unlock issues a host-only Secure HttpOnly cookie. The
-gateway strips that cookie before proxying application requests.
+A link has **no end** unless one is given (`--expires-in`, **Lasts** in the Web,
+from one minute to ten years). `sharing.expiresAt` is then `null`, the mapping
+becomes long-term, and the answer says so with `promoted: true`. A dated link
+keeps a temporary mapping until that time; afterwards the mapping is temporary
+again. On a long-term mapping only the guest access ends. Links survive
+Supervisor and Relay restarts; ended and revoked ones do not come back.
+
+Sharing again with the same mode keeps the address, disconnects open guest
+connections and applies the new end. A new passphrase also ends every session the
+old one opened; leave it out (Web: blank) to change only the date. Another mode,
+or sharing after a revocation, makes a new address, so an old link never
+opens more than it did.
+
+Sharing requires an updated HTTPS preview Relay, a verifiable listener and a
+responding HTTP service. Web changes require a registered owner browser on a
+protected device. DSH and plugin panels are excluded. Thread credentials can
+share only their own mappings; changing the holding thread revokes the guest
+link. A peer request cannot enable guest access, keep a mapping or bind it again.
+Access granted from a browser ends when that browser is removed, and
+`pockymoe bind --reset` ends all guest access on the device.
+
+### Protocol and older versions
+
+`POST /api/port-mappings/{id}/grant` takes `mode`, in password mode a `password`
+of at least eight characters and at most 256 UTF-8 bytes, and
+`expiresInSeconds`: a number, or `null` for no end. It must be there. `promote`
+takes no body, `rebind` takes `{confirm?}`. The older
+`POST /api/port-mappings/{id}/share` has no such field and keeps its meaning: a
+new address each time, for eight hours, ending with that run of the Supervisor.
+
+| Older part | What happens |
+| --- | --- |
+| Supervisor | It does not know the new operations. The CLI reports that and makes no eight-hour link instead; the Web offers only eight hours and **Update device** |
+| Relay (no `previewGrants` in its greeting) | The device refuses any link with a declared end or none; `sharing.durable` is `false` and the Web offers eight hours |
+| CLI or Web | Their links stay eight-hour links |
+
+Update the Relay before or together with the devices.
+
+The device stores the grant with the mapping: the terms, the browser that granted
+it and a salted scrypt verifier, never the passphrase. Its catalog sends the
+Relay the link's ID, end, verifier, a seed and a revision. The ID is derived from
+the Relay device ID and the seed, which the Relay checks: another device
+cannot claim the address of a link whose device is offline. Each
+`preview.open` for a guest carries `guest:<id>:<revision>`, and the device refuses
+every revision but the present one, so a Relay that has not heard of a revocation
+cannot use the old terms. The guest host never accepts a private login
+ticket. Password unlock is a same-origin form POST, limited to eight attempts per
+minute per link; a successful unlock issues a host-only Secure HttpOnly cookie
+for eight hours, renewed while the browser keeps visiting. The gateway strips
+that cookie before proxying application requests.
 
 ## Deployment: DNS, proxy and TLS
 
@@ -380,7 +486,8 @@ mapping:
   `preview.open` frame it sends for that session.
 - A lease lasts 8 hours. Asking again from the same browser renews the same lease.
   Stopping the mapping or removing the browser ends it early, and the device closes
-  connections whose lease has expired or ended.
+  connections whose lease has expired or ended. Leases are about signed-in access;
+  how long a [guest link](#guest-links) lasts is separate.
 - `pockymoe preview create` creates a local lease with the mapping (creating the
   same port again renews it). `preview create`, `preview list` and `preview check`
   report `leaseId` and `expiresAt` and add `lease=` and `leaseExpiresAt=` to
@@ -407,21 +514,24 @@ data channel at `/supervisor/port-stream/{ticket}`, so previews work there too.
 
 A mapping watches a loopback port without starting or owning the web service.
 The device probes `HEAD /` about every ten seconds, without a proxy or following
-redirects. Any HTTP status counts as reachable. Click the status to check now
-(`POST /api/port-mappings/{id}/check`). The list includes `health`, `checkedAt`
-and `sharing`. An unused reservation has five minutes to start; after startup
-three consecutive failed probes close the mapping. A changed listener closes it
-without waiting for three failures. The device checks identity again on new TCP
-connections before forwarding application data. Linux compares listening socket
-inodes; macOS and Windows compare process IDs. These are best-effort indicators,
-not proof of application identity: a proxy can change its backend in place.
-If identity is unavailable, guest sharing is refused. Restarted listeners can
-require a new mapping and exact-host configuration.
+redirects; a paused mapping's port is not probed. Any HTTP status counts as
+reachable. Click the status to check now (`POST /api/port-mappings/{id}/check`).
+The list includes `forwarding` (`online`, `starting`, `checking`, `unreachable`,
+`paused`), `active`, `paused`, `persistent`, `source`, `keptUntil`, `checkedAt`
+and `sharing`; `health` keeps the values older clients know and reports a paused
+mapping as `unreachable`. An unused temporary reservation has five minutes to
+start; after startup three consecutive failed probes close it, and a changed
+listener closes it at once. Kept mappings [pause](#pause-and-rebinding) instead.
+The device checks identity again on new TCP connections before forwarding
+application data. These checks tell listeners apart; they are not proof of what an
+application serves: a proxy can change its backend in place. If identity is
+unavailable, a mapping can be neither shared nor kept. A restarted service behind a
+temporary mapping can require a new mapping and exact-host configuration.
 
 A service an agent started is a process in that thread's harness tree
 and ends when the thread is closed, deleted or released
 ([harness lifecycle](harness-lifecycle.md)). Re-creating the port from another
-thread moves the mapping, not the process.
+thread moves a temporary mapping, not the process.
 
 Two things keep a live link from pointing at a service that was just ended:
 
@@ -447,6 +557,7 @@ Two things keep a live link from pointing at a service that was just ended:
 | `environmentUnavailable` | The thread's environment was stopped or replaced | 503 | `environment-unavailable` |
 | `busy` | The mapping serves its stream limit (`Retry-After: 1`) | 503 | `busy` |
 | `previewsDisabled` | The device's host mode has previews off | 404 | `previews-disabled` |
+| `paused` | A kept mapping whose present listener nobody confirmed (a Relay that does not know it answers `device-unavailable`) | 503 | `paused` |
 | none within 10 s, an unknown reason, or a stream that failed | Device offline, or a Supervisor that predates `preview.refused` | 503 | `device-unavailable` |
 | (Relay) no mapping with this address | Stopped with `preview stop` or Web **Stop**, or its device offline | 404 | `not-mapped` |
 
@@ -580,7 +691,12 @@ cover local link parsing, confirmation and unavailable configuration.
 bound device, the no-lease path on an unbound one, and, on both, a thread
 recipient's CLI link for a mapping that thread's agent made, before and after
 the share. It also opens a link whose service was stopped and expects the
-gateway's page at once. `ports::tests` and `preview::tests` cover each refusal
+gateway's page at once. `e2e/port-preview.spec.ts` (guest and long-term cases, on a protected device) shares
+from the Web and the CLI, restarts the Supervisor, replaces the service on the port
+and binds it again. `ports::kept_tests` covers pausing, rebinding, terms,
+revocation and older clients; `systemd_vouches` there is `--ignored`, because it
+starts transient user units.
+`ports::tests` and `preview::tests` cover each refusal
 reason and its status; `port_listeners` and `harness_release` tests cover
 finding a thread's listening processes.
 `e2e/preview-embed.spec.ts` (with `-c playwright.account-key.config.ts`) frames
@@ -608,7 +724,8 @@ private address without requiring a listening service yet. Its JSON includes
 preview lease (`leaseId`, `expiresAt`, see [bound devices](#bound-devices)), and
 `access` with `threadId` ([who can open a mapping](#who-can-open-a-mapping)).
 The `openUrl` enters the browser login/open flow; it contains no account
-session or launch ticket. Creation for an existing port is idempotent. The CLI uses its
+session or launch ticket. Creation for an existing port is idempotent;
+`--persistent` makes the mapping [long-term](#long-term-mappings). The CLI uses its
 normal local Supervisor credential and obtains the configured base domain from
 the authenticated Relay connection, rather than guessing a hostname.
 
@@ -622,13 +739,14 @@ leave loopback. This checks the local upstream, not public DNS/TLS/login or
 actual browser hot reload. A rejected handshake can also mean the framework
 requires a token/subprotocol, so do not diagnose it as a broken Relay by itself.
 
-Use `preview list` to recover addresses and `preview stop PORT_OR_ID` to revoke
-one. Stop does not terminate the application process. Through the Relay, a
+Use `preview list` to recover addresses (with `scope`, `thread` or `device`, and
+the matching `activeCount`) and `preview stop PORT_OR_ID` to revoke one. Stop does not terminate the application process. Through the Relay, a
 mapping opens for the device owner and, when a thread's agent created it, for
 that thread's recipients. A thread's credential lists, checks and stops the
 mappings that thread holds; for a port another thread holds, `check` and `stop`
-answer 409 naming the holder instead of "not found". Any thread can take an
-enabled port over by creating it again, which keeps the address: an agent in a
-thread that a share recipient controls can therefore still reach every mapping
-and its local lease, like any local user. The machine credential sees them all.
+answer 409 naming the holder instead of "not found". Any thread can take a
+temporary mapping over by creating its port again, which keeps the address: an
+agent in a thread that a share recipient controls can therefore still reach every
+temporary mapping and its local lease, like any local user. Kept mappings are
+refused instead. The machine credential sees them all.
 The embedded `pockymoe skill` documents the required agent workflow.

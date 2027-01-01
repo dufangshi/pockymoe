@@ -3,23 +3,106 @@ use std::time::Instant;
 
 const UNLOCK: &str = "/.pockymoe/preview-unlock";
 
+/// The longest a guest link an older Supervisor made can last (eight hours and
+/// room for clocks that differ).
+const LEGACY_LIFETIME_MS: i64 = 9 * 3600 * 1000;
+/// How long entering the passphrase lasts without another visit. The link
+/// itself may have no end; what a browser holds always does.
+const SESSION_LIFETIME: Duration = Duration::from_secs(8 * 3600);
+/// Passphrase sessions in total, and per link: one busy link cannot keep
+/// others from being unlocked.
+const SESSIONS: usize = 4096;
+const SESSIONS_PER_LINK: usize = 256;
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Access {
     pub(super) parent: String,
     verifier: Option<String>,
-    expires: i64,
+    /// `None`: until the device reports that it was revoked.
+    expires: Option<i64>,
+    /// Which terms these are. The device refuses a connection opened under
+    /// others. Absent for a link an older Supervisor made.
+    revision: Option<String>,
+}
+impl Access {
+    /// The device showed that the address is its own ([`alias`]).
+    pub(super) fn proven(&self) -> bool {
+        self.revision.is_some()
+    }
+}
+
+/// One browser that entered the passphrase.
+#[derive(Clone)]
+pub(super) struct Session {
+    mapping: String,
+    device: String,
+    /// The passphrase it knew. A new one ends the session.
+    verifier: String,
+    expires: Instant,
+}
+impl Session {
+    pub(super) fn device(&self) -> &str {
+        &self.device
+    }
+    pub(super) fn mapping(&self) -> &str {
+        &self.mapping
+    }
+    pub(super) fn opens(&self, mapping: &Mapping) -> bool {
+        self.expires > Instant::now()
+            && self.mapping == mapping.id
+            && self.device == mapping.device
+            && mapping
+                .guest
+                .as_ref()
+                .is_some_and(|access| access.verifier.as_ref() == Some(&self.verifier))
+    }
+}
+
+/// What the device checks when it opens a guest connection.
+fn lease(mapping: &Mapping) -> Option<String> {
+    let access = mapping.guest.as_ref()?;
+    Some(match &access.revision {
+        Some(revision) => format!("guest:{}:{revision}", mapping.id),
+        None => format!("guest:{}", mapping.id),
+    })
+}
+
+fn token(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|value| (16..=64).contains(&value.len()))
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
 pub(super) fn alias(mapping: &Mapping, input: &Value) -> Option<Mapping> {
     let id = input["id"].as_str()?;
-    let expires = input["expiresAt"].as_i64()?;
-    let remaining = expires.saturating_sub(chrono::Utc::now().timestamp_millis());
+    let now = chrono::Utc::now().timestamp_millis();
+    let (expires, revision) = match (&input["seed"], &input["revision"]) {
+        (Value::Null, Value::Null) => {
+            let expires = input["expiresAt"].as_i64()?;
+            if !(1..=LEGACY_LIFETIME_MS).contains(&expires.saturating_sub(now)) {
+                return None;
+            }
+            (Some(expires), None)
+        }
+        (seed, revision) => {
+            // A link that may have no end outlives its device being offline.
+            // Its ID commits to the device, so nobody else can serve it then.
+            if pockymoe_protocol::preview::guest_id(&mapping.device, token(seed)?) != id {
+                return None;
+            }
+            let expires = match input.get("expiresAt")? {
+                Value::Null => None,
+                value => Some(value.as_i64().filter(|expires| *expires > now)?),
+            };
+            (expires, Some(token(revision)?.to_owned()))
+        }
+    };
     if id == mapping.id
         || id.len() != 32
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        || !(1..=9 * 3600 * 1000).contains(&remaining)
     {
         return None;
     }
@@ -41,6 +124,7 @@ pub(super) fn alias(mapping: &Mapping, input: &Value) -> Option<Mapping> {
             parent: mapping.id.clone(),
             verifier,
             expires,
+            revision,
         }),
         ..mapping.clone()
     })
@@ -51,15 +135,13 @@ pub(super) fn matches(mapping: &Mapping, grant: &Grant) -> bool {
         && grant.device == mapping.device
         && grant.mapping == mapping.id
         && grant.expires > Instant::now()
-        && grant
-            .lease
-            .as_deref()
-            .and_then(|value| value.strip_prefix("guest:"))
-            == Some(mapping.id.as_str())
-        && mapping
-            .guest
-            .as_ref()
-            .is_some_and(|access| access.expires > chrono::Utc::now().timestamp_millis())
+        && grant.lease.is_some()
+        && grant.lease == lease(mapping)
+        && mapping.guest.as_ref().is_some_and(|access| {
+            access
+                .expires
+                .is_none_or(|at| at > chrono::Utc::now().timestamp_millis())
+        })
 }
 
 fn chinese(request: &Request) -> bool {
@@ -133,7 +215,8 @@ async fn unlock(
     hub: &Hub,
     request: Request,
     origin: &url::Url,
-    grant: Grant,
+    mapping: &Mapping,
+    remaining: Duration,
     verifier: &str,
 ) -> Response {
     if request.method() != Method::POST
@@ -168,7 +251,7 @@ async fn unlock(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if !allow_attempt(hub, &grant.mapping) {
+    if !allow_attempt(hub, &mapping.id) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "60")],
@@ -190,7 +273,7 @@ async fn unlock(
     let Ok(permit) = LIMIT.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let salt = grant.mapping.clone();
+    let salt = mapping.id.clone();
     let expected = verifier.to_owned();
     let valid = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -201,26 +284,70 @@ async fn unlock(
     if !valid {
         return prompt(&target, true, zh);
     }
+    let token = Uuid::new_v4().to_string();
+    let age = remaining.min(SESSION_LIFETIME);
     let mut sessions = hub.guest_sessions.lock().unwrap();
-    sessions.retain(|_, entry| entry.expires > Instant::now());
-    if sessions.len() >= 4096 {
+    let now = Instant::now();
+    sessions.retain(|_, entry| entry.expires > now);
+    let ours = sessions
+        .iter()
+        .filter(|(_, entry)| entry.mapping == mapping.id);
+    if ours.clone().count() >= SESSIONS_PER_LINK {
+        let oldest = ours
+            .min_by_key(|(_, entry)| entry.expires)
+            .map(|(token, _)| token.clone());
+        if let Some(oldest) = oldest {
+            sessions.remove(&oldest);
+        }
+    }
+    if sessions.len() >= SESSIONS {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    let token = Uuid::new_v4().to_string();
-    let age = grant
-        .expires
-        .saturating_duration_since(Instant::now())
-        .as_secs();
-    sessions.insert(token.clone(), grant);
+    sessions.insert(
+        token.clone(),
+        Session {
+            mapping: mapping.id.clone(),
+            device: mapping.device.clone(),
+            verifier: verifier.to_owned(),
+            expires: now + age,
+        },
+    );
+    drop(sessions);
     Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(header::LOCATION, destination.as_str())
-        .header(
-            header::SET_COOKIE,
-            format!("{COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={age}"),
-        )
+        .header(header::SET_COOKIE, session_cookie(&token, age))
         .body(Body::empty())
         .unwrap()
+}
+
+fn session_cookie(token: &str, age: Duration) -> String {
+    format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
+        age.as_secs().max(1)
+    )
+}
+
+/// The passphrase session of a request, and a fresh cookie once half of its
+/// time has passed: a browser that keeps visiting is not asked again.
+fn session(
+    hub: &Hub,
+    headers: &HeaderMap,
+    mapping: &Mapping,
+    remaining: Duration,
+) -> Option<Option<String>> {
+    let token = security::cookie(headers, COOKIE)?;
+    let mut sessions = hub.guest_sessions.lock().unwrap();
+    let entry = sessions
+        .get_mut(&token)
+        .filter(|entry| entry.opens(mapping))?;
+    let now = Instant::now();
+    let age = remaining.min(SESSION_LIFETIME);
+    if entry.expires.saturating_duration_since(now) < age / 2 {
+        entry.expires = now + age;
+        return Some(Some(session_cookie(&token, age)));
+    }
+    Some(None)
 }
 
 async fn serve(state: Arc<AppState>, request: Request, mapping: Mapping) -> Response {
@@ -232,23 +359,32 @@ async fn serve(state: Arc<AppState>, request: Request, mapping: Mapping) -> Resp
         return StatusCode::NOT_FOUND.into_response();
     };
     let access = mapping.guest.as_ref().unwrap();
-    let remaining = access
-        .expires
-        .saturating_sub(chrono::Utc::now().timestamp_millis());
-    if remaining <= 0 {
-        return StatusCode::GONE.into_response();
-    }
+    // No end: still a point in time, far enough that none of this outlives it.
+    const FAR: Duration = Duration::from_secs(3650 * 24 * 3600);
+    let remaining = match access.expires {
+        Some(expires) => {
+            let left = expires.saturating_sub(chrono::Utc::now().timestamp_millis());
+            if left <= 0 {
+                return StatusCode::GONE.into_response();
+            }
+            Duration::from_millis(left as u64).min(FAR)
+        }
+        None => FAR,
+    };
+    // Requests of one link share pooled connections, which compare their
+    // grants: the end must be the same instant for all of them.
     static CLOCK: std::sync::OnceLock<(Instant, i64)> = std::sync::OnceLock::new();
     let (start, epoch) =
         CLOCK.get_or_init(|| (Instant::now(), chrono::Utc::now().timestamp_millis()));
-    let expires =
-        *start + Duration::from_millis(access.expires.saturating_sub(*epoch).max(0) as u64);
-    let mut grant = Grant {
+    let end = access.expires.map_or(FAR * 2, |expires| {
+        Duration::from_millis(expires.saturating_sub(*epoch).max(0) as u64).min(FAR * 2)
+    });
+    let grant = Grant {
         mapping: mapping.id.clone(),
         device: mapping.device.clone(),
         session: String::new(),
-        lease: Some(format!("guest:{}", mapping.id)),
-        expires,
+        lease: lease(&mapping),
+        expires: *start + end,
     };
     if request.headers().contains_key("service-worker")
         || matches!(*request.method(), Method::CONNECT | Method::TRACE)
@@ -257,37 +393,45 @@ async fn serve(state: Arc<AppState>, request: Request, mapping: Mapping) -> Resp
     }
     if request.uri().path() == UNLOCK {
         return match &access.verifier {
-            Some(verifier) => unlock(&state.preview, request, &origin, grant, verifier).await,
+            Some(verifier) => {
+                unlock(
+                    &state.preview,
+                    request,
+                    &origin,
+                    &mapping,
+                    remaining,
+                    verifier,
+                )
+                .await
+            }
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
+    let mut renewed = None;
     if access.verifier.is_some() {
-        let session = security::cookie(request.headers(), COOKIE).and_then(|token| {
-            state
-                .preview
-                .guest_sessions
-                .lock()
-                .unwrap()
-                .get(&token)
-                .cloned()
-        });
-        let Some(session) = session.filter(|entry| matches(&mapping, entry)) else {
-            return if navigation(&request) && !request.headers().contains_key(header::UPGRADE) {
-                prompt(
-                    request
-                        .uri()
-                        .path_and_query()
-                        .map_or("/", |path| path.as_str()),
-                    false,
-                    chinese(&request),
-                )
-            } else {
-                StatusCode::UNAUTHORIZED.into_response()
-            };
-        };
-        grant = session;
+        match session(&state.preview, request.headers(), &mapping, remaining) {
+            Some(cookie) => renewed = cookie,
+            None => {
+                return if navigation(&request) && !request.headers().contains_key(header::UPGRADE) {
+                    prompt(
+                        request
+                            .uri()
+                            .path_and_query()
+                            .map_or("/", |path| path.as_str()),
+                        false,
+                        chinese(&request),
+                    )
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                };
+            }
+        }
     }
-    proxy(state, request, mapping, grant, origin).await
+    let mut response = proxy(state, request, mapping, grant, origin).await;
+    if let Some(cookie) = renewed.and_then(|cookie| cookie.parse().ok()) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 pub(super) async fn gateway(state: Arc<AppState>, request: Request, mapping: Mapping) -> Response {
@@ -302,4 +446,16 @@ pub(super) async fn gateway(state: Arc<AppState>, request: Request, mapping: Map
         .headers_mut()
         .insert("x-robots-tag", "noindex, nofollow".parse().unwrap());
     response
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// Moves every passphrase session `by` closer to its end.
+    pub(in crate::preview) fn age_sessions(hub: &Hub, by: Duration) {
+        for session in hub.guest_sessions.lock().unwrap().values_mut() {
+            session.expires -= by;
+        }
+    }
 }
