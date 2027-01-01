@@ -1181,8 +1181,14 @@ stand beside the folder while it is open and go back when another opens.
 A tab's menu has **Add to folder** (the folders, and **New folder**), for a
 conversation in one **Move to another folder** and **Remove from folder**.
 Ungrouping closes and deletes nothing, and a folder whose last tab was closed
-stays. Folders are one level deep and are dragged like tabs; a tab is filed from
-its menu, not by dragging. A conversation is filed by its device and root
+stays. Folders are one level deep. Drag a thread tab to the middle of another
+tab and pause until the grouping cue appears. Release to name a folder for
+both conversations. Cancel the name dialog to keep the original tabs. Drop
+on a folder the same way to add the conversation to it. Quick drops and drops
+at the edges reorder tabs. Moving into the chat area switches to split view
+targets. Press Esc before releasing to cancel the drag.
+
+A conversation is filed by its device and root
 thread, so a new title or agent thread does not move it. One opened from a
 conversation in a folder gets its tab beside the folder. **Close other tabs** and
 **Close tabs to the right** act on the tabs kept together (one folder's, or those

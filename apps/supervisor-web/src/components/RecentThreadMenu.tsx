@@ -100,7 +100,7 @@ function ThreadMenu({ thread, onFavorite, onRenamed, onRemoved, onNavigate, curr
   const readOpening = (): Opening => {
     const facts = knownThreadFacts(thread.key, (desktopIndex ?? mobileIndex)?.getSnapshot() ?? null);
     return { facts, offersOwner: facts.access !== 'shared',
-      offersCodex: facts.thread ? isCodex(facts.thread) && Boolean(facts.thread.providerSessionId) : thread.agent === 'codex' };
+      offersCodex: facts.thread ? isCodex(facts.thread) : thread.agent === 'codex' };
   };
   const [opening, setOpening] = useState<Opening | null>(() => context ? readOpening() : null);
   const facts = opening?.facts;

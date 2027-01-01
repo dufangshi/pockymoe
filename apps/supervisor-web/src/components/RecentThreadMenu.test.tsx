@@ -344,3 +344,14 @@ it('without an account index, uses the lists this page read', async () => {
   expect(names(first)).toEqual(['Star thread', 'Open thread', 'Copy thread ID', 'Copy harness session ID', 'Copy Codex deeplink', 'Rename thread', 'Delete thread']);
   for (const item of first) expect(item).not.toBeDisabled();
 });
+
+it('reserves the Codex link while the list still has no session ID', async () => {
+  const { details } = slowRequests();
+  const index = { ...ownIndex, threads: ownIndex.threads.map(row => ({ ...row, providerSessionId: null })) };
+  const { menu, first } = await openAt(remote, index);
+  const link = screen.getByRole('menuitem', { name: 'Copy Codex deeplink' });
+  expect(link).toBeDisabled();
+  details.resolve(remoteDetail);
+  await waitFor(() => expect(link).toBeEnabled());
+  expect(names(items(menu))).toEqual(names(first));
+});
