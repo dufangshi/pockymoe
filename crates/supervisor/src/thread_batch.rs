@@ -17,7 +17,9 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use pockymoe_protocol::now_rfc3339;
-use pockymoe_runtime::interaction::remote::{current_delegation, inherit_delegation};
+use pockymoe_runtime::interaction::remote::{
+    current_delegation, inherit_delegation, name_taken_elsewhere,
+};
 use pockymoe_runtime::{
     interaction::{validate_name, AgentRequester, RemoteSender, SendInput},
     service::{MAX_LINEAGE_DEPTH, MAX_OPEN_AGENT_THREADS},
@@ -645,9 +647,8 @@ fn recover(state: &Supervisor, member: &mut Member) {
 /// order, so of two equal names the first usable entry keeps it.
 fn validate(state: &Supervisor, batch: &Batch, origin: &Origin, members: &mut [Member]) {
     let lineage = origin.lineage(batch);
-    let delegated = current_delegation();
     let free = |name: &str| {
-        delegated.as_ref().is_none_or(|d| d.name_free(name))
+        !name_taken_elsewhere(name)
             && match lineage {
                 Some(from) => state.resolve_agent(Some(from), name).is_err(),
                 None => true,

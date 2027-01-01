@@ -226,8 +226,7 @@ impl Delegation {
         })
     }
 
-    /// Whether no open thread of the lineage, on any device, has `name`.
-    pub fn name_free(&self, name: &str) -> bool {
+    pub(crate) fn name_free(&self, name: &str) -> bool {
         !self.admission.lock().unwrap().taken.contains(name)
     }
 }
@@ -254,6 +253,14 @@ impl Drop for Admitted {
     }
 }
 
+/// A creation by a local parent whose lineage starts on another device.
+#[derive(Clone)]
+pub struct LocalDelegation {
+    pub id: String,
+    /// Names open threads of the lineage have, as its root said.
+    pub taken: Vec<String>,
+}
+
 /// What the threads created in a task belong to.
 #[derive(Clone)]
 struct Scope {
@@ -261,7 +268,7 @@ struct Scope {
     delegation: Option<Delegation>,
     /// The delegation a local parent creates them for, when its lineage's root
     /// is on another device.
-    made_for: Option<String>,
+    made_for: Option<LocalDelegation>,
     /// Lives as long as any task of the creation.
     _running: Arc<dyn Any + Send + Sync>,
 }
@@ -272,6 +279,18 @@ tokio::task_local! { static SCOPE: Scope; }
 /// task, if any.
 pub fn current_delegation() -> Option<Delegation> {
     SCOPE.try_with(|s| s.delegation.clone()).ok().flatten()
+}
+
+/// Whether the lineage that threads are being created in has an open thread
+/// named `name` that this device may not know of.
+pub fn name_taken_elsewhere(name: &str) -> bool {
+    SCOPE
+        .try_with(|scope| match (&scope.delegation, &scope.made_for) {
+            (Some(delegation), _) => !delegation.name_free(name),
+            (None, Some(local)) => local.taken.iter().any(|taken| taken == name),
+            (None, None) => false,
+        })
+        .unwrap_or(false)
 }
 
 /// Runs `future` as the creation a remote parent asked for. `running` is kept
@@ -289,16 +308,16 @@ pub async fn with_delegation<T>(
     SCOPE.scope(scope, future).await
 }
 
-/// Runs `future` as a local parent's creation for delegation `id`, and records
+/// Runs `future` as a local parent's creation for `delegation`, and records
 /// each thread it makes.
 pub async fn with_local_delegation<T>(
-    id: &str,
+    delegation: LocalDelegation,
     running: Arc<dyn Any + Send + Sync>,
     future: impl Future<Output = T>,
 ) -> T {
     let scope = Scope {
         delegation: None,
-        made_for: Some(id.to_owned()),
+        made_for: Some(delegation),
         _running: running,
     };
     SCOPE.scope(scope, future).await
@@ -365,12 +384,13 @@ pub(crate) fn record_lineage(
 /// Notes a thread made for a delegation of a local parent, in the transaction
 /// that creates it.
 pub(crate) fn record_made(conn: &Connection, thread: &str) -> Result<()> {
-    let Some(delegation) = SCOPE.try_with(|s| s.made_for.clone()).ok().flatten() else {
+    let Some(LocalDelegation { id, .. }) = SCOPE.try_with(|s| s.made_for.clone()).ok().flatten()
+    else {
         return Ok(());
     };
     conn.execute(
         "INSERT OR IGNORE INTO kv(key,value) VALUES(?1,?2)",
-        params![format!("{MADE}{delegation}:{thread}"), now_rfc3339()],
+        params![format!("{MADE}{id}:{thread}"), now_rfc3339()],
     )?;
     Ok(())
 }

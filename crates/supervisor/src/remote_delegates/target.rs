@@ -8,8 +8,8 @@ use futures_util::future::BoxFuture;
 use pockymoe_runtime::{
     interaction::{
         remote::{
-            with_delegation, with_local_delegation, CreatedMember, Delegation, RemoteLineage,
-            RemoteMember, Reservation, ThreadRef,
+            with_delegation, with_local_delegation, CreatedMember, Delegation, LocalDelegation,
+            RemoteLineage, RemoteMember, Reservation, ThreadRef,
         },
         AgentRequester, RemoteSender,
     },
@@ -425,13 +425,13 @@ fn creates<'a>(
 /// that the root's device can ask what became of it.
 pub(super) async fn record_local(
     state: &Arc<Supervisor>,
-    id: &str,
+    delegation: LocalDelegation,
     chain: &[ThreadRef],
     request: Value,
     caller: Option<String>,
 ) -> Result<Value> {
     let mut record = Record {
-        id: id.into(),
+        id: delegation.id.clone(),
         device_id: own_device(state)?,
         ancestors: chain.to_vec(),
         fingerprint: String::new(),
@@ -442,7 +442,10 @@ pub(super) async fn record_local(
     };
     record.save(state)?;
     let run: BoxFuture<'_, Result<Value>> = Box::pin(interaction::run(state, request, caller));
-    let result = with_local_delegation(id, Arc::new(Job::begin(state, id)), run).await;
+    let result = {
+        let job = Arc::new(Job::begin(state, &delegation.id));
+        with_local_delegation(delegation, job, run).await
+    };
     record.status = match &result {
         Ok(reply) if reply["complete"] == false => "creating",
         Ok(_) => "created",

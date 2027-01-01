@@ -88,6 +88,8 @@ async function delegationScenario({ binary, threadId, betaWorkspace, workspaceId
       const blocked = run(['thread', 'wait', name, '--timeout', '12']);
       const q = blocked.questions?.find(item => item.threadId === child.threadId);
       assert(q?.id && blocked.blocked, 'parent wait needs an actionable question from ' + name);
+      assert(q.answerCommand.includes('--in-reply-to ' + q.id));
+      if (remote) assert(q.answerCommand.includes('/' + child.threadId));
       run(['thread', 'send', name, '--in-reply-to', q.id, 'Europe']);
       const { readFileSync } = await import('node:fs');
       for (let i = 0; i < 200 && !existsSync(signal + '.done'); i++) await new Promise(resolve => setTimeout(resolve, 100));
@@ -111,6 +113,21 @@ async function delegationScenario({ binary, threadId, betaWorkspace, workspaceId
       assert(!joined.timedOut);
       for (const alias of aliases) run(['thread', 'delete', alias]);
     }
+    // Two teams in the same tree must never receive the same aliases.
+    const team = ['thread', 'create', '--template', '研究者', '--count', '5'];
+    const here = run(team).members;
+    const there = run([...team, '--device', 'beta', '--workspace', betaWorkspace]).members;
+    const both = [...here, ...there];
+    assert.equal(here.length, 5);
+    assert.equal(there.length, 5);
+    assert.equal(new Set(both.map(m => m.name)).size, 10);
+    const listed = run(['thread', 'list', '--children']);
+    for (const member of both) {
+      const row = listed.threads.find(t => t.threadId === member.threadId);
+      assert(row?.title && row.name === member.name, 'each idle member needs a title and name');
+    }
+    const closed = run(['thread', 'close', ...both.map(m => m.name)]);
+    assert.equal(closed.closed.length, 10);
     results.ok = true;
   } catch (err) {
     results.error = String(err.message).slice(0, 360);
