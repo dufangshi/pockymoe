@@ -741,11 +741,9 @@ export function useWorkbenchNavigation(
       ...(root ? { rootKey: `${device}:${root.id}`, rootTitle: root.title, rootHref: threadHref(root.id, device === 'local' ? null : device) } : {}),
     };
   });
-  // The tab bar lists the conversations started in the current workspace, each
-  // with all its agent threads wherever they work. An agent thread belongs to its
-  // conversation's workspace: one working here for a conversation elsewhere is
-  // listed there, unless it is open, when it shows inside its conversation.
-  // While a switched-to thread loads, its entry in the device list places the tabs.
+  // A conversation belongs in each workspace where one of its threads
+  // works. Keep its visible family together, including closed delegates.
+  // The open tab strip below is separate and still keyed by conversation.
   const open = tabContext.detail?.thread
     ?? (routeThreadId ? threads.find(thread => thread.id === routeThreadId) : undefined);
   const workspaceId = open?.workspaceId ?? options.workspace?.id;
@@ -759,12 +757,13 @@ export function useWorkbenchNavigation(
   if (readLabels.device === tabDevice) for (const [id, label] of Object.entries(readLabels.labels)) workspaceLabels.set(id, label);
   if (tabContext.detail && workspaceId) workspaceLabels.set(workspaceId, tabContext.detail.workspace.label);
   if (options.workspace) workspaceLabels.set(options.workspace.id, options.workspace.label);
+  const familyId = (thread: ThreadDto) => thread.rootThreadId ?? thread.id;
   const workspaceRoots = new Set(tabContext.threads
-    .filter(thread => thread.workspaceId === workspaceId && !thread.rootThreadId)
-    .map(thread => thread.id));
-  const tabListed = tabContext.threads
-      .filter(thread => workspaceRoots.has(thread.rootThreadId ?? thread.id) || thread.id === open?.id
-        || (!!open?.rootThreadId && thread.id === open.rootThreadId));
+    .filter(thread => thread.workspaceId === workspaceId)
+    .map(familyId));
+  // Detail may arrive before an updated list, especially on a direct link.
+  if (open) workspaceRoots.add(familyId(open));
+  const tabListed = tabContext.threads.filter(thread => workspaceRoots.has(familyId(thread)));
   const openParent = open?.parentThreadId ? tabContext.threads.find(thread => thread.id === open.parentThreadId) : undefined;
   const unlabelled = [...new Set([...tabListed, ...(openParent ? [openParent] : [])].map(thread => thread.workspaceId))]
     .filter(id => id && !workspaceLabels.has(id) && !(readLabels.device === tabDevice && readLabels.tried.includes(id)))

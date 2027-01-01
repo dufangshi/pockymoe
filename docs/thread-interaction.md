@@ -1118,11 +1118,7 @@ right after it recent conversations elsewhere; each part scrolls on its own. The
 fixed footer keeps **Manage devices** (local mode: **All workspaces**) beside
 **Thread map** as the lists scroll. There is no Chat button
 in the drawer: Terminal and Files in the top bar toggle back to the conversation.
-The desktop sidebar lists the same way, with the thread map on its rail. The tab bar and **This workspace**
-list the conversations started in the current workspace, each with all its agent
-threads wherever they work. The sidebar heading names the workspace once, so its rows there carry no subtitle; a row names a workspace only when its thread works elsewhere. With no shortcuts, the Shortcuts section is one line: a star and "Starred threads appear here". Row menus are ⋯ everywhere. An agent thread working here for a conversation started
-elsewhere belongs to that workspace; while it is open it shows inside its
-conversation. Shortcuts keep the account's own order:
+The desktop sidebar lists the same way, with the thread map on its rail. **This workspace** lists a conversation wherever its root or any of its agent threads works. Expand the root to see all visible members, including closed ones. A thread working elsewhere shows its workspace label. The same conversation takes only one open tab across workspaces. A workspace share lists only the threads available to that reader. With no shortcuts, the Shortcuts section is one line with a star and "Starred threads appear here". Row menus are ⋯ everywhere. Shortcuts keep the account's own order:
 drag one with the mouse, long-press and drag on touch, or press Alt+↑/↓ on a
 focused shortcut. The order is saved with the account (relay
 `PUT /relay/account/workbench/shortcuts`, `favoriteOrder` in the workbench

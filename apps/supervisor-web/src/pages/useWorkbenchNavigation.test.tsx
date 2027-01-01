@@ -36,7 +36,7 @@ describe('account thread navigation', () => {
     expect(result.current.workspaceThreads.map(thread => thread.key)).toEqual(['laptop:root', 'laptop:worker']);
     expect(result.current.workspaceThreads[0]?.subtitle).toBe('App');
     rerender({ workspace: { id: 'docs', label: 'Docs' } as WorkspaceDto });
-    expect(result.current.workspaceThreads.map(thread => thread.key)).toEqual(['laptop:other']);
+    expect(result.current.workspaceThreads.map(thread => thread.key)).toEqual(['laptop:other', 'laptop:root', 'laptop:worker']);
     expect(result.current.currentKey).toBe('laptop:');
     unmount();
   });
@@ -269,7 +269,7 @@ describe('account thread navigation', () => {
     expect(result.current.workspaceThreads.map(t => t.key)).toEqual(['wsl:first', 'wsl:second']);
     unmount();
   });
-  it('keeps another workspace\'s thread family out of the tabs, even when one of its agent threads works here', async () => {
+  it('lists the whole visible family in every workspace where a member works', async () => {
     vi.mocked(request).mockResolvedValue({ threads: [], notifications: [] });
     const detail = { thread: { id: 'here', workspaceId: 'elagente', title: 'Here', status: 'idle', createdAt: '2026-10-01' }, workspace: { label: 'ElAgente' } } as ThreadDetailDto;
     const slack = { id: 'slack', workspaceId: 'slack', title: 'slack', status: 'idle', createdAt: '2026-10-02' } as ThreadDto;
@@ -280,14 +280,16 @@ describe('account thread navigation', () => {
       { ...slack, id: 'here-elsewhere', parentThreadId: 'here', rootThreadId: 'here', createdAt: '2026-10-05' } as ThreadDto];
     const { result, unmount } = renderHook(() => useWorkbenchNavigation(detail, threads, 'wsl'));
     await waitFor(() => expect(result.current.navigationReady).toBe(true));
-    // slack-worker works here but belongs to slack's conversation.
-    expect(result.current.workspaceThreads.map(t => t.key)).toEqual(['wsl:here', 'wsl:here-elsewhere']);
+    // The worker is discoverable even before anyone has opened it.
+    const expected = ['wsl:here', 'wsl:slack', 'wsl:slack-worker', 'wsl:slack-helper', 'wsl:here-elsewhere'];
+    expect(result.current.workspaceThreads.map(t => t.key)).toEqual(expected);
+    expect(result.current.openTabs.map(t => t.key)).not.toContain('wsl:slack');
     unmount();
     // Open, it shows inside its conversation.
     const open = { ...detail, thread: threads[2]! } as ThreadDetailDto;
     const opened = renderHook(() => useWorkbenchNavigation(open, threads, 'wsl'));
     await waitFor(() => expect(opened.result.current.navigationReady).toBe(true));
-    expect(opened.result.current.workspaceThreads.map(t => t.key)).toEqual(['wsl:here', 'wsl:slack', 'wsl:slack-worker', 'wsl:here-elsewhere']);
+    expect(opened.result.current.workspaceThreads.map(t => t.key)).toEqual(expected);
     expect(opened.result.current.workspaceThreads[2]!.rootKey).toBe('wsl:slack');
     opened.unmount();
   });
