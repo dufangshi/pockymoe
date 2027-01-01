@@ -49,7 +49,7 @@ fn common_options(path: &str) -> Option<&'static [&'static str]> {
     Some(match path {
         "thread status" | "inbox read" | "inbox ack" | "worktree current" | "preview list"
         | "preview stop" => &[],
-        "thread list" => &["workspace", "limit"],
+        "thread list" => &["children", "workspace", "limit"],
         "thread template list" => &["device"],
         "thread capabilities" => &["agent", "view"],
         "thread create" => &[
@@ -85,9 +85,11 @@ fn examples(path: &str) -> Option<&'static str> {
         "thread" => r#"Identify yourself with thread status. Start with thread template list, or use
 thread capabilities --view agents to find a harness. Name each delegate once.
   pockymoe thread create --template Researcher --name sources "Check the evidence"
+  pockymoe thread list --children
   pockymoe thread wait sources
 Inspect the outcome before closing. Closing frees the name and may stop services.
 Use help extra for the thread tree, queued work, wakes and permanent deletion."#,
+        "thread list" => "Use pockymoe thread list --children for your direct delegates on all devices. Add --all for closed ones. Use thread tree for the full lineage. Detached threads and native subagents have no Pockymoe parent.",
         "thread template" => "Find templates on the target device. Use the template name with thread create. A description helps choose a template. It is separate from the task, title and preset prompt.",
         "thread status" => "Omit ID inside a managed thread. Else use a thread ID, delegate name, parent, root, or DEVICE/THREAD_UUID. Use thread wait to wait for results.",
         "thread close" => "Close only after checking results. History stays available. Keep the worktree unless its changes are saved. Check mapped services before allowing their process to stop.",

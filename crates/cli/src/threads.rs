@@ -426,18 +426,21 @@ pub enum ThreadCommand {
     /// Current Pockymoe thread identity and status.
     #[command(name = "self")]
     SelfInfo,
-    /// List conversations and their delegate counts.
+    /// List conversations, or your direct delegates with --children.
     List {
+        /// Your direct Pockymoe children across devices, with titles, IDs and state.
+        #[arg(long, conflicts_with_all = ["device", "workspace", "group"])]
+        children: bool,
         /// Relay device ID or unique device name; defaults to this device.
         #[arg(long)]
         device: Option<String>,
         /// Include threads working in this workspace even if their root is elsewhere.
         #[arg(long)]
         workspace: Option<String>,
-        /// Maximum number of results.
-        #[arg(long, default_value_t = 20)]
-        limit: u32,
-        /// Include agent-created threads flat, instead of only lineage roots.
+        /// Maximum results. Defaults to 20 conversations or all direct children.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Include closed children with --children. Otherwise list every thread flat.
         #[arg(long)]
         all: bool,
         /// List the descendants of one root instead of the roots themselves.
@@ -780,6 +783,35 @@ pub struct Client {
     pub from: Option<String>,
     http: reqwest::Client,
 }
+// The lineage query already applies visibility rules and follows remote
+// delegates. Keep only the immediate children and omit task and mail details.
+fn direct_children(tree: &Value, parent: &str, limit: Option<u32>) -> Result<Value> {
+    let rows = tree["threads"].as_array().context("Missing thread tree")?;
+    let mut children = Vec::new();
+    for row in rows {
+        if row["parentThreadId"] != parent || row["threadId"].is_null() {
+            continue;
+        }
+        let mut child = json!({
+            "threadId":row["threadId"], "name":row["name"], "state":row["state"],
+            "title":row["title"].as_str().filter(|s|!s.trim().is_empty()).or_else(||row["name"].as_str()),
+        });
+        for field in ["agentId", "deviceId", "deviceName", "lastConfirmedAt"] {
+            if !row[field].is_null() {
+                child[field] = row[field].clone();
+            }
+        }
+        children.push(child);
+    }
+    let total = children.len();
+    if let Some(limit) = limit {
+        children.truncate(limit as usize);
+    }
+    Ok(
+        json!({"parentThreadId":parent,"threads":children,"total":total,"truncated":children.len()<total}),
+    )
+}
+
 impl Client {
     pub fn new(c: Connection) -> Result<Self> {
         let path = match c.cli_config {
@@ -972,7 +1004,13 @@ impl Client {
                 self.request(json!({"operation":if preview {"harnessPreview"} else {"harnessSwitch"},"threadId":id,"target":{"provider":provider,"agentId":agent,"model":model,"reasoningEffort":reasoning_effort}})).await
             },
             ThreadCommand::SelfInfo => self.request(json!({"operation":"status","threadId":self.from.as_ref().context("Current thread is unknown; use --from ID")?})).await,
-            ThreadCommand::List { device, workspace, limit, all, group } => {
+            ThreadCommand::List { device, workspace, limit, all, group, children } => {
+                if children {
+                    let parent = self.from.as_deref().context("Use --children inside a Pockymoe thread or pass --from ID")?;
+                    let tree = self.request(json!({"operation":"tree","all":all,"fromThreadId":parent})).await?;
+                    return direct_children(&tree, parent, limit);
+                }
+                let limit = limit.unwrap_or(20);
                 let mut input = json!({"operation":"list","workspaceId":workspace,"limit":limit,"includeAgentThreads":all,"groupId":group});
                 if let Some(device) = device { input["deviceId"] = json!(device); }
                 self.request(input).await
@@ -1869,5 +1907,36 @@ pub(crate) mod tests {
             .unwrap();
         assert!(task.await.unwrap()[1].get("deviceId").is_none());
         assert_eq!(value, reply);
+    }
+}
+
+#[cfg(test)]
+mod child_summary_tests {
+    use super::*;
+
+    #[test]
+    fn children_include_remote_titles_and_exclude_siblings_and_grandchildren() {
+        let tree = json!({"threads":[
+            {"threadId":"me","parentThreadId":"root"},
+            {"threadId":"sibling","parentThreadId":"root"},
+            {"threadId":"a","parentThreadId":"me","title":"Check quotes","name":"sources","state":"idle"},
+            {"threadId":"grand","parentThreadId":"a"},
+            {"threadId":"b","parentThreadId":"me","title":"Review","deviceId":"beta","state":"unverified"},
+        ]});
+        let rows = direct_children(&tree, "me", None).unwrap();
+        assert_eq!(rows["total"], 2);
+        assert_eq!(rows["threads"][0]["title"], "Check quotes");
+        assert_eq!(rows["threads"][1]["title"], "Review");
+        assert_eq!(rows["threads"][1]["threadId"], "b");
+        assert_eq!(rows["threads"][1]["deviceId"], "beta");
+        assert_eq!(rows["threads"][1]["state"], "unverified");
+        assert_eq!(
+            direct_children(&tree, "me", Some(1)).unwrap()["truncated"],
+            true
+        );
+        assert_eq!(
+            direct_children(&tree, "sibling", None).unwrap()["threads"],
+            json!([])
+        );
     }
 }

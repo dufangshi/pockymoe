@@ -697,6 +697,9 @@ async fn cli_identity_is_rebound_when_a_loaded_session_changes_thread_context() 
     assert!(prompts()[0].contains("pockymoe thread status"));
     assert!(!prompts()[0].contains("pockymoe guide"));
     assert!(prompts()[0].contains("thread template list"));
+    assert!(prompts()[0].contains("pockymoe thread create --agent codex"));
+    assert!(prompts()[0].contains("thread list --children"));
+    assert!(prompts()[0].contains("if the user explicitly requests it"));
     assert!(!prompts()[0].contains("## Delivery"));
     assert!(prompts()[0].ends_with("\n\nfirst"));
     assert_eq!(prompts()[1], "second");

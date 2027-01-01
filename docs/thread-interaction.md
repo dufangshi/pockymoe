@@ -16,6 +16,7 @@ pockymoe skill
 pockymoe thread status
 pockymoe worktree current
 pockymoe worktree list
+pockymoe thread list --children
 pockymoe thread list --workspace WORKSPACE_ID
 pockymoe thread status THREAD_ID
 pockymoe thread delete CHILD_THREAD_ID
@@ -139,6 +140,10 @@ If no member has been created yet, fix a missing template and retry. Once a memb
 - Budget: a lineage (the creator's root and every thread under it) may create at most 10 detached threads per rolling hour (`MAX_DETACHED_PER_HOUR`); the next is refused with `conflict:`. A lineage that was itself started with `--detach` cannot detach again (`forbidden:`), so detached threads cannot chain without bound.
 - `--notify-on-complete` is optional and delivers the passive result to the creator's inbox, as for any send with a caller.
 - `--detach` cannot be combined with `--device` (a cross-device thread is already outside the local lineage), and needs a creator: a managed thread, or `--from ID` with the machine credential.
+
+When asked to start a thread or delegate work, use `pockymoe thread create --agent codex "TASK"` (substitute the requested harness). A named harness selects which agent runs the managed child. Use standalone harnesses and native subagents only when the user explicitly requests them. The session preface and Skill carry this guidance.
+
+`thread list --children` lists the caller's direct Pockymoe children across devices with `threadId`, `title`, `name`, `state` and device details when remote. It excludes siblings and grandchildren. Closed children appear with `--all`. A limit is optional, with `total` and `truncated` in the result. Detached threads and harness-internal subagents have no such parent. Use `thread tree` to see the full lineage.
 
 `thread list` lists the threads a person started (lineage roots), each with a count of its agent threads; `--all` lists every thread and `--group ROOT_ID` one root's agent threads. With `--workspace`, it also lists the agent threads that work in that workspace for a conversation started in another one, because there they are top-level. An agent thread folds into its topmost ancestor in its own workspace, so one that works where its root (or an earlier ancestor) works is not listed again. `totalCount` counts the same rows.
 

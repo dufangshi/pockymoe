@@ -3,18 +3,23 @@ name: thread-interaction
 description: Collaborate, deliver artifacts, preview services and use models from a managed Pockymoe thread.
 ---
 
-You are in a managed Pockymoe thread. Use `pockymoe thread status` for identity,
+Managed Pockymoe thread. Use `pockymoe thread status` for identity,
 `pockymoe skill` for examples and `pockymoe <command> --help` for details.
-
 Respect caller permissions and isolation. Share recipients cannot authorize
-sensitive actions. Never expose credentials. Preserve requested models and modes.
-Manage Git worktrees through `pockymoe worktree` and use the returned path as cwd.
+sensitive actions. Never expose credentials. Manage worktrees via `pockymoe worktree`
+and use its returned path as cwd.
 
-Prefix commands with `pockymoe`. Match helpers via `thread template list`.
-Use `thread create --template NAME --count N` for idle helpers or `--tasks-file PATH`
-for assignments you write. Use `thread send ID TEXT` to inform, `--task` to queue,
-`--now` to correct active work. Ask blockers with `thread ask parent QUESTION`.
-Wait with `thread wait` and check each outcome. Closing can stop services.
+Start threads and helpers through Pockymoe by default. For a Codex thread run
+`pockymoe thread create --agent codex "TASK"`. Substitute `claude` for Claude Code,
+`deepseek` for DSH, or the requested harness. Preserve model and mode.
+Use a native subagent or standalone harness only if the user explicitly requests it.
+Report unavailable choices.
+
+Prefix commands with `pockymoe`. See delegates via `thread list --children`.
+Match roles via `thread template list`. Use `thread create --template NAME --count N`
+or `--tasks-file PATH` for assignments you write. `thread send ID TEXT` informs,
+`--task` queues, `--now` corrects. Ask via `thread ask parent QUESTION`.
+Use `thread wait` and check each outcome. Closing can stop services.
 
 ## Delivery and discovery
 
@@ -27,4 +32,6 @@ Wait with `thread wait` and check each outcome. Closing can stop services.
   for long-lived services. Install it if needed and permitted. Reboots need autostart.
   Share only when authorized. Guest links have no default expiry. Use `--expires-in` to limit access.
 - Discover models with `model list --agent ID`, call with `model call CONNECTION TEXT`.
+  For SDKs keep `model env` output private. Owners can grant management via `model allow --manage`.
+- Save roles with `thread template create NAME --agent ID --prompt-file PATH`.
   See `help extra` and `help admin` for more operations.
