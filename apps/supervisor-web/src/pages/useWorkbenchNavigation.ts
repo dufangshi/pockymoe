@@ -888,11 +888,13 @@ export function useWorkbenchNavigation(
     : null;
   useEffect(() => {
     if (!currentTab) return;
-    storeOpenTabs(items => addTab(mapTabs(items, stored => {
+    // A conflicting save in another window can replay this insertion later.
+    const after = lastActiveTab.current;
+    updateOpenTabs(openTabsKey, items => addTab(mapTabs(items, stored => {
       if (stored.key !== currentTab.key) return stored;
       const merged: OpenTab = { ...currentTab, ...(currentTab.agent || !stored.agent ? {} : { agent: stored.agent }), ...(stored.files ? { files: stored.files } : {}) };
       return stored.title === merged.title && stored.subtitle === merged.subtitle && stored.href === merged.href && stored.agent === merged.agent ? stored : merged;
-    }), currentTab, lastActiveTab.current));
+    }), currentTab, after));
     lastActiveTab.current = currentTab.key;
   }, [currentTab?.key, currentTab?.title, currentTab?.subtitle, currentTab?.href, currentTab?.agent, routeThreadId, openTabsKey]);
   const storeOpenTabs = (update: (items: OpenTabItem[]) => OpenTabItem[]) => updateOpenTabs(openTabsKey, update);

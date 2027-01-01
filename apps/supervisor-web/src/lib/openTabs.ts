@@ -231,7 +231,7 @@ export function reloadOpenTabs(key: string) {
 }
 function onStorage(event: StorageEvent) {
   if (event.storageArea && event.storageArea !== localStorage) return;
-  for (const [key, list] of lists) {
+  for (const key of lists.keys()) {
     if (event.key !== null && event.key !== key && event.key !== legacyKeyOf(key)) continue;
     reloadOpenTabs(key);
   }
