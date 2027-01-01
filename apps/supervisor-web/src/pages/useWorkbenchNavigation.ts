@@ -1019,7 +1019,7 @@ export function useWorkbenchNavigation(
     tabFolders: {
       order: shownItems.map(itemKey),
       list: shownItems.filter(isFolder).map(folder => ({ key: itemKey(folder), name: folder.name, tabs: folder.tabs.map(tab => tab.key) })),
-      onCreate: (name: string, rootKey?: string) => { const id = newFolderId(); storeOpenTabs(items => createFolder(items, id, name, rootKey)); },
+      onCreate: (name: string, rootKey?: string, withKey?: string) => { const id = newFolderId(); storeOpenTabs(items => createFolder(items, id, name, rootKey, withKey)); },
       onMove: (rootKey: string, folderKey: string | null) => storeOpenTabs(items => moveTab(items, rootKey, folderKey && folderId(folderKey))),
       onRename: (folderKey: string, name: string) => storeOpenTabs(items => renameFolder(items, folderId(folderKey), name)),
       onDissolve: (folderKey: string) => storeOpenTabs(items => dissolveFolder(items, folderId(folderKey))),

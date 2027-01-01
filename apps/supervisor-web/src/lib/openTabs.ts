@@ -64,9 +64,13 @@ export function reorderItems(items: Items, keys: readonly string[]): Items {
   const next = [...items].sort((a, b) => (rank.get(itemKey(a)) ?? keys.length) - (rank.get(itemKey(b)) ?? keys.length));
   return next.every((item, at) => item === items[at]) ? items : next;
 }
-/** Makes a folder; with a conversation, the folder takes its place and holds it. */
-export function createFolder(items: Items, folder: string, name: string, tabKey?: string): Items {
+/** Makes a folder; with conversations, it takes the place of the first still open and holds them all, in order. */
+export function createFolder(items: Items, folder: string, name: string, ...tabKeys: (string | undefined)[]): Items {
   if (items.some(item => isFolder(item) && item.folder === folder)) return items;
+  const [tabKey, ...others] = tabKeys.filter((key): key is string => allTabs(items).some(tab => tab.key === key));
+  return others.reduce((next, key) => moveTab(next, key, folder), folderAround(items, folder, name, tabKey));
+}
+function folderAround(items: Items, folder: string, name: string, tabKey: string | undefined): Items {
   const at = items.findIndex(item => isFolder(item) ? item.tabs.some(tab => tab.key === tabKey) : item.key === tabKey);
   const holder = items[at];
   if (!holder) return [...items, { folder, name, tabs: [] }];

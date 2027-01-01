@@ -18,6 +18,14 @@ describe('tab folders', () => {
     // A new folder for a filed conversation stands after the one it leaves.
     expect(shape(createFolder(filed, 'h', 'New', 'mac:a'))).toEqual([{ Work: ['wsl:b'] }, { New: ['mac:a'] }, { Later: ['wsl:c'] }, 'local:d']);
   });
+  it('makes a folder of two conversations in the place of the first, in one change', () => {
+    expect(shape(createFolder([a, b, c, d], 'f', 'Work', 'wsl:c', 'mac:a'))).toEqual(['wsl:b', { Work: ['wsl:c', 'mac:a'] }, 'local:d']);
+    // Filed or closed in another window while the name was typed.
+    expect(shape(createFolder(filed, 'h', 'New', 'local:d', 'mac:a'))).toEqual([{ Work: ['wsl:b'] }, { Later: ['wsl:c'] }, { New: ['local:d', 'mac:a'] }]);
+    expect(shape(createFolder([a, b], 'f', 'Work', 'gone', 'wsl:b'))).toEqual(['mac:a', { Work: ['wsl:b'] }]);
+    const made = createFolder([a, b], 'f', 'Work', 'mac:a', 'wsl:b');
+    expect(createFolder(made, 'f', 'Work', 'mac:a', 'wsl:b')).toBe(made);
+  });
   it('dissolves a folder without closing anything, and keeps one that its last tab left', () => {
     expect(shape(dissolveFolder(filed, 'f'))).toEqual(['wsl:b', 'mac:a', { Later: ['wsl:c'] }, 'local:d']);
     expect(shape(closeTabs(filed, ['wsl:c']))).toEqual([{ Work: ['wsl:b', 'mac:a'] }, { Later: [] }, 'local:d']);
