@@ -119,7 +119,7 @@ pub struct CreateArgs {
     /// Start an independent thread instead of a delegate: it has no parent,
     /// is not in your tree or limits, and you have no control over it. It
     /// records you as its creator.
-    #[arg(long, conflicts_with_all = ["name", "device"], hide_short_help = true)]
+    #[arg(long, conflicts_with = "name", hide_short_help = true)]
     pub detach: bool,
     /// Start from `.pockymoe/agents/ROLE.md` (workspace, then home): its
     /// model/effort/agent become defaults and its body prefixes the first prompt.

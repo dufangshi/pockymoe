@@ -1,6 +1,6 @@
 # 跨 device 线程通信与文件传输（同一 owner）
 
-本文是同一 owner 名下 device 之间线程通信与文件传输的接口契约，§16 记录了相对最初设计的调整。两端 device 和 relay 都需要包含本功能的版本；只升级其中一端不会生效。
+本文是同一 owner 名下 device 之间线程通信、委派（§18）与文件传输的接口契约，§16 记录了相对最初设计的调整。两端 device 和 relay 都需要包含本功能的版本；只升级其中一端不会生效。
 
 ## 1. 范围
 
@@ -9,7 +9,8 @@
 - 文件：随消息推送附件（分片上传到目标 thread 的 incoming 目录）。
 - 上游连接：复用设备证书和加密传输，但不向 agent 开放凭据导出。必须由账户所有者浏览器额外签发短期、单次、指定目标设备及版本的授权；同步只保存连接，应用到 Harness 是另一项操作。协议与限制见[上游连接](upstream-connections.md)。
 - 传输：除密钥握手外全部端到端 HPKE 加密，relay 只见路由元数据。放开隧道 WebSocket 的 16 MiB 帧上限。
-- 不做：远端 wait / wake / tree / task / close / delete / inbox 操作；relay 存储任何消息或文件；分享设备权限映射。远端的结果和回复都落到发起方本机 inbox，所以发起方用本机的邮件唤醒（`inbox wait --from-thread DEVICE/THREAD --kind result --wake`）代替轮询，见 [线程交互](thread-interaction.md#delegate-outcomes-asks-and-mail-wakes)。
+- 委派：thread 在另一台 device 上创建的 thread 是它的子线程，用与本机相同的名字、`parent` 和命令（status / send / ask / wait / wake / stop / queue / close / delete / tree）管理，见 §18。
+- 不做：远端的 task 看板和 inbox 操作；对没有委派关系的远端 thread 做 wait / stop / close / delete；relay 存储任何消息或文件；分享设备权限映射（跨账号的共享永远不产生父子关系）。结果和回复都落到发起方本机 inbox，所以发起方也可以用本机的邮件唤醒（`inbox wait --from-thread DEVICE/THREAD --kind result --wake`）代替轮询，见 [线程交互](thread-interaction.md#delegate-outcomes-asks-and-mail-wakes)。
 
 ## 2. 总体流程
 
@@ -112,9 +113,10 @@ relay → 目标（沿用 `relay.request`，多一个只由 relay 写入的 `pee
 | `workspaces` | `[{id,name,absPath}]` |
 | `list` / `status` / `show` / `transcript` / `backends` | 去掉 `fromThreadId` 后调用 `interaction::run` |
 | `models` | 同上；可带 `workspaceId` 选择 cwd |
-| `create` | 去掉 `fromThreadId`、`parentThreadId`、`name`（远端不建 lineage）；必须带 `workspaceId`；`approvalMode` 不继承；支持 `role`、`worktree`。可选 KV `peer:origin:{threadId}` 记录来源 `{deviceId, deviceName, threadId}` |
-| `createBatch` | 一次创建多个 thread 并逐个派工（`thread_batch::from_peer`）。必须带 `workspaceId`。每个成员的创建规则同上，任务按 §10 以远程发件人身份排队。批次记录存在目标端 KV `thread-batch:peer:{deviceId}:{threadId}:{requestId}`，同一 device 的同一 thread 用相同请求 ID 重发时只续做未完成的成员。单次请求最多等 20 s，未完成时返回 `complete:false`，发起方重发同一请求继续等。成员带 `target`（`DEVICE/THREAD`）。字段见 [thread-interaction.md](thread-interaction.md#creating-several-threads-at-once) |
-| `send` | 见 §10 |
+| `create` / `createConfigured` | 创建**没有父线程**的 thread：去掉 `fromThreadId`、`parentThreadId`、`name`；必须带 `workspaceId`；`approvalMode` 不继承；支持 `role`、`worktree`。新版发起方只在 owner 自己创建（没有发起 thread）或 `--detach` 时用它。可选 KV `peer:origin:{threadId}` 记录来源 `{deviceId, deviceName, threadId}` |
+| `delegateCreate` / `delegateCreated` / `delegateWatch` / `delegateControl` | 委派的创建、结果查询、状态观察和控制，见 §18 |
+| `lineageReserve` / `lineageCommit` / `lineageResolve` / `lineageTree` / `lineageReopen` | 由 lineage 的根 device 回答，见 §18 |
+| `send` | 见 §10；`ask:true` 表示这是 `thread ask` 的问题，见 §18 |
 | 其他 | 403 `peer_operation_forbidden` |
 
 ## 10. 远程发件人与完成通知（runtime）
@@ -123,14 +125,14 @@ relay → 目标（沿用 `relay.request`，多一个只由 relay 写入的 `pee
 - `send` 不在本机校验远程 `fromThreadId`。inbox 记录新增 `fromDeviceId`、`fromDeviceName`、`replyTo`（`"{deviceId}/{threadId}"`）。direct/queue/steer 的 prompt 头为 `[Pockymoe {kind} from {deviceId}/{threadId} (device "{deviceName}") | {subject}]`，其余（`In reply to`、正文）与本地一致。
 - 去重键命名空间：`cli:request:{id}:peer:{deviceId}:{threadId}:{key}`。
 - `notifyOnComplete`：订阅值增加 `deviceId`、`deviceName`。`finish_notification` 遇到远程订阅时不写本机 inbox，而是写一条 outbox 记录（§12），内容与本地完成通知相同（kind `result`），`fromThreadId` 为完成的本机 thread。
-- 等结果的发起方：远端完成通知和回复是本机 inbox 邮件（`fromThreadId` 为远端 thread UUID），本机邮件唤醒按它匹配，与本地邮件相同；不经过 relay，也不需要远端支持。`thread ask DEVICE/THREAD` 由 CLI 拆成一次远端 `send`（kind `question`）加本机 `inboxWait --in-reply-to`，问题在远端只是普通 inbox 邮件，不会立即投递成远端 thread 的一轮。
+- 等结果的发起方：远端完成通知和回复是本机 inbox 邮件（`fromThreadId` 为远端 thread UUID），本机邮件唤醒按它匹配，与本地邮件相同；不经过 relay，也不需要远端支持。`thread ask` 由发起方 supervisor 执行（§18）：问题在远端是 inbox 邮件，只有收件 thread 是提问者已核实的上级时才立即投递给它。
 
 ## 11. 本地 `/api/cli` 扩展与 CLI（A）
 
 `peer_send::intercept` 处理：
 
 - `devices` → 目录（标注 `self`）；`peerAccess`（带 `enabled` 即设置，需 machine credential）；`peerTrust`（`{deviceId, reset:true}`，需 machine credential）；`outbox`（列出待投递记录）。
-- 带 `deviceId` 的操作：先按 relay device ID 或名字（不区分大小写、唯一匹配）解析；等于本机（relay id、hosts.id 或本机名）时去掉 `deviceId` 交给本地处理。远端：白名单 §9 的操作经 `request_json(…, "/api/peer/cli", …)` 转发；`send`/`create` 把调用方 thread（thread 凭据或 `--from`）填为 `fromThreadId`。其他操作报错 `not available across devices`。`createBatch` 同样转发，不进 outbox；超时或断线时 CLI 提示用相同 `--request-id` 重试。目标端版本过旧（403 `peer_operation_forbidden`）时明确报不支持，不会改成逐个创建。
+- 带 `deviceId` 的操作：先按 relay device ID 或名字（不区分大小写、唯一匹配）解析；等于本机（relay id、hosts.id 或本机名）时去掉 `deviceId` 交给本地处理。远端：先由 `remote_delegates::route` 处理涉及委派的操作（§18：带发起 thread 的创建、`send`、`ask`、`wait`、`wake`、`stop`、`queueList`、`queueRemove`、`close`、`delete`、`resolve`、`tree`）；其余白名单 §9 的操作经 `request_json(…, "/api/peer/cli", …)` 转发。其他操作报错 `not available across devices`。
 - `send` 带 `attachments`（本机路径数组，≤ 20 个）：先 `peer_files::stage` 到 `{数据目录}/peer-outbox/{outboxId}/`，再 `peer_files::upload` 到目标 thread，最后发送消息。正文末尾附上目标端路径清单，请求体带结构化 `attachments`。
 - `fsList` / `fsGet`（`deviceId`、`workspaceId`、`path`、`out?`）→ `peer_files::fs_list` / `fs_get`；目标是本机时报错（直接用文件系统）。
 - 本地 `info` 增加 `relayDeviceId`、`deviceName`。
@@ -143,14 +145,16 @@ pockymoe device access [on|off]
 pockymoe device trust DEVICE --reset
 pockymoe device workspaces DEVICE
 pockymoe thread list|backends|models --device DEVICE ...
-pockymoe thread create --device DEVICE --workspace WS ... [TASK | --count N | --tasks-file PATH]
+pockymoe thread create --device DEVICE --workspace WS [--name NAME] ...
+pockymoe thread wait|stop|queue|unqueue|close|delete NAME|DEVICE/THREAD ...
+pockymoe thread ask parent|NAME|DEVICE/THREAD ...
 pockymoe thread status|show DEVICE/THREAD
 pockymoe transcript DEVICE/THREAD ...
 pockymoe thread send DEVICE/THREAD [--attach PATH ...] ...
 pockymoe outbox
 ```
 
-目标解析：`DEVICE/THREAD`（THREAD 为 UUID，DEVICE 为名字或 relay id）；完整网页 URL 用 `info.relayDeviceId`（兼容 `hosts.id`）判断本机/远端，修复现有 URL 误判；名字、`self`、`parent`、`root` 只在本机解析。
+目标解析：`DEVICE/THREAD`（THREAD 为 UUID，DEVICE 为名字或 relay id）；完整网页 URL 用 `info.relayDeviceId`（兼容 `hosts.id`）判断本机/远端，修复现有 URL 误判；名字、`parent`、`root` 由本机 supervisor 在整个 lineage 中解析，结果在另一台 device 时带 `deviceId`，CLI 把命令发往那里；带 `--device` 时必须给 UUID。
 
 ## 12. Outbox
 
@@ -192,6 +196,7 @@ KV `peer:outbox:{id}`：
 - 目标端：`router().oneshot()` 注入 `TrustedRelayForward` + `PeerCaller` 测白名单、开关、远程发件人、去重、完成通知写 outbox；无 `PeerCaller` 访问 `/api/peer/*` 被拒；带 `PeerCaller` 访问其他路由被拒。
 - 文件：分片、续传、偏移冲突、哈希不符、名字清洗、路径越界、incoming 落点。
 - 集成：`scripts/peer-e2e-live.mjs` 用真实二进制在临时目录跑 relay + 两台 fake-runtime supervisor，覆盖目录、开关、远端 list/status/send/transcript/create、完成通知回到 A 的 inbox、B 离线时进 outbox 并在恢复后送达、附件（含 > 16 MiB）、`fs get`，以及一个经 relay 的 20 MiB 浏览器式上传不再断隧道。
+- 委派：`remote_delegates/tests.rs` 在一个进程里连接两三个 supervisor（真实的目标端处理，可模拟离线、回复丢失、旧版本）；`scripts/remote-delegates-live.mjs` 用真实二进制和 relay 跑三台同 owner device 与一台他人 device，设 `OLD_POCKYMOE=旧版二进制` 时再加一台未升级的 device。两个脚本共用 `scripts/peer-lab.mjs`。
 
 ## 16. 相对设计的调整
 
@@ -212,3 +217,53 @@ KV `peer:outbox:{id}`：
 - 这两个错误都不可重试，不会进入 outbox。
 
 两个错误的原因相同：两台 device 没有绑定到同一个账户密钥，或其中一台还没完成注册。只有一台绑定时，另一台也必须绑定：已绑定的调用方拒绝未绑定的目标，严格模式的目标拒绝未绑定的调用方。
+
+## 18. 跨 device 委派
+
+同一 owner 的 thread 在另一台 device 上创建的 thread 是它的子线程，权限和规则与本机子线程相同，只有 device 和 workspace 的选择不同。实现：发起方与根在 `crates/supervisor/src/remote_delegates.rs`，目标端在 `remote_delegates/target.rs`，状态同步在 `sync.rs`，提问在 `ask.rs`；记录和规则在 `crates/runtime/src/interaction/remote.rs`、`remote_ask.rs`。
+
+### 记录与权限
+
+| KV | 所在 device | 内容 |
+| --- | --- | --- |
+| `peer:lineage:{thread}` | 子线程所在（目标） | 委派 ID、全部上级 `{deviceId, threadId}`（最近的在前，最后一个是根）、父线程名 |
+| `peer:delegate:{委派}[:{thread}]` | 父线程所在和根所在 | 子线程的名字、占用的名额、最近一次确认的状态；没有 thread 时是创建中的预留 |
+| `peer:delegation:{委派}` | 目标 | 一次创建的结果，30 天 |
+| `peer:ask:{提问者}:{请求 ID}` | 提问者所在 | 一个问题、期限和唯一结局，30 天 |
+
+- 发起 device 的身份由传输证明（§3、§17）。创建时目标要求父线程就在发起 device 上，并记录完整的上级链；此后每个控制请求都按**这份记录**核对 `deviceId + threadId`。请求自称的来源、同名 thread、知道 thread UUID 都不给任何权限，兄弟 thread 也没有。
+- 任意层级的上级可以 `stop`、`queueList`、`queueRemove`、`close`、读取状态；`delete` 只限直接父线程，并要求它自己的 thread 凭据。空闲、排队、未确认执行、web 预览和 worktree 的检查由目标执行，与本机相同。目标的开关、隔离（§3）和 `peer_source_shared`（§5）始终有效：撤回后不再接受任何控制。
+- 父线程所在 device 的开关关闭时，仍接受**它自己委派出去的**子线程发来的 inbox 邮件和 `lineage*` 请求，其余照旧被拒。
+- 跨账号的 project 邮件和共享不经过这些操作，不产生父子关系。
+
+### 创建
+
+1. 发起方向根所在 device 预留名额和名字（`lineageReserve`；根在本机时直接在一个事务里完成）。深度 3、每个根 20 个未结束 thread、名字唯一，都按整个 lineage 跨 device 计算；占满时先向各 device 刷新一次状态再拒绝。
+2. `delegateCreate` 把委派 ID、上级链、获准名额、已用名字和原始请求发给目标。目标在创建 thread 的同一事务中写入 `peer:lineage`，并把结果存在委派 ID 下。
+3. 回复丢失时发起方只用 `delegateCreated` 询问结果，不会再次创建。约 100 秒后仍不清楚时命令以 `conflict:` 结束，预留保留（`thread tree` 显示 `creating`）；目标恢复应答后对账，并用一封 `status` 邮件告诉父线程实际结果。
+4. 目标离线时什么都不创建，也不进 outbox。**旧版本目标**不认识 `delegateCreate`，命令提示在那台 device 上升级，不会退回成没有父线程的创建。
+5. `clientRequestId` 决定委派 ID：同一请求重复执行得到同一个 thread；内容不同则 `conflict:`。`operation=createBatch` 要求带 `clientRequestId`，按 `count` 或 `members` 校验并预留名额（不足时批次得到剩余的名额），整个批次作为一个委派转发，每个成员的结果由批次自己的回执给出。
+6. `--detach` 创建没有父线程的独立 thread，走普通 `create`；每个 lineage 每小时 10 个，与本机的合并计算。
+
+子线程在目标上再创建的 thread（本机或第三台 device）属于同一个 lineage，同样先向根预留。根所在 device 离线时无法再创建，已有的 thread 不受影响。
+
+### 状态与等待
+
+- 有人等待（`wait`、`wait --wake`）的子线程由 `delegateWatch` 长请求跟踪，每台 device 一个，最长挂起 10 秒；其余每 5 分钟问一次。状态带 `lastConfirmedAt`。
+- device 不应答时状态是 `unverified`（附 `lastConfirmedState`、`unreachableSince`），永远不算结束；阻塞等待在静默 30 秒后返回。device 拒绝时是 `blocked` 加 `refused`。目标重启中断的工作按目标报告的真实结果返回，不算成功。
+- `--wake` 在离线期间保留，恢复后按真实状态触发；静默超过 2 分钟时父线程收到一封说明邮件（一次）。
+- 所有 `stop`、`close`、`delete`、撤回队列都**不进 outbox、不自动重发**：离线时直接失败；结果不明时报告“可能已生效”，并在状态里显示 `unconfirmedRequest`，直到下一次确认。inbox/queue 消息仍按 §12 重投。
+- `tree` 在 lineage 内任何 device 上显示同一棵树；根离线时返回本机部分并标 `partial`。
+
+### 提问
+
+- 期限和结局由提问者所在 device 保存。向父线程提问时，问题带 `askExpiresAt` 一起送达；父线程所在 device 在期限后不再为它开始一轮，即使问题是恢复连接后才到。
+- 只接受来自被提问 thread 的 `--in-reply-to` 回复。回复时 `answered:true`；无人回复时 `timedOut:true`，附 `questionId` 和“自行决定并继续，需要明确批准的事项仍须等待”的说明；未能确认送达时另有 `deliveryUnconfirmed:true`；被拒绝时 `refused:true` 加 `error`。四种结果互不混淆。
+- 过期后到达的回复存入提问者 inbox 并标 `lateReply`，不提醒、不重开问题；回答者的回执同样说明。
+- 同一 `--request-id` 重复提问接回原来的问题，不延长向父线程提问的期限。向父线程以外的 thread 提问没有最终期限：超时只结束这次等待，回复仍然有效。
+
+### 限制
+
+- Web 的线程列表不显示其他 device 上的子线程。
+- 互相等待的检测只看本机的问题，不跨 device。
+- 位于第三台 device 上的中间上级，在它第一次等待或读取该子线程之前，收到它的提问时不会立即开始一轮，问题留在 inbox。

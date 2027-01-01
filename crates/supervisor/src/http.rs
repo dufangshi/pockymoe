@@ -115,6 +115,7 @@ fn start_services(state: &AppState) {
     crate::mcp::start(state);
     state.start_source_control_worker();
     crate::peer_send::start_outbox_worker(state);
+    crate::remote_delegates::start(state);
     if let Err(error) = crate::sandboxes::install_pending(state) {
         tracing::warn!(error = %format!("{error:#}"), "pending sandbox record not installed");
     }

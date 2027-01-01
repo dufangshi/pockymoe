@@ -217,6 +217,24 @@ impl Supervisor {
             params![question.asker, question.recipient],
             |r| r.get(0),
         )?;
+        let Ok(mail) = inbox::get(c, &question.recipient, &question.question) else {
+            return Ok(false);
+        };
+        let blocked = match mail["fromDeviceId"].as_str() {
+            None => blocked,
+            Some(device) => {
+                let Some(member) = super::remote::member(c, &question.asker)? else {
+                    return Ok(false);
+                };
+                member.active_child_of(device, &question.recipient)
+                    && matches!(
+                        super::remote::member_label(c, &question.asker)?
+                            .1
+                            .as_deref(),
+                        Some("running" | "blocked")
+                    )
+            }
+        };
         if !blocked
             || !ask::asking(c, &question.asker, &question.question)?
                 .is_some_and(|asked| asked.is_open(now) && asked.to == question.recipient)
@@ -224,9 +242,6 @@ impl Supervisor {
         {
             return Ok(false);
         }
-        let Ok(mail) = inbox::get(c, &question.recipient, &question.question) else {
-            return Ok(false);
-        };
         Ok(mail["acknowledgedAt"].is_null()
             && !inbox::was_shown(&mail)
             && !self
@@ -367,6 +382,6 @@ fn block(question: &Waiting, name: Option<&str>, mail: &Value) -> String {
             None => question.asker.clone(),
         },
         clip(&one_line(mail["subject"].as_str().unwrap_or("")), 120),
-        answer_command(name.unwrap_or(&question.asker), id),
+        answer_command(mail["replyTo"].as_str().or(name).unwrap_or(&question.asker), id),
     )
 }

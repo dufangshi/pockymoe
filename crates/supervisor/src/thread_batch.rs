@@ -17,6 +17,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use pockymoe_protocol::now_rfc3339;
+use pockymoe_runtime::interaction::remote::{current_delegation, with_delegation};
 use pockymoe_runtime::{
     interaction::{validate_name, AgentRequester, RemoteSender, SendInput},
     service::{MAX_LINEAGE_DEPTH, MAX_OPEN_AGENT_THREADS},
@@ -171,9 +172,8 @@ enum Origin {
         caller: Option<String>,
         from: Option<String>,
     },
-    /// Another device of the owner; `peer_api` verified which one. Its threads
-    /// get what `createConfigured` gives a peer today: no parent and no name
-    /// here, and its origin recorded.
+    /// Device and sender are verified before entering the batch. A managed
+    /// delegation also has a verified lineage and shared admission budget.
     Peer(RemoteSender),
 }
 
@@ -211,7 +211,9 @@ impl Origin {
                 interaction::run_planned(state, input, caller.clone(), plan).await
             }
             Self::Peer(sender) => {
-                input.as_object_mut().unwrap().remove("name");
+                if current_delegation().is_none() {
+                    input.as_object_mut().unwrap().remove("name");
+                }
                 let created = interaction::run_planned_from_peer(state, input, plan).await?;
                 if let Some(id) = created["threadId"].as_str() {
                     peer_api::note_origin(state, id, sender)?;
@@ -530,8 +532,15 @@ fn join_or_start(
     );
     let (state, key, batch, origin) =
         (state.clone(), key.to_owned(), batch.clone(), origin.clone());
+    // A spawned task does not inherit Tokio task locals. Each member
+    // must use the same verified parent, names and remaining slots.
+    let delegation = current_delegation();
     tokio::spawn(async move {
-        let result = execute(&state, &key, &batch, &origin, ledger, fingerprint).await;
+        let future = execute(&state, &key, &batch, &origin, ledger, fingerprint);
+        let result = match delegation {
+            Some(grant) => with_delegation(grant, future).await,
+            None => future.await,
+        };
         let _ = finish.send(Some(result.map_err(|error| format!("{error:#}"))));
     });
     Ok((done, reused))
@@ -641,9 +650,13 @@ fn recover(state: &Supervisor, member: &mut Member) {
 /// order, so of two equal names the first usable entry keeps it.
 fn validate(state: &Supervisor, batch: &Batch, origin: &Origin, members: &mut [Member]) {
     let lineage = origin.lineage(batch);
-    let free = |name: &str| match lineage {
-        Some(from) => state.resolve_agent(Some(from), name).is_err(),
-        None => true,
+    let delegated = current_delegation();
+    let free = |name: &str| {
+        delegated.as_ref().is_none_or(|d| d.name_free(name))
+            && match lineage {
+                Some(from) => state.resolve_agent(Some(from), name).is_err(),
+                None => true,
+            }
     };
     let mut taken: HashSet<String> = members
         .iter()
@@ -1136,7 +1149,8 @@ async fn report(
             Some("Some members failed; the others are not affected. Follow each failed member's next.".to_owned())
         } else if accepted > 0 {
             Some(match origin {
-                Origin::Local { .. } => "Accepted means queued, not done. Collect results with pockymoe thread wait.",
+                Origin::Local { .. } => "Collect results with pockymoe thread wait.",
+                Origin::Peer(_) if current_delegation().is_some() => "Collect results with pockymoe thread wait NAME…",
                 Origin::Peer(_) => "Accepted means queued, not done. Check a member with pockymoe thread status TARGET.",
             }.to_owned())
         } else {

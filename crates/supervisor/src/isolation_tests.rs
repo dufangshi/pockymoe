@@ -22,6 +22,10 @@ pub(crate) struct Fixture {
 }
 
 pub(crate) async fn setup() -> Fixture {
+    setup_with(FakeRuntime::new(Provider::Codex)).await
+}
+
+pub(crate) async fn setup_with(runtime: FakeRuntime) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let config = RuntimeConfig {
         treer_enabled: false,
@@ -49,22 +53,18 @@ pub(crate) async fn setup() -> Fixture {
     };
     let db = Database::open(&config.database_url).unwrap();
     let state = Arc::new(
-        Supervisor::new(
-            config,
-            db,
-            vec![Arc::new(FakeRuntime::new(Provider::Codex))],
-        )
-        .with_local_session_homes(LocalSessionHomes {
-            codex_home: dir.path().join("codex"),
-            grok_home: dir.path().join("grok"),
-            claude_home: dir.path().join("claude"),
-        })
-        // Connection tests edit harness files; never the real ones.
-        .with_upstream_homes(
-            pockymoe_runtime::upstreams::native::HARNESSES
-                .map(|harness| (harness.to_owned(), dir.path().join("homes").join(harness)))
-                .into(),
-        ),
+        Supervisor::new(config, db, vec![Arc::new(runtime)])
+            .with_local_session_homes(LocalSessionHomes {
+                codex_home: dir.path().join("codex"),
+                grok_home: dir.path().join("grok"),
+                claude_home: dir.path().join("claude"),
+            })
+            // Connection tests edit harness files; never the real ones.
+            .with_upstream_homes(
+                pockymoe_runtime::upstreams::native::HARNESSES
+                    .map(|harness| (harness.to_owned(), dir.path().join("homes").join(harness)))
+                    .into(),
+            ),
     );
     state.spawn_live_item_persister();
     state.configure_cli("http://127.0.0.1:0".into());

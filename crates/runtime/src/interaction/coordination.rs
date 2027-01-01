@@ -389,14 +389,6 @@ pub(crate) fn stage_contract(
     sender: &str,
     direct_parent: bool,
 ) -> Result<()> {
-    let known: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM kv WHERE key IN (?1,?2))",
-        params![contract_key(thread), contract_sent_key(thread)],
-        |r| r.get(0),
-    )?;
-    if known {
-        return Ok(());
-    }
     let label: Option<String> = conn
         .query_row(
             "SELECT COALESCE(agent_name,title) FROM threads WHERE id=?1",
@@ -409,7 +401,30 @@ pub(crate) fn stage_contract(
         Some(name) => format!("{} ({sender})", clip(name.trim(), 60)),
         None => sender.to_string(),
     };
-    let ask = if direct_parent { "parent" } else { sender };
+    stage_contract_as(
+        conn,
+        thread,
+        &who,
+        if direct_parent { "parent" } else { sender },
+    )
+}
+
+/// `stage_contract` with the delegating thread's description and the address
+/// the delegate asks.
+pub(super) fn stage_contract_as(
+    conn: &Connection,
+    thread: &str,
+    who: &str,
+    ask: &str,
+) -> Result<()> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kv WHERE key IN (?1,?2))",
+        params![contract_key(thread), contract_sent_key(thread)],
+        |r| r.get(0),
+    )?;
+    if known {
+        return Ok(());
+    }
     let text = format!(
         "[Pockymoe delegate contract]\nYou work for thread {who}. Your final message is reported automatically. Include changed files, commits and test results. If blocked, run `pockymoe thread ask {ask} \"QUESTION\"`. Follow the returned instructions within your authority. Only delegate further when asked."
     );
@@ -473,6 +488,10 @@ impl Supervisor {
         if !super::agents::is_descendant(conn, caller, target)? {
             return Ok(());
         }
+        Self::ensure_not_failing(conn, target)
+    }
+
+    pub(super) fn ensure_not_failing(conn: &Connection, target: &str) -> Result<()> {
         let (failures, error) = consecutive_failures(conn, target)?;
         if failures >= FAILURE_BREAKER {
             bail!(

@@ -351,6 +351,10 @@ pub(crate) async fn request_json(
     path: &str,
     body: &Value,
 ) -> Result<Value> {
+    #[cfg(test)]
+    if let Some(reply) = loopback::request(state, device_id, path, body).await {
+        return reply;
+    }
     let response = request(
         state,
         device_id,
@@ -448,6 +452,121 @@ pub(crate) async fn project_request(
 /// Forget a device's pinned identity after the user verified its new fingerprint.
 pub(crate) fn reset_pin(state: &Supervisor, device_id: &str) -> Result<()> {
     link(state).client.reset_pin(state, device_id)
+}
+
+/// Devices of one owner inside a test process: requests go straight to the
+/// other Supervisor's peer handler, with the identity the relay would prove.
+#[cfg(test)]
+pub(crate) mod loopback {
+    use super::*;
+    use axum::{extract::State, Extension, Json};
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Line {
+        Up,
+        /// The relay says the device is offline: nothing arrives.
+        Offline,
+        /// Requests arrive and take effect; their replies are lost.
+        RepliesLost,
+        /// The device runs a version without cross-device delegates.
+        Old,
+    }
+    struct Device {
+        state: std::sync::Weak<Supervisor>,
+        line: Line,
+    }
+    static DEVICES: OnceLock<Mutex<HashMap<String, Device>>> = OnceLock::new();
+    fn devices() -> std::sync::MutexGuard<'static, HashMap<String, Device>> {
+        DEVICES.get_or_init(Default::default).lock().unwrap()
+    }
+
+    pub(crate) fn join(state: &std::sync::Arc<Supervisor>, device_id: &str, name: &str) {
+        link(state).state.lock().unwrap().identity = Some(RelayIdentity {
+            device_id: device_id.into(),
+            device_name: name.into(),
+            port_preview_base_url: None,
+            preview_sharing: false,
+            preview_grants: false,
+            public_base_url: None,
+            owner_name: None,
+        });
+        let state = std::sync::Arc::downgrade(state);
+        devices().insert(
+            device_id.into(),
+            Device {
+                state,
+                line: Line::Up,
+            },
+        );
+    }
+
+    pub(crate) fn set_line(device_id: &str, line: Line) {
+        devices().get_mut(device_id).unwrap().line = line;
+    }
+
+    pub(super) fn request<'a>(
+        source: &'a Supervisor,
+        device_id: &'a str,
+        path: &'a str,
+        body: &'a Value,
+    ) -> futures_util::future::BoxFuture<'a, Option<Result<Value>>> {
+        Box::pin(carry(source, device_id, path, body))
+    }
+
+    async fn carry(
+        source: &Supervisor,
+        device_id: &str,
+        path: &str,
+        body: &Value,
+    ) -> Option<Result<Value>> {
+        let (target, line) = {
+            let devices = devices();
+            let device = devices.get(device_id)?;
+            (device.state.upgrade()?, device.line)
+        };
+        assert_eq!(path, "/api/peer/cli");
+        let operation = body["operation"].as_str().unwrap_or("");
+        if line == Line::Offline {
+            return Some(Err(PeerError::Offline(device_id.into()).into()));
+        }
+        if line == Line::Old
+            && (operation.starts_with("delegate") || operation.starts_with("lineage"))
+        {
+            return Some(Err(PeerError::Remote {
+                status: 403,
+                code: "peer_operation_forbidden".into(),
+                message: "This operation is not available across devices.".into(),
+            }
+            .into()));
+        }
+        let identity = relay_identity(source).unwrap();
+        let caller = crate::auth::PeerCaller {
+            device_id: identity.device_id,
+            device_name: identity.device_name,
+            user_id: "owner".into(),
+            shared_control: None,
+        };
+        let reply = Box::pin(crate::peer_api::cli(
+            State(target),
+            Some(Extension(caller)),
+            Json(body.clone()),
+        ))
+        .await;
+        if line == Line::RepliesLost {
+            return Some(Err(PeerError::Timeout(device_id.into()).into()));
+        }
+        Some(match reply {
+            Ok(Json(reply)) => Ok(reply),
+            Err(error) => {
+                let response = axum::response::IntoResponse::into_response(error);
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                Err(PeerError::from_reply(status, &body, "request failed").into())
+            }
+        })
+    }
 }
 
 #[cfg(test)]

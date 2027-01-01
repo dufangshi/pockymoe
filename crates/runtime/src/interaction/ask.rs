@@ -109,7 +109,7 @@ impl Asking {
 
 /// Ends a question to a parent: answered by `reply`, or expired. What was still
 /// to deliver it goes, and no reminder repeats it.
-fn end(
+pub(super) fn end(
     tx: &Connection,
     asker: &str,
     to: &str,
@@ -209,6 +209,14 @@ pub(super) fn wake_covers(conn: &Connection, recipient: &str, asker: &str) -> Re
     )?)
 }
 
+/// A local wait starts when mail is accepted. A question from another
+/// device already has a deadline that outbox delivery must never extend.
+#[derive(Clone, Copy)]
+pub(super) enum Deadline {
+    Local(Duration),
+    Peer(Option<chrono::DateTime<chrono::Utc>>),
+}
+
 /// Decides, in the acceptance transaction, whether a new `ask` question is
 /// delivered promptly. Only an ancestor gets it promptly, and only one
 /// unanswered prompt question per asker and recipient at a time, so a
@@ -218,23 +226,45 @@ pub(super) fn register(
     recipient: &str,
     asker: &str,
     message: &str,
-    timeout: Duration,
+    deadline: Deadline,
 ) -> Result<(&'static str, Option<&'static str>)> {
     let key = format!("cli:inbox:{recipient}:{message}");
     tx.execute(
         "UPDATE kv SET value=json_set(value,'$.ask',json('true')) WHERE key=?1",
         [&key],
     )?;
-    let parent: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND parent_thread_id=?2)",
-        [asker, recipient],
-        |r| r.get(0),
-    )?;
     let now = chrono::Utc::now();
     let stamp =
         |at: chrono::DateTime<chrono::Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    if parent {
-        let expires = stamp(now + chrono::Duration::from_std(timeout)?);
+    let expiry = match deadline {
+        Deadline::Local(timeout) => {
+            let parent: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND parent_thread_id=?2)",
+                [asker, recipient],
+                |r| r.get(0),
+            )?;
+            parent.then_some(now + chrono::Duration::from_std(timeout)?)
+        }
+        // The sender and the device it works on have both been verified
+        // inside this transaction. A more distant ancestor has no right
+        // to interrupt a turn or hold an open question past acknowledgement.
+        Deadline::Peer(at) => {
+            let member = super::remote::member(tx, asker)?;
+            let parent = member
+                .as_ref()
+                .and_then(super::remote::RemoteMember::parent);
+            at.filter(|_| parent.is_some_and(|p| p.here && p.thread_id == recipient))
+                .map(|at| {
+                    at.min(
+                        now + chrono::Duration::from_std(super::agents::MAX_WAIT)
+                            .expect("bounded wait"),
+                    )
+                })
+        }
+    };
+    let parent = expiry.is_some();
+    if let Some(at) = expiry {
+        let expires = stamp(at);
         tx.execute(
             "UPDATE kv SET value=json_set(value,'$.askExpiresAt',?2) WHERE key=?1",
             [&key, &expires],
@@ -336,7 +366,9 @@ fn settled(tx: &Connection, recipient: &str, asker: &str, message: &str) -> Resu
         return Ok(true);
     }
     // Read, or carried by another Supervisor prompt (a mail wake's preview).
-    if !question["acknowledgedAt"].is_null()
+    // Or its asker on another device no longer waits for it.
+    if super::remote_ask::is_over(&question, chrono::Utc::now())
+        || !question["acknowledgedAt"].is_null()
         || !question["readAt"].is_null()
         || !question["promptedAt"].is_null()
     {
@@ -401,7 +433,7 @@ impl Supervisor {
             SendMode {
                 consult_host: true,
                 agent,
-                ask: Some(timeout),
+                ask: Some(Deadline::Local(timeout)),
                 ..Default::default()
             },
         )?;
@@ -720,14 +752,30 @@ impl Supervisor {
                     return Ok(false);
                 }
                 let mut question = inbox::get(&tx, recipient, message)?;
-                let name: Option<String> = tx
+                let name: Option<String> = match tx
                     .query_row(
                         "SELECT COALESCE(agent_name,title) FROM threads WHERE id=?1",
                         [asker],
                         |r| r.get(0),
                     )
                     .optional()?
-                    .flatten();
+                {
+                    Some(name) => name,
+                    None => super::remote::member_label(&tx, asker)?.0,
+                };
+                // An asker on another device is answered at `DEVICE/THREAD`.
+                let (from, asker) = match question["replyTo"].as_str() {
+                    Some(address) => (
+                        format!(
+                            "{address} (device \"{}\")",
+                            super::peer::display_name(
+                                question["fromDeviceName"].as_str().unwrap_or("")
+                            )
+                        ),
+                        address.to_owned(),
+                    ),
+                    None => (format!("thread {asker}"), asker.to_owned()),
+                };
                 let text = question["text"].as_str().unwrap_or("");
                 let body = if text.chars().count() > QUESTION_EXCERPT {
                     format!(
@@ -744,7 +792,7 @@ impl Supervisor {
                 // The peer header the receiver and the Web already read; the
                 // urgency line says why it did not wait in the inbox.
                 let prompt = format!(
-                    "[Pockymoe question from thread {asker}{subject}]\nImmediate handling needed: {} is blocked in `pockymoe thread ask` until you reply with --in-reply-to {message}\n{body}",
+                    "[Pockymoe question from {from}{subject}]\nImmediate handling needed: {} is blocked in `pockymoe thread ask` until you reply with --in-reply-to {message}\n{body}",
                     name.as_deref().unwrap_or("the sender")
                 );
                 let now = now_rfc3339();

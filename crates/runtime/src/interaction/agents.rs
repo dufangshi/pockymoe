@@ -319,7 +319,8 @@ pub(crate) fn is_descendant(conn: &Connection, ancestor: &str, id: &str) -> Resu
         match parent {
             Some(p) if p == ancestor => return Ok(true),
             Some(p) => current = p,
-            None => return Ok(false),
+            // Created for a thread on another device, or a delegate there.
+            None => return super::remote::descends(conn, ancestor, &current),
         }
     }
     Ok(false)
@@ -374,6 +375,12 @@ impl Supervisor {
 
     pub(crate) fn ensure_agent_name_free(&self, root: Option<&str>, name: &str) -> Result<()> {
         validate_name(name)?;
+        if let Some(delegation) = super::remote::current_delegation() {
+            ensure!(
+                delegation.name_free(name),
+                "conflict: an open thread in this lineage is already named `{name}`; address it by name, or close it first"
+            );
+        }
         let Some(root) = root else { return Ok(()) };
         let taken = if self
             .thread_host
@@ -391,7 +398,8 @@ impl Supervisor {
                 |_| Ok(()),
             )
             .optional()?
-            .is_some())
+            .is_some()
+                || super::remote::remote_names(c, root)?.iter().any(|n| n == name))
         })?
         };
         if taken
@@ -483,6 +491,9 @@ impl Supervisor {
             self.thread_host.get().is_none_or(|h| h.visible(id)),
             "thread not found"
         );
+        if let Some(remote) = self.remote_member_state(id)? {
+            return Ok(remote);
+        }
         let timers = self.interaction.timers();
         let (row, last, questions, stall, failures) = self.db.with(|c| {
             // One read transaction for all of it: a pending wake reads every
@@ -737,6 +748,39 @@ impl Supervisor {
             state["currentTask"] = self.current_task(root, &id)?;
             threads.push(state);
         }
+        // Delegates on other devices, each under its parent when that is here.
+        for mut remote in self.remote_tree(root, all)? {
+            // A delegate of a delegate can be back on this device.
+            if let Some(id) = remote["threadId"].as_str().map(str::to_owned) {
+                if let Ok(thread) = self.get_thread(&id) {
+                    let (depth, parent, device) = (
+                        remote["depth"].clone(),
+                        remote["parentThreadId"].clone(),
+                        remote["parentDeviceId"].clone(),
+                    );
+                    remote = self.member_state(&id).await?;
+                    if let Some(turn) = remote["lastTurn"].as_object_mut() {
+                        turn.remove("closingMessage");
+                    }
+                    remote["depth"] = depth;
+                    remote["parentThreadId"] = parent;
+                    remote["parentDeviceId"] = device;
+                    remote["worktreePath"] = json!(thread.worktree_path);
+                }
+            }
+            // Below its parent and the rows that already hang there.
+            let parent = threads
+                .iter()
+                .position(|t| t["threadId"] == remote["parentThreadId"]);
+            let at = parent.map_or(threads.len(), |parent| {
+                let depth = threads[parent]["depth"].as_i64();
+                threads[parent + 1..]
+                    .iter()
+                    .position(|t| t["depth"].as_i64() <= depth)
+                    .map_or(threads.len(), |below| parent + 1 + below)
+            });
+            threads.insert(at, remote);
+        }
         Ok(json!({"rootThreadId": root, "threads": threads, "tasks": tasks}))
     }
 
@@ -755,7 +799,8 @@ impl Supervisor {
     ) -> Result<Value> {
         let thread = self.get_thread(id)?;
         ensure!(
-            thread.parent_thread_id.is_some(),
+            thread.parent_thread_id.is_some()
+                || self.db.with(|c| super::remote::lineage(c, id))?.is_some(),
             "only agent-created threads can be closed"
         );
         if let Some(caller) = caller.filter(|c| *c != id) {

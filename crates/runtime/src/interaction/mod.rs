@@ -10,6 +10,8 @@ mod isolation;
 mod memory;
 mod notice;
 mod peer;
+pub mod remote;
+pub mod remote_ask;
 mod tasks;
 pub(crate) mod template_prompt;
 mod transcript;
@@ -656,11 +658,13 @@ impl Supervisor {
                         // A thread directs its own delegates: changing their
                         // work in progress needs no justification. Everyone
                         // else interrupts someone else's turn and says why.
-                        let own_delegate = remote.is_none()
-                            && input
+                        let own_delegate = match &remote {
+                            Some(sender) => remote::controlled_by(&tx, sender, id)?,
+                            None => input
                                 .from_thread_id
                                 .as_deref()
-                                .is_some_and(|from| agents::is_descendant(&tx, from, id).unwrap_or(false));
+                                .is_some_and(|from| agents::is_descendant(&tx, from, id).unwrap_or(false)),
+                        };
                         ensure!(
                             own_delegate || input.interrupt_reason.is_some(),
                             "peer direct/steer to a thread that is not your delegate requires interruptReason (--reason, or --interrupt-reason with --text): explain why waiting for the next checkpoint would cause harm or wasted work; otherwise use inbox, or queue the task with --task"
@@ -672,9 +676,15 @@ impl Supervisor {
             // A thread credential that keeps sending work to a delegate whose
             // turns all fail is stopped until it investigates (`retryFailed`).
             // After deduplication, so an accepted retry keeps its receipt.
-            if agent && !input.retry_failed && input.delivery != "inbox" && kind == "task" {
-                if let Some(from) = &input.from_thread_id {
-                    Supervisor::ensure_breaker_allows(&tx, from, id)?;
+            if !input.retry_failed && input.delivery != "inbox" && kind == "task" {
+                match (&remote, &input.from_thread_id) {
+                    (Some(sender), _) if remote::controlled_by(&tx, sender, id)? => {
+                        Supervisor::ensure_not_failing(&tx, id)?;
+                    }
+                    (None, Some(from)) if agent => {
+                        Supervisor::ensure_breaker_allows(&tx, from, id)?;
+                    }
+                    _ => {}
                 }
             }
             // Resolve only after deduplication, inside the acceptance transaction.
@@ -780,8 +790,16 @@ impl Supervisor {
                         ask::ReplyOutcome::Answered | ask::ReplyOutcome::Ordinary => {}
                     }
                 }
-                if let (Some(timeout), None, Some(from)) = (ask, &remote, &input.from_thread_id) {
-                    let (delivery, note) = ask::register(&tx, id, from, &pending_id, timeout)?;
+                if let (Some(deadline), Some(from)) = (ask, &input.from_thread_id) {
+                    let (delivery, note) = match &remote {
+                        // A thread ID alone proves nothing about another
+                        // device: it must be the delegate recorded for it.
+                        Some(sender) if !remote::is_member(&tx, sender)? => (
+                            "passive",
+                            Some("the recipient is not your ancestor, so the question waits in its inbox"),
+                        ),
+                        _ => ask::register(&tx, id, from, &pending_id, deadline)?,
+                    };
                     receipt["promptDelivery"] = json!(delivery);
                     if let Some(note) = note {
                         receipt["promptDeliveryNote"] = json!(note);
@@ -797,7 +815,12 @@ impl Supervisor {
                     &now,
                 )?;
                 // Lets the sender find and withdraw it while it waits.
-                if let (None, Some(from)) = (&remote, &input.from_thread_id) {
+                // A thread on another device is recorded as `DEVICE/THREAD`.
+                let from = match &remote {
+                    Some(sender) => sender.reply_to(),
+                    None => input.from_thread_id.clone(),
+                };
+                if let Some(from) = from {
                     tx.execute(
                         "INSERT OR REPLACE INTO kv(key,value) VALUES(?1,?2)",
                         params![control::sender_key(&pending_id), from],
@@ -815,7 +838,11 @@ impl Supervisor {
                         [format!("cli:prompt-origin:{pending_id}")])?;
                 }
                 // The first task from an ancestor carries the delegate contract.
-                if let (None, "task", Some(from)) = (&remote, kind, &input.from_thread_id) {
+                if let (Some(sender), "task") = (&remote, kind) {
+                    if remote::controlled_by(&tx, sender, id)? {
+                        remote::stage_contract(&tx, id, sender)?;
+                    }
+                } else if let ("task", Some(from)) = (kind, &input.from_thread_id) {
                     if agents::is_descendant(&tx, from, id)? {
                         coordination::stage_contract(
                             &tx,
@@ -898,6 +925,15 @@ impl Supervisor {
                 status[field] = member[field].clone();
             }
         }
+        // Its ancestors on other devices; the local fields above cannot name them.
+        if let Some(lineage) = self.remote_lineage(id)? {
+            if thread.parent_thread_id.is_none() {
+                status["remoteParent"] = json!({"deviceId":lineage.parent().map(|p| &p.device_id),
+                    "threadId":lineage.parent().map(|p| &p.thread_id),
+                    "deviceName":lineage.device_name,"name":lineage.parent_name});
+            }
+            status["remoteRoot"] = json!(lineage.root());
+        }
         Ok(status)
     }
 
@@ -933,7 +969,7 @@ pub(super) struct SendMode {
     agent: bool,
     /// A `thread ask` question and how long its asker waits: may be delivered
     /// promptly to an ancestor.
-    ask: Option<std::time::Duration>,
+    ask: Option<ask::Deadline>,
     /// Sent by a built-in plugin on its own behalf (no sender thread): inbox
     /// mail records it as `fromPlugin`, a queued prompt counts as automation.
     plugin: Option<&'static str>,

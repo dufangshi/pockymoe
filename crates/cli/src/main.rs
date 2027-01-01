@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_create_detach_parses_and_refuses_a_name_or_another_device() {
+    fn thread_create_detach_allows_other_devices_but_refuses_a_lineage_name() {
         let cli = Cli::try_parse_from(["pockymoe", "thread", "create", "--detach", "--text", "go"])
             .unwrap();
         let Commands::Thread {
@@ -313,12 +313,21 @@ mod tests {
                 command: threads::ThreadCommand::Create(create)
             } if !create.detach
         ));
-        for extra in [["--name", "helper"], ["--device", "Mac"]] {
-            let args = [
-                "pockymoe", "thread", "create", "--detach", extra[0], extra[1],
-            ];
-            assert!(Cli::try_parse_from(args).is_err(), "{extra:?}");
-        }
+        assert!(Cli::try_parse_from([
+            "pockymoe",
+            "thread",
+            "create",
+            "--detach",
+            "--device",
+            "Mac",
+            "--workspace",
+            "work"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "pockymoe", "thread", "create", "--detach", "--name", "helper"
+        ])
+        .is_err());
     }
 
     #[test]

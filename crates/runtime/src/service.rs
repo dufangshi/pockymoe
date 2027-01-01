@@ -4,7 +4,7 @@ mod auto_approval;
 pub(crate) mod automation;
 mod automation_cron;
 mod automation_statistics;
-mod child_delete;
+pub(crate) mod child_delete;
 mod claude_history;
 mod claude_reply_phases;
 mod context;
@@ -2091,7 +2091,18 @@ impl Supervisor {
         let workspace = self.get_workspace(&input.workspace_id)?;
         // Refuse over-cap or misnamed delegates before a harness session or a
         // worktree exists, so a refusal leaves nothing behind.
-        let lineage = self.resolve_lineage(input.parent_thread_id.as_deref())?;
+        let mut lineage = self.resolve_lineage(input.parent_thread_id.as_deref())?;
+        // Created for a verified parent on another device: its lineage is there,
+        // and the slot and name come from the grant that lineage gave.
+        let delegation = crate::interaction::remote::current_delegation()
+            .filter(|_| lineage.parent.is_none() && options.detached_from.is_none());
+        let admitted = match &delegation {
+            Some(delegation) => {
+                lineage.depth = delegation.lineage.ancestors.len() as i64;
+                Some(delegation.admit(options.name.as_deref())?)
+            }
+            None => None,
+        };
         if let Some(creator) = &options.detached_from {
             ensure!(
                 lineage.parent.is_none(),
@@ -2099,7 +2110,7 @@ impl Supervisor {
             );
             self.ensure_detach_allowed(creator)?;
         }
-        if let Some(name) = &options.name {
+        if let Some(name) = options.name.as_ref().filter(|_| admitted.is_none()) {
             self.ensure_agent_name_free(lineage.root.as_deref(), name)?;
         }
         // A thread runs with its creator's profile: an agent's subthread,
@@ -2305,6 +2316,14 @@ impl Supervisor {
             if let Some(template) = &options.template {
                 crate::interaction::template_prompt::stage(&tx, &id, template)?;
             }
+            if let Some(delegation) = &delegation {
+                crate::interaction::remote::record_lineage(
+                    &tx,
+                    &id,
+                    delegation,
+                    options.name.as_deref(),
+                )?;
+            }
             tx.commit()?;
             Ok(())
         });
@@ -2323,6 +2342,9 @@ impl Supervisor {
             if let Err(error) = self.register_created_worktree(&id, &worktree.path) {
                 tracing::warn!(%error, "could not index created worktree");
             }
+        }
+        if let Some(admitted) = admitted {
+            admitted.keep();
         }
         // Without a reviewer the thread starts by asking first, and says so.
         self.settle_auto_approval(&id).await?;
@@ -6261,9 +6283,13 @@ impl Supervisor {
         let thread = self.get_thread(creator)?;
         let root = thread.root_thread_id.clone().unwrap_or(thread.id.clone());
         let (root_detached, recent): (bool, i64) = self.db.with(|conn| {
+            // Started with --detach here, or by an agent of another device.
             let root_detached = conn
                 .query_row(
-                    "SELECT created_by_thread_id IS NOT NULL FROM threads WHERE id=?1",
+                    "SELECT created_by_thread_id IS NOT NULL OR EXISTS(SELECT 1 FROM kv
+                         WHERE key='peer:origin:'||?1 AND json_extract(value,'$.threadId') IS NOT NULL
+                           AND NOT EXISTS(SELECT 1 FROM kv l WHERE l.key='peer:lineage:'||?1))
+                     FROM threads WHERE id=?1",
                     [&root],
                     |row| row.get(0),
                 )
@@ -6271,14 +6297,24 @@ impl Supervisor {
                 .unwrap_or(false);
             let since = (chrono::Utc::now() - chrono::Duration::hours(1))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let recent = conn.query_row(
+            let recent: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM threads
                  WHERE created_by_thread_id IN (SELECT id FROM threads WHERE id=?1 OR root_thread_id=?1)
                    AND created_at >= ?2",
                 params![root, since],
                 |row| row.get(0),
             )?;
-            Ok((root_detached, recent))
+            // Detached threads on other devices count too.
+            conn.execute(
+                "DELETE FROM kv WHERE key GLOB 'peer:detached:*' AND value < ?1",
+                [&since],
+            )?;
+            let elsewhere: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM kv WHERE key GLOB ?1",
+                [format!("peer:detached:{root}:*")],
+                |row| row.get(0),
+            )?;
+            Ok((root_detached, recent + elsewhere))
         })?;
         ensure!(
             !root_detached,
@@ -6295,22 +6331,28 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Counts a detached thread about to be created on another device against
+    /// the same budget, or refuses it.
+    pub fn take_remote_detach(&self, creator: &str) -> Result<()> {
+        self.ensure_detach_allowed(creator)?;
+        let root = self.get_thread(creator)?;
+        let root = root.root_thread_id.unwrap_or(root.id);
+        self.db.set_kv(
+            &format!("peer:detached:{root}:{}", Uuid::new_v4()),
+            &now_rfc3339(),
+        )
+    }
+
     /// Descendants of `root` that still hold a slot. Counting *unfinished* rather than
     /// only *running* threads is deliberate: a freshly created thread sits at `idle`
     /// until it is prompted, so a running-only cap would not stop an agent opening
     /// hundreds of threads in a burst - the exact runaway this bound exists to prevent.
     /// A finished turn returns a thread to `idle`, which still counts: the delegate
     /// stays addressable until someone closes it, and closing is what frees the slot.
+    /// Delegates on other devices hold slots of the same lineage.
     pub(crate) fn open_agent_threads(&self, root: &str) -> Result<i64> {
-        self.db.with(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM threads
-                 WHERE root_thread_id=?1 AND closed_at IS NULL
-                   AND COALESCE(status,'idle') NOT IN ('completed','failed','interrupted')",
-                params![root],
-                |row| row.get(0),
-            )?)
-        })
+        self.db
+            .with(|conn| crate::interaction::remote::open_slots(conn, root))
     }
 }
 

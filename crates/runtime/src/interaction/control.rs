@@ -6,7 +6,8 @@ use anyhow::{anyhow, bail, ensure, Result};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
-/// Where a queued CLI message records the local thread that sent it.
+/// Where a queued CLI message records the thread that sent it: its ID, or
+/// `DEVICE/THREAD` for one on another device.
 pub(crate) fn sender_key(pending: &str) -> String {
     format!("cli:prompt-from:{pending}")
 }
@@ -61,6 +62,12 @@ impl Supervisor {
                 Some(parent) => current = parent,
                 None => break,
             }
+        }
+        if self
+            .db
+            .with(|conn| super::remote::descends(conn, ancestor, &current))?
+        {
+            return Ok(());
         }
         bail!("forbidden: only your own delegates (threads under you in the lineage) may be stopped or have their queue changed")
     }

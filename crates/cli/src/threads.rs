@@ -650,6 +650,13 @@ pub(crate) struct ThreadTarget {
     pub(crate) device_id: Option<String>,
 }
 impl ThreadTarget {
+    /// The form `wait` takes in its list of threads.
+    fn qualified(self) -> String {
+        match self.device_id {
+            Some(device) => format!("{device}/{}", self.thread_id),
+            None => self.thread_id,
+        }
+    }
     pub(crate) fn apply(&self, input: &mut Value) {
         input["threadId"] = json!(self.thread_id);
         if let Some(device) = &self.device_id {
@@ -985,7 +992,8 @@ impl Client {
                 .as_str()
                 .context("resolve returned no thread")?
                 .into(),
-            device_id: None,
+            // A name, `parent` or `root` may be a thread on another device.
+            device_id: found["deviceId"].as_str().map(str::to_owned),
         })
     }
     pub(crate) async fn id(&self, value: &str) -> Result<String> {
@@ -995,6 +1003,12 @@ impl Client {
             "this operation is not available across devices"
         );
         Ok(target.thread_id)
+    }
+    /// One operation on one thread, here or on another device.
+    async fn on(&self, id: &str, mut input: Value) -> Result<Value> {
+        self.target(id, None).await?.apply(&mut input);
+        input["fromThreadId"] = json!(self.from);
+        self.request(input).await
     }
     pub async fn thread(&self, command: ThreadCommand) -> Result<Value> {
         match command {
@@ -1020,7 +1034,7 @@ impl Client {
                 self.target(&id, device.as_deref()).await?.apply(&mut input);
                 self.request(input).await
             }
-            ThreadCommand::Delete { id, stop_preview_servers } => self.request(json!({"operation":"delete","threadId":self.id(&id).await?,"stopPreviewServers":stop_preview_servers,"fromThreadId":self.from})).await,
+            ThreadCommand::Delete { id, stop_preview_servers } => self.on(&id, json!({"operation":"delete","stopPreviewServers":stop_preview_servers})).await,
             ThreadCommand::Backends { device } => {
                 let mut input = json!({"operation":"backends"});
                 if let Some(device) = device { input["deviceId"] = json!(device); }
@@ -1043,7 +1057,7 @@ impl Client {
             ThreadCommand::Send(args) => self.send_message(args).await,
             ThreadCommand::Wait { ids, any, timeout, wake } => {
                 let mut resolved = Vec::new();
-                for id in &ids { resolved.push(self.id(id).await?); }
+                for id in &ids { resolved.push(self.target(id, None).await?.qualified()); }
                 if wake {
                     return self.request(json!({"operation":"wake","threadIds":resolved,"fromThreadId":self.from})).await;
                 }
@@ -1059,19 +1073,16 @@ impl Client {
             ThreadCommand::Close { ids, remove_worktree, stop_preview_servers } => {
                 let (mut closed, mut failed) = (Vec::new(), Vec::new());
                 for id in &ids {
-                    let result = match self.id(id).await {
-                        Ok(resolved) => self.request(json!({"operation":"close","threadId":resolved,"removeWorktree":remove_worktree,"stopPreviewServers":stop_preview_servers,"fromThreadId":self.from})).await,
-                        Err(e) => Err(e),
-                    };
+                    let result = self.on(id, json!({"operation":"close","removeWorktree":remove_worktree,"stopPreviewServers":stop_preview_servers})).await;
                     match result { Ok(v) => closed.push(v), Err(e) => failed.push(json!({"thread":id,"error":e.to_string()})) }
                 }
                 Ok(json!({"closed":closed,"failed":failed}))
             }
-            ThreadCommand::Stop { id, reason, clear_queue } => self.request(json!({"operation":"stop","threadId":self.id(&id).await?,"reason":reason,"clearQueue":clear_queue,"fromThreadId":self.from})).await,
-            ThreadCommand::Queue { id } => self.request(json!({"operation":"queueList","threadId":self.id(&id).await?,"fromThreadId":self.from})).await,
+            ThreadCommand::Stop { id, reason, clear_queue } => self.on(&id, json!({"operation":"stop","reason":reason,"clearQueue":clear_queue})).await,
+            ThreadCommand::Queue { id } => self.on(&id, json!({"operation":"queueList"})).await,
             ThreadCommand::Unqueue { id, message_ids, all } => {
                 ensure!(all != !message_ids.is_empty(), "name the message ids to withdraw, or pass --all");
-                self.request(json!({"operation":"queueRemove","threadId":self.id(&id).await?,"messageIds":message_ids,"all":all,"fromThreadId":self.from})).await
+                self.on(&id, json!({"operation":"queueRemove","messageIds":message_ids,"all":all})).await
             }
             ThreadCommand::Roles => self.request(json!({"operation":"roles","fromThreadId":self.from})).await,
             ThreadCommand::Ask(args) => self.ask_question(args).await,
@@ -1237,37 +1248,9 @@ impl Client {
             "thread ask needs your thread identity; run it from a managed thread or pass --from ID",
         )?;
         let timeout = timeout.min(1800);
-        let target = self.target(id, None).await?;
-        let Some(device) = &target.device_id else {
-            return self
-                .request_for(json!({"operation":"ask","threadId":target.thread_id,"subject":subject,"text":text,"clientRequestId":request_id,"timeoutSeconds":timeout,"fromThreadId":from}), timeout)
-                .await;
-        };
-        let mut send = json!({"operation":"send","text":text,"delivery":"inbox","kind":"question","subject":subject,"clientRequestId":request_id,"fromThreadId":from});
-        target.apply(&mut send);
-        let receipt = self.request(send).await?;
-        let Some(question) = receipt["messageId"].as_str().map(str::to_owned) else {
-            // Saved in the outbox: its message id is only known once delivered.
-            return Ok(json!({"answered":false,"receipt":receipt,
-                "next":format!("The question is queued for delivery to {device}. Wait for the answer with `pockymoe inbox wait --from-thread {device}/{} --kind result --wake` and end your turn, or block on the same command without --wake.", target.thread_id)}));
-        };
-        let waited = self.request_for(json!({"operation":"inboxWait","threadId":from,"inReplyTo":question,"timeoutSeconds":timeout}), timeout).await?;
-        let reply = waited["messages"]
-            .as_array()
-            .and_then(|m| m.first())
-            .cloned();
-        let mut result = json!({"threadId":target.thread_id,"deviceId":device,"questionId":question,"promptDelivery":"passive","answered":reply.is_some(),"waitedSeconds":waited["waitedSeconds"]});
-        match reply {
-            Some(reply) => {
-                result["next"] = json!(format!("Act on the answer. It is marked read, not acknowledged: `pockymoe inbox ack {}` once handled.", reply["id"].as_str().unwrap_or("MESSAGE_ID")));
-                result["reply"] = reply;
-            }
-            None => {
-                result["timedOut"] = json!(true);
-                result["next"] = json!(format!("No answer yet; the question stays open on {device}. Wait again with `pockymoe inbox wait --in-reply-to {question}`, or register `pockymoe inbox wait --in-reply-to {question} --wake` and end your turn."));
-            }
-        }
-        Ok(result)
+        let mut input = json!({"operation":"ask","subject":subject,"text":text,"clientRequestId":request_id,"timeoutSeconds":timeout,"fromThreadId":from});
+        self.target(id, None).await?.apply(&mut input);
+        self.request_for(input, timeout).await
     }
 
     pub async fn inbox(&self, args: Inbox) -> Result<Value> {
@@ -1294,7 +1277,7 @@ impl Client {
                 for id in &from_threads {
                     from.push(match project_sender(id)? {
                         Some(sender) => sender,
-                        None => self.id(id).await?,
+                        None => self.target(id, None).await?.thread_id,
                     });
                 }
                 json!({"operation":"inbox","limit":limit,"before":before,"all":all,"fromThreadIds":from,"kinds":kind})
@@ -1907,6 +1890,99 @@ pub(crate) mod tests {
             .unwrap();
         assert!(task.await.unwrap()[1].get("deviceId").is_none());
         assert_eq!(value, reply);
+    }
+    /// A delegate elsewhere is controlled by its name alone: the Supervisor says
+    /// where it runs, and the command goes there.
+    #[tokio::test]
+    async fn peer_cli_controls_a_named_delegate_on_its_device() {
+        let commands = [
+            (
+                "delete",
+                ThreadCommand::Delete {
+                    id: "worker".into(),
+                    stop_preview_servers: false,
+                },
+            ),
+            (
+                "close",
+                ThreadCommand::Close {
+                    ids: vec!["worker".into()],
+                    remove_worktree: true,
+                    stop_preview_servers: false,
+                },
+            ),
+            (
+                "stop",
+                ThreadCommand::Stop {
+                    id: "worker".into(),
+                    reason: Some("wrong branch".into()),
+                    clear_queue: true,
+                },
+            ),
+            (
+                "queueList",
+                ThreadCommand::Queue {
+                    id: "worker".into(),
+                },
+            ),
+            (
+                "queueRemove",
+                ThreadCommand::Unqueue {
+                    id: "worker".into(),
+                    message_ids: vec![],
+                    all: true,
+                },
+            ),
+            (
+                "ask",
+                ThreadCommand::Ask(crate::send::AskArgs {
+                    id: "worker".into(),
+                    subject: None,
+                    question: Some("Which?".into()),
+                    text: None,
+                    text_file: None,
+                    timeout: 5,
+                    request_id: None,
+                }),
+            ),
+        ];
+        for (operation, command) in commands {
+            let (client, task) = mock_client(vec![
+                json!({"threadId":HOST,"deviceId":RELAY_DEVICE}),
+                json!({"status":"ok"}),
+            ])
+            .await;
+            client.thread(command).await.unwrap();
+            let requests = task.await.unwrap();
+            assert_eq!(requests[0]["operation"], "resolve");
+            assert_eq!(requests[0]["fromThreadId"], THREAD);
+            assert_eq!(requests[1]["operation"], operation);
+            assert_eq!(requests[1]["threadId"], HOST, "{operation}");
+            assert_eq!(requests[1]["deviceId"], RELAY_DEVICE, "{operation}");
+            assert_eq!(requests[1]["fromThreadId"], THREAD, "{operation}");
+        }
+        // A wait names several threads, so each carries its own device.
+        for wake in [false, true] {
+            let (client, task) = mock_client(vec![
+                json!({"threadId":HOST,"deviceId":RELAY_DEVICE}),
+                json!({"threadId":THREAD}),
+                json!({"threads":[]}),
+            ])
+            .await;
+            client
+                .thread(ThreadCommand::Wait {
+                    ids: vec!["worker".into(), "helper".into()],
+                    any: false,
+                    timeout: 1,
+                    wake,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                task.await.unwrap()[2]["threadIds"],
+                json!([format!("{RELAY_DEVICE}/{HOST}"), THREAD])
+            );
+        }
     }
 }
 

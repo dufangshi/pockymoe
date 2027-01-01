@@ -215,7 +215,7 @@ async fn intercept_remote(
             input.get("attachments").is_none(),
             "attachments require a target on another device"
         );
-        return Ok(None);
+        return crate::remote_delegates::route(state, caller, input, None).await;
     };
     if operation == "templates" || input["template"].is_string() {
         if let Some(caller) = caller {
@@ -242,9 +242,17 @@ async fn intercept_remote(
             let workspaces = state.list_workspaces()?.iter().filter(|workspace| state.agent_reaches_workspace(requester, &workspace.id)).map(|workspace| json!({"id":workspace.id,"name":workspace.label,"absPath":workspace.abs_path})).collect::<Vec<_>>();
             return Ok(Some(json!(workspaces)));
         }
+        if let Some(reply) = crate::remote_delegates::route(state, caller, &request, None).await? {
+            return Ok(Some(reply));
+        }
         return Ok(Some(
             crate::interaction::run(state, request, caller.map(str::to_owned)).await?,
         ));
+    }
+    if let Some(reply) =
+        crate::remote_delegates::route(state, caller, input, Some(&device.id)).await?
+    {
+        return Ok(Some(reply));
     }
     ensure!(
         REMOTE_OPERATIONS.contains(&operation) || matches!(operation, "fsList" | "fsGet"),
@@ -278,31 +286,10 @@ async fn intercept_remote(
                 .await?
             }));
         }
-        "send" | "create" | "createConfigured" | "createBatch" => {
-            if operation == "send" {
-                // Checked here, where the message was received.
-                crate::interaction::ensure_reply_target(
-                    state,
-                    caller,
-                    input,
-                    Some(&device.id),
-                    false,
-                )?;
-                request
-                    .as_object_mut()
-                    .context("CLI input must be an object")?
-                    .remove("replyToSender");
-            }
-            if let Some(from) = from {
-                state.get_thread(from)?;
-                crate::peer_api::note_contact(state, &device.id, from)?;
-            }
-            request["fromThreadId"] = json!(from);
-        }
+        // A thread's calls were routed through remote_delegates above.
+        "create" | "createConfigured" | "createBatch" => request["fromThreadId"] = Value::Null,
+        "send" => anyhow::bail!("a remote send needs a threadId"),
         _ => {}
-    }
-    if operation == "send" {
-        return Ok(Some(send(state, device.id, request).await?));
     }
     if operation == "modelCatalog" {
         return Ok(Some(
@@ -404,7 +391,15 @@ fn retry_delay(attempts: u64) -> Duration {
     })
 }
 
-async fn send(state: &Supervisor, target: String, mut request: Value) -> Result<Value> {
+/// Whether the question `asker` sent as `request_id` still waits for delivery.
+pub(crate) fn outboxed(state: &Supervisor, asker: &str, request_id: &str) -> Result<bool> {
+    Ok(outbox_records(state)?.iter().any(|record| {
+        record.request["fromThreadId"] == asker && record.request["clientRequestId"] == request_id
+    }))
+}
+
+/// Delivers a message now, or saves it when its device does not answer.
+pub(crate) async fn send(state: &Supervisor, target: String, mut request: Value) -> Result<Value> {
     let body: pockymoe_runtime::interaction::SendInput = serde_json::from_value(request.clone())?;
     ensure!(
         request["threadId"]
@@ -585,6 +580,7 @@ fn outbox_records(state: &Supervisor) -> Result<Vec<OutboxRecord>> {
 
 fn remove_record(state: &Supervisor, record: &OutboxRecord, failure: Option<&str>) -> Result<()> {
     if let Some(reason) = failure {
+        crate::remote_delegates::outbox_settled(state, &record.request, Err(reason));
         if let Some(from) = record.request["fromThreadId"]
             .as_str()
             .filter(|from| state.get_thread(from).is_ok())
@@ -640,7 +636,10 @@ async fn process_outbox(
             continue;
         }
         match deliver(state, &mut record).await {
-            Ok(_) => remove_record(state, &record, None)?,
+            Ok(receipt) => {
+                crate::remote_delegates::outbox_settled(state, &record.request, Ok(&receipt));
+                remove_record(state, &record, None)?
+            }
             Err(error) if retryable(&error) => {
                 record.attempts = record.attempts.saturating_add(1);
                 record.next_attempt_at = now.max(Utc::now()) + retry_delay(record.attempts);
