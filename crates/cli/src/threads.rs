@@ -151,12 +151,15 @@ pub enum PreviewCommand {
 
 #[derive(Args)]
 pub struct Discovery {
+    /// Target device ID or unique name.
     #[arg(long)]
     device: Option<String>,
+    /// Resolve models and plugin modes in this workspace on the target device.
     #[arg(long)]
     workspace: Option<String>,
     #[arg(long, default_value = "acp")]
     provider: String,
+    /// Harness ID from --view agents. Keep any acp: prefix.
     #[arg(long)]
     agent: Option<String>,
 }
@@ -229,15 +232,15 @@ pub enum ThreadCommand {
     /// Current Pockymoe thread identity and status.
     #[command(name = "self")]
     SelfInfo,
-    /// Threads a person started, with a count of the agent threads under each.
-    /// With --workspace, also agent threads working there for a conversation
-    /// started in another workspace.
+    /// List conversations and their delegate counts.
     List {
         /// Relay device ID or unique device name; defaults to this device.
         #[arg(long)]
         device: Option<String>,
+        /// Include threads working in this workspace even if their root is elsewhere.
         #[arg(long)]
         workspace: Option<String>,
+        /// Maximum number of results.
         #[arg(long, default_value_t = 20)]
         limit: u32,
         /// Include agent-created threads flat, instead of only lineage roots.
@@ -355,9 +358,7 @@ pub enum ThreadCommand {
         #[command(flatten)]
         body: Body,
     },
-    /// Block until the threads settle (finish, fail, or go idle), one blocks on an
-    /// approval or a question, one stalls, or the timeout passes. Returns each one's
-    /// outcome and closing message.
+    /// Wait for outcomes, blockers or a timeout.
     #[command(after_long_help = r#"Rules:
   - Block here when you will act on the result; your shell may return early, so keep
     waiting on the same command.
@@ -401,8 +402,7 @@ pub enum ThreadCommand {
         #[arg(long)]
         all: bool,
     },
-    /// Close a finished delegate: frees its slot under the 20-thread cap and its
-    /// name. History stays readable; prompting it again reopens it.
+    /// Release a finished delegate's name and slot, keeping its history.
     Close {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
@@ -414,9 +414,7 @@ pub enum ThreadCommand {
         #[arg(long)]
         stop_preview_servers: bool,
     },
-    /// Stop what a delegate is doing now. For when it is on the wrong path and
-    /// steering is not enough; its history stays, and it runs again on its next
-    /// message.
+    /// Stop a delegate's current work. Queued work can still run.
     #[command(after_help = r#"You may stop only threads under you in your lineage.
 A stop is followed by whatever still waits in the delegate's queue, in order.
 To replace its work: stop it with --clear-queue, then send the new instructions:
@@ -1135,10 +1133,7 @@ pub enum InboxCommand {
         #[arg(required=true,num_args=1..)]
         ids: Vec<String>,
     },
-    /// Block until unacknowledged mail (optionally from given threads, of given
-    /// kinds, or answering one message) is waiting, and return it with text
-    /// inline. Stays in your turn without polling. With --wake, do not block:
-    /// one turn reaches you when matching new mail arrives.
+    /// Wait for matching mail, or register a one-time wake.
     #[command(after_long_help = r#"Rules:
   - Block here when you will act on the mail now; include --kind question while
     waiting on results so a producer that needs your answer can reach you.

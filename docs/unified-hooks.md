@@ -16,7 +16,7 @@ never starts execution. Existing queue/inbox/task/wake rules remain in force.
 
 ## CLI examples
 
-Read `pockymoe skill` and use `thread self` / `POCKYMOE_THREAD_ID` for the
+Read `pockymoe skill` and use `thread status` / `POCKYMOE_THREAD_ID` for the
 Pockymoe thread ID. The following create schedules only when explicitly run.
 They require an existing local device connection and an open target thread.
 Use disposable threads/workspaces when experimenting.

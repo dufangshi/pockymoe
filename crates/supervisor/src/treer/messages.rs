@@ -325,7 +325,7 @@ impl Hub {
                     );
                     ensure!(
                         input.interrupt_reason.is_some(),
-                        "peer direct/steer requires interruptReason (--interrupt-reason)"
+                        "peer direct/steer requires interruptReason (--reason)"
                     );
                 }
                 _ => {}

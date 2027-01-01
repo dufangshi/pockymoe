@@ -27,11 +27,13 @@ pub enum WorktreeCommand {
         after_long_help = "Example: pockymoe worktree create --name fix-login --base HEAD --request-id fix-login-1\nRetry interrupted creation with the same ID and arguments. Verify the receipt and use its absolute path as cwd. A branch name is not a working-copy ID."
     )]
     Create {
+        /// Short name for the managed working copy.
         #[arg(long)]
         name: String,
         /// Starting Git revision; defaults to the source checkout's committed HEAD.
         #[arg(long)]
         base: Option<String>,
+        /// Use a specific new branch name. Otherwise one is generated.
         #[arg(long)]
         branch: Option<String>,
         /// Reuse the same ID to retry this creation request safely.

@@ -823,8 +823,8 @@ Attaching, members and approvals are managed in the Web."#
     /// Read, wait for and acknowledge messages.
     #[command(display_order = 2)]
     #[command(after_long_help = r#"Rules:
-  - Read at natural checkpoints: when the turn notice names something, before work that
-    depends on a peer, after a build or batch. Not after every tool call.
+  - Handle short messages in the turn notice or wait receipt directly. Read by ID
+    to expand a long message or verify its details.
   - To wait, use `inbox wait --kind result --kind question` instead of polling; to end
     your turn while you wait (for example on another device's result), add --wake.
   - Ack only what you handled. Do not reply "received"; answer questions before acking."#)]
