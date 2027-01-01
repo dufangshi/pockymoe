@@ -436,7 +436,17 @@ async fn a_background_creation_keeps_its_delegation_until_it_ends() {
     assert_eq!(lab.state.delegated_threads("d1").unwrap(), [thread]);
 
     // For a local parent the thread has no lineage of its own to show it.
-    let made = with_local_delegation("d2", Arc::new(()), lab.thread()).await;
+    let local = LocalDelegation {
+        id: "d2".into(),
+        taken: vec!["elsewhere".into()],
+    };
+    let made = with_local_delegation(local, Arc::new(()), async {
+        assert!(name_taken_elsewhere("elsewhere"));
+        assert!(!name_taken_elsewhere("free"));
+        lab.thread().await
+    })
+    .await;
+    assert!(!name_taken_elsewhere("elsewhere"));
     let plain = inherit_delegation(lab.thread()).await;
     assert!(lab.state.remote_lineage(&made).unwrap().is_none());
     assert_eq!(lab.state.delegated_threads("d2").unwrap(), [made]);

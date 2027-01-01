@@ -369,12 +369,10 @@ impl Supervisor {
 
     pub(crate) fn ensure_agent_name_free(&self, root: Option<&str>, name: &str) -> Result<()> {
         validate_name(name)?;
-        if let Some(delegation) = super::remote::current_delegation() {
-            ensure!(
-                delegation.name_free(name),
-                "conflict: an open thread in this lineage is already named `{name}`; address it by name, or close it first"
-            );
-        }
+        ensure!(
+            !super::remote::name_taken_elsewhere(name),
+            "conflict: an open thread in this lineage is already named `{name}`; address it by name, or close it first"
+        );
         let Some(root) = root else { return Ok(()) };
         let taken = if self
             .thread_host

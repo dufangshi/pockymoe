@@ -21,7 +21,7 @@ use futures_util::future::BoxFuture;
 use pockymoe_runtime::{
     interaction::{
         clamp_wait,
-        remote::{CreatedMember, Reservation, ThreadRef},
+        remote::{CreatedMember, LocalDelegation, Reservation, ThreadRef},
     },
     service::MAX_LINEAGE_DEPTH,
     Supervisor,
@@ -760,10 +760,13 @@ async fn create_here(
         // request must fit.
         batch: false,
     };
-    reserve(state, &plan).await?;
+    let (_, taken) = reserve(state, &plan).await?;
     let result = target::record_local(
         state,
-        &plan.delegation,
+        LocalDelegation {
+            id: plan.delegation.clone(),
+            taken,
+        },
         &plan.chain,
         input.clone(),
         caller.map(str::to_owned),
