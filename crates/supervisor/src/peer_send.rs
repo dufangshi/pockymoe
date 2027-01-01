@@ -250,6 +250,13 @@ async fn intercept_remote(
         REMOTE_OPERATIONS.contains(&operation) || matches!(operation, "fsList" | "fsGet"),
         "{operation} is not available across devices"
     );
+    // The other device answers as it does for its owner and never learns which
+    // thread asked, so a person's profile is refused here, before anything is sent.
+    if matches!(operation, "models" | "modelCatalog" | "capabilities") {
+        if let Some(caller) = caller {
+            state.ensure_owner_connections_allowed(caller)?;
+        }
+    }
     let from = sender(caller, input);
     match operation {
         "fsList" | "fsGet" => {
