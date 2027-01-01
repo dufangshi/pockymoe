@@ -9,6 +9,7 @@ mod plane;
 mod plugins;
 mod projects;
 mod send;
+mod thread_create;
 mod threads;
 mod worktrees;
 use anyhow::Result;
@@ -234,18 +235,18 @@ mod tests {
         let cli = Cli::try_parse_from(["pockymoe", "thread", "create", "--detach", "--text", "go"])
             .unwrap();
         let Commands::Thread {
-            command: threads::ThreadCommand::Create { detach, .. },
+            command: threads::ThreadCommand::Create(create),
         } = cli.command
         else {
             panic!("expected create")
         };
-        assert!(detach);
+        assert!(create.detach);
         let cli = Cli::try_parse_from(["pockymoe", "thread", "create"]).unwrap();
         assert!(matches!(
             cli.command,
             Commands::Thread {
-                command: threads::ThreadCommand::Create { detach: false, .. }
-            }
+                command: threads::ThreadCommand::Create(create)
+            } if !create.detach
         ));
         for extra in [["--name", "helper"], ["--device", "Mac"]] {
             let args = [
@@ -1224,7 +1225,9 @@ async fn run() -> Result<()> {
                 .thread(command)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
-            if value["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+            if value["failed"].as_array().is_some_and(|f| !f.is_empty())
+                || value["complete"] == false
+            {
                 std::process::exit(1);
             }
         }

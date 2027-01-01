@@ -24,6 +24,18 @@ pub(crate) fn note_contact(state: &Supervisor, device: &str, thread: &str) -> an
     )
 }
 
+/// Records which device and thread asked for a thread created here.
+pub(crate) fn note_origin(
+    state: &Supervisor,
+    thread: &str,
+    sender: &RemoteSender,
+) -> anyhow::Result<()> {
+    state.db.set_kv(
+        &format!("peer:origin:{thread}"),
+        &serde_json::to_string(sender)?,
+    )
+}
+
 fn recent(at: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| {
         chrono::Utc::now() - at.with_timezone(&chrono::Utc) < chrono::Duration::days(CONTACT_DAYS)
@@ -131,6 +143,7 @@ pub(crate) async fn cli(
         "templates",
         "createConfigured",
         "create",
+        "createBatch",
         "send",
     ]
     .contains(&operation.as_str())
@@ -189,6 +202,10 @@ pub(crate) async fn cli(
             state.settle_steer(id, &mut receipt).await;
             Ok(Json(receipt))
         }
+        "createBatch" => crate::thread_batch::from_peer(&state, input, sender)
+            .await
+            .map(Json)
+            .map_err(map_err),
         _ => {
             // A remote thread ID has no meaning in this device's lineage or defaults.
             let fields = input.as_object_mut().unwrap();
@@ -212,13 +229,7 @@ pub(crate) async fn cli(
                 .map_err(map_err)?;
             if creating {
                 if let Some(id) = result["threadId"].as_str() {
-                    state
-                        .db
-                        .set_kv(
-                            &format!("peer:origin:{id}"),
-                            &serde_json::to_string(&sender).map_err(|e| map_err(e.into()))?,
-                        )
-                        .map_err(map_err)?;
+                    note_origin(&state, id, &sender).map_err(map_err)?;
                 }
             }
             Ok(Json(result))
@@ -585,6 +596,28 @@ mod tests {
             .unwrap();
         assert!(saved.parent_thread_id.is_none());
         assert_eq!(saved.approval_mode, "yolo");
+    }
+
+    #[tokio::test]
+    async fn peer_cli_creates_a_batch_under_the_verified_device() {
+        let (_dir, state, router, workspace) = setup();
+        let input = json!({
+            "operation":"createBatch","clientRequestId":"team","workspaceId":workspace,"provider":"codex",
+            "model":"ios-e2e-stream","fromThreadId":"foreign-thread","fromDeviceId":"forged",
+            "members":[{"name":"r1","task":"one"},{"task":""}],
+        });
+        let (status, body) = request(&router, input.clone(), Some(caller("device-a"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        state.set_peer_access(true).unwrap();
+        let (status, body) = request(&router, input.clone(), Some(caller("device-a"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["createdCount"], 1);
+        assert_eq!(body["failed"][0]["index"], 2);
+        let id = body["members"][0]["threadId"].as_str().unwrap();
+        let origin = state.db.get_kv(&format!("peer:origin:{id}")).unwrap();
+        assert!(origin.unwrap().contains("\"deviceId\":\"device-a\""));
+        let (_, other) = request(&router, input, Some(caller("device-b"))).await;
+        assert_ne!(other["members"][0]["threadId"], id);
     }
 
     #[tokio::test]

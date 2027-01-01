@@ -14,9 +14,9 @@ mod wakes;
 mod worker;
 pub use agents::{
     clamp_wait, create_worktree, create_worktree_from, list_roles, load_role, remove_worktree,
-    AgentOptions, RoleTemplate,
+    validate_name, AgentOptions, RoleTemplate,
 };
-pub(crate) use agents::{stage_role, take_role, validate_name};
+pub(crate) use agents::{stage_role, take_role};
 pub use ask::clamp_ask_wait;
 pub use coordination::CoordinationTimers;
 pub use inbox::MailFilter;
@@ -614,20 +614,9 @@ impl Supervisor {
         let fingerprint = hex::encode(Sha256::digest(encoded));
         let result = self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let retry_key = input.client_request_id.as_ref().map(|key| {
-                match &remote {
-                    Some(sender) => format!(
-                        "cli:request:{id}:{}:{}:{}:{key}",
-                        if sender.project.is_some() { "project" } else { "peer" },
-                        sender.device_id,
-                        sender.thread_id.as_deref().unwrap_or("local")
-                    ),
-                    None => format!(
-                        "cli:request:{id}:{}:{key}",
-                        input.from_thread_id.as_deref().unwrap_or("local")
-                    ),
-                }
-            });
+            let retry_key = input.client_request_id.as_deref().map(|key|
+                send_receipt_key(id, input.from_thread_id.as_deref(), remote.as_ref(), key)
+            );
             if let Some(key) = &retry_key {
                 if let Some(raw) = tx
                     .query_row("SELECT value FROM kv WHERE key=?1", [key], |r| {
@@ -916,6 +905,29 @@ pub(super) struct SendMode {
     /// Sent by a built-in plugin on its own behalf (no sender thread): inbox
     /// mail records it as `fromPlugin`, a queued prompt counts as automation.
     plugin: Option<&'static str>,
+}
+
+/// The sender and recipient are part of a request's identity. Recovery
+/// must never infer delivery from another sender's receipt or similar text.
+pub fn send_receipt_key(
+    id: &str,
+    from: Option<&str>,
+    remote: Option<&RemoteSender>,
+    key: &str,
+) -> String {
+    match remote {
+        Some(sender) => format!(
+            "cli:request:{id}:{}:{}:{}:{key}",
+            if sender.project.is_some() {
+                "project"
+            } else {
+                "peer"
+            },
+            sender.device_id,
+            sender.thread_id.as_deref().unwrap_or("local")
+        ),
+        None => format!("cli:request:{id}:{}:{key}", from.unwrap_or("local")),
+    }
 }
 
 pub(crate) fn enqueue(

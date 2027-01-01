@@ -31,6 +31,7 @@ const REMOTE_OPERATIONS: &[&str] = &[
     "templates",
     "createConfigured",
     "create",
+    "createBatch",
 ];
 
 #[derive(Debug, PartialEq)]
@@ -245,7 +246,7 @@ async fn intercept_remote(
                 .await?
             }));
         }
-        "send" | "create" | "createConfigured" => {
+        "send" | "create" | "createConfigured" | "createBatch" => {
             if operation == "send" {
                 // Checked here, where the message was received.
                 crate::interaction::ensure_reply_target(
@@ -275,7 +276,7 @@ async fn intercept_remote(
         input.get("attachments").is_none(),
         "attachments are only supported by send"
     );
-    if matches!(operation, "create" | "createConfigured") {
+    if matches!(operation, "create" | "createConfigured" | "createBatch") {
         ensure!(
             request["workspaceId"]
                 .as_str()
@@ -283,9 +284,12 @@ async fn intercept_remote(
             "cross-device create requires workspaceId"
         );
     }
-    Ok(Some(
-        peer_link::request_json(state, &device.id, "/api/peer/cli", &request).await?,
-    ))
+    let reply = peer_link::request_json(state, &device.id, "/api/peer/cli", &request).await;
+    Ok(Some(if operation == "createBatch" {
+        crate::thread_batch::peer_reply(&device.id, reply)?
+    } else {
+        reply?
+    }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -805,6 +809,7 @@ mod tests {
             "templates",
             "createConfigured",
             "create",
+            "createBatch",
         ] {
             let error = intercept(&state, None, &json!({"operation":operation,"deviceId":remote,"workspaceId":"ws","threadId":Uuid::new_v4()})).await.unwrap_err();
             assert!(

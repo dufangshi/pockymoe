@@ -14,73 +14,6 @@ pub struct Connection {
     #[arg(long, global = true, env = "POCKYMOE_CLI_CONFIG")]
     pub cli_config: Option<PathBuf>,
 }
-#[derive(Args)]
-pub struct Body {
-    /// Deliver a task now: into the thread's running turn, or as a new turn when
-    /// it is idle. Use it when the task corrects, adds to or replaces what the
-    /// thread is doing. To a thread that is not your delegate it also needs
-    /// --interrupt-reason.
-    #[arg(long, conflicts_with_all = ["after_turn", "delivery"])]
-    pub now: bool,
-    /// Queue a task as separate work: it starts when the thread's whole current
-    /// turn has ended (and after anything queued before it).
-    #[arg(long, conflicts_with = "delivery")]
-    pub after_turn: bool,
-    /// Low-level form of the same choice: inbox is passive mail (default for
-    /// everything but tasks); queue = --after-turn; direct = --now; steer is
-    /// direct that fails unless the thread is running.
-    #[arg(long, value_parser=["inbox","direct","queue","steer"])]
-    pub delivery: Option<String>,
-    /// Completion notifications are passive inbox mail; they do not immediately wake or queue the caller.
-    #[arg(long, default_value="inbox", value_parser=["inbox"], requires="notify_on_complete")]
-    pub notify_delivery: String,
-    /// One-line summary, shown in `inbox list` and in the unread notice so the
-    /// receiver can triage without opening the message. Strongly recommended.
-    #[arg(long)]
-    pub subject: Option<String>,
-    /// What this message is for. `question` is the only kind that implies you are
-    /// waiting on a reply; the rest are informational.
-    #[arg(long, value_parser=["result","question","status","task"])]
-    pub kind: Option<String>,
-    /// Message id this answers, so the exchange correlates.
-    #[arg(long, value_name = "MESSAGE_ID")]
-    pub in_reply_to: Option<String>,
-    /// Why waiting for the next checkpoint would cause harm or wasted work.
-    /// Required with --now (direct/steer) unless the receiver is your own delegate.
-    #[arg(long)]
-    pub interrupt_reason: Option<String>,
-    /// Replace older full inbox status snapshots on this topic, from you only.
-    /// Never use for results, questions, replies or incremental patches.
-    #[arg(long)]
-    pub topic_key: Option<String>,
-    #[arg(long, conflicts_with = "text_file")]
-    pub text: Option<String>,
-    #[arg(long)]
-    pub text_file: Option<PathBuf>,
-    #[arg(long)]
-    pub notify_on_complete: bool,
-    #[arg(long)]
-    pub request_id: Option<String>,
-    /// Send a task to your delegate even though its last 3 or more turns failed.
-    /// Investigate first (`thread status`, `transcript`); without this the send is refused.
-    #[arg(long)]
-    pub retry_failed: bool,
-}
-impl Body {
-    fn text(&self) -> Result<Option<String>> {
-        Ok(if let Some(path) = &self.text_file {
-            Some(if path.as_os_str() == "-" {
-                let mut s = String::new();
-                std::io::stdin().take(262145).read_to_string(&mut s)?;
-                s
-            } else {
-                std::fs::read_to_string(path)?
-            })
-        } else {
-            self.text.clone()
-        })
-    }
-}
 #[derive(Subcommand)]
 pub enum PreviewCommand {
     /// Reserve a stable private preview address BEFORE starting an HTTP service.
@@ -300,64 +233,8 @@ pub enum ThreadCommand {
         #[command(subcommand)]
         command: Option<TemplateCommand>,
     },
-    #[command(after_long_help = r#"Rules:
-  - Label the initial prompt with --kind and --subject. It defaults to queue delivery, so
-    the new thread starts working; --delivery inbox makes it passive.
-  - Give delegates a --name, wait with `thread wait NAME`, and `thread close NAME` once
-    collected. Limits: depth 3 and 20 open threads per root; do not retry a refusal.
-  - Look up named templates first with `thread templates`. Use --template NAME for each
-    matching delegate, with a separate --name. New CLI threads use full access.
-  - Otherwise the model defaults to `default`, not yours. Discover modes and models with
-    `thread capabilities --agent ID`. A failed --run-mode never sends the prompt.
-  - --worktree branches from COMMITTED HEAD; commit what the delegate builds on first.
-  - If sending fails after creation, reuse the returned thread ID instead of creating again.
-  - --detach starts an independent thread: no parent, outside your tree and limits, and
-    you cannot stop or close it. 10 per lineage per hour; no --name."#)]
-    Create {
-        /// Other device; requires --workspace and creates no local lineage.
-        #[arg(long)]
-        device: Option<String>,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long, default_value = "acp")]
-        provider: String,
-        /// Harness: `codex` (default) and `claude` run natively; `acp:codex` and
-        /// `acp:claude` use their ACP adapters; other ACP agents by id (`opencode`, `gemini`, …).
-        #[arg(long)]
-        agent: Option<String>,
-        #[arg(long, default_value = "default")]
-        model: String,
-        #[arg(long)]
-        reasoning_effort: Option<String>,
-        #[arg(long, help = "DSH run mode ID from thread modes --agent deepseek")]
-        run_mode: Option<String>,
-        #[arg(long, conflicts_with_all = ["agent", "model", "provider", "reasoning_effort", "run_mode", "role"], help = "Named template on the target device (not the thread name)")]
-        template: Option<String>,
-        /// Address for this delegate, unique among open threads in your lineage
-        /// (`reviewer`). Every command that takes a thread id accepts it.
-        #[arg(long)]
-        name: Option<String>,
-        /// Start from `.pockymoe/agents/ROLE.md` (workspace, then home): its
-        /// model/effort/agent become defaults and its body prefixes the first prompt.
-        #[arg(long)]
-        role: Option<String>,
-        /// Work in an isolated git worktree (sibling `REPO.worktrees/NAME`, branch
-        /// `agent/NAME`) checked out from HEAD. Merge its branch when done.
-        #[arg(long)]
-        worktree: bool,
-        /// Branch for --worktree; an existing branch is checked out as is.
-        #[arg(long, value_name = "BRANCH")]
-        worktree_branch: Option<String>,
-        /// Start an independent thread instead of a delegate: it has no parent,
-        /// is not in your tree or limits, and you have no control over it. It
-        /// records you as its creator.
-        #[arg(long, conflicts_with_all = ["name", "device"])]
-        detach: bool,
-        #[command(flatten)]
-        body: Body,
-    },
+    /// Create a delegate, a team or a batch of assigned tasks.
+    Create(Box<crate::thread_create::CreateArgs>),
     /// Wait for outcomes, blockers or a timeout.
     #[command(after_long_help = r#"Rules:
   - Block here when you will act on the result; your shell may return early, so keep
@@ -773,6 +650,15 @@ impl Client {
         Ok((response.status().as_u16(), response.text().await?))
     }
     pub(crate) async fn target(&self, value: &str, device: Option<&str>) -> Result<ThreadTarget> {
+        if value == "self" && device.is_none() {
+            return Ok(ThreadTarget {
+                thread_id: self
+                    .from
+                    .clone()
+                    .context("Current thread is unknown; use --from ID")?,
+                device_id: None,
+            });
+        }
         if let Some(mut target) = parse_target(value, device)? {
             // A URL or DEVICE/THREAD naming this Supervisor is a local thread.
             if target.device_id.is_some() && value.contains('/') {
@@ -805,55 +691,6 @@ impl Client {
             "this operation is not available across devices"
         );
         Ok(target.thread_id)
-    }
-    async fn send(
-        &self,
-        target: &ThreadTarget,
-        attachments: &[PathBuf],
-        body: &Body,
-        default_delivery: &str,
-    ) -> Result<Value> {
-        let text = body
-            .text()?
-            .context("send requires --text or --text-file")?;
-        // A task is work to execute: unless told otherwise it is queued, not
-        // mailed. A task left in an inbox never starts a turn.
-        let default_delivery = if body.kind.as_deref() == Some("task") {
-            "queue"
-        } else {
-            default_delivery
-        };
-        ensure!(
-            !(body.now || body.after_turn) || body.kind.as_deref() == Some("task"),
-            "--now and --after-turn are timings for a task: add --kind task, or drop the flag to send passive mail"
-        );
-        let timed = if body.now {
-            Some("direct")
-        } else if body.after_turn {
-            Some("queue")
-        } else {
-            body.delivery.as_deref()
-        };
-        let mut input = json!({"operation":"send","text":text,"delivery":timed.unwrap_or(default_delivery),"notifyDelivery":body.notify_delivery,"fromThreadId":self.from,"notifyOnComplete":body.notify_on_complete,"clientRequestId":body.request_id,"subject":body.subject,"kind":body.kind,"inReplyTo":body.in_reply_to,"interruptReason":body.interrupt_reason,"topicKey":body.topic_key});
-        if body.retry_failed {
-            input["retryFailed"] = json!(true);
-        }
-        // No timing named: the Supervisor refuses it if the receiver is busy.
-        if timed.is_none() && body.kind.as_deref() == Some("task") {
-            input["timingUnspecified"] = json!(true);
-        }
-        target.apply(&mut input);
-        if !attachments.is_empty() {
-            ensure!(
-                attachments.len() <= 20,
-                "at most 20 attachments are allowed"
-            );
-            input["attachments"] = json!(attachments
-                .iter()
-                .map(std::fs::canonicalize)
-                .collect::<std::io::Result<Vec<_>>>()?);
-        }
-        self.request(input).await
     }
     pub async fn thread(&self, command: ThreadCommand) -> Result<Value> {
         match command {
@@ -932,26 +769,7 @@ impl Client {
             }
             ThreadCommand::Roles => self.request(json!({"operation":"roles","fromThreadId":self.from})).await,
             ThreadCommand::Ask(args) => self.ask_question(args).await,
-            ThreadCommand::Create { device, workspace, title, provider, agent, model, reasoning_effort, run_mode, template, name, role, worktree, worktree_branch, detach, body } => {
-                ensure!(device.is_none() || workspace.is_some(), "cross-device create requires --workspace");
-                ensure!(!body.notify_on_complete || body.text.is_some() || body.text_file.is_some(), "notification requires an initial prompt");
-                ensure!(!body.notify_on_complete || self.from.is_some(), "notification requires --from ID or managed thread context");
-                let operation = if run_mode.is_some() || template.is_some() || role.is_some() { "createConfigured" } else { "create" };
-                let mut input = json!({"operation":operation,"title":title.clone().or_else(||name.clone()),"provider":provider,"agentId":agent,"model":model,"reasoningEffort":reasoning_effort,"runMode":run_mode,"template":template,"fromThreadId":self.from,"name":name,"role":role,"worktree":worktree,"worktreeBranch":worktree_branch});
-                if let Some(device) = &device { input["deviceId"] = json!(device); }
-                if detach { input["detach"] = json!(true); }
-                if let Some(ws) = workspace { input["workspaceId"] = json!(ws); }
-                let mut result = self.request(input).await?;
-                if body.text.is_some() || body.text_file.is_some() {
-                    let id = result["threadId"].as_str().context("create returned no thread ID")?.to_string();
-                    let target = ThreadTarget { thread_id: id.clone(), device_id: device };
-                    let mut body = body;
-                    if body.kind.is_none() { body.kind = Some("task".into()); }
-                    if body.subject.is_none() { body.subject = title.clone(); }
-                    result["send"] = self.send(&target, &[], &body, "queue").await.with_context(||format!("Thread {} was created, but initial send failed; reuse this thread", target.device_id.as_ref().map(|d| format!("{d}/{id}")).unwrap_or(id)))?;
-                }
-                Ok(result)
-            }
+            ThreadCommand::Create(args) => self.create(*args).await,
         }
     }
     async fn discovery(&self, operation: &str, query: Discovery) -> Result<Value> {
@@ -1259,7 +1077,11 @@ pub enum TaskCommand {
     Release { number: i64 },
 }
 
-fn read_text(inline: Option<String>, file: Option<PathBuf>, limit: u64) -> Result<Option<String>> {
+pub(crate) fn read_text(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+    limit: u64,
+) -> Result<Option<String>> {
     Ok(match file {
         Some(path) if path.as_os_str() == "-" => {
             let mut s = String::new();
@@ -1674,117 +1496,5 @@ pub(crate) mod tests {
             .unwrap();
         assert!(task.await.unwrap()[1].get("deviceId").is_none());
         assert_eq!(value, reply);
-    }
-
-    #[tokio::test]
-    async fn peer_cli_keeps_remote_create_initial_prompt_on_the_selected_device() {
-        let (client, task) = mock_client(vec![
-            json!({"threadId":THREAD}),
-            json!({"delivery":"queued"}),
-        ])
-        .await;
-        let body = Body {
-            now: false,
-            after_turn: false,
-            delivery: None,
-            notify_delivery: "inbox".into(),
-            subject: None,
-            kind: None,
-            in_reply_to: None,
-            interrupt_reason: None,
-            topic_key: None,
-            text: Some("do the task".into()),
-            text_file: None,
-            notify_on_complete: true,
-            request_id: Some("stable".into()),
-            retry_failed: false,
-        };
-        let result = client
-            .thread(ThreadCommand::Create {
-                device: Some("Treer".into()),
-                workspace: Some("remote-ws".into()),
-                title: Some("Task".into()),
-                provider: "acp".into(),
-                agent: None,
-                model: "default".into(),
-                reasoning_effort: None,
-                run_mode: None,
-                template: None,
-                name: None,
-                role: None,
-                worktree: false,
-                worktree_branch: None,
-                detach: false,
-                body,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result["send"]["delivery"], "queued");
-        let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["operation"], "create");
-        assert_eq!(requests[0]["workspaceId"], "remote-ws");
-        assert_eq!(requests[1]["operation"], "send");
-        assert_eq!(requests[1]["delivery"], "queue");
-        assert_eq!(requests[1]["kind"], "task");
-        assert_eq!(requests[1]["subject"], "Task");
-        assert_eq!(requests[1]["notifyOnComplete"], true);
-        assert!(requests
-            .iter()
-            .all(|r| r["deviceId"] == "Treer" && r["fromThreadId"] == THREAD));
-    }
-
-    #[tokio::test]
-    async fn detached_create_asks_for_an_independent_thread_and_queues_its_prompt() {
-        let (client, task) = mock_client(vec![
-            json!({"threadId":THREAD,"detached":true}),
-            json!({"delivery":"queued"}),
-        ])
-        .await;
-        let body = Body {
-            now: false,
-            after_turn: false,
-            delivery: None,
-            notify_delivery: "inbox".into(),
-            subject: None,
-            kind: None,
-            in_reply_to: None,
-            interrupt_reason: None,
-            topic_key: None,
-            text: Some("look after the release".into()),
-            text_file: None,
-            notify_on_complete: false,
-            request_id: None,
-            retry_failed: false,
-        };
-        let result = client
-            .thread(ThreadCommand::Create {
-                device: None,
-                workspace: None,
-                title: Some("Release".into()),
-                provider: "acp".into(),
-                agent: None,
-                model: "default".into(),
-                reasoning_effort: None,
-                run_mode: None,
-                template: None,
-                name: None,
-                role: None,
-                worktree: false,
-                worktree_branch: None,
-                detach: true,
-                body,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result["send"]["delivery"], "queued");
-        let requests = task.await.unwrap();
-        assert_eq!(requests[0]["operation"], "create");
-        assert_eq!(requests[0]["detach"], true);
-        assert_eq!(requests[0]["fromThreadId"], THREAD);
-        assert!(requests[0].get("approvalMode").is_none());
-        assert_eq!(requests[1]["operation"], "send");
-        assert_eq!(requests[1]["delivery"], "queue");
-        assert_eq!(requests[1]["threadId"], THREAD);
     }
 }

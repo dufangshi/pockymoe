@@ -139,16 +139,54 @@ pub(crate) async fn run(
     if input["operation"] == "outsideMcp" {
         return crate::mcp::local(state, &input, caller.as_deref()).await;
     }
+    if input["operation"] == "createBatch" {
+        return crate::thread_batch::local(state, input, caller).await;
+    }
+    run_planned(state, input, caller, CreatePlan::default()).await
+}
+
+/// How one `create` runs for a thread batch (`thread_batch.rs`). Set by the
+/// Supervisor only; no request can carry it.
+#[derive(Clone, Default)]
+pub(crate) struct CreatePlan {
+    /// Validate everything the members share, then stop before creating.
+    pub check_only: bool,
+    /// The ID the batch recorded for this thread.
+    pub thread_id: Option<String>,
+    pub worktree_name: Option<String>,
+    /// The template as the batch read it, so every member gets one revision.
+    pub template: Option<Value>,
+}
+
+/// `run` for one member of a batch.
+pub(crate) async fn run_planned(
+    state: &Arc<Supervisor>,
+    input: Value,
+    caller: Option<String>,
+    plan: CreatePlan,
+) -> anyhow::Result<Value> {
     let selected = caller.as_deref().or_else(|| input["threadId"].as_str());
     let host = selected.map(|id| state.environments.host_process_context(id));
-    pockymoe_runtime::execution::host_process::scope(host, run_as(state, input, caller, false))
-        .await
+    pockymoe_runtime::execution::host_process::scope(
+        host,
+        run_as(state, input, caller, false, plan),
+    )
+    .await
 }
 
 /// The read/create subset for requests from other devices, after `peer_api`
 /// removed the caller's `fromThreadId`.
 pub(crate) async fn run_from_peer(state: &Arc<Supervisor>, input: Value) -> anyhow::Result<Value> {
-    run_as(state, input, None, true).await
+    run_as(state, input, None, true, CreatePlan::default()).await
+}
+
+/// `run_from_peer` for one member of a batch.
+pub(crate) async fn run_planned_from_peer(
+    state: &Arc<Supervisor>,
+    input: Value,
+    plan: CreatePlan,
+) -> anyhow::Result<Value> {
+    run_as(state, input, None, true, plan).await
 }
 
 /// Who an operation acts for, for agent isolation. The machine's own credential
@@ -166,6 +204,7 @@ async fn run_as(
     input: Value,
     caller: Option<String>,
     peer: bool,
+    plan: CreatePlan,
 ) -> anyhow::Result<Value> {
     crate::host_policy::require_command(state, &input)?;
     let requester = requester(caller.as_deref(), peer);
@@ -730,7 +769,11 @@ async fn run_as(
                     input["role"].is_null(),
                     "choose either a template or a role"
                 );
-                crate::thread_templates::find(state, name)?.apply(&mut input);
+                match &plan.template {
+                    Some(saved) => serde_json::from_value(saved.clone())?,
+                    None => crate::thread_templates::find(state, name)?,
+                }
+                .apply(&mut input);
             }
             let mut run_mode: Option<String> = serde_json::from_value(input["runMode"].clone())?;
             let mut detached_from = None;
@@ -839,10 +882,15 @@ async fn run_as(
                     );
                 }
             }
+            if plan.check_only {
+                return Ok(json!({"checked":true}));
+            }
             let t = state
                 .create_thread_with(
                     create,
                     AgentOptions {
+                        thread_id: plan.thread_id,
+                        worktree_name: plan.worktree_name,
                         name,
                         role,
                         run_mode: run_mode.clone(),

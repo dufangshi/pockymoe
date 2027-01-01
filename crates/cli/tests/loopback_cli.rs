@@ -10,7 +10,7 @@ fn local_cli_reaches_supervisor_with_a_global_proxy() {
     let worker = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut buf = [0u8; 4096];
-        stream.read(&mut buf).unwrap();
+        assert!(stream.read(&mut buf).unwrap() > 0);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
             .unwrap();
@@ -26,7 +26,7 @@ fn local_cli_reaches_supervisor_with_a_global_proxy() {
             "--from",
             "00000000-0000-4000-8000-000000000003",
             "thread",
-            "self",
+            "status",
         ])
         .output()
         .unwrap();
