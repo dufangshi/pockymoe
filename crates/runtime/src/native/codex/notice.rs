@@ -33,6 +33,10 @@ impl CodexRuntime {
             json!({"threadId":native_raw(id),"expectedTurnId":slot,"input":[{"type":"text","text":text}]}),
         );
         match tokio::time::timeout(ANSWER_WITHIN, request).await {
+            // Taken, but by a turn other than the one it was for.
+            Ok(Ok(answer)) if answer["turnId"].as_str().is_some_and(|turn| turn != slot) => {
+                NoticeInsertion::Uncertain("Codex put the notice into another turn".into())
+            }
             Ok(Ok(_)) => NoticeInsertion::Inserted,
             // Codex's own error object: it did not take the message.
             Ok(Err(error)) if refusal(&error.to_string()) => {
@@ -101,6 +105,10 @@ mod tests {
             let slot = shared.notice_slot(&id, "pockymoe-turn").await;
             assert_eq!(slot.as_deref(), takes.then_some("native-turn"), "{version}");
             if takes {
+                assert!(matches!(
+                    shared.insert_notice(&id, "native-turn", "elsewhere").await,
+                    NoticeInsertion::Uncertain(_)
+                ));
                 let other = shared.insert_notice(&id, "earlier-turn", "notice").await;
                 assert!(
                     matches!(&other, NoticeInsertion::Refused(why) if why.contains("no active turn")),

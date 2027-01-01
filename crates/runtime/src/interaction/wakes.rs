@@ -1261,6 +1261,9 @@ impl Supervisor {
                     // This report might already be in the active turn. Keep it
                     // held for inspection, never repeat it as a continuation.
                     if error.is::<crate::actor::Unconfirmed>() {
+                        let ids = carried.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+                        self.db
+                            .with(|conn| super::notice::uncertain(conn, &caller, &ids))?;
                         tracing::warn!(thread_id = %caller, "wake delivery unconfirmed");
                         continue;
                     }

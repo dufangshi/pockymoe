@@ -1561,6 +1561,7 @@ async fn lost_history_after_steering_does_not_replay_the_correction() {
 #[tokio::test]
 async fn an_unconfirmed_wake_does_not_become_a_second_turn() {
     let (_dir, s, _) = setup();
+    s.configure_cli("http://127.0.0.1:1".into());
     let ws = workspace(&s);
     let lead = root(&s, &ws).await;
     let a = named(&s, &ws, &lead, "sender").await;
@@ -1574,5 +1575,10 @@ async fn an_unconfirmed_wake_does_not_become_a_second_turn() {
     let held = s.queued_messages(&lead, None).unwrap();
     assert_eq!(held["messages"][0]["state"], "held", "{held}");
     assert!(held["messages"][0]["deliveryUnknown"].is_string(), "{held}");
+    until(|| {
+        s.pending_mail_notice(&lead)
+            .is_some_and(|notice| notice.contains("Wake delivery unconfirmed"))
+    })
+    .await;
     assert_eq!(wake_count(&s), 0);
 }

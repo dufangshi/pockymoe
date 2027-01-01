@@ -43,6 +43,8 @@ for line in sys.stdin:
         approved=True
     if m=='turn/steer' and p['expectedTurnId']!='native-turn':
         send({'id':v['id'],'error':{'code':-32600,'message':'no active turn to steer'}}); continue
+    if m=='turn/steer' and p['input'][0]['text']=='elsewhere':
+        send({'id':v['id'],'result':{'turnId':'another-turn'}}); continue
     if m=='mcpServerStatus/list':
         result={'data':[{'name':'docs','runtimeStatus':'connected','authStatus':'unsupported','tools':{'search':{}}}],'nextCursor':None}
     send({'id':v['id'],'result':result})

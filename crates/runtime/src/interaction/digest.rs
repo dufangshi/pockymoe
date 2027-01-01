@@ -165,6 +165,7 @@ fn render(
     };
     let mut fresh = Vec::new();
     let mut earlier = Vec::new();
+    let mut uncertain = Vec::new();
     for mail in open {
         let id = mail["id"].as_str().unwrap_or_default();
         if carried.iter().any(|carried| carried == id) || waking(&mail) {
@@ -183,9 +184,11 @@ fn render(
             && mail["fromProject"].is_null()
         {
             earlier.push(mail);
+        } else if !question && mail["noticeUncertain"] == true && mail["readAt"].is_null() {
+            uncertain.push(id.to_owned());
         }
     }
-    if fresh.is_empty() && earlier.is_empty() {
+    if fresh.is_empty() && earlier.is_empty() && uncertain.is_empty() {
         return Ok(None);
     }
     // Newest first within a kind; questions oldest first, as they wait longest.
@@ -227,6 +230,13 @@ fn render(
         );
     } else {
         text.push_str("[remoteCodex:");
+    }
+    if !uncertain.is_empty() {
+        uncertain.truncate(MAX_EARLIER);
+        text.push_str(&format!(
+            "\nWake delivery unconfirmed for {}. Check with `pockymoe inbox read ID`.",
+            uncertain.join(", ")
+        ));
     }
     if !earlier.is_empty() {
         let named: Vec<String> = earlier
