@@ -630,7 +630,7 @@ it('uses the shell index for owned sidebar threads without another device read',
   const thread = { id: 'indexed-thread', workspaceId: 'app', title: 'Live indexed thread', status: 'running', deviceId: 'indexed-device', key: 'indexed-device:indexed-thread' } as DesktopIndex['threads'][number];
   let index = { devices: [{ id: 'indexed-device', connected: true }], threads: [thread], syncedDeviceIds: ['indexed-device'] } as unknown as DesktopIndex;
   let notify = () => {};
-  const focusDevices = vi.fn((_ids: Iterable<string>) => () => {});
+  const focusDevices = vi.fn<DesktopIndexStore["focusDevices"]>(() => () => {});
   const store = { getSnapshot: () => index, subscribe: (listener: () => void) => { notify = listener; return () => {}; }, focusDevices } as unknown as DesktopIndexStore;
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async url => {
@@ -661,7 +661,7 @@ describe('open tabs of deleted threads', () => {
     localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'f1'), tab('mac', 'f2'), tab('wsl', 'f3'), tab('local', 'f4')]));
     answer(() => { throw new Error('no device reads'); });
     const release = vi.fn();
-    const focusDevices = vi.fn((_ids: Iterable<string>) => release);
+    const focusDevices = vi.fn<DesktopIndexStore["focusDevices"]>(() => release);
     const index = { devices: [], threads: [], syncedDeviceIds: [] } as unknown as DesktopIndex;
     const store = { getSnapshot: () => index, subscribe: () => () => {}, focusDevices } as unknown as DesktopIndexStore;
     const page = renderHook(() => useWorkbenchNavigation(null, [], 'wsl', 'f1'), {

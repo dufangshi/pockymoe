@@ -1,5 +1,4 @@
 import { useHandoffModelNames } from './useHandoffModelNames';
-import { getLocale } from '@pockymoe/thread-ui/i18n';
 import { insertThreadTurns } from '@pockymoe/shared';
 import { changePath, FileChangesContext, type PromptQuote, type QuoteScope, type SearchMode } from '@pockymoe/thread-ui';
 import { useSendQuotes } from './useSendQuotes';
