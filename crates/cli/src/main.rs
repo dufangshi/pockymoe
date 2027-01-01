@@ -231,6 +231,71 @@ mod tests {
     }
 
     #[test]
+    fn template_commands_send_only_the_settings_they_name() {
+        let input = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+            let cli = Cli::try_parse_from(
+                ["pockymoe", "thread", "template"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )?;
+            let Commands::Thread {
+                command: threads::ThreadCommand::Template { device, command },
+            } = cli.command
+            else {
+                panic!("expected template")
+            };
+            command.unwrap().input(device)
+        };
+        assert_eq!(
+            input(&[
+                "create",
+                "研究者",
+                "--agent",
+                "codex",
+                "--prompt",
+                "Cite\nsources"
+            ])
+            .unwrap(),
+            serde_json::json!({"operation":"templateCreate","template":{"name":"研究者","agentId":"codex","prompt":"Cite\nsources"}})
+        );
+        // The name flag of earlier versions still works.
+        let update = input(&[
+            "update",
+            "--name",
+            "研究者",
+            "--model",
+            "m",
+            "--clear",
+            "prompt",
+            "--revision",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(update["name"], "研究者");
+        assert_eq!(update["revision"], 3);
+        assert_eq!(
+            update["changes"],
+            serde_json::json!({"model":"m","prompt":null})
+        );
+        assert_eq!(
+            input(&["sync", "研究者", "--device", "desk", "--resolve", "source"]).unwrap(),
+            serde_json::json!({"operation":"templateSync","sourceDeviceId":"desk","names":["研究者"],"all":false,"resolve":"source"})
+        );
+        for refused in [
+            &["update", "a"][..],
+            &["update", "a", "--prompt", ""],
+            &["update", "a", "--prompt", "x", "--clear", "prompt"],
+            &["update", "--model", "m"],
+            &["create", "a", "--agent", "codex", "--device", "desk"],
+            &["sync", "a"],
+            &["sync", "--device", "desk"],
+            &["sync", "a", "--all", "--device", "desk"],
+        ] {
+            assert!(input(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
     fn thread_create_detach_parses_and_refuses_a_name_or_another_device() {
         let cli = Cli::try_parse_from(["pockymoe", "thread", "create", "--detach", "--text", "go"])
             .unwrap();

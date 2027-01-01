@@ -724,7 +724,7 @@ fn name_base(state: &Supervisor, batch: &Batch) -> String {
     let template = batch.template.as_deref();
     template
         .and_then(|name| {
-            let template = crate::thread_templates::find(state, name).ok()?;
+            let template = crate::thread_templates::resolve(state, name, None).ok()?;
             harness(json!(template)["agentId"].as_str()?)
         })
         .or_else(|| harness(batch.agent_id.as_deref()?))
@@ -759,7 +759,9 @@ async fn preflight(
     let template = batch
         .template
         .as_deref()
-        .map(|name| Ok::<_, anyhow::Error>(json!(crate::thread_templates::find(state, name)?)))
+        .map(|name| {
+            Ok::<_, anyhow::Error>(json!(crate::thread_templates::resolve(state, name, None)?))
+        })
         .transpose()?;
     origin
         .create(

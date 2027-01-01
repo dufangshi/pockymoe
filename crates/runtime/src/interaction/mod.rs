@@ -11,6 +11,7 @@ mod memory;
 mod notice;
 mod peer;
 mod tasks;
+pub(crate) mod template_prompt;
 mod transcript;
 mod waits;
 mod wakes;
@@ -26,6 +27,7 @@ pub(crate) use digest::is_command;
 pub use inbox::MailFilter;
 pub use isolation::{AgentIsolation, AgentRequester};
 pub use peer::{display_name, ProjectOrigin, RemoteSender, PROJECT_MAIL_DAYS};
+pub use template_prompt::TemplatePrompt;
 pub use transcript::TranscriptQuery;
 pub(crate) use wakes::{forget_prompt_mail, recheck_prompt_mail, take_prompt_mail, PromptRecheck};
 

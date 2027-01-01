@@ -687,35 +687,15 @@ async fn run_as(
             )
         }
         "backends" => Ok(serde_json::to_value(state.backends())?),
-        "templates" | "templateCreate" | "templateUpdate" | "templateDelete" => {
-            use crate::thread_templates::{self, Change};
+        "templates" | "templateCreate" | "templateUpdate" | "templateDelete" | "templateSync" => {
             if let Some(caller) = caller.as_deref() {
                 state.ensure_owner_host_allowed(caller)?;
             }
             if input["operation"] == "templates" {
-                return thread_templates::list(state);
+                return crate::thread_templates::list(state);
             }
             anyhow::ensure!(!peer, "forbidden: edit templates locally");
-            let previous = || {
-                thread_templates::find(
-                    state,
-                    input["name"].as_str().context("template name required")?,
-                )
-            };
-            let template = || serde_json::from_value(input["template"].clone());
-            let change = match input["operation"].as_str() {
-                Some("templateCreate") => Change::Create {
-                    template: template()?,
-                },
-                Some("templateUpdate") => Change::Update {
-                    previous: previous()?,
-                    template: template()?,
-                },
-                _ => Change::Delete {
-                    previous: previous()?,
-                },
-            };
-            thread_templates::change(state, change)
+            crate::thread_templates::command(state, &input, caller.as_deref().or(from)).await
         }
         "agents" | "models" | "modes" | "capabilities" => {
             let provider = serde_json::from_value::<Provider>(
@@ -787,7 +767,7 @@ async fn run_as(
             };
             let mut input = input;
             let template: Option<String> = serde_json::from_value(input["template"].clone())?;
-            if let Some(name) = &template {
+            let template = if let Some(name) = &template {
                 if let Some(caller) = caller.as_deref() {
                     state.ensure_owner_host_allowed(caller)?;
                 }
@@ -795,12 +775,16 @@ async fn run_as(
                     input["role"].is_null(),
                     "choose either a template or a role"
                 );
-                match &plan.template {
+                let revision = input["templateRevision"].as_u64();
+                let template = match &plan.template {
                     Some(saved) => serde_json::from_value(saved.clone())?,
-                    None => crate::thread_templates::find(state, name)?,
-                }
-                .apply(&mut input);
-            }
+                    None => crate::thread_templates::resolve(state, name, revision)?,
+                };
+                template.apply(&mut input);
+                Some(template)
+            } else {
+                None
+            };
             let mut run_mode: Option<String> = serde_json::from_value(input["runMode"].clone())?;
             let mut detached_from = None;
             if input["detach"] == true {
@@ -876,13 +860,24 @@ async fn run_as(
                     creator.as_deref(),
                     state.list_models(provider, create.agent_id.as_deref(), Some(&cwd)),
                 )
+                .await;
+            if let Some(template) = &template {
+                crate::thread_templates::ensure_usable(
+                    state,
+                    creator.as_deref(),
+                    Path::new(&cwd),
+                    template,
+                    &models,
+                )
                 .await?;
+            }
+            let models = models?;
             let model = models
                 .iter()
                 .find(|m| m.id == create.model || m.model == create.model);
             anyhow::ensure!(
                 create.model == "default" || model.is_some(),
-                "model not available; use thread models for this provider/agent"
+                "model not available; use thread capabilities --view models for this provider/agent"
             );
             // Discovery only knows a model's efforts once a session on it
             // reported them. A model that lists efforts must include this one;
@@ -920,6 +915,7 @@ async fn run_as(
                         name,
                         role,
                         run_mode: run_mode.clone(),
+                        template: template.as_ref().map(|template| template.preset()),
                         worktree,
                         detached_from,
                         ..Default::default()
@@ -930,8 +926,9 @@ async fn run_as(
             if let Some(mode) = run_mode {
                 receipt["runMode"] = json!(mode);
             }
-            if let Some(name) = template {
-                receipt["template"] = json!(name);
+            if let Some(template) = template {
+                receipt["template"] = json!(template.name);
+                receipt["templateRevision"] = json!(template.revision);
             }
             if let Some(creator) = &t.created_by_thread_id {
                 receipt["detached"] = json!(true);
