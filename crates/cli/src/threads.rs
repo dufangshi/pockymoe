@@ -814,9 +814,16 @@ fn direct_children(tree: &Value, parent: &str, limit: Option<u32>) -> Result<Val
     if let Some(limit) = limit {
         children.truncate(limit as usize);
     }
-    Ok(
-        json!({"parentThreadId":parent,"threads":children,"total":total,"truncated":children.len()<total}),
-    )
+    let mut result = json!({
+        "parentThreadId":parent, "threads":children, "total":total, "truncated":children.len()<total,
+    });
+    // An offline root can only return the part of the tree known locally.
+    // Keep this distinct from applying the caller's own --limit.
+    if tree["partial"] == true {
+        result["partial"] = json!(true);
+        result["error"] = tree["error"].clone();
+    }
+    Ok(result)
 }
 
 impl Client {
@@ -1989,6 +1996,15 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod child_summary_tests {
     use super::*;
+
+    #[test]
+    fn an_offline_root_does_not_imply_no_children() {
+        let tree = json!({"partial":true,"error":"root offline","threads":[]});
+        let rows = direct_children(&tree, "me", None).unwrap();
+        assert_eq!(rows["partial"], true);
+        assert_eq!(rows["error"], "root offline");
+        assert_eq!(rows["truncated"], false);
+    }
 
     #[test]
     fn children_include_remote_titles_and_exclude_siblings_and_grandchildren() {

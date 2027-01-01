@@ -1169,12 +1169,17 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Remote delegates a pending wake waits for.
+    /// Follow remote delegates while a wake or a pending question needs live
+    /// state. Otherwise a busy parent that did not register a wait could see
+    /// only a stale snapshot, preventing a verified mid-turn notice.
     pub fn remote_wake_members(&self) -> Result<BTreeSet<String>> {
         self.db.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT DISTINCT m.value FROM kv w, json_each(json_extract(w.value,'$.members')) m
-                 WHERE w.key GLOB 'cli:wake:*'",
+                "SELECT m.value FROM kv w, json_each(json_extract(w.value,'$.members')) m
+                 WHERE w.key GLOB 'cli:wake:*'
+                 UNION
+                 SELECT json_extract(value,'$.from') FROM kv
+                 WHERE key GLOB 'cli:ask:*' AND json_type(value,'$.from')='text'",
             )?;
             let ids = stmt
                 .query_map([], |r| r.get::<_, String>(0))?

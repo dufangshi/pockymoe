@@ -35,6 +35,7 @@ const OLD_MESSAGE_OPTIONS: [&str; 11] = [
 
 #[derive(Args, Default)]
 #[command(after_long_help = r#"Examples:
+  pockymoe thread create --agent codex "Review the patch"
   pockymoe thread create --template NAME --name tests "Fix the flaky auth test"
   pockymoe thread create --name docs --worktree - < brief.md
   pockymoe thread create --template NAME --count 5          # five idle threads
@@ -79,8 +80,9 @@ pub struct CreateArgs {
     pub name: Option<String>,
     /// Harness ID from `thread capabilities --view agents`. Defaults to codex.
     ///
-    /// codex and claude run natively. Use acp:codex or acp:claude for ACP.
-    /// Other ACP agents use their listed ID.
+    /// A Codex or Claude Code thread is a managed Pockymoe child. Use codex
+    /// or claude for the default backend, acp:codex or acp:claude for ACP.
+    /// Other harnesses use their listed ID.
     #[arg(long)]
     pub agent: Option<String>,
     /// Selection ID from `model list --agent ID`. Omit for the harness default.

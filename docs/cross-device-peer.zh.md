@@ -257,10 +257,11 @@ KV `peer:outbox:{id}`：
 - device 不应答时状态是 `unverified`（附 `lastConfirmedState`、`unreachableSince`），永远不算结束；阻塞等待在静默 30 秒后返回。device 拒绝时是 `blocked` 加 `refused`。目标重启中断的工作按目标报告的真实结果返回，不算成功。
 - `--wake` 在离线期间保留，恢复后按真实状态触发；静默超过 2 分钟时父线程收到一封说明邮件（一次）。
 - 所有 `stop`、`close`、`delete`、撤回队列都**不进 outbox、不自动重发**：离线时直接失败；结果不明时报告“可能已生效”，并在状态里显示 `unconfirmedRequest`，直到下一次确认。inbox/queue 消息仍按 §12 重投。
-- `tree` 在 lineage 内任何 device 上显示同一棵树；根离线时返回本机部分并标 `partial`。
+- `tree` 在 lineage 内任何 device 上显示同一棵树；根离线时返回本机部分并标 `partial`。`thread list --children` 同样保留 `partial` 和原因，区别于 `--limit` 的截断。
 
 ### 提问
 
+- 直属子线程的问题等待投递期间，父线程所在设备会主动核实子线程的运行状态。父线程即使没有注册等待，也能在支持的会话中收到轮中提醒。
 - 期限和结局由提问者所在 device 保存。向父线程提问时，问题带 `askExpiresAt` 一起送达；父线程所在 device 在期限后不再为它开始一轮，即使问题是恢复连接后才到。
 - 只接受来自被提问 thread 的 `--in-reply-to` 回复。回复时 `answered:true`；无人回复时 `timedOut:true`，附 `questionId` 和“自行决定并继续，需要明确批准的事项仍须等待”的说明；未能确认送达时另有 `deliveryUnconfirmed:true`；被拒绝时 `refused:true` 加 `error`。四种结果互不混淆。
 - 过期后到达的回复存入提问者 inbox 并标 `lateReply`，不提醒、不重开问题；回答者的回执同样说明。

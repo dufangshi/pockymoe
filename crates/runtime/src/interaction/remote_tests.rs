@@ -249,6 +249,42 @@ async fn only_the_recorded_device_and_thread_are_above_a_delegate() {
 }
 
 #[tokio::test]
+async fn a_pending_remote_question_tracks_the_child_even_without_a_registered_wait() {
+    let lab = Lab::new();
+    let root = lab.thread().await;
+    lab.reserve(&root, "one", &["worker"], 1, false).unwrap();
+    lab.state
+        .settle_remote("one", &[created(&root, "t1", "worker")])
+        .unwrap();
+    let watches = || lab.state.remote_wake_members().unwrap();
+    assert!(watches().is_empty());
+    let ask = |device| {
+        let body = serde_json::from_value(json!({
+            "kind":"question","subject":"Region","text":"Europe?","delivery":"inbox"
+        }))
+        .unwrap();
+        lab.state
+            .ask_from_peer(
+                &root,
+                body,
+                sender(device, "t1"),
+                Some("2099-01-01T00:00:00Z"),
+            )
+            .unwrap()
+    };
+    assert_eq!(ask(OWN)["promptDelivery"], "passive");
+    assert!(watches().is_empty());
+    let question = ask(OTHER);
+    assert_eq!(question["promptDelivery"], "prompt");
+    assert_eq!(watches(), BTreeSet::from(["t1".to_owned()]));
+    let message = question["messageId"].as_str().unwrap();
+    lab.state
+        .record_remote_reply(&root, message, "t1", "answer", "result")
+        .unwrap();
+    assert!(watches().is_empty());
+}
+
+#[tokio::test]
 async fn silence_is_not_a_state_and_recovery_clears_it() {
     let lab = Lab::new();
     let root = lab.thread().await;
