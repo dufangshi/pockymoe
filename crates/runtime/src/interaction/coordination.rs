@@ -400,7 +400,7 @@ pub(crate) fn stage_contract(
     };
     let ask = if direct_parent { "parent" } else { sender };
     let text = format!(
-        "[Pockymoe delegate contract]\nYou work for thread {who}, which delegated this task. Your final message of each turn is reported to it automatically; send no separate \"done\" message unless asked. Put the evidence in that final message: files changed, commit, the exact test command and its result. If you are blocked, run `pockymoe thread ask {ask} --subject \"...\" --text \"...\"` and wait for the answer instead of guessing or stopping. Do not create further delegates unless the task asks for them."
+        "[Pockymoe delegate contract]\nYou work for thread {who}. Your final message is reported automatically. Include changed files, commits and test results. If blocked, run `pockymoe thread ask {ask} \"QUESTION\"`. Follow the returned instructions within your authority. Only delegate further when asked."
     );
     conn.execute(
         "INSERT INTO kv(key,value) VALUES(?1,?2)",

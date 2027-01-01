@@ -89,7 +89,7 @@ def main():
         thread_id = thread.get("id") or thread["thread"]["id"]
         cli_env = dict(clean, POCKYMOE_CLI_CONFIG=str(root / "db.cli.json"), POCKYMOE_THREAD_ID=thread_id)
         assert cli("thread", "self")["threadId"] == thread_id
-        for argv in [("automation", "--help"), ("hooks", "create", "--help"), ("command", "run", "--help")]:
+        for argv in [("automation", "--help"), ("hooks", "create", "--help"), ("help", "automation", "runs")]:
             help_result = subprocess.run([binary, *argv], env=clean, text=True, capture_output=True, check=True)
             assert "Usage:" in help_result.stdout
         print("PASS CLI help and protected-file connection / thread self")
@@ -108,13 +108,17 @@ def main():
         assert r["turnId"] and r["deliveryReceipt"]["delivery"] == "queued"
         print("PASS CLI at prompt acceptance binds and completes a real fake-harness turn")
         hook = create({"name": "CLI command hook", "trigger": {"kind": "commandEnded", "sourceThreadId": thread_id, "commandKey": "build"}, "condition": {"kind": "all", "conditions": [{"kind": "exitCodeEquals", "value": 0}, {"kind": "not", "condition": {"kind": "statusIn", "values": ["failed"]}}]}, "action": {"kind": "runScript", "shell": "printf x >> effect; test -z \"$POCKYMOE_TOKEN$POCKYMOE_URL$POCKYMOE_CLI_CONFIG\"", "cwd": ".", "timeoutSeconds": 3}}, "build-hook")
-        command_args = ("command", "run", "--command-key", "build", "--request-id", "build", "--cwd", ".", "--", "/bin/sh", "-c", "printf controlled")
-        command = cli(*command_args)
+        # Command events remain available through HTTP after retiring the wrapper CLI.
+        commands = f"/api/threads/{thread_id}/commands"
+        build = {"commandKey": "build", "clientRequestId": "build", "cwd": ".", "argv": ["/bin/sh", "-c", "printf controlled"]}
+        command = api(commands, build)
         assert command["exitCode"] == 0 and command["stdout"] == "controlled"
-        assert cli(*command_args)["id"] == command["id"]
+        assert api(commands, build)["id"] == command["id"]
+        assert api(f"{commands}/{command['id']}")["stdout"] == "controlled"
         until(lambda: next((r for r in runs(hook) if r["state"] == "completed"), None))
         assert (root / "effect").read_text() == "x"
-        failed = cli("command", "run", "--command-key", "build", "--cwd", ".", "--shell", "exit 7", expected=7)
+        failed = api(commands, {"commandKey": "build", "cwd": ".", "shell": "exit 7"})
+        assert failed["exitCode"] == 7
         assert failed["state"] == "failed"
         until(lambda: len(runs(hook)) == 2)
         assert sum(r["state"] == "conditionSkipped" for r in runs(hook)) == 1
@@ -139,14 +143,20 @@ def main():
         assert merged["state"] == "completed"
         cli("automation", "pause", interval["id"])
         print("PASS real Supervisor restart advances interval and coalesces missed ticks")
-        crash_args = [binary, "command", "run", "--request-id", "crash", "--cwd", ".", "--timeout-seconds", "30", "--shell", "printf x >> crash-effect; echo $$ > childpid; sleep 30"]
-        cli_process = subprocess.Popen(crash_args, env=cli_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        crash = {"clientRequestId": "crash", "cwd": ".", "timeoutSeconds": 30,
+                 "shell": "printf x >> crash-effect; echo $$ > childpid; sleep 30"}
+        import sys
+        post = ("import sys, urllib.request as u; "
+                "u.urlopen(u.Request(sys.argv[1], data=sys.argv[2].encode(), "
+                "headers={'Content-Type': 'application/json'}), timeout=40).read()")
+        cli_process = subprocess.Popen([sys.executable, "-c", post, base + commands, json.dumps(crash)],
+                                       env=clean, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         until(lambda: (root / "childpid").exists())
         script_pid = int((root / "childpid").read_text().strip())
         stop(crash=True)
         cli_process.communicate(timeout=5)
         start()
-        uncertain = cli(*crash_args[1:], expected=1)
+        uncertain = api(commands, crash)
         assert uncertain["state"] == "uncertain" and (root / "crash-effect").read_text() == "x"
         with sqlite3.connect(root / "db.sqlite") as db:
             assert db.execute("SELECT count(*) FROM command_executions WHERE request_id='crash'").fetchone()[0] == 1

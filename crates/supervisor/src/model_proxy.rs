@@ -165,7 +165,7 @@ pub(crate) async fn cli(
                 "connections": connections,
                 // Every base URL above takes this key, in each SDK's usual place.
                 "apiKey": model_token(state, requester)?,
-                "guide": "pockymoe guide models",
+                "guide": "pockymoe model --help",
             });
             if !owner && closed > 0 {
                 result["notOpenToAgents"] = json!(closed);

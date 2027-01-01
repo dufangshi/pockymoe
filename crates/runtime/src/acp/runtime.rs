@@ -3917,7 +3917,9 @@ impl AgentRuntime for AcpRuntime {
             }
             live.load.touch();
             live.active_subagents.clear();
-            if include_context && prompt_done {
+            if mapper.compacted() {
+                live.context_thread_id = None;
+            } else if include_context && prompt_done {
                 live.context_thread_id = Some(input.thread_id.clone());
                 // Persisted by the service, so a resumed session keeps knowing.
                 bus.emit(ThreadEventEnvelope {

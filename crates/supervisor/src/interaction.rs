@@ -635,7 +635,7 @@ async fn run_as(
             };
             thread_templates::change(state, change)
         }
-        "models" | "modes" | "capabilities" => {
+        "agents" | "models" | "modes" | "capabilities" => {
             let provider = serde_json::from_value::<Provider>(
                 input.get("provider").cloned().unwrap_or(json!("acp")),
             )?;
@@ -650,6 +650,19 @@ async fn run_as(
             } else {
                 state.config.workspace_root.to_string_lossy().into_owned()
             };
+            // Web installation records contain local paths, commands and raw
+            // errors. Only return the fields needed to choose a harness.
+            if input["operation"] == "agents" {
+                let agents = state
+                    .with_thread_profile(profile_thread, state.list_agents(provider))
+                    .await?;
+                let choices: Vec<_> = agents.into_iter().filter(|agent| !agent.hidden).map(|agent| {
+                    let details = agent.acp_agent.unwrap_or_default();
+                    json!({"id": agent.id, "displayName": agent.display_name,
+                           "availability": details["availability"], "connectionStatus": details["connectionStatus"]})
+                }).collect();
+                return Ok(json!({"agents": choices}));
+            }
             // Models as the calling thread's profile sees them.
             if input["operation"] != "models" {
                 return state

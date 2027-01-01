@@ -123,6 +123,7 @@ pub(crate) async fn cli(
         "status",
         "show",
         "transcript",
+        "agents",
         "backends",
         "models",
         "modes",

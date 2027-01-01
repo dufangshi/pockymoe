@@ -428,6 +428,14 @@ pub struct Supervisor {
     pub(crate) quick_asks: quick_ask::QuickAskRuns,
 }
 
+// A previous skill is stale after its instructions change, even when a
+// provider resumes the exact same session after an upgrade.
+fn harness_context_marker(session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let revision = Sha256::digest(pockymoe_protocol::THREAD_INTERACTION_SKILL.as_bytes());
+    format!("{revision:x}:{session_id}")
+}
+
 fn harness_context_key(thread_id: &str) -> String {
     format!("harness-context:{thread_id}")
 }
@@ -748,9 +756,10 @@ impl Supervisor {
                     Ok(())
                 }
                 "thread.context.delivered" => match event.payload["providerSessionId"].as_str() {
-                    Some(session) => supervisor
-                        .db
-                        .set_kv(&harness_context_key(&event.thread_id), session),
+                    Some(session) => supervisor.db.set_kv(
+                        &harness_context_key(&event.thread_id),
+                        &harness_context_marker(session),
+                    ),
                     None => Ok(()),
                 },
                 // The harness itself left plan mode (an approved plan review);
@@ -838,6 +847,13 @@ impl Supervisor {
                     }
                     supervisor.upsert_history_item(&event.thread_id, turn_id, &item)?;
                     if event.event_type == "thread.item.completed" {
+                        if item.kind == "contextCompaction"
+                            && item.status.as_deref() != Some("failed")
+                        {
+                            supervisor
+                                .db
+                                .set_kv(&harness_context_key(&event.thread_id), "")?;
+                        }
                         // Link only confirmed creation-command output. This is
                         // best effort and never delays or fails harness output.
                         let detail = item.detail_text.as_deref().unwrap_or("");
@@ -5202,7 +5218,7 @@ impl Supervisor {
             .get_kv(&harness_context_key(thread_id))
             .ok()
             .flatten()
-            .is_some_and(|delivered| delivered == session_id)
+            .is_some_and(|delivered| delivered == harness_context_marker(session_id))
     }
 
     pub async fn resume_thread(self: &Arc<Self>, id: &str) -> Result<ThreadDetailDto> {

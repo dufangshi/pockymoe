@@ -442,9 +442,9 @@ impl Supervisor {
             Ok(waiting)
         })?;
         let next = if unstarted.is_empty() {
-            "No wake was registered: these threads have already settled and nothing is queued for them, so their last results are here. If you meant to wait for new work, queue it first (`pockymoe thread send NAME --kind task --delivery queue ...`) and then register the wake."
+            "No wake was registered: these threads have already settled and nothing is queued for them, so their last results are here. If you meant to wait for new work, queue it first (`pockymoe thread send NAME --task TEXT`) and then register the wake."
         } else {
-            "No wake was registered: these threads are idle. A task you sent sits unread in a delegate's inbox (`unstartedTasks`): inbox delivery never starts a turn. Send it again with `--delivery queue` (the mailed copy stays in its inbox; say so in the new message or it may be read as a second task), then register the wake."
+            "No wake was registered: these threads are idle. A task you sent sits unread in a delegate's inbox (`unstartedTasks`): inbox delivery never starts a turn. Send it again with `thread send NAME --task TEXT` (the mailed copy stays in its inbox; say so in the new message or it may be read as a second task), then register the wake."
         };
         Ok(json!({
             "registered": false,
@@ -801,7 +801,7 @@ impl Supervisor {
                         text.clone()
                     };
                     let block = format!(
-                        "\n  question {id} | {subject}:\n  {}\n  answer with: pockymoe thread send {target} --kind result --in-reply-to {id} --subject \"...\" --text \"...\"",
+                        "\n  question {id} | {subject}:\n  {}\n  answer with: pockymoe thread send {target} --in-reply-to {id} \"ANSWER\"",
                         body.replace('\n', "\n  ")
                     );
                     line.push_str(&block);
@@ -942,7 +942,7 @@ impl Supervisor {
             };
             Ok(Some((
                 format!(
-                    "{}{}{}{more}\n\nRead each in full with `pockymoe inbox read MESSAGE_ID`; acknowledge what you handled with `pockymoe inbox ack MESSAGE_ID...`. Reply with `pockymoe thread send SENDER --in-reply-to MESSAGE_ID` (for another device's mail, SENDER is its replyTo).",
+                    "{}{}{}{more}\n\nRead each in full with `pockymoe inbox read MESSAGE_ID`; acknowledge what you handled with `pockymoe inbox ack MESSAGE_ID...`. Reply with `pockymoe thread send SENDER --in-reply-to MESSAGE_ID TEXT` (for another device's mail, SENDER is its replyTo).",
                     crate::service::peer_work::WAKE_MAIL,
                     crate::service::peer_work::WAKE_MAIL_NOTE,
                     lines.join("\n")

@@ -1,0 +1,82 @@
+            vec!["fs", "ls", "Treer", "--workspace", "ws"],
+            vec!["fs", "ls", "Treer", "--workspace", "ws", "src"],
+            vec![
+                "fs",
+                "get",
+                "Treer",
+                "--workspace",
+                "ws",
+                "src/file",
+                "--out",
+                "copy",
+            ],
+
+    /// Create, inspect, and control persistent Dokploy sandboxes.
+    #[command(name = "sandbox", alias = "env", alias = "environment")]
+    #[command(after_long_help = r#"More: pockymoe guide sandboxes"#)]
+    Environment {
+        #[command(subcommand)]
+        command: environments::EnvironmentCommand,
+    },
+
+    /// Controlled command execution with persistent exit/output and completion hooks.
+    Command {
+        #[command(subcommand)]
+        command: automations::CommandCommand,
+    },
+
+    /// Pull requests using the owner’s host sign-in.
+    Pr(source_control::SourceControlArgs),
+    /// Browse, create, comment on and link issues.
+    Issue(source_control::SourceControlArgs),
+
+    /// Read workspace files on another device.
+    Fs {
+        #[command(subcommand)]
+        command: threads::FsCommand,
+    },
+
+        Commands::Environment { command } => println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &threads::Client::new(cli.connection)?
+                    .environment(command)
+                    .await?
+            )?
+        ),
+
+        Commands::Command { command } => {
+            let value = threads::Client::new(cli.connection)?
+                .command_execution(command)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            if matches!(
+                value["state"].as_str(),
+                Some("failed" | "timedOut" | "uncertain")
+            ) {
+                std::process::exit(
+                    value["exitCode"]
+                        .as_i64()
+                        .filter(|c| (1..=255).contains(c))
+                        .unwrap_or(1) as i32,
+                );
+            }
+        }
+
+        Commands::Pr(args) => {
+            let value = threads::Client::new(cli.connection)?
+                .source_control(args, false)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Commands::Issue(args) => {
+            let value = threads::Client::new(cli.connection)?
+                .source_control(args, true)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+
+        Commands::Fs { command } => {
+            let value = threads::Client::new(cli.connection)?.fs(command).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }

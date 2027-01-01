@@ -4,9 +4,16 @@ The `pockymoe` CLI can create peer threads, send prompts, inspect runtime state,
 
 ## Commands
 
+Run `pockymoe --help` for everyday commands. `pockymoe help extra` lists
+specialized tools and `pockymoe help admin` lists configuration and service
+commands. These indexes work offline. Use `-h` for common options, `--help`
+for full instructions or `pockymoe help thread create` for a specific operation.
+Older guide topics point to this help. See the [retired adapters](../crates/cli/archive/README.md)
+for removed CLI entry points.
+
 ```sh
 pockymoe skill
-pockymoe thread self
+pockymoe thread status
 pockymoe worktree current
 pockymoe worktree list
 pockymoe thread list --workspace WORKSPACE_ID
@@ -15,8 +22,9 @@ pockymoe thread delete CHILD_THREAD_ID
 pockymoe thread queue CHILD
 pockymoe thread unqueue CHILD MESSAGE_ID
 pockymoe thread stop CHILD --clear-queue --reason "wrong branch"
-pockymoe thread models --provider acp --agent grok
-pockymoe thread create --provider acp --agent grok \
+pockymoe thread capabilities --view agents
+pockymoe thread capabilities --view models --agent grok
+pockymoe thread create --agent grok \
   --model grok-4.6 --reasoning-effort xhigh --title helper
 pockymoe thread create --agent acp:claude --title helper   # claude runs natively; acp:claude uses its ACP adapter
 pockymoe thread send THREAD_ID --delivery queue --kind task --text-file task.txt --notify-on-complete
@@ -25,7 +33,7 @@ pockymoe thread ask parent --subject "Which key?" --text "May I use the staging 
 pockymoe inbox wait --in-reply-to QUESTION_ID
 pockymoe inbox wait --from-thread DEVICE/THREAD_ID --kind result --kind question --wake
 pockymoe model list
-pockymoe model ask CONNECTION "question" --model MODEL
+pockymoe model call CONNECTION "question" --model MODEL
 pockymoe transcript THREAD_ID --view summary
 pockymoe transcript THREAD_ID --view summary --before-turn TURN_ID --limit 10
 pockymoe transcript THREAD_ID
@@ -191,7 +199,7 @@ pockymoe --cli-config /path/to/supervisor.cli.json thread list
 pockymoe --cli-config /path/to/supervisor.cli.json --from THREAD_ID thread send OTHER_ID --text hello
 ```
 
-Managed ACP processes receive `POCKYMOE_URL`, `POCKYMOE_TOKEN` and `POCKYMOE_THREAD_ID`, plus a PATH whose first entry provides `pockymoe` for the running binary. Release binaries carry a platform suffix, so the Supervisor links `pockymoe` in `<database>.cli-bin/`; otherwise an older global install could shadow newer commands. The same context reaches client-owned ACP terminal commands. Creation and session loading bind identity to the Pockymoe thread. A fork that shares a parent process is loaded independently when it needs a different CLI identity. The first user prompt in a loaded session includes a brief discovery hint for `pockymoe thread self`, `pockymoe skill` and passive inboxes. Later prompts are sent without that repeated prefix. Process reloads, identity changes and explicit context compaction rearm the hint; hidden control prompts never receive it. Automatic harness compaction relies on the harness preserving the summary, while the identity and CLI commands remain available through the process environment.
+Managed ACP processes receive `POCKYMOE_URL`, `POCKYMOE_TOKEN` and `POCKYMOE_THREAD_ID`, plus a PATH whose first entry provides `pockymoe` for the running binary. Release binaries carry a platform suffix, so the Supervisor links `pockymoe` in `<database>.cli-bin/`; otherwise an older global install could shadow newer commands. The same context reaches client-owned ACP terminal commands. Creation and session loading bind identity to the Pockymoe thread. A fork that shares a parent process is loaded independently when it needs a different CLI identity. The first normal prompt in a managed session carries the introduction from `pockymoe skill`. The service records the thread, provider session and skill revision. Reconnecting to a known session reuses the record. Switching sessions, changing the instructions or observing context compaction rearms delivery. Hidden control prompts omit it. Harnesses that do not signal automatic compaction may require an explicit `pockymoe skill` read.
 
 CLI connections use a loopback HTTP URL and bypass system proxies. Managed processes receive an opaque thread-bound bearer credential; the local connection file holds a machine credential for discovery and messaging. `POST /api/cli` rejects missing/invalid credentials even in local mode and rejects trusted Relay-forwarded requests. Child deletion verifies the authenticated parent. Creation binds the parent to the credential's thread (see above). Managed peer sends bind attribution to the credential: omitting `fromThreadId` cannot bypass delivery checks and a conflicting `--from` is rejected. Machine credentials still support explicit attribution. Shared filesystem access is not a per-agent isolation boundary. The owner can still close a device or workspace to agents outside it ([agent isolation](agent-isolation.md)). Do not publish or print the connection file/token. Full thread URLs use `info.relayDeviceId` (with legacy `deviceId` compatibility) to select local handling or another device.
 
@@ -221,8 +229,6 @@ pockymoe thread show DEVICE/THREAD_UUID
 pockymoe transcript DEVICE/THREAD_UUID --limit 1
 pockymoe transcript DEVICE/THREAD_UUID --view summary
 pockymoe thread send DEVICE/THREAD_UUID --text 'Review this' --attach ./file
-pockymoe fs ls DEVICE --workspace WORKSPACE_ID [PATH]
-pockymoe fs get DEVICE --workspace WORKSPACE_ID PATH --out ./download
 pockymoe outbox
 ```
 
@@ -246,10 +252,7 @@ promptly to the remote thread, which reads it from its inbox.
 
 Up to 20 attachments are staged locally, uploaded to the target thread's incoming
 directory, and listed in both the message and the receipt's `attachments`
-(directories become zip files). `fs` provides
-workspace-scoped read-only listing/downloads and verifies downloaded hashes.
-Without `--out`, downloads go under the caller's thread `.temp` directory or the
-local workspace's `.temp/downloads/` when no caller exists.
+(directories become zip files).
 
 Only inbox/queue sends with retryable relay/offline/timeout failures enter the local
 durable outbox. Its worker scans every five seconds, retries after 5 s, 15 s, 60 s,

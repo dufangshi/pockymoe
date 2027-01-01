@@ -14,7 +14,7 @@ pockymoe worktree create --name fix-login --base HEAD --request-id fix-login-che
 pockymoe worktree list
 pockymoe worktree show WORKING_COPY_ID
 pockymoe worktree adopt --path ../existing-checkout
-pockymoe command run --worktree WORKING_COPY_ID -- git status --short
+git -C "$RETURNED_PATH" status --short
 pockymoe worktree --thread IDLE_THREAD_ID use WORKING_COPY_ID
 pockymoe worktree remove WORKING_COPY_ID
 ```
@@ -22,14 +22,13 @@ pockymoe worktree remove WORKING_COPY_ID
 `--thread` defaults to `self` and accepts local thread IDs or names. The
 authenticated thread credential determines the caller; changing `--from`
 does not grant another thread's rights. These operations use the local
-Supervisor's CLI transport. `pockymoe guide worktrees` contains the agent
+Supervisor's CLI transport. `pockymoe worktree --help` contains the agent
 workflow, and each command's `--help` lists its flags.
 
 Creation records an association and returns the working-copy ID and absolute
 path. It uses committed HEAD of the source checkout unless `--base` specifies
 another revision. It does not copy uncommitted files or change a running
-shell's cwd. Use the returned path for native tools, or pass its ID to
-`command run --worktree`; `--worktree` and `--cwd` are mutually exclusive.
+shell's cwd. Set the returned path as the working directory of subsequent tools.
 Creation request IDs allow a retry to refer to the original intent.
 
 `current` submits the CLI process's absolute cwd. `adopt` resolves a relative

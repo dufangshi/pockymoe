@@ -12,7 +12,8 @@ pub enum ModelCommand {
         /// Connection id or name; optional when only one is open to you.
         connection: Option<String>,
     },
-    /// Ask one question and print the answer text.
+    /// Call a saved upstream and print the answer text.
+    #[command(name = "call", alias = "ask")]
     Ask {
         /// Connection id or name, from `model list`.
         connection: String,

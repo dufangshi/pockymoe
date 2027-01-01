@@ -244,7 +244,7 @@ impl Supervisor {
             } else if remaining > 0 {
                 "Messages remain in the queue and run next, in order. Inspect them with `pockymoe thread queue`."
             } else if was_running {
-                "The thread is stopped with an empty queue. Send its new instructions with `pockymoe thread send --delivery direct`."
+                "The thread is stopped with an empty queue. Send its new instructions with `pockymoe thread send ID --task TEXT`."
             } else {
                 "The thread was not running; nothing was interrupted."
             },

@@ -23,6 +23,7 @@ const REMOTE_OPERATIONS: &[&str] = &[
     "show",
     "transcript",
     "send",
+    "agents",
     "backends",
     "models",
     "modes",

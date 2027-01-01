@@ -874,6 +874,10 @@ impl TurnMapper {
         self.active_thought_segment = None;
     }
 
+    pub(super) fn compacted(&self) -> bool {
+        !self.compactions.is_empty()
+    }
+
     pub fn finish(mut self, interrupted: bool) -> Vec<ThreadHistoryItemDto> {
         let status = if interrupted {
             "interrupted"

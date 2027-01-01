@@ -76,7 +76,7 @@ it('explains API vs Git credentials, shows host sign-in state and consequences, 
 
   render(<MemoryRouter><SourceControlSettings deviceId={null} /></MemoryRouter>);
 
-  expect(await screen.findByText(/pockymoe pr \/ pockymoe issue/i)).toBeVisible();
+  expect(await screen.findByText(/Git panel PRs|Git 面板中的 PR/i)).toBeVisible();
   expect(screen.getByText(/Git push and pull still use Git’s own credentials/i)).toBeVisible();
 
   // Host statuses and consequences when not signed in

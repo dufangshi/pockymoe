@@ -75,7 +75,6 @@ struct Session {
     reported_mcp: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Fast mode as last applied.
     fast: std::sync::Mutex<Option<bool>>,
-    context_delivered: AtomicBool,
     load: Mutex<LoadedSession>,
     models: Vec<ModelOptionDto>,
     subagents: Mutex<Vec<ThreadSubagentDto>>,
@@ -375,7 +374,6 @@ impl ClaudeRuntime {
                 fast: Default::default(),
                 configured_mcp,
                 reported_mcp: Default::default(),
-                context_delivered: AtomicBool::new(false),
                 load: Mutex::new(load),
                 models: parse_models(&init["models"]),
                 subagents: Mutex::new(Vec::new()),
@@ -1233,10 +1231,7 @@ impl AgentRuntime for ClaudeRuntime {
         )
         .await?;
         let mut actual_input = input.clone();
-        if !input.hidden
-            && !input.context_delivered
-            && !s.context_delivered.load(Ordering::SeqCst)
-            && !crate::interaction::launch_env().is_empty()
+        if !input.hidden && !input.context_delivered && !crate::interaction::launch_env().is_empty()
         {
             actual_input.prompt = crate::acp::prompt::with_thread_context(&input.prompt);
         }
@@ -1299,7 +1294,6 @@ impl AgentRuntime for ClaudeRuntime {
         let mut compact_failure = None;
         let outcome: Result<bool> = async {
             s.process.write(json!({"type":"user","uuid":prompt_id,"session_id":s.raw,"parent_tool_use_id":null,"message":{"role":"user","content":blocks}})).await?;
-            if !input.hidden { s.context_delivered.store(true,Ordering::SeqCst); }
             let mut stopping: Option<tokio::time::Instant> = None;
             loop {
                 let message = tokio::select! {
@@ -1486,7 +1480,9 @@ impl AgentRuntime for ClaudeRuntime {
                 None,
             );
         }
-        if include_context && !failed && !input.hidden {
+        let completed_tools = mapper.inner.completed_tool_ids();
+        let mut items = mapper.finish(interrupted || failed);
+        if include_context && !failed && !items.iter().any(|i| i.kind == "contextCompaction") {
             // Persisted by the service, so a resumed session keeps knowing.
             bus.emit(ThreadEventEnvelope {
                 event_type: pockymoe_protocol::ThreadEventType::ThreadContextDelivered,
@@ -1495,8 +1491,6 @@ impl AgentRuntime for ClaudeRuntime {
                 payload: json!({"providerSessionId": input.provider_session_id}),
             });
         }
-        let completed_tools = mapper.inner.completed_tool_ids();
-        let mut items = mapper.finish(interrupted || failed);
         if let Some(reader) = reader.as_ref() {
             reader.annotate_background_reply_phases(&mut items, !interrupted && !failed);
         }

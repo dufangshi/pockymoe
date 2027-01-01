@@ -3,79 +3,60 @@ use serde::{Deserialize, Serialize};
 pub const THREAD_INTERACTION_SKILL: &str =
     include_str!("../../../skills/thread-interaction/SKILL.md");
 
-/// Topic guides behind the short skill: `pockymoe guide TOPIC`.
-/// (name, one-line summary, text)
+/// Navigation for old CLI clients. Command help owns the instructions.
 pub const THREAD_INTERACTION_GUIDES: &[(&str, &str, &str)] = &[
-    ("pr", "Pull requests, issues and PR watch", include_str!("../../../skills/thread-interaction/guides/pr.md")),
-    (
-        "sandboxes",
-        "Persistent Dokploy sandboxes: create, start, stop, rebuild, delete; profiles, TUN, host mounts and Relay",
-        include_str!("../../../skills/thread-interaction/guides/sandboxes.md"),
-    ),
     (
         "preview",
-        "Show a local web app to the user through a private preview",
-        include_str!("../../../skills/thread-interaction/guides/preview.md"),
+        "Web previews",
+        "See pockymoe preview --help and pockymoe preview share --help.\n",
     ),
     (
         "delegate",
-        "Create, wait for, close and clean up delegates; outcomes, stalls, retries; lineage, roles, worktrees",
-        include_str!("../../../skills/thread-interaction/guides/delegate.md"),
+        "Delegate and wait",
+        "See pockymoe thread create --help and pockymoe thread wait --help.\n",
     ),
     (
         "messaging",
-        "Labels, delivery choice, batches, receipts for thread send",
-        include_str!("../../../skills/thread-interaction/guides/messaging.md"),
+        "Send work or ask",
+        "See pockymoe thread send --help and pockymoe thread ask --help.\n",
     ),
     (
         "inbox",
-        "When and how to read, wait or wake on and acknowledge mail; thread ask",
-        include_str!("../../../skills/thread-interaction/guides/inbox.md"),
+        "Read and acknowledge mail",
+        "See pockymoe inbox --help and pockymoe inbox wait --help.\n",
     ),
-    (
-        "tasks",
-        "The lineage task board and harness-native timers",
-        include_str!("../../../skills/thread-interaction/guides/tasks.md"),
-    ),
+    ("tasks", "Task board", "See pockymoe task --help.\n"),
     (
         "worktrees",
-        "Manage working copies, inspect actual cwd and select command directories",
-        include_str!("../../../skills/thread-interaction/guides/worktrees.md"),
+        "Working copies",
+        "See pockymoe worktree --help. Use its returned path as cwd.\n",
     ),
     (
         "devices",
-        "Threads, files and mail on your other devices",
-        include_str!("../../../skills/thread-interaction/guides/devices.md"),
+        "Cross-device collaboration",
+        "See pockymoe device --help and pockymoe thread create --help.\n",
     ),
-    (
-        "transcript",
-        "Reading thread history (and pockymoe_session_id), retrying sends safely",
-        include_str!("../../../skills/thread-interaction/guides/transcript.md"),
-    ),
+    ("transcript", "History", "See pockymoe transcript --help.\n"),
     (
         "connection",
-        "Credentials, connection discovery and failure handling",
-        include_str!("../../../skills/thread-interaction/guides/connection.md"),
+        "Local connection",
+        "See pockymoe help admin.\n",
     ),
     (
         "models",
-        "Call model APIs through the owner's saved connections, without their keys",
-        include_str!("../../../skills/thread-interaction/guides/models.md"),
+        "Upstream access",
+        "See pockymoe model --help and pockymoe model list --help.\n",
     ),
-    (
-        "plane",
-        "Find, read and create Plane work items through this device's Plane plugin",
-        include_str!("../../../skills/thread-interaction/guides/plane.md"),
-    ),
+    ("plane", "Work items", "See pockymoe plane --help.\n"),
     (
         "slack-triage",
-        "Turn Slack bug and feature reports into Plane work items and answer follow-ups: the triage thread, its rules file and its tasks",
-        include_str!("../../../skills/thread-interaction/guides/slack-triage.md"),
+        "Slack reports",
+        "See pockymoe plane --help and docs/plane.md.\n",
     ),
     (
         "automation",
-        "Durable hooks: schedules, completion triggers, scripts",
-        include_str!("../../../skills/thread-interaction/guides/automation.md"),
+        "Triggers",
+        "See pockymoe automation --help.\n",
     ),
 ];
 

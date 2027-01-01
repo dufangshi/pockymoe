@@ -94,9 +94,7 @@ pub enum PreviewCommand {
     public origin (CSRF, Origin allowlist), use `--origin preserve` and allow the
     returned origin.
   - `--embed` lets only the Pockymoe Web show the app in a frame, replacing the
-    app's own X-Frame-Options/frame-ancestors. Ordinary previews do not need it.
-
-More: pockymoe guide preview"#)]
+    app's own X-Frame-Options/frame-ancestors. Ordinary previews do not need it."#)]
     Create {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
@@ -190,6 +188,7 @@ impl TemplateFields {
 
 #[derive(Subcommand)]
 pub enum TemplateCommand {
+    /// Find device templates by name and description.
     List,
     Create(TemplateFields),
     #[command(about = "Replace this device's named template; supply all settings again")]
@@ -211,7 +210,7 @@ pub enum ThreadCommand {
         #[arg(long)]
         drop_queued: bool,
     },
-    /// Switch an idle thread's harness, preserving portable conversation history.
+    /// Switch an idle thread's harness using owner credentials. Preserves portable conversation history.
     Switch {
         id: String,
         /// `codex` ↔ `acp:codex` (or Claude) keeps the session; another agent hands off history.
@@ -253,7 +252,9 @@ pub enum ThreadCommand {
         #[arg(long)]
         device: Option<String>,
     },
+    /// Inspect a thread, or show your own identity when ID is omitted.
     Status {
+        #[arg(default_value = "self")]
         id: String,
         #[arg(long)]
         device: Option<String>,
@@ -265,6 +266,7 @@ pub enum ThreadCommand {
         #[arg(long)]
         stop_preview_servers: bool,
     },
+    /// Inspect the provider backends registered on this device.
     Backends {
         #[arg(long)]
         device: Option<String>,
@@ -275,11 +277,18 @@ pub enum ThreadCommand {
     )]
     Modes(Discovery),
     #[command(
-        about = "Discover models, reasoning efforts, input modalities, run modes and harness controls"
+        about = "Discover harnesses, models, reasoning levels and plugin modes",
+        after_long_help = "Use --view agents to list harness IDs. Then select one with --agent ID.\n  pockymoe thread capabilities --agent deepseek --view modes\nUse available mode IDs exactly as listed. For model sources, see pockymoe model list --help.\nOmit --view to inspect capabilities of one harness (default Codex)."
     )]
-    Capabilities(Discovery),
+    Capabilities {
+        #[command(flatten)]
+        query: Discovery,
+        /// List available agents, model choices or live run modes. Omit for full capabilities.
+        #[arg(long, value_parser = ["agents", "models", "modes"])]
+        view: Option<String>,
+    },
     #[command(
-        visible_alias = "templates",
+        alias = "templates",
         about = "List device templates or manage them locally for thread create --template"
     )]
     Template {
@@ -300,9 +309,7 @@ pub enum ThreadCommand {
   - --worktree branches from COMMITTED HEAD; commit what the delegate builds on first.
   - If sending fails after creation, reuse the returned thread ID instead of creating again.
   - --detach starts an independent thread: no parent, outside your tree and limits, and
-    you cannot stop or close it. 10 per lineage per hour; no --name.
-
-More: pockymoe guide delegate"#)]
+    you cannot stop or close it. 10 per lineage per hour; no --name."#)]
     Create {
         /// Other device; requires --workspace and creates no local lineage.
         #[arg(long)]
@@ -359,9 +366,7 @@ More: pockymoe guide delegate"#)]
   - `blocked: true` means a delegate waits on an approval or your answer (`waitingOn`).
   - `stalled: true` means a delegate's queued work keeps failing to start (`outcome.error`):
     fix the harness, `thread stop NAME --clear-queue --reason ...`, or recreate it.
-  - Settled is not success: check `outcome` and the evidence in each closing message.
-
-More: pockymoe guide delegate"#)]
+  - Settled is not success: check `outcome` and the evidence in each closing message."#)]
     Wait {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
@@ -416,12 +421,10 @@ More: pockymoe guide delegate"#)]
 A stop is followed by whatever still waits in the delegate's queue, in order.
 To replace its work: stop it with --clear-queue, then send the new instructions:
   pockymoe thread stop NAME --clear-queue --reason "building against the wrong branch"
-  pockymoe thread send NAME --now --kind task --subject "..." --text "..."
+  pockymoe thread send NAME --task "New instructions"
 --clear-queue removes only the messages you sent; the owner's and other senders'
 stay, and the receipt says how many remain. To redirect without stopping, use
-`thread send --now`.
-
-More: pockymoe guide messaging"#)]
+`thread send --now`."#)]
     Stop {
         id: String,
         /// What is wrong with what it is doing. Required from a thread.
@@ -461,9 +464,7 @@ second ask while the first is open waits in the inbox (`promptDelivery: passive`
 
 On timeout (`answered: false`) the question stays open. Wait again with
   pockymoe inbox wait --in-reply-to QUESTION_ID
-or rerun the same ask with the same --request-id; do not ask again.
-
-More: pockymoe guide messaging"#
+or rerun the same ask with the same --request-id; do not ask again."#
     )]
     Ask {
         /// Thread id or name (`parent`, `root`), or DEVICE/THREAD_UUID.
@@ -504,9 +505,7 @@ acknowledgements. Do not use --now because a result is important.
 Always pass --kind and --subject; use --in-reply-to when answering.
 Read the whole JSON receipt: `queued` is acceptance (with `note` when the thread is
 busy), `steered` means it reached the running turn, `held` needs inspection rather
-than retries. Use --request-id for a send you may retry.
-
-More: pockymoe guide messaging"#
+than retries. Use --request-id for a send you may retry."#
     )]
     Send {
         id: String,
@@ -565,33 +564,8 @@ pub enum DeviceCommand {
     Workspaces { device: String },
     /// Projects this device is attached to, from its own verified records.
     /// A thread sees only those covering its own workspace.
-    #[command(
-        after_long_help = r#"Read-only; attaching and members are managed in the Web.
-More: pockymoe guide devices"#
-    )]
+    #[command(after_long_help = r#"Read-only; attaching and members are managed in the Web."#)]
     Projects,
-}
-
-#[derive(Subcommand)]
-pub enum FsCommand {
-    /// List one directory in a remote workspace.
-    Ls {
-        device: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(default_value = ".")]
-        path: String,
-    },
-    /// Download a remote workspace file and verify its hash.
-    Get {
-        device: String,
-        #[arg(long)]
-        workspace: String,
-        path: String,
-        /// Local destination; defaults to the caller's .temp downloads directory.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -972,7 +946,11 @@ impl Client {
             }
             ThreadCommand::Models(query) => self.discovery("models", query).await,
             ThreadCommand::Modes(query) => self.discovery("modes", query).await,
-            ThreadCommand::Capabilities(query) => self.discovery("capabilities", query).await,
+            ThreadCommand::Capabilities { query, view } => {
+                let op = view.as_deref().unwrap_or("capabilities");
+                ensure!(op != "agents" || query.agent.is_none(), "--view agents lists all harnesses. Omit --agent.");
+                self.discovery(op, query).await
+            },
             ThreadCommand::Template { device, command } => {
                 let mut input = match command.unwrap_or(TemplateCommand::List) {
                     TemplateCommand::List => json!({"operation":"templates"}),
@@ -1116,35 +1094,6 @@ impl Client {
         };
         self.request(input).await
     }
-    pub async fn fs(&self, command: FsCommand) -> Result<Value> {
-        let input = match command {
-            FsCommand::Ls {
-                device,
-                workspace,
-                path,
-            } => {
-                json!({"operation":"fsList","deviceId":device,"workspaceId":workspace,"path":path})
-            }
-            FsCommand::Get {
-                device,
-                workspace,
-                path,
-                out,
-            } => {
-                let out = out
-                    .map(|p| -> Result<PathBuf> {
-                        Ok(if p.is_absolute() {
-                            p
-                        } else {
-                            std::env::current_dir()?.join(p)
-                        })
-                    })
-                    .transpose()?;
-                json!({"operation":"fsGet","deviceId":device,"workspaceId":workspace,"path":path,"out":out,"fromThreadId":self.from})
-            }
-        };
-        self.request(input).await
-    }
     pub async fn outbox(&self) -> Result<Value> {
         self.request(json!({"operation":"outbox"})).await
     }
@@ -1195,12 +1144,9 @@ pub enum InboxCommand {
     waiting on results so a producer that needs your answer can reach you.
   - To end your turn while you wait for mail, register --wake and say what you wait
     for. It fires once, on mail that arrives after you register it, from any device:
-      pockymoe thread send DEVICE/THREAD_UUID --delivery queue --kind task \
-        --subject 'Build on the Mac' --text-file task.txt --notify-on-complete
+      pockymoe thread send DEVICE/THREAD_UUID --task --notify-on-complete - < task.txt
       pockymoe inbox wait --from-thread DEVICE/THREAD_UUID --kind result --kind question --wake
-  - Wakes of both kinds share a limit of 3 pending per thread. Never poll instead.
-
-More: pockymoe guide inbox"#)]
+  - Wakes of both kinds share a limit of 3 pending per thread. Never poll instead."#)]
     Wait {
         /// Only mail from these threads (ids, names or DEVICE/THREAD_UUID). Repeatable.
         #[arg(long = "from-thread", value_name = "ID_OR_NAME")]

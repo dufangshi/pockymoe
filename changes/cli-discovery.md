@@ -1,0 +1,3 @@
+Changed: The CLI opens with seven everyday command groups. Use `pockymoe help extra` for additional tools, `pockymoe help admin` for configuration, and `pockymoe skill` for a short introduction. Use `-h` for common options or `--help` for details.
+Changed: The `pr`, `issue`, `command`, `sandbox` (including `env` and `environment`) and `fs` CLI entries have been retired. The Git panel, persistent sandboxes, automation and peer transfers remain available.
+New: Run `pockymoe thread status` without an ID for your current thread. Use `thread capabilities --view agents` to discover harnesses and `--view modes` for plugin modes.

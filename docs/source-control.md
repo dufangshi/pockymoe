@@ -40,15 +40,12 @@ links the result automatically; completed `gh pr create` and `glab mr create`
 command output also supplies links. Local agent CLI credentials can use only their
 own thread; shares and remote peers cannot access the owner's host sign-in.
 
-`pockymoe pr --help`, `pockymoe issue --help` and `pockymoe guide pr` describe the
-agent interface. Use `--item-url URL` to address an already linked item in another
-repository. `pockymoe pr work-on NUMBER` fetches the host PR ref (including
-fork heads on GitHub/GitLab/Forgejo), creates a managed worktree and opens an idle
-thread there. It does not change the caller's shell or harness directory.
+Use the Git panel to browse and link pull requests or create a managed worktree.
+The standalone CLI adapters are [archived](../crates/cli/archive/README.md).
 
 ## Watching a PR
 
-`pockymoe pr watch NUMBER` saves a watch for a root thread. Each Supervisor
+A saved watch belongs to a root thread. Each Supervisor
 starts one worker that checks for active watches at startup and every two
 minutes, skipping missed intervals after a pause. Relay requests and reconnects
 share that worker. It delivers changes through the existing thread queue.
@@ -158,8 +155,7 @@ phone the open layer keeps its title and is centred; the others show their numbe
   credentials; a conflict stops at that layer and says how many were pushed.
   Layers whose base merged are retargeted. History is rewritten and checks start
   again, which the confirmation says.
-- **Creating a stacked PR**: the thread PR form's "Stack on PR" or
-  `pockymoe pr create --head BRANCH --stack-on N` uses PR N's head branch as the
+- **Creating a stacked PR**: the thread PR form's "Stack on PR" uses PR N's head branch as the
   base. On GitHub the new PR also joins N's stack (`POST …/stacks/{n}/add`) or
   starts one with N (`POST …/stacks`); a refused join is reported, the PR stays.
 
@@ -170,9 +166,6 @@ phone the open layer keeps its title and is centred; the others show their numbe
 | GitLab | inferred (MR dependencies are a Premium feature and not used) | bottom to top, `target_branch` retarget, `sha` guard | yes | base |
 | Forgejo / Gitea | inferred | bottom to top, `base` retarget, `head_commit_id` guard | yes | base |
 
-Agents: `pockymoe pr review stack N`, `review merge-stack N --expected-heads 12:SHA,13:SHA
-[--method squash]`, `review rebase-stack N --expected-heads …`, `pr create --stack-on N`.
-
 ### Hosts
 
 | Host | Review | Line / file comments | Reply / resolve | Viewed | Rerun | Other |
@@ -180,12 +173,6 @@ Agents: `pockymoe pr review stack N`, `review merge-stack N --expected-heads 12:
 | GitHub | Comment, Approve, Request changes (one GraphQL review) | both, ranges | both | on GitHub | failed jobs of a run | revert PR, auto-merge |
 | GitLab | Comment, Approve (`sha` guard), Request changes | both (range noted in the text) | both | device | pipeline retry | auto-merge |
 | Forgejo / Gitea | Comment, Approve, Request changes (needs a summary) | lines; file comments go into the review text; ranges noted | reply as a one-comment review on the line; no resolve API | device | — | auto-merge |
-
-### Agents
-
-`pockymoe pr review show|files|comment|drafts|discard|submit|reply|resolve|viewed|reviewers|state|merge|rerun|revert|guide`
-gives agents the same review state and actions on their own thread's repository
-or a linked PR (`pockymoe guide pr`). Agent drafts are separate from the owner's.
 
 ### HTTP
 
@@ -349,7 +336,7 @@ or the failure and retains the registered worktree for inspection. Setup output 
 shown after the PR panel's Create worktree action. Repository setup commands are
 executable project configuration; review them before creating a worktree.
 
-`pockymoe pr cleanup` suggests managed worktrees merged into the default remote
+The cleanup service suggests managed worktrees merged into the default remote
 branch, or created from a PR that is now closed/merged, when no other thread is
 associated with them and no thread has their path configured. Removal still goes through the existing safe
 `pockymoe worktree remove ID` checks; suggestions never delete files.

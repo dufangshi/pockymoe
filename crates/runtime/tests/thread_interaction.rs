@@ -694,7 +694,10 @@ async fn cli_identity_is_rebound_when_a_loaded_session_changes_thread_context() 
             .map(|line| serde_json::from_str::<String>(line).unwrap())
             .collect::<Vec<_>>()
     };
-    assert!(prompts()[0].contains("pockymoe thread self"));
+    assert!(prompts()[0].contains("pockymoe thread status"));
+    assert!(!prompts()[0].contains("pockymoe guide"));
+    assert!(prompts()[0].contains("thread template list"));
+    assert!(!prompts()[0].contains("## Delivery"));
     assert!(prompts()[0].ends_with("\n\nfirst"));
     assert_eq!(prompts()[1], "second");
     assert!(
@@ -724,7 +727,7 @@ async fn cli_identity_is_rebound_when_a_loaded_session_changes_thread_context() 
     )
     .await
     .unwrap();
-    assert!(prompts()[2].contains("pockymoe thread self"));
+    assert!(prompts()[2].contains("pockymoe thread status"));
     assert!(prompts()[2].ends_with("\n\nresumed"));
     s.with_cli_context(
         "thread-b",

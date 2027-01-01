@@ -37,7 +37,6 @@ struct Session {
     active: RwLock<Option<String>>,
     operation: Mutex<()>,
     subagents: RwLock<Vec<ThreadSubagentDto>>,
-    context_delivered: std::sync::atomic::AtomicBool,
     goal_active: std::sync::atomic::AtomicBool,
     context_reader: Option<Arc<std::sync::Mutex<crate::context_inspection::CodexTraceReader>>>,
     /// This Codex can review approvals itself.
@@ -321,7 +320,6 @@ impl CodexRuntime {
                 active: RwLock::new(None),
                 operation: Mutex::new(()),
                 subagents: RwLock::new(vec![]),
-                context_delivered: std::sync::atomic::AtomicBool::new(false),
                 goal_active: std::sync::atomic::AtomicBool::new(false),
                 context_reader,
                 auto_review,
@@ -548,11 +546,9 @@ impl AgentRuntime for CodexRuntime {
         let include_context = !input.context_delivered
             && !input.hidden
             && !session.process.cli_env.is_empty()
-            && !session
-                .context_delivered
-                .load(std::sync::atomic::Ordering::SeqCst);
+            && !matches!(command, Some(commands::Command::Review(_)));
         let prompt = if include_context {
-            format!("{}\n\n{}", crate::acp::prompt::THREAD_CONTEXT, input.prompt)
+            crate::acp::prompt::with_thread_context(&input.prompt)
         } else {
             input.prompt.clone()
         };
@@ -624,11 +620,15 @@ impl AgentRuntime for CodexRuntime {
                     bus.clone(),
                 )
             });
-        // A review does not carry the prompt, so the context still needs delivering.
-        if include_context && !matches!(command, Some(commands::Command::Review(_))) {
-            session
-                .context_delivered
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        // turn/start was accepted. The shared service owns the delivery
+        // marker so reconnect and compaction see the same state.
+        if include_context {
+            bus.emit(ThreadEventEnvelope {
+                event_type: ThreadEventType::ThreadContextDelivered,
+                thread_id: input.thread_id.clone(),
+                timestamp: now_rfc3339(),
+                payload: json!({"providerSessionId": input.provider_session_id}),
+            });
         }
         *session.active.write().unwrap() = Some(turn.clone());
         session.loaded.write().unwrap().prompted = true;

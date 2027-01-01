@@ -3,7 +3,7 @@
 // Real binaries, loopback ports and a temporary HOME; nothing on the host is touched.
 // Usage: cargo build -p pockymoe && node scripts/peer-e2e-live.mjs [path/to/pockymoe]
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -73,8 +73,20 @@ async function api(token, path, body, method) {
   return text ? JSON.parse(text) : null;
 }
 async function account(username) {
-  await api(null, '/relay/auth/register', { username, email: `${username}@example.test`, password });
-  return (await api(null, '/relay/auth/login', { username, password })).token;
+  // Fresh isolated credentials and opaque vault slots, as in relay_probe.py.
+  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const random = n => randomBytes(n).toString('base64url');
+  const slot = () => ({ iv: random(12), ciphertext: random(64) });
+  const userId = randomUUID(), authKey = random(32);
+  const vault = {
+    version: 1, revision: 1, userId, accountPublicKey: spki.toString('base64url'),
+    accountKeyId: createHash('sha256').update(spki).digest('base64url'),
+    kdf: { name: 'argon2id', memoryKiB: 65536, iterations: 3, parallelism: 1, salt: random(16) },
+    slots: { password: slot(), recovery: slot() }, body: slot(),
+  };
+  await api(null, '/relay/auth/register', { username, email: `${username}@example.test`, userId, authKey, recoveryAuthKey: random(32), vault });
+  return (await api(null, '/relay/auth/login', { username, authKey })).token;
 }
 async function device(token, name) {
   const created = await api(token, '/relay/devices', { name });
@@ -206,12 +218,22 @@ try {
 
   // Read-only pull from the remote workspace.
   writeFileSync(join(beta.workspace, 'report.txt'), 'remote report\n');
-  const listing = (await rc(alpha, ['fs', 'ls', 'beta', '--workspace', workspaceB.id])).json;
-  assert(JSON.stringify(listing).includes('report.txt'), 'remote listing');
+  // Exercise the retained peer file transport, independently of the retired CLI.
+  const peerFile = async (operation, args) => {
+    const { url, token } = JSON.parse(readFileSync(alpha.cli, 'utf8'));
+    assert.equal(new URL(url).hostname, '127.0.0.1');
+    return fetch(`${url}/api/cli`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ operation, deviceId: 'beta', workspaceId: workspaceB.id, ...args }),
+    });
+  };
+  const listing = await peerFile('fsList', { path: '.' });
+  assert(listing.ok && (await listing.text()).includes('report.txt'), 'remote listing');
   const out = join(root, 'pulled.txt');
-  await rc(alpha, ['fs', 'get', 'beta', '--workspace', workspaceB.id, 'report.txt', '--out', out]);
+  assert((await peerFile('fsGet', { path: 'report.txt', out })).ok);
   assert.equal(readFileSync(out, 'utf8'), 'remote report\n');
-  const escape = await rc(alpha, ['fs', 'get', 'beta', '--workspace', workspaceB.id, '../alpha.sqlite', '--out', join(root, 'x')], { allowFailure: true });
+  const escape = await peerFile('fsGet', { path: '../alpha.sqlite', out: join(root, 'x') });
   assert(!escape.ok, 'workspace confinement');
   step('fs');
 

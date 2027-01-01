@@ -32,7 +32,7 @@ const messages = {
   publish: ['发布仓库', 'Publish repository'], repositoryName: ['仓库名', 'Repository name'], private: ['私有仓库', 'Private repository'], gitUrl: ['Git 地址', 'Git URL'],
   title: ['拉取请求', 'Pull requests'], sourceControl: ['源代码管理', 'Source control'],
   description: ['设备上的 Git 托管账号与写作偏好', 'Git host accounts and writing preferences on this device'],
-  settingsIntroApi: ['配置此设备访问 GitHub、GitLab、Forgejo 等托管平台 API 的登录凭据，用于 Git 面板中的 PR 浏览与创建、关联 PR/议题、PR 评审，以及智能体的 pockymoe pr / pockymoe issue 命令。', 'Configures this device’s API sign-in for GitHub, GitLab, and Forgejo — used for Git panel PRs, linked PRs/issues, PR review, and agent pockymoe pr / pockymoe issue commands.'],
+  settingsIntroApi: ['配置此设备访问 GitHub、GitLab、Forgejo 等托管平台 API 的登录凭据，用于 Git 面板中的 PR 浏览与创建、关联 PR/议题及 PR 评审。', 'Configures this device’s API sign-in for GitHub, GitLab, and Forgejo — used for Git panel PRs, linked PRs/issues and PR reviews.'],
   settingsIntroGit: ['Git 的 push / pull 仍使用你本机 Git 自身的凭据（SSH 密钥或 Git 凭据助手）。', 'Git push and pull still use Git’s own credentials (SSH keys or your Git credential helper).'],
   hostsHeading: ['托管平台与令牌', 'Hosts and tokens'],
   hostsDesc: ['点击上方主机可载入表单修改令牌；右上角可重新扫描本机 gh / glab 登录状态。', 'Select a host above to edit its token, or rescan to check gh / glab sign-in on this device.'],

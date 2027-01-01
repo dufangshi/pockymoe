@@ -685,7 +685,7 @@ async fn an_ask_to_a_parent_with_a_wake_is_told_once_in_the_wake_with_the_questi
     );
     assert!(
         prompt.contains(&format!(
-            "pockymoe thread send asker --kind result --in-reply-to {question}"
+            "pockymoe thread send asker --in-reply-to {question}"
         )),
         "{prompt}"
     );
@@ -989,10 +989,7 @@ async fn a_wake_on_settled_delegates_reports_now_and_names_a_mailed_task() {
         report["unstartedTasks"],
         json!([{"threadId": helper, "unreadTasksFromYou": 1}])
     );
-    assert!(report["next"]
-        .as_str()
-        .unwrap()
-        .contains("--delivery queue"));
+    assert!(report["next"].as_str().unwrap().contains("--task"));
     assert_eq!(
         wake_count(&s),
         0,

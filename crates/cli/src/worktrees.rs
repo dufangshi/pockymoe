@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
     of your shell, running harness or subsequent tool calls. Use the returned path.
   - `use` changes the thread's default checkout only while the thread is idle.
   - `current` reports this CLI process's actual directory. It can differ from the
-    thread's configured checkout or another concurrent tool's directory.
-
-More: pockymoe guide worktrees"#)]
+    thread's configured checkout or another concurrent tool's directory."#)]
 pub struct WorktreeArgs {
     /// Local Pockymoe thread; defaults to the authenticated thread.
     #[arg(long, global = true, default_value = "self")]
@@ -25,6 +23,9 @@ pub struct WorktreeArgs {
 #[derive(Subcommand)]
 pub enum WorktreeCommand {
     /// Create and associate a worktree; continue using the returned absolute path.
+    #[command(
+        after_long_help = "Example: pockymoe worktree create --name fix-login --base HEAD --request-id fix-login-1\nRetry interrupted creation with the same ID and arguments. Verify the receipt and use its absolute path as cwd. A branch name is not a working-copy ID."
+    )]
     Create {
         #[arg(long)]
         name: String,
@@ -96,6 +97,9 @@ pub enum FilesCommand {
     /// Suggest an existing folder without changing the working directory.
     AddRoot { path: PathBuf },
     /// Highlight a finished local file, not individual intermediate frames.
+    #[command(
+        after_long_help = "Publish the finished artifact, then publish revisions at the same path. Avoid credentials and build trees.\n  pockymoe files publish report.pdf --show preview\n  pockymoe files publish layout.png --show canvas\nUse --show card for supporting files. For interactive sites, see pockymoe preview --help."
+    )]
     Publish {
         path: PathBuf,
         /// Request a view in the thread dock. Plain publish leaves the choice to the reader.
