@@ -1548,7 +1548,7 @@ impl AgentRuntime for ClaudeRuntime {
             .await?;
         Ok(())
     }
-    async fn send_input(&self, id: &str, turn: &str, prompt: &str) -> Result<()> {
+    async fn send_input(&self, id: &str, turn: &str, prompt: &str) -> Result<SteerOutcome> {
         let s = self.session(id).await?;
         ensure!(
             s.active
@@ -1556,15 +1556,25 @@ impl AgentRuntime for ClaudeRuntime {
                 .await
                 .as_ref()
                 .is_some_and(|(_, active)| active == turn),
-            "Claude turn is no longer active"
+            "conflict: Claude turn is no longer active"
+        );
+        ensure!(
+            s.process.alive.load(Ordering::SeqCst),
+            "Claude is no longer running"
         );
         let uuid = uuid::Uuid::new_v4().to_string();
         s.completion.lock().unwrap().add_prompt(&uuid);
         // Like claude-agent-acp's steering: into the running turn now, or after
         // an open question or permission so its card is not withdrawn.
         let waiting = self.pending.lock().await.values().any(|p| p.session == id);
-        let priority = if waiting { "later" } else { "now" };
-        s.process.write(json!({"type":"user","uuid":uuid,"session_id":s.raw,"parent_tool_use_id":null,"priority":priority,"message":{"role":"user","content":[{"type":"text","text":prompt}]}})).await
+        let (priority, mode) = if waiting {
+            ("later", SteerMode::Deferred)
+        } else {
+            ("now", SteerMode::Injected)
+        };
+        s.process.write(json!({"type":"user","uuid":uuid,"session_id":s.raw,"parent_tool_use_id":null,"priority":priority,"message":{"role":"user","content":[{"type":"text","text":prompt}]}})).await?;
+        // The stream protocol does not answer user input.
+        Ok(SteerOutcome::written(mode))
     }
     async fn active_subagents(&self, id: &str) -> Vec<ThreadSubagentDto> {
         match self.session(id).await {

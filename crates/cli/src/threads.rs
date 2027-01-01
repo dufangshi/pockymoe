@@ -447,74 +447,10 @@ stay, and the receipt says how many remain. To redirect without stopping, use
     },
     /// Role templates available to `thread create --role`.
     Roles,
-    /// Ask a thread (usually `parent`) a question and wait for its answer: mails a
-    /// `question`, then blocks until a reply `--in-reply-to` it arrives and prints it.
-    #[command(
-        after_long_help = r#"Use it when you are blocked and guessing would waste work:
-  pockymoe thread ask parent --subject 'Which staging key?' \
-    --text 'The task names two keys; which one may I use for the smoke test?'
-The answer comes back in `reply` (marked read; `inbox ack` it once handled).
-An idle ancestor gets the question as a turn right away; a busy one at its next
-idle moment. An ancestor that registered a wake on you hears it in that wake, with
-the question quoted (`promptDelivery: wake`). Other recipients read it
-from their inbox. One unanswered prompt question per recipient at a time: a
-second ask while the first is open waits in the inbox (`promptDelivery: passive`).
-
-On timeout (`answered: false`) the question stays open. Wait again with
-  pockymoe inbox wait --in-reply-to QUESTION_ID
-or rerun the same ask with the same --request-id; do not ask again."#
-    )]
-    Ask {
-        /// Thread id or name (`parent`, `root`), or DEVICE/THREAD_UUID.
-        id: String,
-        /// One line naming what you need.
-        #[arg(long)]
-        subject: String,
-        /// The question: what you tried, the options and what you need decided.
-        #[arg(
-            long,
-            conflicts_with = "text_file",
-            required_unless_present = "text_file"
-        )]
-        text: Option<String>,
-        /// Read the question from a file (`-` for stdin).
-        #[arg(long)]
-        text_file: Option<PathBuf>,
-        /// Seconds to wait for the answer (default 600, max 1800).
-        #[arg(long, default_value_t = 600)]
-        timeout: u64,
-        /// Makes a rerun ask the same question and resume waiting for it.
-        #[arg(long)]
-        request_id: Option<String>,
-    },
-    /// Mail a thread (results, questions, status) or give it a task.
-    #[command(
-        after_long_help = r#"A task (--kind task) needs a timing when the receiver is running:
-  --now          it corrects, adds to or replaces what the thread is doing NOW.
-                 Delivered into the running turn (a new turn if the thread is idle).
-  --after-turn   it is separate work. It starts after the thread's whole current
-                 turn ends, which can be much later.
-With neither, a task to an idle thread just starts; to a running thread it is
-refused and nothing is sent, so a correction never waits behind the work it corrects.
-To a thread that is not your delegate, --now also needs --interrupt-reason.
-
-Everything else is passive mail (the default): results, progress, questions,
-acknowledgements. Do not use --now because a result is important.
-Always pass --kind and --subject; use --in-reply-to when answering.
-Read the whole JSON receipt: `queued` is acceptance (with `note` when the thread is
-busy), `steered` means it reached the running turn, `held` needs inspection rather
-than retries. Use --request-id for a send you may retry."#
-    )]
-    Send {
-        id: String,
-        #[arg(long)]
-        device: Option<String>,
-        /// Copy a local file or zip a directory to the remote thread. Repeatable, up to 20.
-        #[arg(long, value_name = "PATH")]
-        attach: Vec<PathBuf>,
-        #[command(flatten)]
-        body: Body,
-    },
+    /// Ask a thread (usually `parent`) a question and wait for its answer.
+    Ask(crate::send::AskArgs),
+    /// Inform a thread, queue it a task, or correct what it is doing now.
+    Send(crate::send::SendArgs),
 }
 #[derive(Args)]
 pub struct Transcript {
@@ -567,12 +503,12 @@ pub enum DeviceCommand {
 }
 
 #[derive(Debug, PartialEq)]
-struct ThreadTarget {
-    thread_id: String,
-    device_id: Option<String>,
+pub(crate) struct ThreadTarget {
+    pub(crate) thread_id: String,
+    pub(crate) device_id: Option<String>,
 }
 impl ThreadTarget {
-    fn apply(&self, input: &mut Value) {
+    pub(crate) fn apply(&self, input: &mut Value) {
         input["threadId"] = json!(self.thread_id);
         if let Some(device) = &self.device_id {
             input["deviceId"] = json!(device);
@@ -587,7 +523,7 @@ fn thread_url(value: &str) -> bool {
 /// `project:DEVICE/THREAD`: a thread on another person's device in a
 /// project (docs/orgs-and-projects.md, "Project messaging"). Only `thread
 /// send` takes it.
-fn project_target(value: &str) -> Result<Option<(String, String)>> {
+pub(crate) fn project_target(value: &str) -> Result<Option<(String, String)>> {
     let Some(rest) = value.strip_prefix("project:") else {
         return Ok(None);
     };
@@ -756,6 +692,19 @@ impl Client {
                 .build()?,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn for_test(url: String, from: &str) -> Self {
+        Self {
+            url,
+            token: "test-token".into(),
+            from: Some(from.into()),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        }
+    }
     pub(crate) async fn request(&self, input: Value) -> Result<Value> {
         self.request_for(input, 0).await
     }
@@ -823,7 +772,7 @@ impl Client {
             .await?;
         Ok((response.status().as_u16(), response.text().await?))
     }
-    async fn target(&self, value: &str, device: Option<&str>) -> Result<ThreadTarget> {
+    pub(crate) async fn target(&self, value: &str, device: Option<&str>) -> Result<ThreadTarget> {
         if let Some(mut target) = parse_target(value, device)? {
             // A URL or DEVICE/THREAD naming this Supervisor is a local thread.
             if target.device_id.is_some() && value.contains('/') {
@@ -906,18 +855,6 @@ impl Client {
         }
         self.request(input).await
     }
-    /// One passive inbox message to a thread on another person's device in a
-    /// project; the Supervisor refuses anything but inbox delivery.
-    async fn project_send(&self, device: &str, thread: &str, body: &Body) -> Result<Value> {
-        let text = body
-            .text()?
-            .context("send requires --text or --text-file")?;
-        self.request(json!({"operation":"send","projectDeviceId":device,"threadId":thread,"text":text,
-            "delivery":body.delivery.as_deref().unwrap_or("inbox"),"fromThreadId":self.from,
-            "notifyOnComplete":body.notify_on_complete,"clientRequestId":body.request_id,"subject":body.subject,
-            "kind":body.kind,"inReplyTo":body.in_reply_to,"interruptReason":body.interrupt_reason,"topicKey":body.topic_key}))
-            .await
-    }
     pub async fn thread(&self, command: ThreadCommand) -> Result<Value> {
         match command {
             ThreadCommand::Rewind{id,turn_id,drop_queued}=>self.request(json!({"operation":"threadRewind","threadId":self.id(&id).await?,"turnId":turn_id,"dropQueued":drop_queued,"fromThreadId":self.from})).await,
@@ -960,14 +897,7 @@ impl Client {
                 if let Some(device) = device { input["deviceId"] = json!(device); }
                 self.request(input).await
             }
-            ThreadCommand::Send { id, device, attach, body } => {
-                if let Some((device_id, thread)) = project_target(&id)? {
-                    ensure!(device.is_none(), "--device does not apply to a project:DEVICE/THREAD target");
-                    ensure!(attach.is_empty(), "project messages carry no attachments");
-                    return self.project_send(&device_id, &thread, &body).await;
-                }
-                self.send(&self.target(&id, device.as_deref()).await?, &attach, &body, "inbox").await
-            }
+            ThreadCommand::Send(args) => self.send_message(args).await,
             ThreadCommand::Wait { ids, any, timeout, wake } => {
                 let mut resolved = Vec::new();
                 for id in &ids { resolved.push(self.id(id).await?); }
@@ -1001,10 +931,7 @@ impl Client {
                 self.request(json!({"operation":"queueRemove","threadId":self.id(&id).await?,"messageIds":message_ids,"all":all,"fromThreadId":self.from})).await
             }
             ThreadCommand::Roles => self.request(json!({"operation":"roles","fromThreadId":self.from})).await,
-            ThreadCommand::Ask { id, subject, text, text_file, timeout, request_id } => {
-                let text = read_text(text, text_file, 262145)?.context("thread ask requires --text or --text-file")?;
-                self.ask(&id, &subject, text, timeout, request_id).await
-            }
+            ThreadCommand::Ask(args) => self.ask_question(args).await,
             ThreadCommand::Create { device, workspace, title, provider, agent, model, reasoning_effort, run_mode, template, name, role, worktree, worktree_branch, detach, body } => {
                 ensure!(device.is_none() || workspace.is_some(), "cross-device create requires --workspace");
                 ensure!(!body.notify_on_complete || body.text.is_some() || body.text_file.is_some(), "notification requires an initial prompt");
@@ -1171,7 +1098,7 @@ pub enum InboxCommand {
 impl Client {
     /// `thread ask`: one call on this device; for a thread on another device,
     /// the question goes through the relay and the answer is awaited here.
-    async fn ask(
+    pub(crate) async fn ask(
         &self,
         id: &str,
         subject: &str,
@@ -1429,9 +1356,9 @@ fn preview_input(command: PreviewCommand) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    const THREAD: &str = "00000000-0000-0000-0000-000000000001";
+    pub(crate) const THREAD: &str = "00000000-0000-0000-0000-000000000001";
     const RELAY_DEVICE: &str = "00000000-0000-0000-0000-000000000002";
     const HOST: &str = "00000000-0000-0000-0000-000000000003";
 
@@ -1547,7 +1474,9 @@ mod tests {
         assert!(!same_device(&json!({"deviceId":HOST}), RELAY_DEVICE));
     }
 
-    async fn mock_client(responses: Vec<Value>) -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
+    pub(crate) async fn mock_client(
+        responses: Vec<Value>,
+    ) -> (Client, tokio::task::JoinHandle<Vec<Value>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1590,73 +1519,7 @@ mod tests {
             }
             requests
         });
-        (
-            Client {
-                url,
-                token: "test-token".into(),
-                from: Some(THREAD.into()),
-                http: reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .unwrap(),
-            },
-            task,
-        )
-    }
-
-    #[tokio::test]
-    async fn a_project_target_sends_one_inbox_message_from_the_calling_thread() {
-        use clap::Parser;
-        let (client, task) = mock_client(vec![json!({"delivery":"inbox"})]).await;
-        let cli = crate::Cli::try_parse_from([
-            "pockymoe",
-            "thread",
-            "send",
-            &format!("project:Desk/{THREAD}"),
-            "--text",
-            "Is the schema final?",
-            "--kind",
-            "question",
-            "--subject",
-            "Schema",
-        ])
-        .unwrap();
-        let crate::Commands::Thread { command } = cli.command else {
-            panic!("expected thread")
-        };
-        client.thread(command).await.unwrap();
-        let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 1, "no info or resolve round trip");
-        let sent = &requests[0];
-        assert_eq!(sent["operation"], "send");
-        assert_eq!(sent["projectDeviceId"], "Desk");
-        assert_eq!(sent["threadId"], THREAD);
-        assert_eq!(sent["delivery"], "inbox");
-        assert_eq!(sent["fromThreadId"], THREAD);
-        assert_eq!(sent["kind"], "question");
-        assert!(sent.get("deviceId").is_none());
-        // Attachments and --device do not apply.
-        let (client, _task) = mock_client(vec![]).await;
-        let error = client
-            .thread(ThreadCommand::Send {
-                id: format!("project:Desk/{THREAD}"),
-                device: None,
-                attach: vec!["/tmp/x".into()],
-                body: crate::Cli::try_parse_from([
-                    "pockymoe", "thread", "send", "x", "--text", "t",
-                ])
-                .ok()
-                .and_then(|c| match c.command {
-                    crate::Commands::Thread {
-                        command: ThreadCommand::Send { body, .. },
-                    } => Some(body),
-                    _ => None,
-                })
-                .unwrap(),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("no attachments"));
+        (Client::for_test(url, THREAD), task)
     }
 
     #[tokio::test]
@@ -1811,49 +1674,6 @@ mod tests {
             .unwrap();
         assert!(task.await.unwrap()[1].get("deviceId").is_none());
         assert_eq!(value, reply);
-    }
-
-    #[tokio::test]
-    async fn a_task_without_a_timing_is_marked_so_a_busy_receiver_can_refuse_it() {
-        for (now, after_turn, delivery, untimed) in [
-            (false, false, "queue", true),
-            (true, false, "direct", false),
-            (false, true, "queue", false),
-        ] {
-            let (client, task) = mock_client(vec![json!({"delivery":"queued"})]).await;
-            let body = Body {
-                now,
-                after_turn,
-                delivery: None,
-                notify_delivery: "inbox".into(),
-                subject: None,
-                kind: Some("task".into()),
-                in_reply_to: None,
-                interrupt_reason: None,
-                topic_key: None,
-                text: Some("use the other branch".into()),
-                text_file: None,
-                notify_on_complete: false,
-                request_id: None,
-                retry_failed: false,
-            };
-            client
-                .thread(ThreadCommand::Send {
-                    id: THREAD.into(),
-                    device: None,
-                    attach: vec![],
-                    body,
-                })
-                .await
-                .unwrap();
-            let requests = task.await.unwrap();
-            let sent = requests.last().unwrap();
-            assert_eq!(sent["delivery"], delivery);
-            assert_eq!(
-                sent["timingUnspecified"].as_bool().unwrap_or(false),
-                untimed
-            );
-        }
     }
 
     #[tokio::test]

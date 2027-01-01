@@ -19,6 +19,13 @@ pub(crate) fn explain(
     thread: Option<&str>,
     error: anyhow::Error,
 ) -> anyhow::Error {
+    // Every other error keeps what was added to it (whether a message left).
+    if !matches!(
+        error.downcast_ref::<PeerError>(),
+        Some(PeerError::SourceShared { .. })
+    ) {
+        return error;
+    }
     match error.downcast::<PeerError>() {
         Ok(PeerError::SourceShared { shares, .. }) => PeerError::SourceShared {
             message: message(

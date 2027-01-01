@@ -318,10 +318,17 @@ async fn steering_and_interrupt_use_native_turn_identity() {
             .await
             .unwrap();
         if steer {
-            runtime
-                .send_input(&id, "pockymoe-turn", "continue")
+            // Only the turn the session runs: the message of an ended turn
+            // never reaches the one after it.
+            let stale = runtime
+                .send_input(&id, "earlier-turn", "continue")
                 .await
-                .unwrap();
+                .unwrap_err();
+            assert!(!stale.is::<Unconfirmed>(), "{stale}");
+            let outcome = runtime.send_input(&id, "turn", "continue").await.unwrap();
+            assert_eq!(outcome.mode, SteerMode::Injected);
+            assert!(outcome.acknowledged);
+            assert_eq!(outcome.harness_turn_id.as_deref(), Some("native-turn"));
         } else {
             runtime.interrupt(&id, "pockymoe-turn").await.unwrap();
         }

@@ -13,7 +13,7 @@ use crate::{
     actor::*,
     upstreams::thread_sources,
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
 use notifications::Notifications;
 use pockymoe_protocol::*;
@@ -35,6 +35,8 @@ struct Session {
     cwd: String,
     loaded: RwLock<LoadedSession>,
     active: RwLock<Option<String>>,
+    /// The Supervisor's ID of the turn `active` belongs to.
+    product_turn: RwLock<Option<String>>,
     operation: Mutex<()>,
     subagents: RwLock<Vec<ThreadSubagentDto>>,
     goal_active: std::sync::atomic::AtomicBool,
@@ -318,6 +320,7 @@ impl CodexRuntime {
                 cwd: cwd.into(),
                 loaded: RwLock::new(loaded),
                 active: RwLock::new(None),
+                product_turn: RwLock::new(None),
                 operation: Mutex::new(()),
                 subagents: RwLock::new(vec![]),
                 goal_active: std::sync::atomic::AtomicBool::new(false),
@@ -630,6 +633,7 @@ impl AgentRuntime for CodexRuntime {
                 payload: json!({"providerSessionId": input.provider_session_id}),
             });
         }
+        *session.product_turn.write().unwrap() = Some(input.turn_id.clone());
         *session.active.write().unwrap() = Some(turn.clone());
         session.loaded.write().unwrap().prompted = true;
         let mut mapper = TurnMapper::new(&input.turn_id);
@@ -794,6 +798,7 @@ impl AgentRuntime for CodexRuntime {
             observer.finish();
         }
         *session.active.write().unwrap() = None;
+        *session.product_turn.write().unwrap() = None;
         self.unchecked.close_session(&input.provider_session_id);
         session.grants.expire(&turn);
         session.loaded.write().unwrap().last_activity_at = chrono::Utc::now();
@@ -840,11 +845,31 @@ impl AgentRuntime for CodexRuntime {
             .await?;
         Ok(())
     }
-    async fn send_input(&self, id: &str, _turn: &str, prompt: &str) -> Result<()> {
+    async fn send_input(&self, id: &str, turn: &str, prompt: &str) -> Result<SteerOutcome> {
         let s = self.session(id)?;
-        let turn = s.active.read().unwrap().clone().context("No active turn")?;
-        s.request("turn/steer",json!({"threadId":native_raw(id),"expectedTurnId":turn,"input":[{"type":"text","text":prompt}]})).await?;
-        Ok(())
+        // The product turn must still be the one this session runs; Codex then
+        // checks its own turn (`expectedTurnId`).
+        ensure!(
+            s.product_turn.read().unwrap().as_deref() == Some(turn),
+            "conflict: The active turn finished before this prompt could be steered."
+        );
+        let native = s
+            .active
+            .read()
+            .unwrap()
+            .clone()
+            .context("conflict: Codex has no active turn")?;
+        let response = s.request("turn/steer",json!({"threadId":native_raw(id),"expectedTurnId":native,"input":[{"type":"text","text":prompt}]})).await?;
+        if let Some(joined) = response["turnId"].as_str().filter(|id| *id != native) {
+            return Err(Unconfirmed(format!(
+                "Codex reported the message in turn {joined}, not in the running turn {native}"
+            ))
+            .into());
+        }
+        Ok(SteerOutcome {
+            harness_turn_id: Some(native),
+            ..SteerOutcome::acknowledged(SteerMode::Injected)
+        })
     }
     async fn apply_session_settings(&self, id: &str, settings: SessionSettings) -> Result<()> {
         let s = self.session(id)?;

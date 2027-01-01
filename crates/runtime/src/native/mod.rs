@@ -493,7 +493,12 @@ impl AgentRuntime for ProtocolRouter {
             .discard_session_store(session_id)
             .await
     }
-    async fn send_input(&self, session_id: &str, turn_id: &str, prompt: &str) -> Result<()> {
+    async fn send_input(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        prompt: &str,
+    ) -> Result<crate::actor::SteerOutcome> {
         self.session(session_id)
             .send_input(session_id, turn_id, prompt)
             .await

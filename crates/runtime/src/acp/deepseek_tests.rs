@@ -193,10 +193,14 @@ async fn background_steer_keeps_one_owner_and_updates_agent_and_wait_marks() {
         .send_input(session, "previous", "resume")
         .await
         .is_err());
-    runtime
+    let outcome = runtime
         .send_input(session, "background", "resume")
         .await
         .unwrap();
+    assert_eq!(
+        outcome,
+        crate::actor::SteerOutcome::acknowledged(crate::actor::SteerMode::Awakened)
+    );
     let items = turn.await.unwrap();
     assert!(items.iter().any(|item| item.text == "awake"));
     assert!(items
