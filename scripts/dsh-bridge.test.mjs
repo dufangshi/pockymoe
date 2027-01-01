@@ -978,6 +978,36 @@ function contextFixture() {
   return { dsh, events, values, measurement, notify: (...args) => notify(...args) };
 }
 
+test('manual compact reads only occupancy without context inspection and tolerates missing measurements', async () => {
+  const { server, port, connection } = await supervisor();
+  const { dsh, values } = contextFixture();
+  const invoke = dsh.ctx.typertGateway.invoke;
+  dsh.ctx.typertGateway.invoke = request => request.namespace === 'commands' && request.method === 'list'
+    ? [{ name: 'compact' }] : invoke(request);
+  const reads = [];
+  try {
+    apply(dsh.ctx, { port, token: 't', contextInspection: false });
+    dsh.ready();
+    const socket = await connection, next = lines(socket);
+    await next();
+    dsh.ctx.sessionProjections.snapshot = (session, keys) => {
+      reads.push([session.id, keys]);
+      if (reads.length === 3) throw new Error('projection unavailable');
+      return { values };
+    };
+    for (const id of [1, 2, 3]) {
+      socket.write(JSON.stringify({ id, method: 'command', params: { sessionId: 'session-1', line: '/compact' } }) + '\n');
+      const reply = await next();
+      assert.deepEqual(reply.result, {
+        commandId: 'c1', result: { kind: 'success', text: '/compact' },
+        ...(id === 1 ? { contextUsage: { used: 210, size: 1000 } } : {}),
+      });
+      values.contextPressure.projectedTokens = -1;
+    }
+    assert.deepEqual(reads, Array(3).fill(['session-1', ['contextPressure']]));
+  } finally { await stop(server, dsh); }
+});
+
 test('context is opt-in, root-only, coalesced, and exports counts and provenance only', async () => {
   for (const enabled of [false, true]) {
     const { server, port, connection } = await supervisor();

@@ -59,9 +59,14 @@ async fn scripted_start_stream_fork_rollback_compact_resume_release() {
         .await
         .unwrap();
     assert!(items.iter().any(|i| i.text == "Hello"));
-    r.compact_session(&id, "thread", EventBus::new())
-        .await
-        .unwrap();
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    r.compact_session(&id, "thread", bus).await.unwrap();
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.event_type, "thread.context.updated");
+    assert_eq!(event.payload["contextUsage"]["tokensInContextWindow"], 5);
+    assert_eq!(event.payload["contextUsage"]["modelContextWindow"], 100);
+    assert!(events.try_recv().is_err());
     assert!(r.rewind_session(&id, 2).await.is_err());
     r.rewind_session(&id, 1).await.unwrap();
     let fork = r.fork_session(&id).await.unwrap();

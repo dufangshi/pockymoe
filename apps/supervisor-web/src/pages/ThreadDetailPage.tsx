@@ -212,6 +212,7 @@ import {
   normalizeGoalHistory,
   prependTurns,
   reconcileLiveItemsWithDetail,
+  appendManualCompaction,
   mergeThreadContextUsage,
   resolveThreadContextUsage,
   removePendingRequestFromDetail,
@@ -828,6 +829,12 @@ export function ThreadDetailPage() {
     useState(false);
   const [settingsBusy, setSettingsBusy] = useScopedState(routeKey, false);
   const [compactBusy, setCompactBusy] = useScopedState(routeKey, false);
+  const [compactResult, setCompactResult] = useScopedState<{ message: string; failed?: boolean } | null>(routeKey, null);
+  useEffect(() => {
+    if (!compactResult || compactResult.failed) return;
+    const timer = window.setTimeout(() => setCompactResult(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [compactResult, setCompactResult]);
   const attachmentUploads = useAttachmentUploads(id ?? null, undefined);
   const [respondingRequestId, setRespondingRequestId] = useScopedState<string | null>(routeKey, null);
   const [realtimeConnection, setRealtimeConnection] =
@@ -2912,7 +2919,11 @@ export function ThreadDetailPage() {
         const eventTurnId = event.payload.turnId;
         const liveItem = event.payload.item as ThreadDetailDto['turns'][number]['items'][number];
         if (typeof liveItem.id === 'string' && typeof liveItem.text === 'string') {
-          upsertLiveTimelineItem(eventTurnId, liveItem);
+          if (liveItem.kind === 'contextCompaction' && liveItem.id.startsWith('manual-compact:')) {
+            setDetail(current => current ? appendManualCompaction(current, liveItem) : current);
+          } else {
+            upsertLiveTimelineItem(eventTurnId, liveItem);
+          }
         }
       }
 
@@ -4093,32 +4104,32 @@ export function ThreadDetailPage() {
   );
 
   async function handleCompactThread() {
-    if (!detail) {
-      return;
-    }
-
+    if (!detail || compactBusy) return;
     setCompactBusy(true);
-    setError(null);
-
+    setCompactResult(null);
     try {
-      const updated = await compactThread(id);
-      setDetail((current) =>
-        current
-          ? {
-              ...current,
-              thread: updated,
-            }
-          : current,
-      );
-      setThreads((current) =>
-        current.map((entry) => (entry.id === updated.id ? updated : entry)),
-      );
+      const { compactionItem, ...updated } = await compactThread(id);
+      if (activeRouteRef.current !== routeKey) return;
+      // A delayed compact response must not overwrite a new turn or changes
+      // to other thread settings. A socket reading may already be newer.
+      const apply = (thread: ThreadDto): ThreadDto => {
+        const next = updated.contextUsage;
+        if (thread.id !== updated.id || !next ||
+            Date.parse(thread.contextUsage?.updatedAt ?? '') > Date.parse(next.updatedAt ?? '')) return thread;
+        return { ...thread, contextUsage: next };
+      };
+      setDetail(current => {
+        if (!current || current.thread.id !== id) return current;
+        const next = { ...current, thread: apply(current.thread) };
+        return compactionItem ? appendManualCompaction(next, compactionItem) : next;
+      });
+      setThreads(current => current.map(apply));
+      const measured = updated.contextUsage?.availability === 'available'
+        && updated.contextUsage.updatedAt !== detail.thread.contextUsage?.updatedAt;
+      setCompactResult({ message: translate(measured ? 'chat.contextCompacted' : 'chat.compactedAwaitingUsage') });
     } catch (caught) {
-      setError(
-        caught instanceof Error
-          ? caught.message
-          : translate("workbench.unableToCompactThisThreadContext"),
-      );
+      setCompactResult({ failed: true, message: caught instanceof Error
+        ? caught.message : translate("workbench.unableToCompactThisThreadContext") });
     } finally {
       setCompactBusy(false);
     }
@@ -4554,7 +4565,9 @@ export function ThreadDetailPage() {
         shellAvailable: terminalAvailable,
         disabled: Boolean(promptDisabledReason),
         sendUnavailableReason,
-        notice: promptDisabledReason ? null
+        notice: compactResult ? (compactResult.failed
+          ? <span role="alert">{translate('workbench.unableToCompactThisThreadContext')} <ErrorMark message={compactResult.message} onRetry={() => void handleCompactThread()} /></span>
+          : <span role="status">{compactResult.message}</span>) : promptDisabledReason ? null
           : autoApprovalEnded && permissionModeOf(detail.thread) === 'ask' ? translate('chat.autoApprovalUnavailable') : profileComposer.notice,
         ...(promptDisabledReason
           ? { disabledPlaceholder: promptDisabledReason }

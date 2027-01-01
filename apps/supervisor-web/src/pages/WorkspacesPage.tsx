@@ -19,6 +19,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ChevronDown,
   FileInput,
+  Folder,
   LayoutDashboard,
   Pin,
   Plus,
@@ -318,9 +319,6 @@ export function WorkspacesPage() {
             {/* Offline, the page's one offline line already says why; no second mark here. */}
             {runtimeError && !knownOffline ? <ErrorMark message={runtimeError} /> : null}
           </span>
-          <span className="hidden shrink-0 text-xs tabular-nums text-[var(--theme-fg-muted)] sm:inline">
-            {workspaces.length} {workspaces.length === 1 ? translate("files.workspace_a279fe") : translate("files.workspaces_e6f0a0")}
-          </span>
           <ChevronDown
             aria-hidden="true"
             className="h-4 w-4 shrink-0 text-[var(--theme-fg-muted)] transition-transform duration-200 group-open:rotate-180"
@@ -344,7 +342,7 @@ export function WorkspacesPage() {
       </details>
   );
   const content = (
-    <div className={desktopLayout ? "desktop-workspaces-content space-y-6" : "product-page space-y-4"} data-page="workspaces">
+    <div className={desktopLayout ? "desktop-workspaces-content space-y-3" : "product-page space-y-4"} data-page="workspaces">
       {desktopLayout ? <header className="desktop-workspaces-title"><h1>{translate('files.workspaces')}</h1><button className="product-icon-button" aria-label={translate('desktopDevices.refresh')} title={translate('desktopDevices.refresh')} disabled={loading} onClick={() => { setLoading(true); setLoadAttempt(attempt => attempt + 1); }}><RefreshCw size={16} className={loading ? 'request-spin' : undefined} aria-hidden /></button></header> : <ProductHeader title={translate("files.workspaces")} subtitle={deviceName?.deviceId === deviceId ? deviceName.name : undefined} {...(relayDeviceId ? {backHref: devicesHref(), backLabel: translate("files.backToDevices")} : {})} actions={<>
         {!relayDeviceId && <TourLauncherButton showLabel />}
         {shellNav?.openThreadMap && <button type="button" onClick={shellNav.openThreadMap} aria-label={translate('workbench.threadMap')} title={translate('workbench.threadMap')} className="product-icon-button"><LayoutDashboard data-icon="thread-map" size={19} /></button>}
@@ -392,7 +390,7 @@ export function WorkspacesPage() {
       {loading ? (
         <div className="product-list" aria-label={translate("files.loadingWorkspaces")} aria-busy="true">
           {[0, 1, 2].map((item) => (
-            <div key={item} className="product-row min-h-[5.5rem]">
+            <div key={item} className="product-row min-h-14">
               <div className="min-w-0 flex-1 space-y-2.5">
                 <div className="product-skeleton h-4 w-40 max-w-[65%]" />
                 <div className="product-skeleton h-3 w-72 max-w-[85%]" />
@@ -424,9 +422,9 @@ export function WorkspacesPage() {
       ) : null}
 
       {!loading && sortedWorkspaces.length > 0 ? (
-        <section aria-label={translate("files.workspaceRegistry")}>
+        <section className="workspace-registry" aria-label={translate("files.workspaceRegistry")}>
           {/* Pinned workspaces stay first; the rest follow the order chosen here. */}
-          {sortedWorkspaces.length > 1 ? <div className="workspace-list-head"><WorkspaceSortMenu /></div> : null}
+          {sortedWorkspaces.length > 1 ? <div className="workspace-list-head"><span>{translate('sharing.countWorkspaces', { count: sortedWorkspaces.length })}</span><WorkspaceSortMenu /></div> : null}
           <div className="product-list !overflow-visible">
             {sortedWorkspaces.map((workspace) => (
               <WorkspaceRow
@@ -530,19 +528,20 @@ function WorkspaceRow({ workspace, readOnly, favoriteBusy, onFavorite, favoriteM
     >
       {/* The name is a link stretched over the card; the path chip and the isolation
           mark sit above it, so they can show the whole path and what isolation means (§2, §8). */}
-      <div className="relative min-w-0 px-4 py-3.5 sm:px-5">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="workspace-row-content relative min-w-0">
+        <div className="workspace-row-name flex min-w-0 items-center gap-2">
+          <Folder data-icon="folder" aria-hidden="true" size={15} className="shrink-0 text-[var(--theme-fg-muted)]" />
           <Link
             to={currentThreadsHref(workspace.id)}
             className="group block min-w-0 after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:after:z-10 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--theme-accent-ring)]"
           >
-            <span className="block truncate text-sm font-semibold text-[var(--theme-fg)] sm:text-base">
+            <span className="block truncate text-sm font-semibold text-[var(--theme-fg)]">
               {workspace.label}
             </span>
           </Link>
           {workspace.agentIsolated ? <span className="relative z-20 inline-flex shrink-0"><IsolationMark kind="workspace" /></span> : null}
         </div>
-        <PathChip path={workspace.absPath} className="workspace-path-chip relative z-20 mt-1" />
+        <PathChip path={workspace.absPath} className="workspace-path-chip relative z-20" />
         <WorkspaceTimes workspace={workspace} />
       </div>
 

@@ -770,19 +770,28 @@ export function mergeTurnTokenUsage(
   return changed ? nextTurns : turns;
 }
 
+// A manual compact finishes outside a running turn. Both the HTTP response
+// and the socket deliver its item, in either order, on the preceding turn.
+export function appendManualCompaction(detail: ThreadDetailDto, item: ThreadHistoryItemDto): ThreadDetailDto {
+  const turn = detail.turns.find(entry => entry.id === item.sourceTurnId);
+  if (!turn || turn.items.some(entry => entry.id === item.id)) return detail;
+  return { ...detail, turns: detail.turns.map(entry => entry === turn
+    ? { ...entry, items: [...entry.items, item] } : entry) };
+}
+
 // A plain usage update says nothing about categories: the last analysis stays, and
 // the context panel says so when the total has moved on from it.
 export function mergeThreadContextUsage(
   current: ThreadDto['contextUsage'],
   next: NonNullable<ThreadDto['contextUsage']>,
 ): NonNullable<ThreadDto['contextUsage']> {
-  return next.details || !current?.details ? next : { ...next, details: current.details };
+  return next.availability === 'unavailable' || next.details || !current?.details ? next : { ...next, details: current.details };
 }
 
 // Older supervisors expose Codex's last request in turn usage but omit the
 // thread context DTO. Keep those devices useful during a rolling upgrade.
 export function resolveThreadContextUsage(detail: Pick<ThreadDetailDto, 'thread' | 'turns'>): ThreadDto['contextUsage'] {
-  if (detail.thread.contextUsage?.availability === 'available') return detail.thread.contextUsage;
+  if (detail.thread.contextUsage) return detail.thread.contextUsage;
   for (const turn of [...detail.turns].reverse()) {
     const usage = turn.tokenUsage;
     const size = usage?.modelContextWindow;

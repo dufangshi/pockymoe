@@ -1032,12 +1032,31 @@ impl AgentRuntime for CodexRuntime {
                 continue;
             }
             match method {
+                "thread/tokenUsage/updated"
+                    if turn
+                        .as_deref()
+                        .zip(update["turnId"].as_str())
+                        .is_none_or(|(expected, actual)| expected == actual) =>
+                {
+                    let usage = &update["tokenUsage"];
+                    crate::acp::runtime::emit_context(
+                        &bus,
+                        thread,
+                        &json!({
+                            "used": usage["last"]["totalTokens"], "size":usage["modelContextWindow"]
+                        }),
+                    );
+                }
                 "turn/started" => turn = update["turn"]["id"].as_str().map(str::to_owned),
                 "turn/completed"
                     if turn.is_none() || update["turn"]["id"].as_str() == turn.as_deref() =>
                 {
-                    if update["turn"]["status"] == "failed" {
-                        bail!("Codex compaction failed: {}", update["turn"]["error"]);
+                    if update["turn"]["status"] != "completed" {
+                        bail!(
+                            "Codex compaction {}: {}",
+                            update["turn"]["status"],
+                            update["turn"]["error"]
+                        );
                     }
                     return Ok(());
                 }

@@ -37,6 +37,13 @@ supported action is available or the thread is busy. Claude's late `/compact`
 advertisement is resolved from the current session instead of a provider-wide
 capability cache.
 
+Manual compaction adds a visible event after the preceding reply. The meter
+updates as soon as the harness reports the new occupancy. If the harness
+provides no reading, the composer indicates that it is waiting for a measurement
+and clears the pre-compaction value. With detailed inspection disabled, DSH
+reads only projected tokens and window size from its context pressure projection
+after a successful manual compact.
+
 ### Categories and groups
 
 A snapshot's used categories split the conversation by who wrote each part where

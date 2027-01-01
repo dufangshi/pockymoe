@@ -70,3 +70,18 @@ it('draws failed, interrupted and waiting threads with their own status shapes',
   expect(favicon()).toContain('fill="#edb75d"');
   hook.unmount();
 });
+
+it('uses the harness tile and changes it after a switch in the same thread', () => {
+  window.history.replaceState({}, '', '/threads/thread-c');
+  vi.spyOn(window, 'getComputedStyle').mockImplementation(node => ({
+    getPropertyValue: () => `url("data:image/svg+xml,%3Csvg viewBox='0 0 32 32'%3E${(node as HTMLElement).dataset.agent}%3C/svg%3E")`,
+  } as unknown as CSSStyleDeclaration));
+  const thread = { id: 'thread-c', title: 'Task', agentId: 'acp:codex', status: 'idle' } as ThreadDto;
+  const hook = renderHook(value => useThreadTabStatus(value), { initialProps: thread });
+  expect(favicon()).toContain('%3Ecodex%3C');
+  expect(favicon()).not.toContain('r="5.5"');
+  hook.rerender({ ...thread, agentId: 'dsh', status: 'running' });
+  expect(favicon()).toContain('%3Edeepseek%3C');
+  expect(favicon()).toContain('M16 7a9');
+  hook.unmount();
+});

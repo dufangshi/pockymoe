@@ -4161,11 +4161,13 @@ impl AgentRuntime for AcpRuntime {
             let _operation = operation
                 .try_lock()
                 .map_err(|_| anyhow!("conflict: The session is busy."))?;
-            bridge.command(&raw_session, "/compact").await?;
+            let response = bridge.command(&raw_session, "/compact").await?;
             if let Ok(Some(snapshot)) = self.inspect_context(session_id, "summary").await {
                 if let Some(state) = self.inner.inspection.read().unwrap().as_ref() {
                     crate::context_inspection::emit(state, session_id, thread_id, &bus, snapshot);
                 }
+            } else if let Some(usage) = response.get("contextUsage") {
+                emit_context(&bus, thread_id, usage);
             }
             if let Some(live) = self.inner.sessions.lock().await.get_mut(session_id) {
                 live.context_thread_id = None;
@@ -6262,11 +6264,11 @@ pub(crate) fn emit_mapped(
     mapped: MappedUpdate,
     hidden: bool,
 ) {
-    if hidden {
-        return;
-    }
     if let Some(usage) = mapped.usage {
         emit_usage(bus, thread_id, turn_id, usage, hidden);
+    }
+    if hidden {
+        return;
     }
     for signal in mapped.timing {
         let payload = match signal {
@@ -6345,16 +6347,13 @@ pub(crate) fn emit_mapped(
 }
 
 fn emit_usage(bus: &EventBus, thread_id: &str, turn_id: &str, usage: Value, hidden: bool) {
+    // A hidden /compact changes the live session but isn't a billable user turn.
+    // Other hidden prompts must not replace the thread's context.
+    if !hidden || turn_id.starts_with("compact-") {
+        emit_context(bus, thread_id, &usage);
+    }
     if hidden {
         return;
-    }
-    if let Some(context) = crate::usage::context_usage(&usage, &now_rfc3339()) {
-        bus.emit(ThreadEventEnvelope {
-            event_type: pockymoe_protocol::ThreadEventType::ThreadContextUpdated,
-            thread_id: thread_id.into(),
-            timestamp: now_rfc3339(),
-            payload: json!({"contextUsage":context}),
-        });
     }
     if crate::usage::normalize_usage(&usage).is_some() {
         bus.emit(ThreadEventEnvelope {
@@ -6362,6 +6361,17 @@ fn emit_usage(bus: &EventBus, thread_id: &str, turn_id: &str, usage: Value, hidd
             thread_id: thread_id.into(),
             timestamp: now_rfc3339(),
             payload: json!({"turnId":turn_id,"usage":usage}),
+        });
+    }
+}
+
+pub(crate) fn emit_context(bus: &EventBus, thread_id: &str, usage: &Value) {
+    if let Some(context) = crate::usage::context_usage(usage, &now_rfc3339()) {
+        bus.emit(ThreadEventEnvelope {
+            event_type: pockymoe_protocol::ThreadEventType::ThreadContextUpdated,
+            thread_id: thread_id.into(),
+            timestamp: now_rfc3339(),
+            payload: json!({"contextUsage":context}),
         });
     }
 }

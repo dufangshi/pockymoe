@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { ApiError } from '../lib/api';
 import type { ContextInspectionSnapshotDto, ThreadDetailDto } from '../../../../packages/shared/src/index';
 import {
+  appendManualCompaction,
+  resolveThreadContextUsage,
   applyTurnSettlement,
   compareThreadDetailFreshness,
   mergeMonotonicThreadDetail,
@@ -257,4 +259,21 @@ describe('latestLivePlan', () => {
     expect(latestLivePlan(shown, older, 't1')).toBe(shown);
     expect(latestLivePlan(shown, newer, 't1')).toBe(newer);
   });
+});
+
+it('keeps one manual compaction on a finished turn without reviving the old context', () => {
+  const tokens = { totalTokens: 83, inputTokens: 80, outputTokens: 3, cachedInputTokens: 0, reasoningOutputTokens: 0 };
+  const detail = makeDetail({ turns: [{ id: 't1', items: [], startedAt: base.updatedAt, error: null, status: 'completed', tokenUsage: {
+    last: tokens, total: tokens, modelContextWindow: 100,
+  } }] });
+  expect(resolveThreadContextUsage(detail)?.tokensInContextWindow).toBe(83);
+  const item = { id: 'manual-compact:1', sourceTurnId: 't1', kind: 'contextCompaction' as const, text: 'Context compacted' };
+  const once = appendManualCompaction(detail, item);
+  expect(appendManualCompaction(once, item)).toBe(once);
+  expect(once.turns[0]?.items).toEqual([item]);
+  once.thread.contextUsage = mergeThreadContextUsage({ ...base, details }, {
+    availability: 'unavailable', updatedAt: base.updatedAt, tokensInContextWindow: null, modelContextWindow: null, remainingPercent: null,
+  });
+  expect(resolveThreadContextUsage(once)?.availability).toBe('unavailable');
+  expect(resolveThreadContextUsage(once)?.details).toBeUndefined();
 });
