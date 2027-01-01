@@ -20,6 +20,9 @@ use uuid::Uuid;
 pub struct AgentOptions {
     pub name: Option<String>,
     pub role: Option<RoleTemplate>,
+    /// The device template the thread is created from; its preset prompt goes
+    /// to the harness with the first task, however that task is sent.
+    pub template: Option<super::TemplatePrompt>,
     pub run_mode: Option<String>,
     /// `Some(branch)` asks for an isolated git worktree; `Some(None)` names the
     /// branch after the agent.

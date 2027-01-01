@@ -1043,6 +1043,9 @@ pub(crate) fn map_err(e: anyhow::Error) -> ApiErr {
             refusal.code,
             refusal.message.clone(),
         )
+    } else if let Some(refusal) = e.downcast_ref::<crate::thread_templates::TemplateUnavailable>() {
+        err(StatusCode::BAD_REQUEST, "template_unavailable", message)
+            .with_details(refusal.details.clone())
     } else if let Some(reason) = message.strip_prefix("unsupported_auto_approval: ") {
         err(StatusCode::BAD_REQUEST, "unsupported_auto_approval", reason)
     } else if message.contains("database disk image is malformed")

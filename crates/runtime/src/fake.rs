@@ -201,6 +201,14 @@ fn typed_prompt(prompt: &str) -> std::borrow::Cow<'_, str> {
         let rest = format!("{}{}", &prompt[..start], &prompt[end..]);
         return typed_prompt(&rest).into_owned().into();
     }
+    // So is a template's preset prompt.
+    if let Some(start) = prompt.find("[Pockymoe template instructions: ") {
+        const END: &str = "[End of template instructions]\n\n";
+        if let Some(end) = prompt[start..].find(END) {
+            let rest = format!("{}{}", &prompt[..start], &prompt[start + end + END.len()..]);
+            return typed_prompt(&rest).into_owned().into();
+        }
+    }
     let (command, rest) = match prompt.strip_prefix("/goal ") {
         Some(rest) => ("/goal ", rest),
         None => ("", prompt),

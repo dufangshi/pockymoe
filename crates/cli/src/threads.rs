@@ -164,40 +164,236 @@ pub struct Discovery {
 }
 
 #[derive(Args)]
+pub struct TemplateName {
+    /// Template name on this device; not a thread name.
+    #[arg(value_name = "NAME", required_unless_present = "name_flag")]
+    name: Option<String>,
+    #[arg(
+        long = "name",
+        id = "name_flag",
+        value_name = "NAME",
+        hide = true,
+        conflicts_with = "name"
+    )]
+    name_flag: Option<String>,
+}
+
+impl TemplateName {
+    fn get(&self) -> Option<&String> {
+        self.name.as_ref().or(self.name_flag.as_ref())
+    }
+}
+
+#[derive(Args)]
 pub struct TemplateFields {
+    /// One line that helps people and agents pick the template; never sent to the thread.
     #[arg(long)]
-    name: String,
-    #[arg(long, default_value = "")]
-    description: String,
-    #[arg(long, default_value = "acp")]
-    provider: String,
+    description: Option<String>,
+    /// Instructions every thread from this template reads once, before its first task.
     #[arg(long)]
-    agent: String,
-    #[arg(long, default_value = "default")]
-    model: String,
+    prompt: Option<String>,
+    /// The same from a file; `-` reads standard input.
+    #[arg(long, conflicts_with = "prompt", value_name = "PATH")]
+    prompt_file: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    provider: Option<String>,
+    /// Model ID from `thread capabilities --agent ID`; `default` leaves it to the harness.
+    #[arg(long)]
+    model: Option<String>,
     #[arg(long)]
     reasoning_effort: Option<String>,
+    /// DSH run mode ID from `thread capabilities --agent deepseek`, including installed plugins'.
     #[arg(long)]
     run_mode: Option<String>,
 }
 
 impl TemplateFields {
-    fn value(&self) -> Value {
-        json!({"name":self.name, "description":self.description, "provider":self.provider,
-            "agentId":self.agent, "model":self.model, "reasoningEffort":self.reasoning_effort, "runMode":self.run_mode})
+    /// Only what was given, under the names the Supervisor stores.
+    fn changes(self) -> Result<Value> {
+        let mut changes = serde_json::Map::new();
+        for (flag, field, value) in [
+            ("description", "description", self.description),
+            (
+                "prompt",
+                "prompt",
+                read_text(self.prompt, self.prompt_file, 262_145)?,
+            ),
+            ("provider", "provider", self.provider),
+            ("model", "model", self.model),
+            ("reasoning-effort", "reasoningEffort", self.reasoning_effort),
+            ("run-mode", "runMode", self.run_mode),
+        ] {
+            let Some(value) = value else { continue };
+            // An empty substitution or file must not silently erase a setting.
+            ensure!(
+                !value.trim().is_empty(),
+                "--{flag} is empty; leave it out, or clear a saved one with `template update NAME --clear {flag}`"
+            );
+            changes.insert(field.into(), json!(value));
+        }
+        Ok(Value::Object(changes))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+pub enum TemplateClear {
+    Description,
+    Prompt,
+    Model,
+    ReasoningEffort,
+    RunMode,
+}
+
+impl TemplateClear {
+    fn field(self) -> &'static str {
+        match self {
+            Self::Description => "description",
+            Self::Prompt => "prompt",
+            Self::Model => "model",
+            Self::ReasoningEffort => "reasoningEffort",
+            Self::RunMode => "runMode",
+        }
     }
 }
 
 #[derive(Subcommand)]
 pub enum TemplateCommand {
+    /// Templates with their settings, preset prompt and revision. --device reads another device's.
     List,
-    Create(TemplateFields),
-    #[command(about = "Replace this device's named template; supply all settings again")]
-    Update(TemplateFields),
-    Delete {
+    /// Save a template on this device. `runnable: false` means it is saved, but this
+    /// device lacks something it names; `problems` says what.
+    #[command(after_long_help = r#"Example:
+  pockymoe thread template create 研究者 --agent codex --description 'Compare sources' \
+    --prompt-file instructions.md"#)]
+    Create {
+        #[command(flatten)]
+        name: TemplateName,
+        /// Harness from `thread backends`, for example codex, claude or deepseek.
         #[arg(long)]
-        name: String,
+        agent: String,
+        #[command(flatten)]
+        fields: TemplateFields,
     },
+    /// Change only the settings given here; threads already created are not affected.
+    #[command(after_long_help = r#"Examples:
+  pockymoe thread template update 研究者 --prompt-file instructions.md
+  pockymoe thread template update 研究者 --rename 资料研究 --clear reasoning-effort"#)]
+    Update {
+        #[command(flatten)]
+        name: TemplateName,
+        /// Give it another name; copies synced from it stay linked.
+        #[arg(long, value_name = "NEW_NAME")]
+        rename: Option<String>,
+        /// Another harness. Also give --model, --reasoning-effort or --run-mode if the old values do not apply.
+        #[arg(long)]
+        agent: Option<String>,
+        #[command(flatten)]
+        fields: TemplateFields,
+        /// Remove a setting, or return the model to the harness's default. Repeatable.
+        #[arg(long, value_name = "FIELD")]
+        clear: Vec<TemplateClear>,
+        /// Refuse if the template is no longer at this revision (from `template list`).
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Delete a template from this device; threads created from it are not affected.
+    Delete {
+        #[command(flatten)]
+        name: TemplateName,
+        /// Refuse if the template is no longer at this revision (from `template list`).
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Copy templates from another of your devices (--device) to this one.
+    #[command(after_long_help = r#"Rules:
+  - This is a one-time copy; later edits are not shared. Repeat it to bring a copy up to date.
+  - An unrelated template of the same name is kept; the copy is saved as NAME（DEVICE）.
+  - Edits made only here are kept. If both devices changed it, nothing is written: the
+    entry in `failed` lists the differences. Repeat with --resolve source or local.
+  - Models, plugins, connections and sign-ins are not copied. `runnable: false` with
+    `problems` marks a copy this device cannot run yet.
+
+Example:
+  pockymoe thread template sync 研究者 --device 工作站"#)]
+    Sync {
+        /// Template names on the other device.
+        #[arg(value_name = "NAME", required_unless_present = "all")]
+        names: Vec<String>,
+        /// Every template of that device.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        /// Take the other device's version, or keep this one's, where both or this one changed.
+        #[arg(long, value_parser = ["source", "local"])]
+        resolve: Option<String>,
+    },
+}
+
+impl TemplateCommand {
+    pub(crate) fn input(self, device: Option<String>) -> Result<Value> {
+        ensure!(
+            device.is_none() || matches!(self, Self::List | Self::Sync { .. }),
+            "--device reads another device's templates (list, sync); create, update and delete run on the device itself"
+        );
+        Ok(match self {
+            Self::List => {
+                let mut input = json!({"operation":"templates"});
+                if let Some(device) = device {
+                    input["deviceId"] = json!(device);
+                }
+                input
+            }
+            Self::Create {
+                name,
+                agent,
+                fields,
+            } => {
+                let mut template = fields.changes()?;
+                template["name"] = json!(name.get());
+                template["agentId"] = json!(agent);
+                json!({"operation":"templateCreate","template":template})
+            }
+            Self::Update {
+                name,
+                rename,
+                agent,
+                fields,
+                clear,
+                revision,
+            } => {
+                let mut changes = fields.changes()?;
+                for (field, value) in [("name", rename), ("agentId", agent)] {
+                    if let Some(value) = value {
+                        changes[field] = json!(value);
+                    }
+                }
+                for field in clear.into_iter().map(TemplateClear::field) {
+                    ensure!(
+                        changes.get(field).is_none_or(Value::is_null),
+                        "{field} is both set and cleared"
+                    );
+                    changes[field] = Value::Null;
+                }
+                ensure!(
+                    changes
+                        .as_object()
+                        .is_some_and(|changes| !changes.is_empty()),
+                    "nothing to change; name at least one setting"
+                );
+                json!({"operation":"templateUpdate","name":name.get(),"revision":revision,"changes":changes})
+            }
+            Self::Delete { name, revision } => {
+                json!({"operation":"templateDelete","name":name.get(),"revision":revision})
+            }
+            Self::Sync {
+                names,
+                all,
+                resolve,
+            } => {
+                let device = device.context("name the device to copy from with --device")?;
+                json!({"operation":"templateSync","sourceDeviceId":device,"names":names,"all":all,"resolve":resolve})
+            }
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -280,9 +476,10 @@ pub enum ThreadCommand {
     Capabilities(Discovery),
     #[command(
         visible_alias = "templates",
-        about = "List device templates or manage them locally for thread create --template"
+        about = "List device templates, or edit and sync them, for thread create --template"
     )]
     Template {
+        /// Another of your devices: the one to list, or to copy from with `sync`.
         #[arg(long, global = true)]
         device: Option<String>,
         #[command(subcommand)]
@@ -974,15 +1171,11 @@ impl Client {
             ThreadCommand::Modes(query) => self.discovery("modes", query).await,
             ThreadCommand::Capabilities(query) => self.discovery("capabilities", query).await,
             ThreadCommand::Template { device, command } => {
-                let mut input = match command.unwrap_or(TemplateCommand::List) {
-                    TemplateCommand::List => json!({"operation":"templates"}),
-                    TemplateCommand::Create(fields) => json!({"operation":"templateCreate","template":fields.value()}),
-                    TemplateCommand::Update(fields) => json!({"operation":"templateUpdate","name":fields.name,"template":fields.value()}),
-                    TemplateCommand::Delete { name } => json!({"operation":"templateDelete","name":name}),
-                };
-                ensure!(device.is_none() || input["operation"] == "templates", "template changes must run on the device itself");
-                if let Some(device) = device { input["deviceId"] = json!(device); }
-                self.request(input).await
+                let sync = matches!(command, Some(TemplateCommand::Sync { .. }));
+                let mut input = command.unwrap_or(TemplateCommand::List).input(device)?;
+                input["fromThreadId"] = json!(self.from);
+                // Each copied template is checked against this device's harnesses.
+                self.request_for(input, if sync { 600 } else { 0 }).await
             }
             ThreadCommand::Send { id, device, attach, body } => {
                 if let Some((device_id, thread)) = project_target(&id)? {

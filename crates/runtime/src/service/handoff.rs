@@ -295,6 +295,12 @@ impl Supervisor {
             contract.push('\n');
             contract.push_str(&role);
         }
+        if let Some(template) =
+            crate::interaction::template_prompt::for_handoff(self, id, budget / 2)?
+        {
+            contract.push('\n');
+            contract.push_str(&template);
+        }
         let omissions_reserve = eligible.iter().map(|id| id.len() + 2).sum::<usize>() + 32;
         let fixed = header.len() + contract.len() + 2 + omissions_reserve.min(budget / 4);
         ensure!(

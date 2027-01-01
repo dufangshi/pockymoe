@@ -45,14 +45,33 @@ pockymoe transcript THREAD_ID --turn TURN_ID --item ITEM_ID --raw
 ```sh
 pockymoe thread capabilities --agent deepseek
 pockymoe thread modes --agent deepseek
-pockymoe thread template create --name 研究者 --description 'Compare sources' --agent deepseek --model "$MODEL_ID" --reasoning-effort high --run-mode "$MODE_ID"
-pockymoe thread templates
+pockymoe thread template create 研究者 --description 'Compare sources' --agent deepseek --model "$MODEL_ID" --reasoning-effort high --run-mode "$MODE_ID" --prompt-file instructions.md
+pockymoe thread template update 研究者 --description 'Compare sources and cite them' --clear reasoning-effort
+pockymoe thread template sync 研究者 --device 工作站
+pockymoe thread template list
 pockymoe thread create --template 研究者 --name research-1 --kind task --subject 'Compare sources' --text-file brief.txt
 ```
 
-The CLI and **Settings → Templates** share one Supervisor database. Names are unique on that device, not restricted to ASCII and separate from the thread title and lineage name. Descriptions are one line of discovery metadata, never prompt text. `thread template update` replaces the named configuration with all supplied fields; `thread template delete --name NAME` removes it without changing existing threads. Use either a template or explicit settings / a file role (`runMode` is supported in role front matter). A template stores only the name, description, provider, agent key, model, optional effort and optional DSH mode.
+The CLI and **Settings → Templates** share one Supervisor database. A template stores a name, a one-line description, a preset prompt, the agent key, model, optional effort and optional DSH mode. Names are unique on that device (at most 80 characters, not restricted to ASCII) and separate from the thread title and lineage name. Use either a template or explicit settings / a file role (`runMode` is supported in role front matter). Changing, syncing or deleting a template never changes existing threads. Other devices can list a device's templates and create from them, not edit them.
 
-In Relay mode choose an online device you own under **Sync from another device** and copy individual templates to the current device. The browser reads and writes the two devices over their normal authenticated channels. This is a one-time copy, not a subscription. A same-name replacement needs confirmation; concurrent edits are rejected. It copies no sign-ins, models or plugins. Remote CLI creation resolves `--template` on the target, not the caller; use `thread templates --device DEVICE` to check first.
+**Editing.** `thread template update NAME` changes only the settings given. `--clear FIELD` removes `description`, `prompt`, `reasoning-effort` or `run-mode`, or returns `model` to `default`; an empty value is refused instead of read as a removal. `--rename` keeps the template's identity. Every template has a `revision` that grows with each change. `--revision N` refuses the change if the template moved on; the Web always sends the revision it loaded. A stale one is a `409` that writes nothing.
+
+**Preset prompt.** `--prompt` or `--prompt-file` (`-` reads standard input), at most 16,000 characters. The harness reads it once, ahead of the thread's first task, marked as template instructions; the conversation and `transcript` show only the task. The description is never sent.
+
+- Creating an idle thread stages the prompt and starts nothing. It goes with the first prompt that starts work, whoever sends it. Harness commands (`/compact`, `/goal …`) leave it for the next one.
+- The thread keeps the revision it was created from (`templateRevision` in the receipt), whatever happens to the template later.
+- A retry carries it again only if the first turn was rewound or failed before the harness answered. A usage limit does not repeat it.
+- A fork made before the first task keeps it pending. A switch to another harness carries delivered instructions in the handoff, shortened if they exceed half its budget.
+
+**Sync** copies templates one way, from another of your online devices to this one, when you ask: `thread template sync NAME… --device DEVICE` (or `--all`), or **Sync from another device** in the Web. It is not a subscription. It copies no sign-ins, models, plugins or connections.
+
+- A copy is recognised by its source device and template ID, so renaming either side is safe and repeating the sync updates it.
+- An unrelated template with the same name is kept: the copy becomes `研究者（工作站）`, then `研究者（工作站 2）` and so on.
+- If only the source changed, the copy is updated. If only this device changed it, the copy is kept (`keptLocal`) and the differences are reported. If both changed, nothing is written (`conflict`): the Web shows both versions side by side, the CLI lists them in `failed` and exits 1. `--resolve source` or `--resolve local` decides.
+
+**What the device lacks.** Saving and syncing keep a template this device cannot run, so it can be corrected, and say so: `runnable: false` with `problems`, each naming the `field`, its `value`, whether it is `missing` or `unavailable`, and the `available` choices. `runnable: null` means the check did not finish. Creating a thread checks again and refuses with `template_unavailable` (HTTP 400) before anything is created; harness, model, effort and DSH mode (including plugin modes) are never replaced by a default. Creation resolves `--template` on the target device, not the caller's; `thread template list --device DEVICE` shows what it has.
+
+Templates are kept under `template-record:ID` in the Supervisor's `kv` table. Rows from before revisions (`thread-template:NAME`) are copied once and left in place, so an older Supervisor still finds them after a rollback; it does not see later edits.
 
 `thread capabilities` includes the models with input modalities and reasoning levels, effective harness controls, and modes. `thread modes` returns the mode IDs, default, descriptions and availability, including broken plugin modes. Both accept `--workspace` and `--device`. Use `--run-mode ID` with `--agent deepseek` or store it in the template. Creation checks the live mode and its session projection before publishing the thread or sending the task. Unknown, broken or unconfirmed modes fail closed; no default is substituted. Configured creates use a distinct CLI operation so an older Supervisor cannot ignore the requested settings.
 

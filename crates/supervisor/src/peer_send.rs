@@ -77,6 +77,23 @@ fn directory_device(devices: &[Value], target: &str) -> Result<Device> {
     })
 }
 
+/// A device of this owner to copy from: its relay ID, and its name when `target`
+/// is not already one.
+pub(crate) async fn source_device(
+    state: &Supervisor,
+    target: &str,
+) -> Result<(String, Option<String>)> {
+    let device = resolve_device(state, target).await?;
+    ensure!(!device.local, "choose another device to sync from");
+    let name = peer_link::directory(state).await.ok().and_then(|devices| {
+        devices
+            .iter()
+            .find(|d| d["deviceId"] == device.id.as_str())
+            .and_then(|d| d["name"].as_str().map(str::to_owned))
+    });
+    Ok((device.id, name))
+}
+
 async fn resolve_device(state: &Supervisor, target: &str) -> Result<Device> {
     ensure!(!target.trim().is_empty(), "deviceId is required");
     if target.eq_ignore_ascii_case(&state.db.host_id)

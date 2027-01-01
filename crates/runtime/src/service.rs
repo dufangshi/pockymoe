@@ -39,6 +39,7 @@ mod turn_selection;
 mod update;
 mod usage_limit;
 use crate::upstreams::thread_sources;
+pub(crate) use usage_limit::is_limit as is_usage_limit_error;
 mod watches;
 mod workspace_opens;
 
@@ -2268,6 +2269,9 @@ impl Supervisor {
             if let Some(role) = &options.role {
                 crate::interaction::stage_role(&tx, &id, role)?;
             }
+            if let Some(template) = &options.template {
+                crate::interaction::template_prompt::stage(&tx, &id, template)?;
+            }
             tx.commit()?;
             Ok(())
         });
@@ -3681,9 +3685,16 @@ impl Supervisor {
         // Mail the prompt itself carries (a wake report, a question), which the
         // unread-mail notice must not list a second time.
         let mut carried: Vec<String> = Vec::new();
-        self.db.with(|conn| {
+        let sent = goal_submission
+            .as_ref()
+            .map_or(prompt.as_str(), |goal| goal.wire_prompt.as_str());
+        let template = self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let conn = &tx;
+            // Before this turn exists: it decides whether an earlier one
+            // already delivered the template's preset prompt.
+            let template =
+                crate::interaction::template_prompt::bind(conn, &thread.id, &turn_id, sent)?;
             let provenance = pending_steer_id.map(|id| thread_summary::prompt_origin(conn,id)).transpose()?.flatten();
             let prompt_sender = pending_steer_id.map(|id| thread_summary::prompt_sender(conn,id)).transpose()?.flatten();
             let turn_origin = if provenance == Some("automation") { "automation" }
@@ -3793,7 +3804,7 @@ impl Supervisor {
                 &now,
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(template)
         })?;
         self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
@@ -3832,6 +3843,10 @@ impl Supervisor {
         // A role template applies once, to whichever prompt first starts work.
         let prompt = match crate::interaction::take_role(self, &thread.id) {
             Some(role) => format!("{role}\n\n{prompt}"),
+            None => prompt,
+        };
+        let prompt = match template {
+            Some(template) => format!("{template}\n\n{prompt}"),
             None => prompt,
         };
         // Like the role, the delegate contract reaches only the harness: it is
@@ -5096,6 +5111,7 @@ impl Supervisor {
                 }
             }
             handoff::copy_switch_entries(conn, detail, &new_id, &copied_turns, selected_turn_id.as_deref())?;
+            crate::interaction::template_prompt::copy_to_fork(conn, &detail.thread.id, &new_id, &copied_turns)?;
             tx.commit()?;
             Ok(())
         });

@@ -81,8 +81,25 @@ export function ManagedObjectMenu({ name, items, ref, className = '', menuClassN
   // ⋯ hangs its menu from its end edge; a switcher from its start edge, like a select.
   const openFromTrigger = () => { const box = trigger.current!.getBoundingClientRect(); if (custom) show(box.left, box.bottom + 4, false); else show(box.right, box.bottom + 4, true); };
   useImperativeHandle(ref, () => ({ openAt: (x, y) => show(x, y, false) }));
-  useMenuKeyboard(menu, Boolean(position), close);
   const open = Boolean(position);
+  // A modal window around the trigger pulls focus back from the page root, where
+  // the menu is. Its trap listens on `document`: focus moving into the menu stops short of it.
+  // The window also takes Esc on `document` first; with the menu open, Esc is the menu's.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const root = document.documentElement;
+    const own = (event: FocusEvent) => {
+      const to = event.type === 'focusin' ? event.target : event.relatedTarget;
+      if (to instanceof Node && menu.current?.contains(to)) event.stopPropagation();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !menu.current?.contains(event.target as Node)) return;
+      event.preventDefault(); event.stopPropagation(); close(true);
+    };
+    root.addEventListener('focusin', own); root.addEventListener('focusout', own); window.addEventListener('keydown', escape, true);
+    return () => { root.removeEventListener('focusin', own); root.removeEventListener('focusout', own); window.removeEventListener('keydown', escape, true); };
+  }, [open, close]);
+  useMenuKeyboard(menu, open, close);
   // The first placement guesses the menu's size; measure it before the first paint.
   useLayoutEffect(() => {
     if (!open) return;
