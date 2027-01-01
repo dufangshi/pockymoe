@@ -116,7 +116,7 @@ fn goal_status_is_terminal(status: &str) -> bool {
 }
 
 pub(crate) struct LiveTurn {
-    turn_id: String,
+    pub(crate) turn_id: String,
     cancel: CancellationToken,
 }
 
@@ -3837,6 +3837,8 @@ impl Supervisor {
             },
         );
         drop(live_turns);
+        // A goal's text becomes its objective, and a command must come first.
+        let takes_digest = goal_submission.is_none() && !crate::interaction::is_command(&prompt);
         let prompt = if let Some(submission) = goal_submission {
             self.updated_goal_snapshot(
                 &thread.id,
@@ -3851,11 +3853,6 @@ impl Supervisor {
         } else {
             thread_summary::guarded_prompt(recipient.as_ref(), &prompt)
         };
-        // The inbox is passive by design: mail never interrupts a turn, and the
-        // receiver is expected to poll. Nothing surfaced it though, so a peer's
-        // result could sit unread while the collaboration silently stalled. Announce
-        // it at the start of a turn - the one moment the agent is about to think
-        // anyway - and say it is passive so it does not abandon work mid-task.
         // A role template applies once, to whichever prompt first starts work.
         let prompt = match crate::interaction::take_role(self, &thread.id) {
             Some(role) => format!("{role}\n\n{prompt}"),
@@ -3867,8 +3864,15 @@ impl Supervisor {
             Some(contract) => format!("{contract}\n\n{prompt}"),
             None => prompt,
         };
-        let prompt = match self.pending_mail_notice_except(&thread.id, &carried) {
-            Some(notice) => format!("{notice}\n\n{prompt}"),
+        // Mail starts no turn by itself and nobody has to poll for it: what is
+        // new is part of the next turn's prompt, the one moment the agent is
+        // about to think anyway, and says it is passive so the agent does not
+        // abandon its work for it.
+        let digest = takes_digest
+            .then(|| self.claim_mail_digest(&thread.id, &carried))
+            .flatten();
+        let prompt = match &digest {
+            Some(digest) => format!("{}\n\n{prompt}", digest.text),
             None => prompt,
         };
         let prompt = if let Some(handoff) = handoff {
@@ -3945,6 +3949,9 @@ impl Supervisor {
             .as_ref()
             .err()
             .is_some_and(|err| err.is::<crate::actor::ExecutionUncertain>());
+        if let Some(digest) = digest.filter(|_| result_failed && !uncertain && !interrupted) {
+            self.release_mail_digest(&thread.id, &digest);
+        }
         let persisted = match result {
             Ok(items) => {
                 let status = if interrupted {
@@ -6249,62 +6256,6 @@ impl Supervisor {
              work), or create a child thread instead."
         );
         Ok(())
-    }
-
-    /// A one-line notice when peer mail is waiting, or None. Returns None unless the
-    /// CLI is configured, because without credentials the agent cannot act on it and
-    /// the line would be noise. Deliberately states that the mail is passive: an agent
-    /// nudged every turn about work it is reasonably deferring might otherwise
-    /// acknowledge messages just to silence the reminder, which loses them.
-    pub fn pending_mail_notice(&self, thread: &str) -> Option<String> {
-        self.pending_mail_notice_except(thread, &[])
-    }
-
-    /// `pending_mail_notice` for a turn whose prompt already carries the mail
-    /// `except` names (a wake report, a delivered question): it is not
-    /// announced a second time beside that prompt.
-    pub fn pending_mail_notice_except(&self, thread: &str, except: &[String]) -> Option<String> {
-        if self.interaction.context.read().ok()?.is_none() {
-            return None;
-        }
-        let count = self.inbox_unread_count_except(thread, except).ok()?;
-        if count == 0 {
-            return None;
-        }
-        // Name what is waiting. A bare count cannot tell an agent whether looking now
-        // is worth interrupting itself; "1 question: missing API key" can.
-        let digest = self
-            .inbox_unread_digest_except(thread, 5, except)
-            .unwrap_or_default();
-        let listed = digest
-            .iter()
-            .map(|(kind, subject)| format!("  - {kind}: {subject}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let more = count.saturating_sub(digest.len() as i64);
-        let tail = if more > 0 {
-            format!("\n  - ...and {more} more")
-        } else {
-            String::new()
-        };
-        let waiting_question = digest.iter().any(|(kind, _)| kind == "question");
-        let urgency = if waiting_question {
-            " One is a question, so a peer is waiting on you."
-        } else {
-            ""
-        };
-        // Mail from a plugin is not from a peer.
-        let noun = if digest.iter().any(|(kind, _)| kind == "plugin") {
-            "inbox message"
-        } else {
-            "peer message"
-        };
-        Some(format!(
-            "[remoteCodex: {count} unread {noun}{}.{urgency} Passive - handle at a natural \
-             checkpoint with `pockymoe inbox`, and acknowledge only what you have actually \
-             dealt with.\n{listed}{tail}]",
-            if count == 1 { "" } else { "s" }
-        ))
     }
 
     /// Descendants of `root` that still hold a slot. Counting *unfinished* rather than

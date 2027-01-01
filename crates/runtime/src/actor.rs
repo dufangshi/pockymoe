@@ -648,6 +648,18 @@ impl SteerOutcome {
 #[error("{0}")]
 pub struct Unconfirmed(pub String);
 
+/// What became of a collaboration notice put into a running turn
+/// (`AgentRuntime::insert_notice`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoticeInsertion {
+    /// The harness has it; the model reads it at its next request.
+    Inserted,
+    /// Certainly not delivered: it may be tried again or go another way.
+    Refused(String),
+    /// Written, but not confirmed. Sending it again could repeat it.
+    Uncertain(String),
+}
+
 /// Someone else answered first, or the turn that asked is over.
 pub const REQUEST_GONE: &str =
     "conflict: This request was already answered, or the turn that asked has ended.";
@@ -847,6 +859,19 @@ pub trait AgentRuntime: Send + Sync {
         _prompt: &str,
     ) -> Result<SteerOutcome> {
         anyhow::bail!("steering is not supported by this harness");
+    }
+    /// Where a notice nobody asked for may join the running product turn now:
+    /// the value `insert_notice` takes, naming the turn for the harness. Steering
+    /// support is not enough: `Some` only for a harness version on which the
+    /// insertion was checked to cancel no tool, replace no foreground request,
+    /// wake no idle agent and leave open approvals alone
+    /// (docs/thread-interaction.md, "Notices a running parent gets").
+    async fn notice_slot(&self, _session_id: &str, _turn_id: &str) -> Option<String> {
+        None
+    }
+    /// Puts `text` into the turn `slot` names, and never into another turn.
+    async fn insert_notice(&self, _session_id: &str, _slot: &str, _text: &str) -> NoticeInsertion {
+        NoticeInsertion::Refused("this harness takes no notices during a turn".into())
     }
     /// Harness-owned goal commands that must run inside a tracked prompt turn.
     async fn stage_goal(&self, _session_id: &str, _goal: GoalState) -> Result<()> {

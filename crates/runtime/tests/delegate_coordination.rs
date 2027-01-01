@@ -45,6 +45,9 @@ const FAST: CoordinationTimers = CoordinationTimers {
     retry_max: Duration::from_millis(200),
     give_up_failures: u32::MAX,
     deferred_recheck: Duration::from_millis(50),
+    notice_gather: Duration::from_millis(100),
+    notice_spacing: Duration::from_millis(300),
+    notice_recheck: Duration::from_millis(50),
 };
 
 fn open(dir: &Path, fake: Arc<FakeRuntime>) -> Arc<Supervisor> {
@@ -317,6 +320,7 @@ async fn a_queue_that_keeps_failing_backs_off_then_parks_until_new_work() {
         retry_max: Duration::from_millis(80),
         give_up_failures: 4,
         deferred_recheck: Duration::from_millis(50),
+        ..FAST
     });
     let ws = workspace(&s);
     let lead = root(&s, &ws).await;
@@ -707,75 +711,56 @@ async fn an_ask_to_a_parent_with_a_wake_is_told_once_in_the_wake_with_the_questi
 }
 
 #[tokio::test]
-async fn an_unanswered_ask_times_out_open_and_limits_further_prompt_questions() {
+async fn an_open_ask_limits_further_prompt_questions_and_a_siblings_stays_open() {
     let (_dir, s, _) = setup();
     let ws = workspace(&s);
     let lead = root(&s, &ws).await;
     let q = named(&s, &ws, &lead, "asker").await;
     let other = named(&s, &ws, &lead, "other").await;
     s.start_interaction_worker();
-
-    let timed_out = s
-        .ask_thread(
-            &lead,
-            &q,
-            "Unanswered",
-            "Anyone?".into(),
-            None,
-            Duration::from_millis(300),
-            true,
-        )
-        .await
-        .unwrap();
-    assert_eq!(timed_out["answered"], false);
-    assert_eq!(timed_out["timedOut"], true);
-    let question = timed_out["questionId"].as_str().unwrap();
-    assert!(timed_out["next"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("inbox wait --in-reply-to {question}")));
+    let ask = |target: &str, subject: &'static str, timeout: u64| {
+        let (s, q, target) = (s.clone(), q.clone(), target.to_owned());
+        async move {
+            s.ask_thread(
+                &target,
+                &q,
+                subject,
+                "Anyone?".into(),
+                None,
+                Duration::from_millis(timeout),
+                true,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let first = tokio::spawn(ask(&lead, "First", 1500));
     until(|| settled_turns(&s, &lead) == 1).await;
-
     // While that one is open, the next goes to the inbox only.
-    let second = s
-        .ask_thread(
-            &lead,
-            &q,
-            "Second",
-            "Still there?".into(),
-            None,
-            Duration::from_millis(100),
-            true,
-        )
-        .await
-        .unwrap();
+    let second = ask(&lead, "Second", 100).await;
     assert_eq!(second["promptDelivery"], "passive", "{second}");
     assert!(second["promptDeliveryNote"]
         .as_str()
         .unwrap()
         .contains("still unanswered"));
-    // A thread that is not the asker's ancestor reads it from its inbox.
-    let sideways = s
-        .ask_thread(
-            &other,
-            &q,
-            "Sideways",
-            "Sibling question".into(),
-            None,
-            Duration::from_millis(100),
-            true,
-        )
-        .await
-        .unwrap();
+    // A thread that is not the asker's ancestor reads it from its inbox, and
+    // the question stays open there after the wait.
+    let sideways = ask(&other, "Sideways", 100).await;
     assert_eq!(sideways["promptDelivery"], "passive");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sideways["timedOut"], true);
+    let question = sideways["questionId"].as_str().unwrap();
+    assert!(sideways["next"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("inbox wait --in-reply-to {question}")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(turns(&s, &lead).len(), 1);
     assert!(turns(&s, &other).is_empty());
 
-    // `inbox wait --in-reply-to` resumes waiting for the first question.
-    let mut late = mail(&root_of(&s, &q), "inbox", "result", "Late answer");
+    let mut late = mail(&other, "inbox", "result", "Late answer");
     late.in_reply_to = Some(question.into());
-    s.send_to_thread(&q, late).unwrap();
+    let receipt = s.send_to_thread(&q, late).unwrap();
+    assert!(receipt.get("lateReply").is_none(), "{receipt}");
     let resumed = s
         .inbox_wait_matching(
             &q,
@@ -789,11 +774,9 @@ async fn an_unanswered_ask_times_out_open_and_limits_further_prompt_questions() 
         .await
         .unwrap();
     assert_eq!(resumed["messages"][0]["text"], "Late answer");
-    assert_eq!(resumed["messages"].as_array().unwrap().len(), 1);
-}
-
-fn root_of(s: &Supervisor, id: &str) -> String {
-    s.get_thread(id).unwrap().parent_thread_id.unwrap()
+    assert_eq!(first.await.unwrap()["timedOut"], true);
+    // That one is over, so the next may be delivered promptly again.
+    assert_eq!(ask(&lead, "Third", 50).await["promptDelivery"], "prompt");
 }
 
 #[tokio::test]
@@ -1573,4 +1556,23 @@ async fn lost_history_after_steering_does_not_replay_the_correction() {
     s.settle_steer(&worker, &mut again).await;
     assert_eq!(again["steering"]["outcome"], "unknown", "{again}");
     assert_eq!(prompts_to(&s, &worker) - before, 1);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_wake_does_not_become_a_second_turn() {
+    let (_dir, s, _) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let a = named(&s, &ws, &lead, "sender").await;
+    set_running(&s, &lead, 1);
+    s.register_mail_wake(&lead, &MailFilter::default(), None)
+        .unwrap();
+    s.start_interaction_worker();
+    s.send_to_thread(&lead, mail(&a, "inbox", "result", "fake:steer-unconfirmed"))
+        .unwrap();
+    until(|| prompts_to(&s, &lead) == 1).await;
+    let held = s.queued_messages(&lead, None).unwrap();
+    assert_eq!(held["messages"][0]["state"], "held", "{held}");
+    assert!(held["messages"][0]["deliveryUnknown"].is_string(), "{held}");
+    assert_eq!(wake_count(&s), 0);
 }

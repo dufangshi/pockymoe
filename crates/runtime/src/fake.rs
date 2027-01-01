@@ -17,9 +17,9 @@ use uuid::Uuid;
 
 use crate::acp::{adapter_for, NegotiatedCaps};
 use crate::actor::{
-    AgentRuntime, EventBus, GoalState, ImportSessionMeta, LoadedSession, ReleaseScope,
-    SessionLifecycle, SessionSettings, StartSessionInput, StartSessionResult, StartTurnInput,
-    SteerMode, SteerOutcome, TurnRunning, Unconfirmed,
+    AgentRuntime, EventBus, GoalState, ImportSessionMeta, LoadedSession, NoticeInsertion,
+    ReleaseScope, SessionLifecycle, SessionSettings, StartSessionInput, StartSessionResult,
+    StartTurnInput, SteerMode, SteerOutcome, TurnRunning, Unconfirmed,
 };
 use crate::auto_review;
 use crate::import_id::session_ids_match;
@@ -242,6 +242,8 @@ pub struct FakeRuntime {
     start_turn_failures: Mutex<Vec<String>>,
     /// Stand for a harness that reviews approvals itself.
     reviewing: Mutex<Reviewing>,
+    /// What becomes of a notice put into a running turn; `None`: none goes in.
+    notices: Mutex<Option<NoticeInsertion>>,
 }
 
 #[derive(Default)]
@@ -291,7 +293,14 @@ impl FakeRuntime {
             launch_profiles: Default::default(),
             start_turn_failures: Default::default(),
             reviewing: Default::default(),
+            notices: Default::default(),
         }
+    }
+
+    /// Stand for a harness that takes notices during a turn, with this outcome.
+    /// One it did not certainly refuse is in `model_prompts` of the session.
+    pub fn set_notices(&self, outcome: Option<NoticeInsertion>) {
+        *self.notices.lock().unwrap() = outcome;
     }
 
     /// Review approvals automatically with these models only.
@@ -894,7 +903,7 @@ impl AgentRuntime for FakeRuntime {
         let _active = ActiveGuard(&self.active, input.provider_session_id.clone());
         self.touch(&input.provider_session_id, true);
         record_prompt(&input.thread_id, &input.prompt);
-        if input.prompt == HOLD_PROMPT {
+        if input.prompt.ends_with(HOLD_PROMPT) {
             return self.controlled_turn(&input, &bus, cancel).await;
         }
 
@@ -1005,6 +1014,26 @@ impl AgentRuntime for FakeRuntime {
         } else {
             SteerOutcome::acknowledged(SteerMode::Injected)
         })
+    }
+
+    async fn notice_slot(&self, _session_id: &str, turn_id: &str) -> Option<String> {
+        self.notices
+            .lock()
+            .unwrap()
+            .is_some()
+            .then(|| turn_id.into())
+    }
+
+    async fn insert_notice(&self, session_id: &str, _slot: &str, text: &str) -> NoticeInsertion {
+        let outcome = self.notices.lock().unwrap().clone();
+        match outcome {
+            Some(NoticeInsertion::Refused(reason)) => NoticeInsertion::Refused(reason),
+            Some(taken) => {
+                record_prompt(session_id, text);
+                taken
+            }
+            None => NoticeInsertion::Refused("no notices".into()),
+        }
     }
 
     async fn pending_requests(&self, thread: &str) -> Vec<ThreadActionRequestDto> {

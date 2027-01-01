@@ -239,8 +239,9 @@ pub enum ThreadCommand {
     #[command(after_long_help = r#"Rules:
   - Block here when you will act on the result; your shell may return early, so keep
     waiting on the same command.
-  - With nothing else to do for a long time, use --wake and end your turn saying what you
-    wait for: exactly one turn is queued on you when they settle. Unread inbox mail has a separate 10-minute idle reminder.
+  - --wake returns immediately. Handle questions or results in the response.
+    When registered, a one-time report will reach your current turn if supported
+    or a later turn. You can end your turn while waiting.
   - `blocked: true` means a delegate waits on an approval or your answer (`waitingOn`).
   - `stalled: true` means a delegate's queued work keeps failing to start (`outcome.error`):
     fix the harness, `thread stop NAME --clear-queue --reason ...`, or recreate it.
@@ -254,8 +255,7 @@ pub enum ThreadCommand {
         /// Seconds to wait (max 1800). Keep it below your shell tool's own timeout.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
-        /// Do not block: queue one turn on yourself when they all settle, so you can
-        /// end your turn now.
+        /// Return a ready report now or register a one-time notification.
         #[arg(long, conflicts_with_all = ["any", "timeout"])]
         wake: bool,
     },
@@ -882,8 +882,8 @@ pub enum InboxCommand {
     #[command(after_long_help = r#"Rules:
   - Block here when you will act on the mail now; include --kind question while
     waiting on results so a producer that needs your answer can reach you.
-  - To end your turn while you wait for mail, register --wake and say what you wait
-    for. It fires once, on mail that arrives after you register it, from any device:
+  - With --wake, process any matching mail returned now. If registered is true,
+    you can end your turn. The one-time wake also works for remote senders:
       pockymoe thread send DEVICE/THREAD_UUID --task --notify-on-complete - < task.txt
       pockymoe inbox wait --from-thread DEVICE/THREAD_UUID --kind result --kind question --wake
   - Wakes of both kinds share a limit of 3 pending per thread. Never poll instead."#)]
@@ -897,14 +897,13 @@ pub enum InboxCommand {
         /// Only replies to this message (`thread ask` prints its questionId).
         #[arg(long, value_name = "MESSAGE_ID")]
         in_reply_to: Option<String>,
-        /// Ignore mail already waiting when the wait starts (always so with --wake).
+        /// Ignore mail that arrived before this command, including with --wake.
         #[arg(long)]
         new: bool,
         /// Seconds to wait (max 1800). Keep it below your shell tool's own timeout.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
-        /// Do not block: queue one turn on yourself when matching new mail arrives,
-        /// so you can end your turn now.
+        /// Return unseen matching mail now or register a one-time notification.
         #[arg(long, conflicts_with = "timeout")]
         wake: bool,
         /// With --wake: how long the wake waits before it is dropped with a status
@@ -1013,7 +1012,7 @@ impl Client {
                     });
                 }
                 if wake {
-                    return self.request(json!({"operation":"inboxWake","threadId":thread,"fromThreadIds":from,"kinds":kind,"inReplyTo":in_reply_to,"lifetimeSeconds":expires_in,"fromThreadId":self.from})).await;
+                    return self.request(json!({"operation":"inboxWake","onlyNew":new,"threadId":thread,"fromThreadIds":from,"kinds":kind,"inReplyTo":in_reply_to,"lifetimeSeconds":expires_in,"fromThreadId":self.from})).await;
                 }
                 let input = json!({"operation":"inboxWait","threadId":thread,"fromThreadIds":from,"kinds":kind,"inReplyTo":in_reply_to,"onlyNew":new,"timeoutSeconds":timeout});
                 return self.request_for(input, timeout).await;

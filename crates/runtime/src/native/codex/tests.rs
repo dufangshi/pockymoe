@@ -1,5 +1,5 @@
 use super::*;
-fn input() -> StartSessionInput {
+pub(super) fn input() -> StartSessionInput {
     StartSessionInput {
         cwd: ".".into(),
         agent_id: Some("codex".into()),
@@ -9,7 +9,7 @@ fn input() -> StartSessionInput {
         sandbox_mode: None,
     }
 }
-fn turn(id: &str, prompt: &str) -> StartTurnInput {
+pub(super) fn turn(id: &str, prompt: &str) -> StartTurnInput {
     StartTurnInput {
         provider_session_id: id.into(),
         prompt: prompt.into(),
@@ -27,7 +27,7 @@ fn turn(id: &str, prompt: &str) -> StartTurnInput {
         context_delivered: true,
     }
 }
-fn runtime() -> (tempfile::TempDir, Arc<CodexRuntime>) {
+pub(super) fn runtime() -> (tempfile::TempDir, Arc<CodexRuntime>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.py");
     std::fs::write(&path, include_str!("test_server.py")).unwrap();

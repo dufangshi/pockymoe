@@ -29,6 +29,14 @@ pub struct CoordinationTimers {
     /// How often the worker re-reads a deferred queue's record: the longest a
     /// newly queued message waits before a parked or backing-off queue is tried.
     pub deferred_recheck: Duration,
+    /// How long a question waits for others before a running parent gets one
+    /// notice with all of them.
+    pub notice_gather: Duration,
+    /// Least time between two such notices to one thread.
+    pub notice_spacing: Duration,
+    /// When a question that could not go into the running turn is tried again
+    /// if nothing announces that it can.
+    pub notice_recheck: Duration,
 }
 
 impl CoordinationTimers {
@@ -41,6 +49,9 @@ impl CoordinationTimers {
         retry_max: Duration::from_secs(15 * 60),
         give_up_failures: 12,
         deferred_recheck: Duration::from_secs(5),
+        notice_gather: Duration::from_secs(2),
+        notice_spacing: Duration::from_secs(30),
+        notice_recheck: Duration::from_secs(15),
     };
 
     /// The pause after the `failures`-th failure of a period.

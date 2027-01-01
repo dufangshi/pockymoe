@@ -504,8 +504,13 @@ async fn run_as(
         "wait" => {
             let threads = strings(&input["threadIds"]);
             threads.iter().try_for_each(|thread| reach(thread))?;
+            // With an identity it also returns what these threads asked and
+            // mailed the caller, marked as shown.
+            let me = caller
+                .as_deref()
+                .or(from.filter(|from| !peer && state.get_thread(from).is_ok()));
             state
-                .wait_threads(&threads, input["any"] == true, wait)
+                .wait_threads_for(me, &threads, input["any"] == true, wait)
                 .await
         }
         "wake" => {
@@ -578,13 +583,14 @@ async fn run_as(
                 me == id && from.is_none_or(|from| from == me),
                 "forbidden: a mail wake watches only your own inbox"
             );
-            state.register_mail_wake(
-                me,
-                &filter,
-                input["lifetimeSeconds"]
-                    .as_u64()
-                    .map(std::time::Duration::from_secs),
-            )
+            let lifetime = input["lifetimeSeconds"]
+                .as_u64()
+                .map(std::time::Duration::from_secs);
+            if input["onlyNew"] == true {
+                state.register_mail_wake(me, &filter, lifetime)
+            } else {
+                state.mail_wake_or_report(me, &filter, lifetime)
+            }
         }
         "ask" => {
             drive(id)?;

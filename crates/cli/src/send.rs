@@ -112,11 +112,12 @@ pub struct SendArgs {
 
 The answer comes back in `reply`, marked read; `inbox ack` it once handled. The
 recipient answers with `thread send YOU --in-reply-to QUESTION_ID TEXT`. An
-ancestor is told promptly when that is possible (`promptDelivery`); any other
-thread reads the question in its inbox.
+available parent receives a notice in its turn where supported. Other harnesses
+receive it through a wait or a later turn. Ordinary mail stays passive.
 
-`answered: false` means no answer came in time; follow `next`. Repeat a question
-only with its --request-id, which resumes waiting for the same one."#
+Check `answered` and `next`. When your parent times out, continue within your
+existing authority. A late reply is additional information. It never grants
+permission by default. Reuse --request-id to consult the same question."#
 )]
 pub struct AskArgs {
     /// Thread ID or name (`parent`, `root`), or DEVICE/THREAD_UUID.

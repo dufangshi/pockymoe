@@ -360,9 +360,10 @@ mod tests {
             "project mail queued a reminder turn"
         );
         // The unread notice names kinds, never another account's subject.
-        let digest = state.inbox_unread_digest(&target, 5).unwrap();
-        assert_eq!(digest.len(), 1);
-        assert!(!digest[0].1.contains("rm -rf"), "{digest:?}");
+        state.configure_cli("http://127.0.0.1:1".into());
+        let digest = state.pending_mail_notice(&target).unwrap();
+        assert!(digest.contains("1 unread"), "{digest}");
+        assert!(!digest.contains("rm -rf"), "{digest}");
         // Same-owner mail still gets its reminder, which does not quote the project mail.
         state
             .send_to_thread_from_peer(
