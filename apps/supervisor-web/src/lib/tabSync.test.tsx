@@ -27,11 +27,12 @@ beforeEach(() => {
   observeSessionActor(`relay:${user}`);
   vi.mocked(request).mockImplementation(async (path, init) => {
     if (path === 'relay/account/workbench') return init?.method === 'DELETE' ? { threads: [], notifications: [] } : { threads: recents, notifications: [] };
-    if (path === 'relay/account/workbench/tabs') {
+    if (String(path).split('?')[0] === 'relay/account/workbench/tabs') {
       if (init?.method === 'PUT') {
         const body = JSON.parse(String(init.body)); writes.push(body);
         doc = { ...doc, revision: doc.revision + 1, items: body.items, deleted: [...doc.deleted, ...body.deleted] };
       }
+      if (path === `relay/account/workbench/tabs?knownRevision=${doc.revision}`) return { userId: doc.userId, revision: doc.revision, unchanged: true };
       return structuredClone(doc);
     }
     if (String(path).includes(id(9))) throw new ApiError(404, { code: 'not_found', message: 'thread not found' });

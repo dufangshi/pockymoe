@@ -10,16 +10,17 @@ import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
 import { devicePageHref, devicesHref } from '../lib/devicesRoute';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { usePageSearch } from '../components/usePageSearch';
-import { mapDevice } from '../components/ThreadMapHost';
+import { createIndexMapper, indexListState, rowsByDevice } from '../components/ThreadMapHost';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import { useWorkbenchNavigation } from '../pages/useWorkbenchNavigation';
 import { workbenchUrls } from '../lib/workbenchUrls';
 import { appPathname, appUrl } from '../lib/webBase';
 import { relayFetchInit, relayUrl } from '../lib/relayOrigin';
-import { relayDeviceIdFromPath, threadHref, threadIdFromPath } from '../lib/relayRoutes';
+import { relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
-import { useDesktopSelector, useDesktopStore, failed, unread } from './data';
+import { useDesktopSelector, useDesktopStore } from './data';
+import type { DesktopIndex } from './data/types';
 import { useDesktopSurface, useDesktopWorkbench } from './context';
 import { QuickLook } from './QuickLook';
 import { deviceActions } from '../components/managed/deviceActions';
@@ -27,6 +28,8 @@ import { useCreateWindows } from '../components/create/CreateWindows';
 import { useDeviceActionHost } from '../components/managed/useDeviceActionHost';
 import DevicesPage from './devices';
 import { deviceCounts } from './devices/model';
+
+const NO_DEVICES: ThreadMapDevice[] = [];
 
 export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { visible: boolean; mapVisible: boolean; revealKey: string | null; onOpen(key: string, newWindow?: boolean): void }) {
   const { locale } = useI18n();
@@ -48,29 +51,11 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
   // A device's menu on the map opens the same windows as its card, over the map (issue #114).
   const management = useDeviceActionHost({ onRemoved: id => store.forgetDevice(id), onClosed: () => { void store.refresh(); } });
   const { manage, renameSupported: relayRenames, addToProject } = management;
-  const previous = useRef(new Map<string, ThreadMapDevice>());
-  const devices = useMemo(() => index.devices.map(device => {
-    const workspaces = index.workspaces.filter(workspace => workspace.deviceId === device.id), threads = index.threads.filter(thread => thread.deviceId === device.id);
-    const activity = index.activity[device.id] ?? null;
-    const cached = previous.current.get(device.id);
-    const candidate = mapDevice(device.id, device.name, workspaces, threads, activity);
-    const decorate = (tile: typeof candidate.workspaces[number]['threads'][number]) => {
-      const source = index.threads.find(thread => thread.key === tile.key);
-      if (source) {
-        tile.unread = !failed(source) && source.status !== 'interrupted' && unread(source);
-        if (source.requests[0]) tile.needsInput = { kind: source.requests[0].kind, summary: source.requests[0].summary, requestId: source.requests[0].id };
-      }
-      tile.children?.forEach(decorate);
-    };
-    candidate.workspaces.forEach(workspace => workspace.threads.forEach(decorate));
-    candidate.state = device.connected ? device.cachedAt ? 'ready' : 'loading' : 'offline';
-    if (device.cachedAt) candidate.cachedAt = device.cachedAt;
-    // The shared map owns tile layout; unchanged device subtrees retain identity.
-    if (cached && JSON.stringify(cached) === JSON.stringify(candidate)) return cached;
-    previous.current.set(device.id, candidate); return candidate;
-  // translate in mapDevice reads the shared locale store.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [index.activity, index.devices, index.threads, index.workspaces, locale]);
+  const [mapIndex] = useState(() => createIndexMapper(true));
+  // Behind another page the map keeps what it last showed; it catches up in the render that shows it.
+  const shownIndex = useRef<DesktopIndex | null>(null);
+  if (mapVisible) shownIndex.current = index;
+  const devices = shownIndex.current ? mapIndex(shownIndex.current, locale) : NO_DEVICES;
   const deviceIds = index.devices.map(device => device.id).sort().join(',');
   useEffect(() => {
     if (!visible) { setQuickLook(null); return; }
@@ -83,8 +68,10 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
   useLayoutEffect(() => {
     if (mapVisible && devices.some(device => device.workspaces.length) && !performance.getEntriesByName('pockymoe-desktop-map-paint').length) performance.measure('pockymoe-desktop-map-paint', 'pockymoe-desktop-shell-mount');
   }, [devices, mapVisible]);
+  const deviceThreads = useMemo(() => rowsByDevice(index.threads), [index.threads]);
+  const counted = useMemo(() => new Map(index.devices.map(({ id }) => [id, deviceCounts({ threads: deviceThreads.get(id) ?? [], workspaces: [] }, id)])), [index.devices, deviceThreads]);
   const extras = useMemo(() => Object.fromEntries(index.devices.map(device => {
-    const { metrics, ...extra } = index.extras[device.id] ?? {}; const counts = deviceCounts(index, device.id);
+    const { metrics, ...extra } = index.extras[device.id] ?? {}; const counts = counted.get(device.id)!;
     const compactMetrics = metrics ? [`CPU ${metrics.cpu.usagePercent?.toFixed(0) ?? '—'}%`, `${translate('desktopShell.memory')} ${metrics.memory.usagePercent?.toFixed(0) ?? '—'}%`, ...(metrics.gpus.length ? [`GPU ${metrics.gpus[0]?.usagePercent?.toFixed(0) ?? '—'}%`] : [])].join(' · ') : undefined;
     const value: MapDeviceExtras = { ...extra, ...(compactMetrics ? { metrics: compactMetrics } : {}), runningCount: counts.running, waitingCount: counts.attention,
       menuItems: deviceActions(device, { navigate, newThread: () => openNewThread({ deviceId: device.id }), manage: action => manage(device, action), renameSupported: relayRenames && renameSupported.has(device.id), reveal: () => revealDevice(device.id), addToProject: addToProject && (() => addToProject(device)) }),
@@ -92,7 +79,7 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
     return [device.id, value];
   // translate reads the shared locale store; menu labels must refresh with it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  })), [index, navigate, manage, relayRenames, renameSupported, revealDevice, locale, addToProject]);
+  })), [index.devices, index.extras, counted, navigate, manage, relayRenames, renameSupported, revealDevice, locale, addToProject]);
   const navigateThread = useCallback((href: string) => {
     const path = appPathname(href);
     const targetKey = threadKeyFromHref(path);
@@ -112,7 +99,7 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
       ...search, onNewThread: newThread, onOpenSettings: shell?.openSettings,
       renderThreadMenu: (thread, context, row) => <RecentThreadMenu thread={thread} context={context} row={row} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} />,
     })} settings={relayModeActive() ? <RelayUserMenu rail /> : <button aria-label={translate('desktopShell.settings')} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>} newThread={<button aria-label={translate('workbench.newThread')} onClick={newThread}><Plus data-icon="new-thread" /></button>} actions={null} threadMenu={null} connection={<span className="desktop-online-count">{translate('desktopShell.onlineCount', { count: formatNumber(index.devices.filter(device => device.connected).length) })}</span>} explorer={null} revealExplorer={0}>
-      <div className="desktop-map-persistent" hidden={!mapVisible} inert={!mapVisible}><ThreadMap devices={devices} presentation="page" stableLayout openingKey={navigation.openingKey} scope={scope} onScopeChange={setScope} filterText={filter} onFilterChange={setFilter} deviceExtras={extras} revealKey={revealKey} pulseKeys={index.pulseKeys} onQuickLook={setQuickLook} onOpen={thread => onOpen(thread.key)} onNavigate={href => navigateThread(appPathname(href))} onRetry={id => { void store.probeDevice(id).then(online => { if (online) void store.refreshDevice(id); }); }} actions={index.error ? <ErrorMark message={index.error} onRetry={() => { void store.refresh(); }} /> : undefined} /></div>
+      <div className="desktop-map-persistent" hidden={!mapVisible} inert={!mapVisible}><ThreadMap devices={devices} presentation="page" stableLayout openingKey={navigation.openingKey} scope={scope} onScopeChange={setScope} filterText={filter} onFilterChange={setFilter} deviceExtras={extras} revealKey={revealKey} pulseKeys={index.pulseKeys} onQuickLook={setQuickLook} onOpen={thread => onOpen(thread.key)} onNavigate={href => navigateThread(appPathname(href))} onRetry={id => { void store.retryDevice(id); }} listState={indexListState(index)} onRetryList={() => { void store.refresh(); }} actions={index.error ? <ErrorMark message={index.error} onRetry={() => { void store.refresh(); }} /> : undefined} /></div>
       {visible && !mapVisible ? <div className="desktop-map-route"><DevicesPage onRevealDevice={revealDevice} /></div> : null}
       {mapVisible ? management.windows : null}
       {quickLook && mapVisible ? <QuickLook threadKey={quickLook} onClose={() => setQuickLook(null)} onOpen={(key, newWindow) => { setQuickLook(null); onOpen(key, newWindow); }} /> : null}

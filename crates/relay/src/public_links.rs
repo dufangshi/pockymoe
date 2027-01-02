@@ -203,7 +203,7 @@ pub(super) async fn read_images(
     Path((id, revision)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let conn = state.store.conn.lock().await;
+    let conn = state.store.read().await;
     match conn
         .query_row(
             "SELECT envelope_json FROM relay_public_link_images WHERE link_id=?1 AND revision=?2",
@@ -218,9 +218,10 @@ pub(super) async fn read_images(
     }
 }
 
+/// Anyone with the link reads up to 16 MB here: only a refresh takes the writer.
 pub(super) async fn read(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> Response {
     let source = {
-        let conn = state.store.conn.lock().await;
+        let conn = state.store.read().await;
         conn.query_row("SELECT l.device_id,s.publication_token,s.refreshed_at,COALESCE(json_extract(l.snapshot_json,'$.version'),1)=2 FROM relay_public_links l JOIN relay_public_link_sources s ON s.link_id=l.id WHERE l.id=?1", [&id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional().ok().flatten()
     };
     let mut stale = false;
@@ -258,7 +259,7 @@ pub(super) async fn read(Path(id): Path<String>, State(state): State<Arc<AppStat
             }
         }
     }
-    let conn = state.store.conn.lock().await;
+    let conn = state.store.read().await;
     let snapshot: Option<String> = conn
         .query_row(
             "SELECT CASE WHEN revision IS NULL THEN snapshot_json ELSE json_set(snapshot_json,'$.imageRevision',revision) END

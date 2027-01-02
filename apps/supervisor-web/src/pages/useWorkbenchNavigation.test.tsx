@@ -5,7 +5,7 @@ import { HostCapabilitiesProvider } from '../lib/hostCapabilities';
 import type { ReactNode } from 'react';
 import type { RuntimeConfigDto } from '@pockymoe/shared';
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ThreadDetailDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import { useWorkbenchNavigation, workbenchThreadStatus } from './useWorkbenchNavigation';
 import { ApiError, request, fetchRuntimeConfig, relayModeActive } from '../lib/api';
@@ -838,5 +838,52 @@ describe('open tabs of deleted threads', () => {
     await waitFor(() => expect(result.current.openTabs.find(entry => entry.key === 'wsl:ag1')?.agent).toBe('qwen'));
     expect((JSON.parse(localStorage.getItem(OPEN_TABS)!).items as { key: string; agent?: string }[])[0]?.agent).toBe('qwen');
     unmount();
+  });
+});
+
+describe('the sidebar\'s own workspace list', () => {
+  const row = (id: string, rest: Partial<ThreadDto> = {}) => ({ id, title: id, workspaceId: 'side', status: 'idle', createdAt: `2026-12-${id}`, ...rest }) as ThreadDto;
+  const state = { phase: 'ready', known: true, whole: true, error: null, access: 'owner', retry: () => {} } as const;
+  const mount = (threads: ThreadDto[], threadList: NonNullable<NonNullable<Parameters<typeof useWorkbenchNavigation>[4]>['threadList']>, route = 'root', device: string | null = 'side-device') =>
+    renderHook(props => useWorkbenchNavigation(null, props.threads, props.device, props.route, { sharesDeviceThreads: true, threadList: props.threadList }), { initialProps: { threads, threadList, route, device } });
+  beforeEach(() => { vi.mocked(request).mockResolvedValue({ threads: [], notifications: [] }); });
+
+  const list = [
+    row('root'), row('agent', { parentThreadId: 'root', rootThreadId: 'root', closedAt: '2026-12-02' }),
+    row('orphan', { parentThreadId: 'gone', rootThreadId: 'gone' }), row('closed-root', { closedAt: '2026-12-02' }),
+    row('its-agent', { parentThreadId: 'closed-root', rootThreadId: 'closed-root' }),
+    row('detached', { createdByThreadId: 'root' } as Partial<ThreadDto>),
+  ];
+  const leftovers = (view: ReturnType<typeof mount>) => view.result.current.workspaceThreads.filter(thread => thread.leftover).map(thread => thread.key.split(':')[1]).sort();
+
+  it('sets apart threads whose conversation is gone, and only with an owner\'s whole list', () => {
+    const view = mount(list, state);
+    expect(leftovers(view)).toEqual(['closed-root', 'its-agent', 'orphan']);
+    expect(view.result.current.workspaceThreadsStatus).toEqual({ state: 'ready', known: true });
+    view.rerender({ threads: list, route: 'root', device: 'side-device', threadList: { ...state, access: 'shared' } });
+    expect(leftovers(view)).toEqual([]);
+    view.rerender({ threads: list, route: 'root', device: 'side-device', threadList: { ...state, whole: false } });
+    expect(leftovers(view)).toEqual([]);
+    view.unmount();
+  });
+
+  it('says loading until the list and the access are known, then how it ended', () => {
+    const view = mount([row('orphan', { parentThreadId: 'gone', rootThreadId: 'gone' })], { ...state, phase: 'loading', known: false, whole: false }, 'orphan');
+    expect(view.result.current.workspaceThreadsStatus).toEqual({ state: 'loading', known: false });
+    expect(leftovers(view)).toEqual([]);
+    view.rerender({ threads: list, route: 'root', device: 'side-device', threadList: { ...state, access: 'pending' } });
+    expect(view.result.current.workspaceThreadsStatus).toEqual({ state: 'loading', known: false });
+    view.rerender({ threads: list, route: 'root', device: 'side-device', threadList: { ...state, phase: 'failed', error: new Error('No answer') } });
+    expect(view.result.current.workspaceThreadsStatus).toMatchObject({ state: 'failed', known: true, message: 'No answer' });
+    view.unmount();
+  });
+
+  it('never lists the last workspace under the next thread', () => {
+    const view = mount(list, state);
+    expect(view.result.current.workspaceThreads).toHaveLength(6);
+    view.rerender({ threads: [], route: 'elsewhere', device: 'other-side-device', threadList: { ...state, phase: 'loading', known: false, whole: false } });
+    expect(view.result.current.workspaceThreads).toEqual([]);
+    expect(view.result.current.workspaceThreadsStatus).toEqual({ state: 'loading', known: false });
+    view.unmount();
   });
 });

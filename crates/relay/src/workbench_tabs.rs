@@ -102,9 +102,14 @@ pub(super) fn prune(conn: &Connection) -> rusqlite::Result<()> {
 
 fn prune_at(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM relay_workbench_tab_history AS h WHERE EXISTS(
-           SELECT 1 FROM relay_workbench_tab_history n
-           WHERE n.user_id=h.user_id AND n.revision>h.revision AND n.saved_at<?1)",
+        // One pass over all accounts: comparing each layout with its successors
+        // held the store for seconds once many accounts had a history.
+        "DELETE FROM relay_workbench_tab_history WHERE rowid IN(
+           SELECT h.rowid FROM (
+             SELECT user_id,MAX(revision) AS last FROM relay_workbench_tab_history
+             WHERE saved_at<?1 GROUP BY user_id) replaced
+           JOIN relay_workbench_tab_history h
+             ON h.user_id=replaced.user_id AND h.revision<replaced.last)",
         [now - HISTORY_MS],
     )?;
     Ok(())
@@ -157,6 +162,23 @@ struct Change {
     deleted: Vec<String>,
     browser_id: Option<String>,
     browser_tabs: Option<Vec<Tab>>,
+}
+
+/// What a browser that polls already has. Anything but a whole number is no
+/// answer to that, and gets the whole document.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Known {
+    known_revision: Option<String>,
+}
+
+/// The answer when the document is still the one the browser has.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Unchanged {
+    user_id: String,
+    revision: i64,
+    unchanged: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -338,6 +360,15 @@ fn stored(conn: &Connection, user: &str) -> Result<(i64, Vec<Item>)> {
         Some((revision, items)) => (revision, serde_json::from_str(&items)?),
         None => (0, Vec::new()),
     })
+}
+
+/// The document's revision, without reading the document.
+fn stored_revision(conn: &Connection, user: &str) -> rusqlite::Result<i64> {
+    let revision = conn
+        .prepare_cached("SELECT revision FROM relay_workbench_tabs WHERE user_id=?1")?
+        .query_row([user], |r| r.get(0))
+        .optional()?;
+    Ok(revision.unwrap_or(0))
 }
 
 fn browsers(conn: &Connection, user: &str) -> Result<Browsers> {
@@ -558,7 +589,7 @@ fn forget(
 fn thin_history(tx: &Connection, user: &str, now: i64) -> Result<()> {
     let rows = tx
         .prepare_cached(
-            "SELECT revision,saved_at,length(CAST(items AS BLOB))+length(CAST(browsers AS BLOB))
+            "SELECT revision,saved_at,octet_length(items)+octet_length(browsers)
              FROM relay_workbench_tab_history WHERE user_id=?1 ORDER BY revision DESC",
         )?
         .query_map([user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -640,19 +671,46 @@ fn failed(error: anyhow::Error) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
+/// The document, or with `?knownRevision=` only that it is still that one: every
+/// open page asks every few seconds. A 200 rather than a 304, so it names its
+/// account and needs no request header (which would cost a page on another
+/// origin a preflight each time).
 async fn load(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
+    Query(known): Query<Known>,
 ) -> Response {
     let Some(user) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
+    let known = known
+        .known_revision
+        .and_then(|known| known.parse::<i64>().ok());
     let conn = state.store.read().await;
+    if let Some(revision) = known {
+        match stored_revision(&conn, &user.id) {
+            Ok(stored) if stored == revision => {
+                drop(conn);
+                return answer(
+                    StatusCode::OK,
+                    Unchanged {
+                        user_id: user.id,
+                        revision,
+                        unchanged: true,
+                    },
+                );
+            }
+            Ok(_) => {}
+            Err(error) => return failed(error.into()),
+        }
+    }
     let read = conn
         .unchecked_transaction()
         .map_err(anyhow::Error::from)
         .and_then(|tx| document(&tx, &user.id, &BTreeSet::new()));
+    // The answer is written without the connection, here and below.
+    drop(conn);
     match read {
         Ok(document) => answer(StatusCode::OK, document),
         Err(error) => failed(error),
@@ -667,7 +725,10 @@ async fn history(
     let Some(user) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
-    match layouts(&*state.store.read().await, &user.id, now_ms()) {
+    let conn = state.store.read().await;
+    let read = layouts(&conn, &user.id, now_ms());
+    drop(conn);
+    match read {
         // Names its account, so a page left open across an account switch can
         // tell these are not its layouts.
         Ok(layouts) => answer(
@@ -706,7 +767,9 @@ async fn save(
             ),
         );
     }
-    match apply(&conn, &user.id, change, now_ms()) {
+    let saved = apply(&conn, &user.id, change, now_ms());
+    drop(conn);
+    match saved {
         Ok(Saved::Current(document)) => answer(StatusCode::OK, document),
         Ok(Saved::Conflict(document)) => answer(StatusCode::CONFLICT, document),
         Ok(Saved::Refused(refusal)) => refusal.into_response(),

@@ -24,6 +24,9 @@ it('shares only pending work and keeps a later account independent of old cleanu
 it('only holds secondary reads, never auth, thread detail or writes, and releases on failure', async () => {
   prioritizeThread(Promise.reject(new Error('offline')));
   expect(waitForThread('relay/auth/session')).toBeUndefined();
+  expect(waitForThread('relay/account/workbench/tabs/history?x=1')).toBeUndefined();
+  await expect(waitForThread('relay/account/workbench/tabs?knownRevision=4')).resolves.toBeUndefined();
+  prioritizeThread(Promise.reject(new Error('offline')));
   expect(waitForThread('api/threads/id')).toBeUndefined();
   expect(waitForThread('relay/account/preferences', { method: 'PUT' })).toBeUndefined();
   await expect(waitForThread('relay/account/preferences')).resolves.toBeUndefined();

@@ -2124,6 +2124,7 @@ async fn thread_activity(
     let since = stamp(now - chrono::Duration::hours(i64::from(hours)));
     let mut threads = state
         .thread_activity(&since, &stamp(now), hours as usize)
+        .await
         .map_err(map_err)?;
     // A Treer Agent UI sees the activity of the threads its tunnel may open only.
     if let Some(scope) = scope {
@@ -4258,19 +4259,11 @@ async fn stats_summary(
         .map_err(map_err)?;
     let origin = query.origin.unwrap_or_else(|| "all".into());
     pockymoe_runtime::stats::validate_origin(&origin).map_err(map_err)?;
-    tokio::task::spawn_blocking(move || {
-        state.stats_summary_with_bounds(&range, &tz, &origin, start.as_deref(), end.as_deref())
-    })
-    .await
-    .map_err(|_| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "stats",
-            "Unable to compute statistics",
-        )
-    })?
-    .map(Json)
-    .map_err(map_err)
+    state
+        .stats_summary_snapshot(&range, &tz, &origin, start.as_deref(), end.as_deref())
+        .await
+        .map(Json)
+        .map_err(map_err)
 }
 
 async fn fixture_event(

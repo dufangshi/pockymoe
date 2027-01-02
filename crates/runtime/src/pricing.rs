@@ -87,6 +87,19 @@ struct ModelNames {
     parsed: usize,
 }
 
+const CHANGED_TURNS: &str = "SELECT d.id,t.thread_id,t.model,t.pricing_model_key,t.token_usage_json
+     FROM pricing_dirty_turns d LEFT JOIN thread_turns t ON t.id=d.id";
+/// Looks each changed turn up by its id in both tables. Joining the
+/// `all_turn_accounting` view here instead makes SQLite copy every turn, usage
+/// included, into a temporary file: tens of megabytes written at every turn's
+/// end, while the one database lock is held.
+const CHANGED_TURNS_WITH_ARCHIVE: &str = "SELECT d.id,ifnull(t.thread_id,r.thread_id),
+       CASE WHEN t.id IS NULL THEN r.model ELSE t.model END,
+       CASE WHEN t.id IS NULL THEN r.pricing_model_key ELSE t.pricing_model_key END,
+       CASE WHEN t.id IS NULL THEN r.token_usage_json ELSE t.token_usage_json END
+     FROM pricing_dirty_turns d LEFT JOIN thread_turns t ON t.id=d.id
+       LEFT JOIN rewound_turn_accounting r ON t.id IS NULL AND r.id=d.id";
+
 impl ModelNames {
     fn observe(&mut self, c: &rusqlite::Connection, thread: Option<&str>) -> Result<Vec<String>> {
         if !self.initialized {
@@ -116,12 +129,11 @@ impl ModelNames {
             [],
             |r| r.get(0),
         )?;
-        let source = if archived {
-            "all_turn_accounting"
+        let mut stmt = c.prepare_cached(if archived {
+            CHANGED_TURNS_WITH_ARCHIVE
         } else {
-            "thread_turns"
-        };
-        let mut stmt=c.prepare_cached(&format!("SELECT d.id,t.thread_id,t.model,t.pricing_model_key,t.token_usage_json FROM pricing_dirty_turns d LEFT JOIN {source} t ON t.id=d.id"))?;
+            CHANGED_TURNS
+        })?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -548,6 +560,46 @@ mod tests {
         c.execute("UPDATE thread_turns SET token_usage_json=NULL", [])
             .unwrap();
         assert!(cache.observe(&c, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn changed_turns_are_looked_up_by_id_with_rewound_ones_included() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE thread_turns(id TEXT PRIMARY KEY,thread_id TEXT,model TEXT,pricing_model_key TEXT,token_usage_json TEXT);
+             CREATE TABLE rewound_turn_accounting AS SELECT * FROM thread_turns;
+             CREATE UNIQUE INDEX rewound_accounting_id ON rewound_turn_accounting(id);
+             CREATE VIEW all_turn_accounting AS SELECT * FROM thread_turns UNION ALL SELECT * FROM rewound_turn_accounting;
+             INSERT INTO thread_turns VALUES('kept','t','live',NULL,'{}'),('gone','t','rewound','key','{}'),('lost','t','x',NULL,'{}');",
+        )
+        .unwrap();
+        let mut cache = ModelNames::default();
+        cache.observe(&c, None).unwrap();
+        // A rewind moves the turn's accounting; a deletion keeps nothing.
+        c.execute_batch(
+            "INSERT INTO rewound_turn_accounting SELECT * FROM thread_turns WHERE id='gone';
+             DELETE FROM thread_turns WHERE id IN ('gone','lost');",
+        )
+        .unwrap();
+        assert_eq!(
+            cache.observe(&c, Some("t")).unwrap(),
+            vec!["key", "live", "rewound"]
+        );
+        assert_eq!(cache.parsed, 4, "only the moved turn is read again");
+
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {CHANGED_TURNS_WITH_ARCHIVE}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        // The changed ids are the only table read whole; nothing is copied.
+        assert!(
+            plan.iter()
+                .all(|step| step.starts_with("SCAN d") || step.starts_with("SEARCH ")),
+            "{plan:?}"
+        );
     }
 
     #[test]

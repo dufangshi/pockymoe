@@ -73,8 +73,11 @@ The device stores workspace and thread records in SQLite. A thread has a
 `workspace_id` and separate `parent_thread_id` and `root_thread_id` links.
 A worktree can therefore have a different workspace from its parent.
 **This workspace** shows a conversation wherever a visible member works.
-If an old thread points to a missing root, the Web list can show the surviving
-thread directly. Opening the list does not rewrite its history.
+On a device with a complete list, **Other agent threads** holds older threads
+that still point to a missing root and closed threads that became roots when
+their parent was removed. They remain accessible without inflating the
+conversation count. Open, independent threads (including those started with
+`--detach`) count normally. Grouping neither deletes nor rewrites transcripts.
 
 - `thread close` releases the delegate and retains its data. Use
   `thread list --children --all` to include closed delegates.

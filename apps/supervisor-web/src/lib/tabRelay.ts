@@ -44,7 +44,19 @@ export class TabRelay {
     if (!document) throw new TabSyncError('unavailable');
     return this.own(document);
   }
-  async read() { return this.document(await this.send(PATH, { cache: 'no-store' })); }
+  /**
+   * The account's tabs; null when they are still at revision `known`, which the
+   * relay then says without sending them. One from before that answers with all of them.
+   */
+  async read(known: number | null = null): Promise<CloudDocument | null> {
+    if (known !== null) {
+      const value = await this.send(`${PATH}?knownRevision=${known}`, { cache: 'no-store' }) as { userId?: unknown; revision?: unknown; unchanged?: unknown } | null;
+      if (value?.unchanged !== true) return this.document(value);
+      if (this.own(value).revision === known) return null;
+      // An answer about another revision says nothing of this one.
+    }
+    return this.document(await this.send(PATH, { cache: 'no-store' }));
+  }
   /** Null when another change came first: the page's error keeps only its text, so the newest tabs are read again. */
   async write(body: SentWrite['body']): Promise<CloudDocument | null> {
     try { return this.document(await this.send(PATH, { method: 'PUT', body: JSON.stringify(body) })); }

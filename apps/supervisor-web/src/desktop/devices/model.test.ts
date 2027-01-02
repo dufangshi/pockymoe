@@ -69,6 +69,39 @@ describe('desktop device statistics', () => {
   it('counts conversations once when their agent threads also run', () => {
     expect(deviceCounts(index([thread({ status: 'running' }), thread({ id: 'child', rootThreadId: 't', parentThreadId: 't', status: 'running' })]), 'd')).toMatchObject({ running: 1, threads: 1 });
   });
+  describe('conversations whose root was deleted', () => {
+    const closedAt = now.toISOString();
+    const agent = (id: string, root: string, extra: Partial<DesktopThread> = {}) => thread({ id, key: `d:${id}`, parentThreadId: root, rootThreadId: root, agentName: id, ...extra });
+    const synced = (threads: DesktopThread[], syncedDeviceIds: string[] = ['d']): DesktopIndex => ({ ...index(threads), syncedDeviceIds });
+    it('leaves out agent threads, open or closed, whose root is no longer listed', () => {
+      expect(deviceCounts(synced([thread({}), agent('kept', 't'), agent('closed', 'gone', { closedAt }), agent('open', 'gone')]), 'd').threads).toBe(1);
+    });
+    it('shows the conversation count before pending requests finish loading', () => {
+      const partial = synced([thread({}), agent('open', 'gone')], []);
+      expect(deviceCounts({ ...partial, listedDeviceIds: ['d'] }, 'd').threads).toBe(1);
+    });
+    it('leaves out a closed agent thread that deleting its parent made a root', () => {
+      expect(deviceCounts(synced([thread({}), thread({ id: 'promoted', agentName: 'helper', closedAt })]), 'd').threads).toBe(1);
+    });
+    it('counts a detached thread, also when its creator was deleted', () => {
+      expect(deviceCounts(synced([thread({}), thread({ id: 'detached', createdByThreadId: 'gone' })]), 'd').threads).toBe(2);
+    });
+    it('counts a conversation whose agent threads are all closed', () => {
+      expect(deviceCounts(synced([thread({}), agent('closed', 't', { closedAt })]), 'd').threads).toBe(1);
+    });
+    it('still reports a surviving agent thread that runs or asks', () => {
+      const asks = [{ id: 'r', kind: 'input' as const, summary: 'Choose', createdAt: now.toISOString() }];
+      expect(deviceCounts(synced([agent('open', 'gone', { status: 'running' }), agent('asks', 'gone2', { requests: asks })]), 'd')).toMatchObject({ running: 1, attention: 1, threads: 0 });
+    });
+    it('leaves nothing out before the full list of this device was read', () => {
+      const threads = [agent('child', 'root'), thread({ id: 'closed', closedAt })];
+      for (const ids of [[], ['other']]) expect(deviceCounts(synced(threads, ids), 'd').threads).toBe(2);
+      expect(deviceCounts(index(threads), 'd').threads).toBe(2);
+    });
+    it('does not take a thread of another device for the root', () => {
+      expect(deviceCounts(synced([agent('child', 'root'), thread({ id: 'root', key: 'other:root', deviceId: 'other' })], ['d', 'other']), 'd').threads).toBe(0);
+    });
+  });
   it('keeps unread failures separate from the waiting-for-input count', () => {
     expect(deviceCounts(index([thread({ status: 'failed' })]), 'd').attention).toBe(0);
   });

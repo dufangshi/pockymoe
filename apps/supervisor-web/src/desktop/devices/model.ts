@@ -242,12 +242,16 @@ export function calendarDays(range: StatsRange, timeZone: string, now = new Date
     return day.toISOString().slice(0, 10);
   });
 }
-export function deviceCounts(index: DesktopIndex, deviceId: string) {
+export function deviceCounts(index: Pick<DesktopIndex, 'threads' | 'workspaces' | 'listedDeviceIds' | 'syncedDeviceIds'>, deviceId: string) {
   const threads = index.threads.filter(t => t.deviceId === deviceId);
   const open = threads.filter(t => !t.closedAt);
   const conversation = (thread: typeof threads[number]) => thread.rootThreadId || thread.parentThreadId || thread.id;
+  // A partial list may be missing a root. Only count open roots once the full list arrives.
+  const count = (index.listedDeviceIds ?? index.syncedDeviceIds)?.includes(deviceId)
+    ? open.filter(t => !t.rootThreadId && !t.parentThreadId).length
+    : new Set(threads.map(conversation)).size;
   return { running: new Set(open.filter(running).map(conversation)).size, attention: new Set(open.filter(t => t.requests.length > 0).map(conversation)).size,
-    workspaces: index.workspaces.filter(w => w.deviceId === deviceId).length, threads: new Set(threads.map(conversation)).size };
+    workspaces: index.workspaces.filter(w => w.deviceId === deviceId).length, threads: count };
 }
 /** The index only knows the latest turn per thread. Never present it as full history. */
 export function partialSummary(index: DesktopIndex, deviceId: string, range: StatsRange, timeZone: string, now = new Date(), customMs?: number): StatsSummary {

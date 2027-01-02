@@ -116,7 +116,8 @@ vi.mock('./useWorkbenchNavigation', async (original) => ({
 vi.mock('./useWorkbenchReference', () => ({
   useWorkbenchReference: () => mockWorkbenchReference,
 }));
-vi.mock('./useThreadListPolling', () => ({
+vi.mock('./useThreadListPolling', async (original) => ({
+  ...(await original<typeof import('./useThreadListPolling')>()),
   useThreadListPolling: () => mockThreadListPolling,
 }));
 vi.mock('../lib/threadView', () => ({
@@ -310,6 +311,22 @@ afterEach(() => {
 });
 
 describe('ThreadDetailPage thread list', () => {
+  it('lists the device while the conversation and its models are still read', async () => {
+    const at = '2026-12-01T00:10:00.000Z';
+    const slow = deferred<ThreadDetailDto>();
+    const opened = makeDetail({ id: 'early-a', updatedAt: at, text: 'EARLY' });
+    vi.mocked(api.fetchThreadDetail).mockReturnValue(slow.promise);
+    vi.mocked(api.fetchThreads).mockClear();
+    vi.mocked(api.fetchThreads).mockResolvedValue([opened.thread, { ...opened.thread, id: 'early-b' }]);
+    const view = mountPage('/threads/early-a');
+    await waitFor(() => expect(navigationThreads.map(thread => thread.id)).toContain('early-b'));
+    await act(async () => { slow.resolve(opened); });
+    expect(await screen.findByText('EARLY')).toBeTruthy();
+    expect(navigationThreads.map(thread => thread.id).sort()).toEqual(['early-a', 'early-b']);
+    view.unmount();
+    vi.mocked(api.fetchThreads).mockResolvedValue([]);
+  });
+
   it('keeps the whole conversation listed when only the opened closed agent thread can be read', async () => {
     const at = '2026-12-01T00:10:00.000Z';
     const root = makeDetail({ id: 'root', updatedAt: at, text: 'ROOT' });
@@ -331,8 +348,12 @@ describe('ThreadDetailPage thread list', () => {
       if (id === 'root') throw new Error('no answer');
       return [{ ...details.get(id)!.thread, parentThreadId: null, rootThreadId: null }];
     });
+    // Later than the last list may be reused.
+    const later = Date.now() + 60_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => later);
     await act(async () => { navRef!('/threads/agent-3'); });
     await waitFor(() => expect(api.fetchThreadGroup).toHaveBeenCalledWith('agent-3'));
+    clock.mockRestore();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
     expect(screen.getByText('AGENT-3')).toBeTruthy();
     expect(family()).toHaveLength(23);

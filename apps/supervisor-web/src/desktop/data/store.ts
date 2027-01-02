@@ -4,7 +4,7 @@ import { fetchDevicePresence } from '../../lib/devicePresence';
 import { SupervisorHeartbeat } from '../../lib/supervisorHeartbeat';
 import { clearIndex, readIndex, writeIndex } from './cache';
 import { mergeRows } from './merge';
-import { entityKey, plainSummary, summarizeRequest, summarizeThread, type DesktopDevice, type DesktopExtra, type DesktopIndex, type DesktopThread, type SharedDesktopDevice } from './types';
+import { entityKey, failed, plainSummary, readFailure, waitForNames, summarizeRequest, summarizeThread, type DesktopDevice, type DesktopExtra, type DesktopIndex, type DesktopThread, type DeviceListRead, type SharedDesktopDevice, recentFailure, running, unread } from './types';
 
 const accepted = new Set(['thread.updated', 'thread.turn.started', 'thread.turn.completed', 'thread.turn.failed', 'thread.request.created', 'thread.request.resolved']);
 export const isIndexEvent = (type: string) => accepted.has(type);
@@ -29,8 +29,18 @@ export const INDEX_PING_MS = 15_000;
 const INDEX_HEARTBEAT_TIMEOUT_MS = 3 * INDEX_PING_MS;
 /** A socket no page needs any more stays this long, so going back and forth does not reconnect. */
 const SOCKET_LINGER_MS = 30_000;
+/** The first release whose thread list is enough to know what waits for a person:
+ * it names the pending request of every running thread, and its statuses agree
+ * with the turns. Older devices, and those that do not say, are asked per thread. */
+const LIST_NAMES_REQUESTS = [0, 14, 55] as const;
+/** How long a device may take to say its version before it is read like an old one. */
+const VERSION_TIMEOUT_MS = 3_000;
+/** On a device whose list does not name requests, a thread that can wait is read again after this. */
+const REQUEST_RECHECK_MS = 50_000;
 /** Device metrics and versions on the thread map. */
 const EXTRAS_MS = 60_000;
+/** Back on the page, a list older than this (two missed refreshes) counts as cached until it is read again. */
+const LIST_FRESH_MS = 120_000;
 /**
  * Which devices keep a live event socket. `account`: every online device (the
  * desktop and mobile hosts, whose badge and activity follow the whole account).
@@ -55,6 +65,31 @@ export function sharedDevices(portal: RelayPortalSummaryDto, accountId: string, 
   return [...rows.values()].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name));
 }
 
+/** Undefined when the device did not say which version it runs. */
+function namesRequests(version: unknown): boolean | undefined {
+  const parts = typeof version === 'string' ? /^v?(\d+)\.(\d+)\.(\d+)/.exec(version) : null;
+  if (!parts) return undefined;
+  const differs = LIST_NAMES_REQUESTS.findIndex((wanted, i) => Number(parts[i + 1]) !== wanted);
+  return differs < 0 || Number(parts[differs + 1]) > LIST_NAMES_REQUESTS[differs]!;
+}
+/** Whether activity shows how this thread's last turn ended, and so needs that turn's id. */
+function showsEndedTurn(thread: DesktopThread, now = Date.now()) {
+  if (running(thread) || thread.status === 'recovering') return false;
+  if (thread.status === 'interrupted') return unread(thread) && now - Date.parse(thread.lastTurnCompletedAt ?? thread.updatedAt) < 86_400_000;
+  return failed(thread) ? recentFailure(thread, now) : unread(thread);
+}
+/** Why a listed row's summary is read, by what its device's list says. */
+interface SummaryNeed {
+  revision: string;
+  /** Whatever the device: a request the row lacks, a lost backend, an ended turn's id. */
+  always: boolean;
+  /** The list names requests and no longer names this row's. */
+  named: boolean;
+  /** The list does not name requests: only the summary tells. */
+  unnamed: boolean;
+}
+const added = (ids: readonly string[] | undefined, id: string): readonly string[] => ids?.includes(id) ? ids : [...(ids ?? []), id].sort();
+
 /** Account-wide summaries, not another thread-page polling loop. Budgets follow
  * docs/web-live-updates.md: lists 60s, event reads >=2s apart; activity is map-only.
  * Presence is the portal's (the relay's cached view); a device is checked for real
@@ -74,7 +109,12 @@ export class DesktopIndexStore {
   private lastActivity = new Map<string, number>();
   private lastRuntime = new Map<string, number>();
   private lastExtra = new Map<string, number>();
-  private requestHydrated = new Set<string>();
+  /** The revision each thread's summary was last read at, and when. */
+  private detailAt = new Map<string, { revision: string; at: number }>();
+  /** Rows of a device's last lists whose summary may be needed, and the version read that decides it. */
+  private hydration = new Map<string, { rows: Map<string, SummaryNeed>; version: Promise<void> }>();
+  /** Whether a device's list names pending requests; absent while unknown. */
+  private listNames = new Map<string, boolean>();
   private dirtyActivity = new Set<string>();
   private details = new Map<string, { detail: ThreadDetailDto; at: number }>();
   private detailRequests = new Map<string, Promise<ThreadDetailDto>>();
@@ -98,7 +138,7 @@ export class DesktopIndexStore {
   private readonly liveDevices: LiveDevices;
   constructor(readonly accountId: string, private io: DesktopDataAdapter = adapter, options: { liveDevices?: LiveDevices } = {}) {
     this.liveDevices = options.liveDevices ?? 'account';
-    this.state = { accountId, devices: [], workspaces: [], threads: [], activity: {}, extras: {}, hydrated: false, refreshing: false, error: null, pulseKeys: [], syncedDeviceIds: [], recentThreadKeys: [] };
+    this.state = { accountId, devices: [], workspaces: [], threads: [], activity: {}, extras: {}, hydrated: false, refreshing: false, error: null, pulseKeys: [], syncedDeviceIds: [], listedDeviceIds: [], listReads: {}, recentThreadKeys: [] };
   }
   getSnapshot = () => this.state;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -131,6 +171,26 @@ export class DesktopIndexStore {
     }
     for (const device of this.state.devices) if (device.connected && this.live(device.id)) this.connect(device.id);
   }
+  /** `listReads` with these devices awaiting their list, failed, or (null) settled. */
+  private listReads(ids: Iterable<string>, read: DeviceListRead | null): Readonly<Record<string, DeviceListRead>> {
+    const previous = this.state.listReads ?? {}, next = { ...previous };
+    let changed = false;
+    for (const id of ids) {
+      const old = previous[id];
+      if (read ? old?.state === read.state && (old as { error?: string | null }).error === (read as { error?: string | null }).error : !old) continue;
+      changed = true;
+      if (read) next[id] = read; else delete next[id];
+    }
+    return changed ? next : previous;
+  }
+  /** The reader asks for a device whose list failed, or that is offline: it shows as
+   * loading at once. An online device is read without waiting for the presence check. */
+  retryDevice = async (deviceId: string): Promise<void> => {
+    if (this.stopped || !this.state.devices.some(row => row.id === deviceId)) return;
+    if (this.online(deviceId)) { this.publish({ listReads: this.listReads([deviceId], { state: 'loading' }) }); void this.refreshDevice(deviceId); }
+    // Coming back online starts the read itself.
+    await this.probeDevice(deviceId);
+  };
   /**
    * One real check of a device the reader went to (selected, opened, refreshed);
    * everything else reads the relay's cached presence from the portal. The relay
@@ -143,7 +203,8 @@ export class DesktopIndexStore {
     return this.withSignal(signal => this.io.probe(deviceId, signal)).then(result => {
       if (this.stopped || generation !== this.generation) return result.connected;
       const wasOnline = this.online(deviceId);
-      this.publish({ devices: mergeRows(this.state.devices, this.state.devices.map(row => row.id === deviceId ? { ...row, connected: result.connected } : row), row => row.id) });
+      this.publish({ devices: mergeRows(this.state.devices, this.state.devices.map(row => row.id === deviceId ? { ...row, connected: result.connected } : row), row => row.id),
+        ...(result.connected && !wasOnline ? { listReads: this.listReads([deviceId], { state: 'loading' }) } : {}) });
       if (result.connected && !wasOnline) { this.connect(deviceId); void this.refreshDevice(deviceId); }
       if (!result.connected) { this.markUnavailable(deviceId); const entry = this.sockets.get(deviceId); this.sockets.delete(deviceId); entry?.socket.close(); }
       return result.connected;
@@ -152,7 +213,7 @@ export class DesktopIndexStore {
   async hydrate() {
     const cached = await readIndex(this.accountId);
     if (this.stopped) return;
-    if (cached?.accountId === this.accountId) this.state = { ...this.state, ...cached, refreshing: false, error: null, pulseKeys: [], hydrated: true, syncedDeviceIds: [],
+    if (cached?.accountId === this.accountId) this.state = { ...this.state, ...cached, refreshing: false, error: null, pulseKeys: [], hydrated: true, syncedDeviceIds: [], listedDeviceIds: [], listReads: {},
       recentThreadKeys: cached.recentThreadKeys ?? [...cached.threads].filter(thread => thread.lastViewedAt).sort((a, b) => b.lastViewedAt!.localeCompare(a.lastViewedAt!)).slice(0, 10).map(thread => thread.key) };
     else this.state = { ...this.state, hydrated: true };
   }
@@ -192,6 +253,7 @@ export class DesktopIndexStore {
     this.unavailableTimers.forEach(clearTimeout); this.unavailableTimers.clear();
     this.detailTimers.forEach(clearTimeout); this.detailTimers.clear();
     this.lingers.forEach(clearTimeout); this.lingers.clear();
+    this.hydration.clear(); this.listNames.clear();
     clearTimeout(this.persistTimer); clearTimeout(this.pulseTimer); clearTimeout(this.syncTimer); this.syncTimer = undefined;
     this.sockets.forEach(({ socket }) => socket.close()); this.sockets.clear();
     this.controllers.forEach(controller => controller.abort()); this.controllers.clear();
@@ -200,13 +262,15 @@ export class DesktopIndexStore {
     window.removeEventListener('pockymoe-account-logout', this.logout);
   }
   logout = () => {
-    this.publish({ devices: [], sharedDevices: [], projectDevices: [], orgDevices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], syncedDeviceIds: [], recentThreadKeys: [] });
+    this.publish({ devices: [], sharedDevices: [], projectDevices: [], orgDevices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], syncedDeviceIds: [], listedDeviceIds: [], listReads: {}, recentThreadKeys: [] });
     this.stop(); this.details.clear(); this.detailRequests.clear();
     void this.persistence.then(() => clearIndex(this.accountId));
   };
   private visibilityChanged = () => {
     if (!visible()) return;
     this.sockets.forEach(({ heartbeat }) => heartbeat.probe(Date.now()));
+    const old = this.state.devices.filter(device => device.connected && device.cachedAt && Date.now() - Date.parse(device.cachedAt) > LIST_FRESH_MS && this.state.listReads?.[device.id]?.state !== 'error');
+    if (old.length) this.publish({ listReads: this.listReads(old.map(device => device.id), { state: 'loading' }) });
     void this.refresh(false);
     if (this.mapVisible) this.refreshVisibleActivity();
     for (const key of this.dirtyDetails) { const row = this.state.threads.find(thread => thread.key === key); if (row) this.scheduleDetail(row.deviceId, row.id); }
@@ -246,11 +310,14 @@ export class DesktopIndexStore {
     // its workspaces and threads, however long it had been offline.
     for (const device of old.values()) if (!present.has(device.id) && !device.missingFromPortal) devices.push({ ...device, connected: false, missingFromPortal: true });
     const ids = new Set(devices.map(device => device.id));
-    for (const id of old.keys()) if (!ids.has(id)) this.releaseDevice(id);
-    this.publish({ devices: mergeRows(this.state.devices, devices, row => row.id), sharedDevices: mergeRows(this.state.sharedDevices ?? [], sharedDevices(portal, this.accountId, ids), row => row.id),
+    const gone = new Set([...old.keys()].filter(id => !ids.has(id)));
+    gone.forEach(id => this.releaseDevice(id));
+    // A device that came back shows its cached rows as such until its list is read.
+    const back = devices.filter(device => device.connected && old.has(device.id) && !old.get(device.id)!.connected).map(device => device.id);
+    if (back.length) this.publish({ listReads: this.listReads(back, { state: 'loading' }) });
+    this.publish({ error: null, ...(gone.size ? this.without(gone) : {}), devices: mergeRows(this.state.devices, devices, row => row.id), sharedDevices: mergeRows(this.state.sharedDevices ?? [], sharedDevices(portal, this.accountId, ids), row => row.id),
       projectDevices: mergeRows(this.state.projectDevices ?? [], portal.projectDevices ?? [], row => row.attachmentId),
-      orgDevices: mergeRows(this.state.orgDevices ?? [], portal.orgDevices ?? [], row => row.orgDeviceId),
-      workspaces: this.state.workspaces.filter(row => ids.has(row.deviceId)), threads: this.state.threads.filter(row => ids.has(row.deviceId)) });
+      orgDevices: mergeRows(this.state.orgDevices ?? [], portal.orgDevices ?? [], row => row.orgDeviceId) });
     // `connected` is the relay's cached presence (a connected tunnel that sent a
     // frame within 15 s): no device is asked here. Offline entries keep their
     // cached summaries.
@@ -268,26 +335,44 @@ export class DesktopIndexStore {
   private releaseDevice(deviceId: string) {
     clearTimeout(this.unavailableTimers.get(deviceId)); this.unavailableTimers.delete(deviceId);
     clearTimeout(this.lingers.get(deviceId)); this.lingers.delete(deviceId);
+    clearTimeout(this.pendingLists.get(deviceId)); this.pendingLists.delete(deviceId);
+    clearTimeout(this.activityTimers.get(deviceId)); this.activityTimers.delete(deviceId);
+    clearTimeout(this.retries.get(deviceId)); this.retries.delete(deviceId);
+    for (const times of [this.lastList, this.lastActivity, this.lastRuntime, this.lastExtra]) times.delete(deviceId);
+    this.dirtyActivity.delete(deviceId); this.listNames.delete(deviceId); this.hydration.delete(deviceId);
+    this.forgetThreads(deviceId, new Set());
     const entry = this.sockets.get(deviceId); this.sockets.delete(deviceId); entry?.socket.close();
+  }
+  /** Drops what the store remembers about a device's threads it no longer lists. */
+  private forgetThreads(deviceId: string, listed: ReadonlySet<string>) {
+    const prefix = entityKey(deviceId, '');
+    for (const keys of [this.changed, this.detailAt, this.dirtyDetails, this.details]) for (const key of keys.keys()) if (key.startsWith(prefix) && !listed.has(key)) keys.delete(key);
+    for (const [key, timer] of this.detailTimers) if (key.startsWith(prefix) && !listed.has(key)) { clearTimeout(timer); this.detailTimers.delete(key); }
+  }
+  /** The index without these devices and everything read from them. */
+  private without(gone: ReadonlySet<string>): Partial<DesktopIndex> {
+    const keep = <T>(rows: Readonly<Record<string, T>>) => Object.fromEntries(Object.entries(rows).filter(([id]) => !gone.has(id)));
+    return { devices: this.state.devices.filter(row => !gone.has(row.id)), threads: this.state.threads.filter(row => !gone.has(row.deviceId)),
+      workspaces: this.state.workspaces.filter(row => !gone.has(row.deviceId)), activity: keep(this.state.activity), extras: keep(this.state.extras), listReads: keep(this.state.listReads ?? {}),
+      syncedDeviceIds: (this.state.syncedDeviceIds ?? []).filter(id => !gone.has(id)), listedDeviceIds: (this.state.listedDeviceIds ?? []).filter(id => !gone.has(id)) };
   }
   /** The reader removed this device from the account: it leaves every list now,
       not at the next poll. */
   forgetDevice = (deviceId: string) => {
     if (!this.state.devices.some(row => row.id === deviceId)) return;
     this.releaseDevice(deviceId);
-    const { [deviceId]: _activity, ...activity } = this.state.activity;
-    const { [deviceId]: _extras, ...extras } = this.state.extras;
-    this.publish({ devices: this.state.devices.filter(row => row.id !== deviceId), threads: this.state.threads.filter(row => row.deviceId !== deviceId),
-      workspaces: this.state.workspaces.filter(row => row.deviceId !== deviceId), activity, extras });
+    this.publish(this.without(new Set([deviceId])));
   };
-  private withSignal<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private withSignal<T>(read: (signal: AbortSignal) => Promise<T>, limitMs = 15_000): Promise<T> {
     const controller = new AbortController(); this.controllers.add(controller);
-    const timeout = setTimeout(() => controller.abort(), 15_000);
+    const timeout = setTimeout(() => controller.abort(), limitMs);
     return read(controller.signal).finally(() => { clearTimeout(timeout); this.controllers.delete(controller); });
   }
   private markUnavailable(deviceId: string) {
     const device = this.state.devices.find(row => row.id === deviceId);
     if (!device || this.stopped) return;
+    this.listNames.delete(deviceId);
+    if (!device.connected) this.publish({ listReads: this.listReads([deviceId], null) });
     const unavailableSince = device.unavailableSince ?? new Date().toISOString();
     if (!device.unavailableSince) this.publish({ devices: mergeRows(this.state.devices, this.state.devices.map(row => row.id === deviceId ? { ...row, unavailableSince } : row), row => row.id) });
     if (this.unavailableTimers.has(deviceId) || device.activityStale) return;
@@ -296,52 +381,138 @@ export class DesktopIndexStore {
       this.unavailableTimers.delete(deviceId);
       const current = this.state.devices.find(row => row.id === deviceId);
       if (this.stopped || !current?.unavailableSince) return;
-      if (current.missingFromPortal) this.publish({ devices: this.state.devices.filter(row => row.id !== deviceId), threads: this.state.threads.filter(row => row.deviceId !== deviceId), workspaces: this.state.workspaces.filter(row => row.deviceId !== deviceId) });
+      if (current.missingFromPortal) { this.releaseDevice(deviceId); this.publish(this.without(new Set([deviceId]))); }
       else this.publish({ devices: mergeRows(this.state.devices, this.state.devices.map(row => row.id === deviceId ? { ...row, activityStale: true } : row), row => row.id) });
     }, delay));
   }
-  refreshDevice = (deviceId: string): Promise<void> => this.single(`list:${deviceId}`, async () => {
+  /** Reads a device's lists, then the summaries those rows still need. Only the
+   * lists hold up the next list read, so a thread that appears meanwhile is listed. */
+  refreshDevice = async (deviceId: string): Promise<void> => {
+    const generation = this.generation;
+    await this.single(`list:${deviceId}`, () => this.readLists(deviceId));
+    while (!this.stopped && generation === this.generation && visible() && this.hydration.has(deviceId)) await this.single(`summaries:${deviceId}`, () => this.readSummaries(deviceId));
+    await this.requests.get(`workspaces:${deviceId}`);
+  };
+  private async readLists(deviceId: string) {
     if (this.stopped || !visible() || !this.online(deviceId)) return;
     const generation = this.generation, since = this.changes; this.lastList.set(deviceId, Date.now());
-    const [workspaceResult, threadResult] = await this.withSignal(signal => Promise.allSettled([
-      this.io.get<WorkspaceDto[]>(deviceId, 'api/workspaces', { signal, cache: 'no-store' }),
+    const version = this.readVersion(deviceId);
+    const workspaces = this.readWorkspaces(deviceId);
+    const [threadResult] = await this.withSignal(signal => Promise.allSettled([
       this.io.get<ThreadDto[]>(deviceId, 'api/threads?includeAgentThreads=true', { signal, cache: 'no-store' }).catch(error => {
         const status = (error as { statusCode?: number } | null)?.statusCode;
         if (status !== 400 && status !== 404) throw error;
         return this.io.get<ThreadDto[]>(deviceId, 'api/threads', { signal, cache: 'no-store' });
       }),
     ]));
-    if (this.stopped || generation !== this.generation) return;
-    if (threadResult.status !== 'fulfilled' || !Array.isArray(threadResult.value)) { this.markUnavailable(deviceId); return; }
+    // Threads do not wait for a slow workspace list while their workspaces have names, old
+    // ones included; a device read for the first time gives the names a moment.
+    if (threadResult.status === 'fulfilled' && Array.isArray(threadResult.value)) {
+      const named = new Set(this.state.workspaces.filter(row => row.deviceId === deviceId).map(row => row.id));
+      if (threadResult.value.some(row => !named.has(row.workspaceId))) await waitForNames(workspaces);
+    }
+    if (this.stopped || generation !== this.generation || !this.state.devices.some(row => row.id === deviceId)) return;
+    if (threadResult.status !== 'fulfilled' || !Array.isArray(threadResult.value)) {
+      this.markUnavailable(deviceId);
+      if (this.online(deviceId)) this.publish({ listReads: this.listReads([deviceId], { state: 'error', error: threadResult.status === 'rejected' ? readFailure(threadResult.reason) : null }) });
+      return;
+    }
     const threads = threadResult.value;
-    const workspaces = workspaceResult.status === 'fulfilled' && Array.isArray(workspaceResult.value) ? workspaceResult.value : null;
     const previous = new Map(this.state.threads.map(row => [row.key, row]));
     const next = threads.map(row => {
       const old = previous.get(entityKey(deviceId, row.id));
       return old && this.changedSince(old.key, since) ? old : summarizeThread(deviceId, row, old);
     });
     this.publish({
-      ...(workspaces ? { workspaces: mergeRows(this.state.workspaces, [...this.state.workspaces.filter(row => row.deviceId !== deviceId), ...workspaces.map(row => ({ ...row, key: entityKey(deviceId, row.id), deviceId }))], row => row.key) } : {}),
       threads: mergeRows(this.state.threads, [...this.state.threads.filter(row => row.deviceId !== deviceId), ...next], row => row.key),
       devices: mergeRows(this.state.devices, this.state.devices.map(row => {
         if (row.id !== deviceId) return row;
         const available = { ...row }; delete available.unavailableSince; delete available.activityStale;
         return { ...available, cachedAt: new Date().toISOString() };
       }), row => row.id),
+      listedDeviceIds: added(this.state.listedDeviceIds, deviceId),
+      listReads: this.listReads([deviceId], null),
     });
     clearTimeout(this.unavailableTimers.get(deviceId)); this.unavailableTimers.delete(deviceId);
-    const pending = next.filter(row => !row.closedAt && (!this.requestHydrated.has(row.key) || previous.get(row.key)?.updatedAt !== row.updatedAt));
-    let cursor = 0;
-    // Initial request recovery is bounded and runs once per known revision; it
-    // is not a recurring summary poll for every idle thread.
-    await Promise.all(Array.from({ length: Math.min(6, pending.length) }, async () => {
-      while (cursor < pending.length && visible() && !this.stopped && generation === this.generation) {
-        const row = pending[cursor++]!;
-        try { await this.loadDetail(row.deviceId, row.id, true); this.requestHydrated.add(row.key); } catch { /* Preserve the cached request on a lost read. */ }
+    this.forgetThreads(deviceId, new Set(next.map(row => row.key)));
+    if (threads.some(row => row.pendingRequest)) this.listNames.set(deviceId, true);
+    const rows = this.hydration.get(deviceId)?.rows ?? new Map<string, SummaryNeed>();
+    const needs = next.flatMap((row, i) => {
+      const need = row.closedAt ? null : this.summaryNeed(row, threads[i]!, previous.get(row.key));
+      return need ? [{ row, need }] : [];
+    });
+    // Threads that can wait for a person come first.
+    const waits = (row: DesktopThread) => Number(running(row) || row.requests.length > 0 || Boolean(row.pendingRequest));
+    for (const { row, need } of needs.sort((a, b) => waits(b.row) - waits(a.row))) {
+      const queued = rows.get(row.id);
+      rows.set(row.id, queued ? { revision: need.revision, always: need.always || queued.always, named: need.named, unnamed: need.unnamed || queued.unnamed } : need);
+    }
+    this.hydration.set(deviceId, { rows, version });
+  }
+  /** Names the device's workspaces. A failed read keeps the names there are. */
+  private readWorkspaces(deviceId: string): Promise<void> {
+    const key = `workspaces:${deviceId}`;
+    const read = () => this.single(key, async () => {
+      if (this.stopped || !this.online(deviceId)) return;
+      const generation = this.generation;
+      const rows = await this.withSignal(signal => this.io.get<WorkspaceDto[]>(deviceId, 'api/workspaces', { signal, cache: 'no-store' }));
+      if (this.stopped || generation !== this.generation || !Array.isArray(rows) || !this.state.devices.some(row => row.id === deviceId)) return;
+      this.publish({ workspaces: mergeRows(this.state.workspaces, [...this.state.workspaces.filter(row => row.deviceId !== deviceId), ...rows.map(row => ({ ...row, key: entityKey(deviceId, row.id), deviceId }))], row => row.key),
+        devices: mergeRows(this.state.devices, this.state.devices.map(row => row.id === deviceId ? { ...row, workspacesListed: true } : row), row => row.id) });
+    });
+    // A slow read of an earlier list may miss a workspace this list has threads in: read once more after it.
+    const pending = this.requests.get(key);
+    return pending ? pending.then(read) : read();
+  }
+  /** What the list leaves open about a row; null when nothing. */
+  private summaryNeed(row: DesktopThread, listed: ThreadDto, old: DesktopThread | undefined): SummaryNeed | null {
+    const read = this.detailAt.get(row.key), asks = listed.pendingRequest;
+    // An event newer than this list kept the row as it was; the next list tells its revision.
+    const fresh = read !== undefined && (row === old || read.revision === listed.updatedAt);
+    const unknownRequest = Boolean(asks && (asks.count !== row.requests.length || (asks.id && !row.requests.some(request => request.id === asks.id))));
+    const unknownTurn = !fresh && showsEndedTurn(row) && (!row.lastTurnId || old?.lastTurnCompletedAt !== row.lastTurnCompletedAt);
+    const need = { revision: listed.updatedAt, always: unknownRequest || unknownTurn || (!fresh && row.status === 'recovering'),
+      named: !asks && row.requests.length > 0,
+      unnamed: !fresh || ((running(row) || row.requests.length > 0) && Date.now() - read.at >= REQUEST_RECHECK_MS) };
+    return need.always || need.named || need.unnamed ? need : null;
+  }
+  /** Learns once per connection whether the device's list names pending requests. */
+  private readVersion(deviceId: string): Promise<void> {
+    if (this.listNames.has(deviceId)) return Promise.resolve();
+    return this.single(`version:${deviceId}`, async () => {
+      const generation = this.generation;
+      const health = await this.withSignal(signal => this.io.get<{ runningVersion?: string }>(deviceId, 'healthz', { signal, cache: 'no-store' }), VERSION_TIMEOUT_MS);
+      const names = namesRequests(health?.runningVersion);
+      if (names !== undefined && !this.stopped && generation === this.generation && this.online(deviceId)) this.listNames.set(deviceId, names);
+    });
+  }
+  /** Reads the summaries the last lists left open, at most six at a time. An
+   * unknown or older device is asked about every open thread whose revision is
+   * new; the device counts as synced once all were asked. */
+  private async readSummaries(deviceId: string) {
+    const generation = this.generation;
+    const active = () => !this.stopped && generation === this.generation && visible();
+    const queue = this.hydration.get(deviceId)!;
+    await queue.version;
+    const next = () => {
+      for (const [id, need] of queue.rows) {
+        queue.rows.delete(id);
+        // Read since it was queued, by a summary already under way.
+        const read = this.detailAt.get(entityKey(deviceId, id)), done = read?.revision === need.revision && Date.now() - read.at < REQUEST_RECHECK_MS;
+        if (need.always || (this.listNames.get(deviceId) ? need.named : need.unnamed && !done)) return { id, revision: need.revision };
+      }
+      return null;
+    };
+    await Promise.all(Array.from({ length: 6 }, async () => {
+      for (let row = active() ? next() : null; row; row = active() ? next() : null) {
+        try { await this.loadDetail(deviceId, row.id, true, row.revision); } catch { /* Keeps the cached request; the next list asks again. */ }
       }
     }));
-    if (!this.stopped && generation === this.generation && !(this.state.syncedDeviceIds ?? []).includes(deviceId)) this.publish({ syncedDeviceIds: [...(this.state.syncedDeviceIds ?? []), deviceId].sort() });
-  });
+    // Hidden meanwhile: the rest waits for the return to the page. Listed again meanwhile: the caller goes on.
+    if (!active() || queue.rows.size || this.hydration.get(deviceId)?.rows !== queue.rows) return;
+    this.hydration.delete(deviceId);
+    this.publish({ syncedDeviceIds: added(this.state.syncedDeviceIds, deviceId) });
+  }
   refreshActivity = (deviceId: string, allowOffMap = false): Promise<void> => this.single(`activity:${deviceId}`, async () => {
     if ((!this.mapVisible && !allowOffMap) || !visible() || !this.online(deviceId) || this.stopped) return;
     const generation = this.generation; this.lastActivity.set(deviceId, Date.now()); this.dirtyActivity.delete(deviceId);
@@ -363,7 +534,7 @@ export class DesktopIndexStore {
     const generation = this.generation; const started = performance.now(); this.lastExtra.set(deviceId, Date.now());
     await Promise.allSettled([
       this.withSignal(signal => this.io.get<DeviceMetricsDto>(deviceId, 'api/device/metrics', { signal, cache: 'no-store' })).then(metrics => { if (generation === this.generation && !this.stopped) this.extra(deviceId, { metrics, latencyMs: Math.round(performance.now() - started) }); }),
-      ...(Date.now() - (this.lastRuntime.get(deviceId) ?? 0) < 60_000 ? [] : [this.io.get<{ runningVersion?: string; latestVersion?: string }>(deviceId, 'api/management/supervisor', { cache: 'no-store' }).then(runtime => {
+      ...(Date.now() - (this.lastRuntime.get(deviceId) ?? 0) < 60_000 ? [] : [this.withSignal(signal => this.io.get<{ runningVersion?: string; latestVersion?: string }>(deviceId, 'api/management/supervisor', { signal, cache: 'no-store' }), 60_000).then(runtime => {
         if (generation !== this.generation || this.stopped) return;
         this.lastRuntime.set(deviceId, Date.now());
         this.extra(deviceId, { ...(runtime.runningVersion ? { runtimeVersion: runtime.runningVersion } : {}), ...(runtime.latestVersion ? { latestVersion: runtime.latestVersion, updateAvailable: runtime.latestVersion !== runtime.runningVersion } : {}) });
@@ -400,7 +571,7 @@ export class DesktopIndexStore {
       requests: requestsAtStart === undefined || row.requests === requestsAtStart ? detail.pendingRequests.map(summarizeRequest) : row.requests,
     }));
   }
-  async loadDetail(deviceId: string, threadId: string, force = false): Promise<ThreadDetailDto> {
+  async loadDetail(deviceId: string, threadId: string, force = false, revision?: string): Promise<ThreadDetailDto> {
     const key = entityKey(deviceId, threadId), pending = this.detailRequests.get(key); if (pending) return pending;
     const cached = this.details.get(key); if (!force && cached && Date.now() - cached.at < 15_000) return cached.detail;
     const generation = this.generation, since = this.changes, requestState = this.state.threads.find(row => row.key === key)?.requests;
@@ -408,6 +579,11 @@ export class DesktopIndexStore {
       if (generation !== this.generation || this.stopped) return detail;
       this.details.delete(key); this.details.set(key, { detail, at: Date.now() });
       while (this.details.size > 8) this.details.delete(this.details.keys().next().value!);
+      const row = this.state.threads.find(thread => thread.key === key);
+      // A request event during this read wins over it, but may leave other
+      // requests of the answer out: read once more.
+      if (row && requestState !== undefined && row.requests !== requestState) { this.detailAt.delete(key); this.scheduleDetail(deviceId, threadId); }
+      else if (row) this.detailAt.set(key, { revision: revision ?? detail.thread.updatedAt, at: Date.now() });
       this.acceptDetail(deviceId, detail, requestState, since); return detail;
     }).finally(() => this.detailRequests.delete(key));
     this.detailRequests.set(key, task); return task;
@@ -423,7 +599,11 @@ export class DesktopIndexStore {
   private scheduleList(deviceId: string) {
     if (this.pendingLists.has(deviceId)) return;
     const delay = Math.max(0, 2000 - (Date.now() - (this.lastList.get(deviceId) ?? 0)));
-    this.pendingLists.set(deviceId, setTimeout(() => { this.pendingLists.delete(deviceId); void this.refreshDevice(deviceId); }, delay));
+    this.pendingLists.set(deviceId, setTimeout(() => {
+      this.pendingLists.delete(deviceId);
+      // A read already under way may have missed what asked for this one.
+      void (this.requests.get(`list:${deviceId}`) ?? Promise.resolve()).then(() => this.refreshDevice(deviceId));
+    }, delay));
   }
   private scheduleDetail(deviceId: string, threadId: string) {
     const key = entityKey(deviceId, threadId); this.dirtyDetails.add(key);
@@ -464,7 +644,8 @@ export class DesktopIndexStore {
         }
         case 'thread.turn.failed': return { ...row, status: event.payload.willRetry ? 'running' : 'failed', activeTurnId: event.payload.willRetry ? row.activeTurnId : null, lastTurnId: event.payload.turnId, lastTurnCompletedAt: event.payload.willRetry ? row.lastTurnCompletedAt : event.timestamp, resultSummary: plainSummary(event.payload.error), updatedAt: event.timestamp };
         case 'thread.request.created': return { ...row, requests: [...row.requests.filter(request => request.id !== event.payload.request.id), summarizeRequest(event.payload.request)] };
-        case 'thread.request.resolved': return { ...row, requests: row.requests.filter(request => request.id !== event.payload.requestId) };
+        case 'thread.request.resolved': return { ...row, pendingRequest: null,
+          requests: row.requests.some(request => request.id === event.payload.requestId) ? row.requests.filter(request => request.id !== event.payload.requestId) : row.requests };
         default: return row;
       }
     });
@@ -491,7 +672,8 @@ export class DesktopIndexStore {
     socket.addEventListener('open', () => { attempt = 0; heartbeat.probe(Date.now()); this.scheduleList(deviceId); });
     socket.addEventListener('close', () => {
       if (this.sockets.get(deviceId)?.socket !== socket) return;
-      this.sockets.delete(deviceId); if (this.stopped || !this.online(deviceId) || !this.live(deviceId)) return;
+      // It may come back as another version.
+      this.sockets.delete(deviceId); this.listNames.delete(deviceId); if (this.stopped || !this.online(deviceId) || !this.live(deviceId)) return;
       const delay = [1000, 2000, 5000, 15000][Math.min(attempt, 3)]!;
       this.retries.set(deviceId, setTimeout(() => { this.retries.delete(deviceId); this.connect(deviceId, attempt + 1); }, delay));
     });

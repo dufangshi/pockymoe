@@ -199,6 +199,97 @@ async fn a_change_from_an_older_revision_gets_the_newest_document() {
     assert_eq!(f.get("alice", PATH).await, newest);
 }
 
+#[tokio::test]
+async fn a_browser_that_has_the_document_is_told_so_without_it() {
+    let f = Fixture::new("tabs-known").await;
+    let known = |revision: &str| format!("{PATH}?knownRevision={revision}");
+    let unchanged =
+        |user: &str, revision: i64| json!({"userId":user,"revision":revision,"unchanged":true});
+    assert_eq!(f.get("alice", &known("0")).await, unchanged("alice", 0));
+    let browser = Uuid::new_v4().to_string();
+    let own = |revision: i64, tabs: Value| {
+        let body = with(
+            change("alice", revision, &[tab(1)]),
+            "browserId",
+            json!(browser),
+        );
+        with(body, "browserTabs", tabs)
+    };
+    // Every kind of change is a new revision, so none is missed.
+    let mut saved = json!(null);
+    for (revision, body) in [
+        change("alice", 0, &[tab(1)]),
+        own(1, json!([tab(2)])),
+        own(2, json!([])),
+        with(change("alice", 3, &[tab(1)]), "deleted", json!([key(9)])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        saved = f.ok("alice", body).await;
+        assert_eq!(f.get("alice", &known(&revision.to_string())).await, saved);
+        let now = revision as i64 + 1;
+        assert_eq!(
+            f.get("alice", &known(&now.to_string())).await,
+            unchanged("alice", now)
+        );
+    }
+    // A browser ahead of the relay (restored from a backup), and no number.
+    for other in ["5", "-1", "", "x", "99999999999999999999"] {
+        assert_eq!(f.get("alice", &known(other)).await, saved, "{other}");
+    }
+    assert_eq!(f.get("alice", PATH).await, saved);
+    // Each account has its own revisions, and it still takes a session.
+    assert_eq!(f.get("bob", &known("4")).await["items"], json!([]));
+    let anonymous = f.client.get(format!("{}{}", f.base, known("4"))).send();
+    assert_eq!(anonymous.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn pruning_drops_what_was_replaced_30_days_ago_in_every_account() {
+    let store = store();
+    let conn = store.conn.try_lock().unwrap();
+    conn.execute_batch(
+        "INSERT INTO relay_users SELECT id,id||'@test',id,'user',1,NULL,'now','salt','hash'
+         FROM (SELECT 'bob' AS id UNION ALL SELECT 'carol')",
+    )
+    .unwrap();
+    let now = 400 * DAY_MS;
+    for (user, revision, age) in [
+        ("alice", 1, 90),
+        ("alice", 2, 40),
+        ("alice", 3, 35),
+        ("alice", 4, 1),
+        // In use for 90 days, replaced yesterday.
+        ("bob", 1, 90),
+        ("bob", 2, 1),
+        // Never replaced.
+        ("carol", 7, 90),
+    ] {
+        conn.execute(
+            "INSERT INTO relay_workbench_tab_history VALUES(?1,?2,?3,'[]','{}')",
+            params![user, revision, now - age * DAY_MS],
+        )
+        .unwrap();
+    }
+    prune_at(&conn, now).unwrap();
+    let kept: Vec<(String, i64)> = conn
+        .prepare("SELECT user_id,revision FROM relay_workbench_tab_history ORDER BY 1,2")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let expected = [
+        ("alice", 3),
+        ("alice", 4),
+        ("bob", 1),
+        ("bob", 2),
+        ("carol", 7),
+    ];
+    assert_eq!(kept, expected.map(|(user, n)| (user.to_string(), n)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_simultaneous_changes_exactly_one_applies_per_revision() {
     let f = Arc::new(Fixture::new("tabs-race").await);

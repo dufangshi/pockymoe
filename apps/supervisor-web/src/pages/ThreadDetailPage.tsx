@@ -152,7 +152,6 @@ import {
   postThreadHarnessAction,
   dshConsoleUrl,
   fetchThreadModels,
-  fetchThreadGroup,
   fetchProviderHostFile,
   fetchRelayAccess,
   fetchRelayPortal,
@@ -162,7 +161,6 @@ import {
   fetchThreadTurnOutline,
   fetchThreadShellState,
   fetchSupervisorHealth,
-  fetchThreads,
   canReadLinkedFiles,
   fetchThreadDetail,
   fetchThreadDelivery,
@@ -207,7 +205,6 @@ import {
   mergePendingRequestIntoDetail,
   mergePendingRequests,
   latestLivePlan,
-  mergeThreadGroup,
   mergeThreadIntoList,
   mergeTurnTokenUsage,
   normalizeGoalHistory,
@@ -235,6 +232,7 @@ import { useMediaQuery } from '../lib/useMediaQuery';
 import { useMobileComposerLayout } from './useMobileComposerLayout';
 import { useThreadAuxiliaryActions } from './useThreadAuxiliaryActions';
 import { useThreadListPolling } from './useThreadListPolling';
+import { useDeviceThreadList, useDeviceThreadListReads } from './useDeviceThreadList';
 import { useEventDrivenRefresh } from '../lib/useEventDrivenRefresh';
 import { useAttachmentUploads } from '../lib/threadUploads';
 import { useThreadView } from '../lib/threadView';
@@ -590,7 +588,7 @@ export function ThreadDetailPage() {
   const caches = getThreadCaches();
   const routeActive = useRetainedRouteActive();
   const routeActiveRef = useRef(routeActive); routeActiveRef.current = routeActive;
-  const { recentThreadDetails, pendingThreadDetails, navigationPreparedKeys, freshlyPreparedKeys, recentPrepareErrors, recentRelayAccess, lastThreadLists } = caches;
+  const { recentThreadDetails, pendingThreadDetails, navigationPreparedKeys, freshlyPreparedKeys, recentPrepareErrors, recentRelayAccess } = caches;
   const hostScope = useHostScope();
   const { locale: i18nLocale } = useI18n();
   const { id = '' } = useParams();
@@ -687,13 +685,10 @@ export function ThreadDetailPage() {
   // workbench (tabs, sidebar, composer) stays mounted and only the conversation
   // changes, with no blank frame between. A fresh one is loaded below as before.
   const [detail, setDetail] = useScopedState<ThreadDetailDto | null>(routeKey, recentThreadDetails.get(routeKey) ?? null);
-  const threadListScope = relayRouteDeviceId ?? 'local';
-  // A thread switch on another device remounts this page; the tab strip keeps the device's last
-  // list until the fresh read answers, so only the highlight moves.
-  const [threads, setThreads] = useScopedState<ThreadDto[]>(threadListScope, lastThreadLists.get(threadListScope) ?? []);
-  useEffect(() => { lastThreadLists.set(threadListScope, threads); }, [threadListScope, threads]);
-  // The first read of the thread list on this device has answered (or failed).
-  const [threadListSettled, setThreadListSettled] = useScopedState(relayRouteDeviceId ?? 'local', false);
+  // A thread switch on another device remounts this page; the tab strip and sidebar keep the
+  // device's last list until the fresh read answers, so only the highlight moves.
+  const deviceThreadList = useDeviceThreadList(relayRouteDeviceId);
+  const { threads, setThreads } = deviceThreadList;
   detailRef.current = detail;
   const [modelOptions, setModelOptions] = useState<ModelOptionDto[]>([]);
   const [agentOptions, setAgentOptions] = useState<ModelOptionDto[]>([]);
@@ -926,7 +921,21 @@ export function ThreadDetailPage() {
         ? { status: 'ready', access: knownRelayAccess, error: null }
         : { status: 'loading', access: null, error: null },
   );
-  const workbenchNavigation = useWorkbenchNavigation(detail, threads, relayRouteDeviceId, id, { sharesDeviceThreads: true });
+  const sharedWorkspaceId = workspaceShare(relayAccessState.access) ? relayAccessState.access.workspaceId : null;
+  // Read beside the conversation, not after it and its models: until the list
+  // arrives the sidebar has only the open conversation to show.
+  const threadListReads = useDeviceThreadListReads(deviceThreadList, {
+    enabled: routeActive && Boolean(id),
+    sharedWorkspaceId,
+    openThread: () => detailIsRouteThread(detailRef.current, activeThreadIdRef.current) ? detailRef.current!.thread : null,
+    onRead: () => threadListRef.current.markFresh(),
+  });
+  const { openConversation: listConversation } = threadListReads;
+  const workbenchNavigation = useWorkbenchNavigation(detail, threads, relayRouteDeviceId, id, { sharesDeviceThreads: true, threadList: {
+    ...deviceThreadList.state,
+    access: relayAccessScopeKey === 'local' ? 'owner' : relayAccessState.access?.kind ?? (relayAccessState.status === 'loading' ? 'pending' : 'shared'),
+    retry: threadListReads.retry,
+  } });
   const desktopWorkbench = useDesktopWorkbench(workbenchNavigation);
   const desktopSurface = useDesktopSurface();
   // Once this thread shows, the other open tabs are read one by one in the
@@ -962,7 +971,7 @@ export function ThreadDetailPage() {
     device: relayRouteDeviceId ?? 'local',
     detail,
     threads,
-    listSettled: threadListSettled || threads.some(thread => thread.id !== detail?.thread.id),
+    listSettled: deviceThreadList.state.phase !== 'loading' || threads.some(thread => thread.id !== detail?.thread.id),
     workspaceLabel: workbenchNavigation.workspaceLabel,
   });
   const relayDeviceRouteActive =
@@ -995,7 +1004,6 @@ export function ThreadDetailPage() {
   useEffect(() => { if (terminalRefused) setActiveView('chat'); }, [terminalRefused]);
   // A share starts threads only with control and that choice; a workspace share only there.
   const newThreadsAllowed = Boolean(hostScope) || newThreadScope(relayAccess, relayDeviceRouteActive).allowed;
-  const sharedWorkspaceId = workspaceShare(relayAccess) ? relayAccess.workspaceId : null;
   // Files a reply links to outside the workspace: the owner, or a whole device shared with write access.
   const relayThreadReadsLinkedFiles = relayThreadIsOwner || canReadLinkedFiles(relayAccess);
   const currentWorkspaceId =
@@ -1577,6 +1585,8 @@ export function ThreadDetailPage() {
     includeAgentThreads: true,
     live: realtimeConnection.socketOpen,
     sharedWorkspaceId,
+    onRead: threadListReads.settled,
+    onFail: threadListReads.fail,
   });
   const threadListRef = useRef(threadList);
   threadListRef.current = threadList;
@@ -1961,7 +1971,7 @@ export function ThreadDetailPage() {
   }, [id, threadConnectionKey]);
 
   const loadPageContext = useCallback(
-    async ({ seedThread }: { seedThread?: ThreadDto | null } = {}) => {
+    async ({ seedThread, relist = false }: { seedThread?: ThreadDto | null; relist?: boolean } = {}) => {
       if (!routeActiveRef.current || !caches.isCurrent()) return;
       const requestId = pageContextRequestIdRef.current + 1;
       pageContextRequestIdRef.current = requestId;
@@ -1992,18 +2002,9 @@ export function ThreadDetailPage() {
       // (socket open, recovery) must not start the same bundle again.
       pageContextProviderRef.current = provider;
 
-      // Without the whole list (a share, a lost read) only this conversation is
-      // read, or only this thread: that updates the list and never replaces it.
-      const readGroup = async (groupId: string) => ({ threads: await fetchThreadGroup(groupId), groupId });
-      const readThreads = fetchThreads(true).then(
-        (list) => ({ threads: list, groupId: null }),
-        (error: unknown) => {
-          if (!threadId) throw error;
-          return readGroup(seedThread?.rootThreadId ?? threadId).catch(() => readGroup(threadId));
-        },
-      );
-      const [threadResult, statusResult, modelResult, agentResult, capabilityResult] = await Promise.allSettled([
-        readThreads,
+      // The list shows as soon as it arrives; slow models or capabilities never hold it back.
+      void listConversation(seedThread ?? null, relist);
+      const [statusResult, modelResult, agentResult, capabilityResult] = await Promise.allSettled([
         statusRequest,
         modelRequest,
         agentRequest,
@@ -2017,18 +2018,6 @@ export function ThreadDetailPage() {
         // Let the next detail load retry the context.
         pageContextProviderRef.current = null;
       }
-
-      if (threadResult.status === 'fulfilled') {
-        const { threads: read, groupId } = threadResult.value;
-        if (groupId === null) threadListRef.current.markFresh();
-        setThreads((current) => {
-          const next = groupId === null ? read : mergeThreadGroup(current, read, groupId);
-          return seedThread ? mergeThreadIntoList(next, seedThread) : next;
-        });
-      } else if (seedThread) {
-        setThreads((current) => mergeThreadIntoList(current, seedThread));
-      }
-      setThreadListSettled(true);
 
       if (statusResult.status === 'fulfilled' && statusResult.value) {
         setStatus(statusResult.value.status);
@@ -2067,7 +2056,7 @@ export function ThreadDetailPage() {
         }
       }
     },
-    [relayRouteDeviceId, setThreads, setThreadListSettled],
+    [relayRouteDeviceId, listConversation],
   );
 
   const loadThreadDetail = useCallback(
@@ -2775,7 +2764,7 @@ export function ThreadDetailPage() {
           setDetail(current => current ? applyTurnSettlement(current, event) : current);
         }
         if (event.type === 'thread.updated' && ['children_changed','child_deleted'].includes(String(event.payload.reason))) {
-          void loadPageContext({seedThread:detailRef.current?.thread ?? null});
+          void loadPageContext({ seedThread: detailRef.current?.thread ?? null, relist: true });
         }
         if (event.type === 'thread.goal.updated') {
           const goal =

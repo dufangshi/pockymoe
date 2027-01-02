@@ -1563,7 +1563,7 @@ impl Supervisor {
     /// it) and the latest prompt for every thread with turns. A turn without a
     /// completion time counts up to `now` only while it is in progress and its
     /// thread runs, so a turn left open by a crash or an import adds nothing.
-    pub fn thread_activity(
+    pub async fn thread_activity(
         &self,
         since: &str,
         now: &str,
@@ -1596,9 +1596,11 @@ impl Supervisor {
             usage_sum: crate::usage_accounting::UsageSum,
             by_origin: BTreeMap<String, u64>,
         }
-        // Read before the database lock: custom rates live in the database too.
+        // Keep the expensive history scan off the HTTP worker and the writer.
+        // The full reader is bounded and leaves a reader free for short summaries.
         let catalog = self.model_pricing();
-        self.db.with(|conn| {
+        let (since, now) = (since.to_owned(), now.to_owned());
+        self.db.read_snapshot(HistoryRead::Full, move |conn| {
             // Turn bounds in milliseconds after `since`; an unknown bound is NULL.
             let mut stmt = conn.prepare(
                 "SELECT tt.thread_id,
@@ -1691,17 +1693,24 @@ impl Supervisor {
                     at = next.max(at + 1.0);
                 }
             }
-            let mut prompts = conn.prepare(
-                "SELECT thread_id, display_prompt FROM (
-                   SELECT thread_id, display_prompt,
-                          ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC) AS latest
-                   FROM thread_turns
-                   WHERE display_prompt IS NOT NULL AND TRIM(display_prompt) != '')
-                 WHERE latest = 1",
+            // Seek from each thread's newest ordinal. A window over display_prompt
+            // would sort and copy the entire prompt history for a 240-character preview.
+            let mut prompts = conn.prepare_cached(
+                "SELECT display_prompt FROM thread_turns
+                 WHERE thread_id=?1 AND display_prompt IS NOT NULL AND TRIM(display_prompt) != ''
+                 ORDER BY ordinal DESC, rowid DESC LIMIT 1",
             )?;
-            let mut latest: std::collections::HashMap<String, String> = prompts
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+            for sum in &mut sums {
+                sum.entry.last_prompt = prompts.query_row([&sum.entry.thread_id], |row| {
+                    let text = row.get_ref(0)?.as_str().map_err(|err| rusqlite::Error::FromSqlConversionFailure(
+                        0, rusqlite::types::Type::Text, Box::new(err)
+                    ))?;
+                    Ok(text.split_whitespace().enumerate()
+                        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
+                        .take(240)
+                        .collect())
+                }).optional()?;
+            }
             Ok(sums
                 .into_iter()
                 .map(|sum| {
@@ -1733,19 +1742,10 @@ impl Supervisor {
                         );
                         entry.price_estimate = Some(Value::Object(price));
                     }
-                    entry.last_prompt = latest.remove(&entry.thread_id).map(|prompt| {
-                        prompt
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(240)
-                            .collect()
-                    });
                     entry
                 })
                 .collect())
-        })
+        }).await
     }
 
     /// `include_agent_threads` false returns only lineage roots - the threads a person
@@ -1785,7 +1785,7 @@ impl Supervisor {
         include_agent_threads: bool,
     ) -> Result<Vec<ThreadDto>> {
         let mut rows = self.db.with(|conn| {
-            let mut sql = String::from(THREAD_SELECT);
+            let mut sql = String::from(THREAD_LIST);
             if workspace_id.is_some() {
                 sql.push_str(" WHERE t.workspace_id=?1");
             }
@@ -1799,91 +1799,25 @@ impl Supervisor {
             }
             sql.push_str(" ORDER BY t.updated_at DESC");
             let mut stmt = conn.prepare(&sql)?;
-            let map_row =
-                |row: &rusqlite::Row| -> rusqlite::Result<ThreadDto> { Ok(thread_from_row(row)) };
-            let rows: Vec<ThreadDto> = if let Some(ws) = workspace_id {
-                stmt.query_map(params![ws], map_row)?
-                    .filter_map(|r| r.ok())
-                    .collect()
-            } else {
-                stmt.query_map([], map_row)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+            let map_row = |row: &rusqlite::Row| -> rusqlite::Result<ThreadDto> {
+                let mut thread = thread_from_row(row);
+                thread.active_turn_id = row.get(36)?;
+                if thread.active_turn_id.is_some() {
+                    thread.status = "running".into();
+                } else if let Some(status) = row.get::<_, Option<String>>(37)? {
+                    thread.status = status.into();
+                }
+                Ok(thread)
             };
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(workspace_id), map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })?;
         for thread in &mut rows {
             self.apply_loaded_flag(thread);
         }
-        self.reconcile_list_statuses(&mut rows)?;
         Ok(rows)
-    }
-
-    /// A list read must agree with the detail read even when a process restart
-    /// left the denormalized thread status one event behind its turn journal.
-    /// Keep this in-memory so a listing never mutates storage while it is being
-    /// rendered, and let the normal turn/recovery paths repair the durable row.
-    fn reconcile_list_statuses(&self, rows: &mut [ThreadDto]) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let ids = rows
-            .iter()
-            .map(|thread| thread.id.clone())
-            .collect::<Vec<_>>();
-        let ids_json = serde_json::to_string(&ids)?;
-        let (active, latest): (HashMap<String, String>, HashMap<String, String>) = self.db.with(|conn| {
-            let mut active = HashMap::new();
-            let mut statement = conn.prepare(
-                "SELECT thread_id,id FROM thread_turns
-                 WHERE status='inProgress' AND thread_id IN (SELECT value FROM json_each(?1))",
-            )?;
-            for row in statement.query_map([&ids_json], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })? {
-                let (thread_id, turn_id) = row?;
-                active.insert(thread_id, turn_id);
-            }
-
-            let mut latest = HashMap::new();
-            let mut statement = conn.prepare(
-                "SELECT thread_id,status FROM (
-                   SELECT thread_id,status,
-                          ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC,rowid DESC) AS number
-                   FROM thread_turns
-                   WHERE thread_id IN (SELECT value FROM json_each(?1))
-                 ) WHERE number=1",
-            )?;
-            for row in statement.query_map([&ids_json], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })? {
-                let (thread_id, status) = row?;
-                latest.insert(thread_id, status);
-            }
-            Ok((active, latest))
-        })?;
-
-        for thread in rows {
-            if let Some(turn_id) = active.get(&thread.id) {
-                thread.active_turn_id = Some(turn_id.clone());
-                thread.status = "running".into();
-                continue;
-            }
-            if thread.status != "running" {
-                continue;
-            }
-            if let Some(status) = latest.get(&thread.id) {
-                thread.status = match status.as_str() {
-                    "completed" => "idle",
-                    "failed" => "failed",
-                    "interrupted" => "interrupted",
-                    "recovering" => "recovering",
-                    _ => continue,
-                }
-                .into();
-            }
-        }
-        Ok(())
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadDto> {
@@ -5755,10 +5689,21 @@ impl Supervisor {
     }
 
     pub fn active_turn_count(&self) -> u32 {
-        self.list_threads(None, true)
-            .unwrap_or_default()
-            .iter()
-            .filter(|t| t.status == "running")
+        // Health probes need neither thread metadata nor harness session state.
+        // Ask the host about visibility only after releasing the database lock.
+        let ids = self
+            .db
+            .with(|conn| {
+                let mut query = conn.prepare_cached(RUNNING_THREAD_IDS)?;
+                let ids = query
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(ids)
+            })
+            .unwrap_or_default();
+        let host = self.thread_host.get();
+        ids.iter()
+            .filter(|id| host.is_none_or(|h| h.visible(id)))
             .count() as u32
     }
 
@@ -6629,6 +6574,32 @@ macro_rules! thread_columns {
     };
 }
 const THREAD_SELECT: &str = concat!("SELECT ", thread_columns!(), " FROM threads t");
+// A restart can leave the thread row one event behind its journal. An active
+// turn wins. Only a row still marked running needs a lookup of the newest
+// journal entry. Both probes use (thread_id, ordinal) indexes, in the same
+// snapshot as the thread itself, without sorting the entire turn history.
+macro_rules! last_running_status {
+    () => {
+        "CASE (SELECT status FROM thread_turns WHERE thread_id=t.id ORDER BY ordinal DESC,rowid DESC LIMIT 1)
+           WHEN 'completed' THEN 'idle' WHEN 'failed' THEN 'failed'
+           WHEN 'interrupted' THEN 'interrupted' WHEN 'recovering' THEN 'recovering'
+           ELSE 'running' END"
+    };
+}
+const THREAD_LIST: &str = concat!(
+    "SELECT ",
+    thread_columns!(),
+    ", (SELECT id FROM thread_turns WHERE thread_id=t.id AND status='inProgress' ORDER BY ordinal DESC,rowid DESC LIMIT 1),
+       CASE WHEN t.status='running' THEN ",
+    last_running_status!(),
+    " END FROM threads t"
+);
+const RUNNING_THREAD_IDS: &str = concat!(
+    "SELECT t.id FROM threads t WHERE t.id IN (SELECT thread_id FROM thread_turns WHERE status='inProgress')
+       OR (t.status='running' AND ",
+    last_running_status!(),
+    "='running')"
+);
 /// One thread in one statement, for `get_thread`: its columns, then its turn in
 /// progress, then (when the thread stores no context snapshot, or is a Codex
 /// import) the token usage of its newest turn that recorded any, then whether
@@ -6647,6 +6618,68 @@ const THREAD_ONE: &str = concat!(
 #[cfg(test)]
 mod get_thread_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn health_and_list_agree_when_thread_rows_lag_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = automation::tests::supervisor(dir.path());
+        let ws = s
+            .create_workspace(CreateWorkspaceInput {
+                abs_path: Some(dir.path().to_string_lossy().into()),
+                git_url: None,
+                label: None,
+            })
+            .unwrap();
+        let mut ids = Vec::new();
+        for expected in [
+            "running",
+            "failed",
+            "recovering",
+            "interrupted",
+            "idle",
+            "running",
+        ] {
+            let id = s
+                .create_thread(CreateThreadInput {
+                    workspace_id: ws.id.clone(),
+                    title: None,
+                    provider: Some(Provider::Codex),
+                    agent_id: None,
+                    model: "ios-e2e-stream".into(),
+                    reasoning_effort: None,
+                    approval_mode: "yolo".into(),
+                    parent_thread_id: None,
+                })
+                .await
+                .unwrap()
+                .id;
+            s.db.with(|c| {
+                c.execute("UPDATE threads SET status='running' WHERE id=?1", [&id])?;
+                // No journal yet, tied ordinals, and a live turn under a stale idle row.
+                if !ids.is_empty() {
+                    let status = match expected { "idle" => "completed", "running" => "inProgress", other => other };
+                    c.execute("INSERT INTO thread_turns(id,thread_id,status,ordinal) VALUES(?1||'-first',?1,'completed',1),(?1||'-last',?1,?2,1)", params![id, status])?;
+                    if status == "inProgress" {
+                        c.execute("UPDATE threads SET status='idle' WHERE id=?1", [&id])?;
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            ids.push((id, expected));
+        }
+        let statements = s.db.count_statements();
+        let listed = s.list_threads(Some(&ws.id), true).unwrap();
+        assert_eq!(statements.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for (id, expected) in ids {
+            assert_eq!(
+                listed.iter().find(|t| t.id == id).unwrap().status.as_str(),
+                expected
+            );
+        }
+        let statements = s.db.count_statements();
+        assert_eq!(s.active_turn_count(), 2);
+        assert_eq!(statements.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn one_statement_with_the_same_usage_fallback_and_turn_in_progress() {
@@ -6735,6 +6768,7 @@ mod get_thread_tests {
             .unwrap();
         assert_eq!(listed.active_turn_id.as_deref(), Some("now"));
         assert_eq!(listed.status, "running");
+        assert_eq!(s.active_turn_count(), 1);
 
         sql("UPDATE thread_turns SET status='completed' WHERE id='now' AND thread_id=?1");
         sql("UPDATE threads SET status='running' WHERE id=?1");
@@ -6746,6 +6780,7 @@ mod get_thread_tests {
             .unwrap();
         assert_eq!(listed.active_turn_id, None);
         assert_eq!(listed.status, "idle");
+        assert_eq!(s.active_turn_count(), 0);
         assert!(s
             .get_thread("missing")
             .unwrap_err()
