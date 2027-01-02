@@ -27,6 +27,9 @@ class Relay {
   before: (() => void | Promise<void>)[] = [];
   after: (() => void | Promise<void>)[] = [];
   device: (path: string) => unknown = () => { throw error(503); };
+  /** How many answers held the tabs, and whether this relay knows `knownRevision`. */
+  full = 0;
+  conditional = true;
   doc(user = this.user) { return this.docs.get(user) ?? { userId: user, revision: 0, items: [], deleted: [], browsers: {} }; }
   set(change: Partial<CloudDocument>) {
     const next = { ...this.doc(), ...change, revision: change.revision ?? this.doc().revision + 1 };
@@ -37,7 +40,9 @@ class Relay {
     if (path.startsWith('relay/devices/')) return this.device(path);
     this.calls.push(`${method}${path.endsWith('/history') ? ' history' : ''}`);
     await this.before.shift()?.();
-    const answer = JSON.stringify(path.endsWith('/history') ? { userId: this.user, history: this.history } : method === 'PUT' ? this.put(JSON.parse(String(init!.body))) : this.doc());
+    const known = this.conditional && /\?knownRevision=(\d+)$/.exec(path)?.[1];
+    const read = () => known === String(this.doc().revision) ? { userId: this.user, revision: this.doc().revision, unchanged: true } : (this.full++, this.doc());
+    const answer = JSON.stringify(path.endsWith('/history') ? { userId: this.user, history: this.history } : method === 'PUT' ? this.put(JSON.parse(String(init!.body))) : read());
     await this.after.shift()?.();
     return JSON.parse(answer);
   };
@@ -45,6 +50,7 @@ class Relay {
     this.writes.push(body);
     if (body.userId !== this.user) throw error(403);
     if (this.applied.has(body.operationId)) return this.doc();
+    if (body.deleted.length > 1000) throw error(422);
     const now = this.doc();
     if (body.expectedRevision !== now.revision) throw error(409);
     const deleted = [...new Set([...now.deleted, ...body.deleted])], keep = (tabs: CloudTab[]) => tabs.filter(entry => !deleted.includes(entry.key));
@@ -288,8 +294,114 @@ it('reads the account\'s tabs on coming back and at intervals, and sends a chang
   await vi.advanceTimersByTimeAsync(50); expect(relay.calls).toEqual(['GET']);
   relay.set({ items: [tab('a')] });
   await vi.advanceTimersByTimeAsync(16_000); expect(a.shown()).toBe('a');
+  await vi.advanceTimersByTimeAsync(1000);
   relay.set({ items: [tab('b')] }); window.dispatchEvent(new Event('focus'));
   await vi.advanceTimersByTimeAsync(20); expect(a.shown()).toBe('b');
   a.open('c'); await vi.advanceTimersByTimeAsync(500); expect(shape(relay.doc().items)).toBe('b c');
   stop(); relay.calls = []; await vi.advanceTimersByTimeAsync(60_000); expect(relay.calls).toEqual([]);
+});
+
+describe('asking only for what is new', () => {
+  it('gets the tabs once, then only that they are the same, and again when they are not', async () => {
+    relay.set({ items: [tab('a')] });
+    const a = page(); await a.sync(); await a.sync();
+    expect([relay.full, a.shown(), a.status()]).toEqual([1, 'a', 'synced']);
+    relay.set({ items: [tab('b')] }); await a.sync();
+    expect([relay.full, a.shown()]).toEqual([2, 'b']);
+    // A reload still has them; a relay from before this sends them each time.
+    const again = page(a.storage); await again.sync();
+    expect([relay.full, again.shown(), again.status()]).toEqual([2, 'b', 'synced']);
+    relay.conditional = false; await again.sync();
+    expect([relay.full, again.shown(), again.status()]).toEqual([3, 'b', 'synced']);
+  });
+  it('takes "unchanged" only for its own account and revision, and not for tabs it no longer has', async () => {
+    relay.set({ items: [tab('a')] });
+    const a = page(); await a.sync();
+    vi.mocked(request).mockResolvedValueOnce({ userId: 'bob', revision: 1, unchanged: true }); await a.sync();
+    expect([a.status(), a.shown()]).toEqual(['offline', 'a']);
+    relay.set({ items: [tab('b')] });
+    vi.mocked(request).mockResolvedValueOnce({ userId: 'ann', revision: 9, unchanged: true }); await a.sync();
+    expect([a.status(), a.shown()]).toEqual(['synced', 'b']);
+    relay.after = [() => a.storage.clear()]; await a.sync();
+    expect([a.status(), a.shown(), a.tabs.revision()]).toEqual(['synced', 'b', 2]);
+  });
+  it('reads once for several windows that ask together, and for the events of one return', async () => {
+    vi.useFakeTimers();
+    const a = page(), b = page(a.storage), asked = Date.now();
+    await vi.advanceTimersByTimeAsync(5); await a.sync();
+    relay.calls = []; relay.set({ items: [tab('a')] });
+    // B asked before A's read began, and only now has its turn.
+    await b.inPage(() => b.engine.sync(asked)); expect([relay.calls, b.status()]).toEqual([[], 'synced']);
+    await vi.advanceTimersByTimeAsync(5); await b.sync(); expect([relay.calls, b.shown()]).toEqual([['GET'], 'a']);
+    const stop = a.inPage(() => a.engine.start());
+    await vi.advanceTimersByTimeAsync(6000); relay.calls = [];
+    document.dispatchEvent(new Event('visibilitychange'));
+    for (const event of ['focus', 'pageshow']) window.dispatchEvent(new Event(event));
+    await vi.advanceTimersByTimeAsync(20); expect(relay.calls).toEqual(['GET']);
+    // From one page to the next.
+    stop(); a.inPage(() => a.engine.start())(); expect(relay.calls).toEqual(['GET']);
+  });
+  it('keeps reading when the clock is set back', async () => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    const a = page(), stop = a.engine.start();
+    await vi.advanceTimersByTimeAsync(50);
+    vi.setSystemTime(1_800_000_000_000 - 3_600_000);
+    relay.set({ items: [tab('a')] });
+    await vi.advanceTimersByTimeAsync(16_000); expect(a.shown()).toBe('a');
+    stop();
+  });
+});
+
+describe('very long offline', () => {
+  const many = (count: number, from = 0) => Array.from({ length: count }, (_, at) => `mac:${(from + at).toString(16).padStart(8, '0')}-0000-4000-8000-000000000001`);
+  it.each(['had arrived', 'never arrived'])('sums up what waits behind a write that got no answer (it %s), and loses nothing', async how => {
+    const a = page(), b = page();
+    a.open('a', 'x'); await a.sync();
+    const lost = () => { throw new TypeError('Failed to fetch'); };
+    if (how === 'had arrived') relay.after = [lost]; else relay.before = [lost];
+    a.open('b'); await a.sync();
+    const sent = a.inPage(() => a.tabs.sent())!;
+    relay.before = [lost];
+    for (let at = 0; at < 150; at++) a.change({ type: 'createFolder', folder: `f${at}`, name: 'F', tabs: [key('a')] }, { type: 'dissolve', folder: `f${at}` });
+    a.open('c'); a.change({ type: 'close', keys: [key('x')] });
+    const shown = a.shown();
+    await a.sync();
+    expect([a.status(), a.tabs.waiting().length, a.inPage(() => a.tabs.sent()), a.shown()]).toEqual(['offline', 2, sent, shown]);
+    await b.sync(); b.open('d'); await b.sync();
+    const back = page(a.storage); await back.sync();
+    expect([back.status(), back.tabs.waiting().length, back.shown()]).toEqual(['synced', 0, shape(relay.doc().items)]);
+    expect(back.shown().split(' ').sort()).toEqual(['a', 'b', 'c', 'd']);
+  });
+  it('splits even one oversized saved change and carries on with later edits', async () => {
+    const a = page(); await a.sync();
+    a.change({ type: 'delete', keys: many(2100) }, { type: 'open', tab: tab('a'), after: null });
+    const back = page(a.storage); await back.sync();
+    expect([back.status(), back.shown(), relay.doc().deleted.length]).toEqual(['synced', 'a', 2100]);
+    expect(relay.writes.map(write => (write.deleted as string[]).length)).toEqual([1000, 1000, 100]);
+  });
+  it('sends more deletions than one write may hold in several', async () => {
+    const a = page(); await a.sync();
+    const names = many(2300);
+    a.change(...Array.from({ length: 230 }, (_, at) => ({ type: 'delete' as const, keys: names.slice(at * 10, at * 10 + 10) })), { type: 'open', tab: tab('a'), after: null });
+    a.inPage(() => a.tabs.compact()); expect(a.tabs.waiting().length).toBe(4);
+    await a.sync();
+    expect([a.status(), a.shown(), relay.doc().deleted.length]).toEqual(['synced', 'a', 2300]);
+    expect(relay.writes.map(write => (write.deleted as string[]).length)).toEqual([1000, 1000, 300]);
+  });
+  it('keeps the changes themselves when storage has no room for their sum', async () => {
+    const a = page(); await a.sync();
+    for (const name of many(201)) a.change({ type: 'open', tab: { ...tab('a'), key: name }, after: null });
+    const set = a.storage.setItem;
+    a.storage.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
+    a.inPage(() => a.tabs.compact());
+    a.storage.setItem = set;
+    expect([a.tabs.waiting().length, page(a.storage).tabs.items().length]).toEqual([201, 201]);
+  });
+  it('forgets the open files of conversations left long ago, never of one in the strip', async () => {
+    const a = page(); a.open('a');
+    const files = [{ thread: '/t', path: 'p' }];
+    a.inPage(() => { a.tabs.setFiles(key('a'), () => files); for (const name of many(230)) a.tabs.setFiles(name, () => files); });
+    expect([key('a'), ...[many(230)[0]!, many(230)[229]!]].map(name => a.tabs.filesOf(name).length)).toEqual([1, 0, 1]);
+    expect(Object.keys(JSON.parse(a.storage.getItem('pockymoe.account-tabs.v1:ann:layer')!).files)).toHaveLength(201);
+  });
 });

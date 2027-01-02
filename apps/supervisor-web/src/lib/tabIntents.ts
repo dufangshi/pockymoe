@@ -111,6 +111,18 @@ export function applyIntent<T extends CloudTab>(items: TabItem<T>[], intent: Tab
 /** The account's tabs as one browser changes them. `own`: its loose tabs, null while it never kept any. */
 export interface CloudState { items: CloudItem[]; own: CloudTab[] | null; deleted: string[] }
 
+/** Every change is checked against all deletions, which may be thousands: one set for each list of them. */
+const deletedSets = new WeakMap<readonly string[], ReadonlySet<string>>();
+export function deletedSet(deleted: readonly string[]): ReadonlySet<string> {
+  let set = deletedSets.get(deleted);
+  if (!set) { set = new Set(deleted); deletedSets.set(deleted, set); }
+  return set;
+}
+const withoutDeleted = (items: CloudItem[], deleted: readonly string[]) => {
+  const gone = deletedSet(deleted);
+  return gone.size ? mapTabs(items, tab => gone.has(tab.key) ? null : tab) : items;
+};
+
 const loose = (items: CloudItem[]) => items as CloudTab[];
 const find = (tabs: readonly CloudTab[], key: string) => tabs.find(tab => tab.key === key);
 const folderHolding = (items: CloudItem[], key: string) => items.find((item): item is TabFolder<CloudTab> => isFolder(item) && item.tabs.some(tab => tab.key === key));
@@ -163,18 +175,18 @@ function applyOwn({ items, own, deleted }: CloudState, intent: TabIntent): Cloud
 /** One change to the account's tabs. The same state when it changes nothing, so a change made twice is made once. */
 export function foldIntent(state: CloudState, intent: TabIntent, own: boolean): CloudState {
   if (intent.type === 'batch') return intent.intents.reduce((next, each) => foldIntent(next, each, own), state);
-  if (intent.type === 'open' && state.deleted.includes(intent.tab.key)) return state;
+  if (intent.type === 'open' && deletedSet(state.deleted).has(intent.tab.key)) return state;
   let next: CloudState;
   if (intent.type === 'delete') {
-    const deleted = intent.keys.filter(key => !state.deleted.includes(key));
+    const known = deletedSet(state.deleted), deleted = intent.keys.filter(key => !known.has(key));
     next = { ...state, deleted: deleted.length ? [...state.deleted, ...deleted] : state.deleted };
   } else if (intent.type === 'own') next = { ...state, own: intent.tabs };
   else if (intent.type === 'refresh') next = { ...state, items: applyIntent(state.items, intent, cloudTab), own: state.own && loose(applyIntent<CloudTab>(state.own, intent, cloudTab)) };
   else if (own) next = applyOwn(state, intent);
   else next = { ...state, items: applyIntent(state.items, intent, cloudTab) };
   // Deleted for good wins over every other change, whoever made it and when.
-  const items = closeTabs(next.items, next.deleted);
-  const mine = next.own && loose(closeTabs<CloudTab>(next.own, next.deleted));
+  const items = withoutDeleted(next.items, next.deleted);
+  const mine = next.own && loose(withoutDeleted(next.own, next.deleted));
   return items === state.items && mine === state.own && next.deleted === state.deleted ? state : { items, own: mine, deleted: next.deleted };
 }
 
@@ -182,9 +194,9 @@ export function foldIntent(state: CloudState, intent: TabIntent, own: boolean): 
 export function intentsBetween(from: CloudState, to: CloudState): TabIntent[] {
   const intents: TabIntent[] = [];
   const had = new Set(allTabs(from.items).map(tab => tab.key)), has = new Set(allTabs(to.items).map(tab => tab.key));
-  const deleted = to.deleted.filter(key => !from.deleted.includes(key));
+  const known = deletedSet(from.deleted), deleted = to.deleted.filter(key => !known.has(key)), gone = new Set(deleted);
   if (deleted.length) intents.push({ type: 'delete', keys: deleted });
-  const closed = [...had].filter(key => !has.has(key) && !deleted.includes(key));
+  const closed = [...had].filter(key => !has.has(key) && !gone.has(key));
   if (closed.length) intents.push({ type: 'close', keys: closed });
   for (const item of to.items) {
     if (!isFolder(item)) continue;
@@ -192,13 +204,15 @@ export function intentsBetween(from: CloudState, to: CloudState): TabIntent[] {
     if (!before) intents.push({ type: 'createFolder', folder: item.folder, name: item.name, tabs: [] });
     else if (before.name !== item.name) intents.push({ type: 'rename', folder: item.folder, name: item.name });
   }
+  const old = new Map(allTabs(from.items).map(tab => [tab.key, tab]));
+  const places = new Map(from.items.flatMap(item => isFolder(item) ? item.tabs.map(tab => [tab.key, item.folder] as const) : []));
   let after: string | null = null;
   for (const item of to.items) for (const tab of isFolder(item) ? item.tabs : [item]) {
-    const old = allTabs(from.items).find(other => other.key === tab.key);
-    if (!old) intents.push({ type: 'open', tab, after });
-    else if (old !== tab && JSON.stringify(old) !== JSON.stringify(tab)) intents.push({ type: 'refresh', tab });
+    const before = old.get(tab.key);
+    if (!before) intents.push({ type: 'open', tab, after });
+    else if (before !== tab && JSON.stringify(before) !== JSON.stringify(tab)) intents.push({ type: 'refresh', tab });
     const folder = isFolder(item) ? item.folder : null;
-    if ((folderHolding(from.items, tab.key)?.folder ?? null) !== folder) intents.push({ type: 'move', key: tab.key, folder });
+    if ((places.get(tab.key) ?? null) !== folder) intents.push({ type: 'move', key: tab.key, folder });
     after = tab.key;
   }
   for (const item of from.items) {

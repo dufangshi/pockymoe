@@ -39,7 +39,7 @@ export function prioritizeThread(detail: Promise<void>) {
 export function waitForThread(input: RequestInfo, init?: RequestInit) {
   const pending = opening;
   if (!pending || pending.revision !== sessionRevision() || typeof input !== 'string' ||
-      !secondary.has(input) || (init?.method && init.method !== 'GET')) return;
+      !secondary.has(input.split('?', 1)[0]!) || (init?.method && init.method !== 'GET')) return;
   return pending.done.then(() => {
     init?.signal?.throwIfAborted();
     if (pending.revision !== sessionRevision()) throw new DOMException('Account changed', 'AbortError');

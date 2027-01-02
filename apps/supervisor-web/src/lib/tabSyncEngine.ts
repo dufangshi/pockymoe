@@ -5,9 +5,9 @@
  * first, the account's tabs are read again and the waiting changes are made on
  * those. A write whose answer never came is repeated under its own name.
  */
-import type { AccountTabs, CloudDocument, SentWrite } from './accountTabs';
+import { DELETIONS_PER_WRITE, type AccountTabs, type CloudDocument, type SentWrite } from './accountTabs';
 import { randomUuid } from './randomUuid';
-import type { CloudState } from './tabIntents';
+import { deletedSet, type CloudState } from './tabIntents';
 import { isFull, isRefused, TabRelay, TabSyncError } from './tabRelay';
 
 export type TabSyncStatus = 'loading' | 'synced' | 'pending' | 'offline' | 'unavailable';
@@ -18,6 +18,10 @@ const TAB_SEND_DELAY_MS = 300;
 const TAB_REFRESH_DELAY_MS = 4000;
 const TAB_RETRY_MAX_MS = 5 * 60_000;
 const WRITE_TRIES = 6;
+/** Coming back to a window is several events at once (shown, focused): one read answers them. */
+const TAB_RETURN_MS = 1000;
+/** Going from one page to the next takes the tabs down and up again; they were just read. */
+const TAB_REMOUNT_MS = 5000;
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -25,7 +29,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export function writeBody(tabs: AccountTabs, before: CloudState, after: CloudState): SentWrite['body'] {
   return {
     userId: tabs.userId, expectedRevision: tabs.revision() ?? 0, operationId: randomUuid(), items: after.items,
-    deleted: after.deleted.filter(key => !before.deleted.includes(key)),
+    deleted: after.deleted.filter(key => !deletedSet(before.deleted).has(key)),
     ...(after.own && !same(before.own, after.own) ? { browserId: tabs.browserId, browserTabs: after.own } : {}),
   };
 }
@@ -35,7 +39,8 @@ interface Shown { status: TabSyncStatus; full: boolean }
 export class TabSyncEngine {
   private shown: Shown = { status: 'loading', full: false };
   private running: Promise<void> | null = null;
-  private again = false;
+  /** Called while running: what a read must have begun after to answer it. */
+  private again: number | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private timerAt = Infinity;
   private failures = 0;
@@ -68,7 +73,7 @@ export class TabSyncEngine {
       window.addEventListener('storage', this.onStorage);
       for (const event of ['focus', 'online', 'pageshow']) window.addEventListener(event, this.onReturn);
       document.addEventListener('visibilitychange', this.onVisibility);
-      void this.sync();
+      void this.sync(Date.now() - (this.readOnce ? TAB_REMOUNT_MS : 0));
     }
     let stopped = false;
     return () => {
@@ -86,11 +91,11 @@ export class TabSyncEngine {
   }
   private onStorage = (event: StorageEvent) => {
     if (event.storageArea && event.storageArea !== localStorage) return;
-    if (!this.tabs.ownsStorageKey(event.key) || event.key?.endsWith(':checked')) return;
+    if (!this.tabs.ownsStorageKey(event.key) || event.key?.endsWith(':checked') || event.key?.endsWith(':sent')) return;
     this.tabs.load();
   };
   /** Back in front, or online again: the account's tabs now, not at the next interval. */
-  private onReturn = () => { if (document.visibilityState === 'visible') { this.failures = 0; void this.sync(); } };
+  private onReturn = () => { if (document.visibilityState === 'visible') { this.failures = 0; void this.sync(Date.now() - TAB_RETURN_MS); } };
   private onVisibility = () => {
     if (document.visibilityState === 'visible') this.onReturn();
     else if (this.tabs.waiting().length) void this.sync();
@@ -117,21 +122,25 @@ export class TabSyncEngine {
     }, delay);
   }
 
-  /** Sends what waits, or reads what is new. Calls made meanwhile are answered by one more pass. */
-  sync(): Promise<void> {
-    if (this.running) { this.again = true; return this.running; }
+  /**
+   * Sends what waits, or reads what is new. Calls made meanwhile are answered by
+   * one more pass. A read of any window that began after `since` is new enough.
+   */
+  sync(since = Date.now()): Promise<void> {
+    if (this.running) { this.again = Math.max(since, this.again ?? since); return this.running; }
     const run = async () => {
       do {
-        this.again = false;
+        const wanted = this.again ?? since;
+        this.again = null;
         try {
-          await this.exclusive(() => this.pass());
+          await this.exclusive(() => this.pass(wanted));
           this.problem = null; this.failures = 0; this.readOnce = true;
         } catch (error) {
           if (isRefused(error)) { this.refused = { write: this.signature(), full: isFull(error) }; this.problem = null; this.failures = 0; this.readOnce = true; }
           else if (error instanceof TabSyncError && error.reason === 'unavailable') { this.problem = 'unavailable'; this.failures = 0; }
           else { this.problem = 'offline'; this.failures += 1; }
         }
-      } while (this.again && !this.problem);
+      } while (this.again !== null && !this.problem);
       this.tabs.compact();
     };
     this.running = run().finally(() => {
@@ -152,9 +161,15 @@ export class TabSyncEngine {
 
   async read() {
     this.tabs.load();
-    const askedAt = this.tabs.revision();
-    this.tabs.adopt(await this.relay.read(), askedAt);
-    this.tabs.setChecked(Date.now());
+    const began = Date.now(), askedAt = this.tabs.revision();
+    let document = await this.relay.read(askedAt);
+    if (!document) {
+      // Unchanged, but the tabs it speaks of left storage meanwhile (site data cleared): all of them.
+      this.tabs.load();
+      if (!this.tabs.known()) document = await this.relay.read();
+    }
+    if (document) this.tabs.adopt(document, askedAt);
+    this.tabs.setChecked(began);
   }
   /** Sends one write and takes in its answer. False when another change came first. */
   private async send(write: SentWrite) {
@@ -166,23 +181,39 @@ export class TabSyncEngine {
     this.tabs.setSent(null);
     return document !== null;
   }
-  private async pass() {
+  private async pass(since: number) {
     const { tabs } = this;
     tabs.load();
     const sent = tabs.sent();
     const stuck = this.refused?.write === this.signature();
-    if (sent ? !(await this.send(sent)) || !tabs.waiting().length : !tabs.known() || !tabs.waiting().length || stuck) await this.read();
+    if (sent) { if (!(await this.send(sent)) || !tabs.waiting().length) await this.read(); }
+    else if (!tabs.known()) await this.read();
+    // While this one waited for its turn another window may have read.
+    else if ((!tabs.waiting().length || stuck) && tabs.checkedAt() <= since) await this.read();
     // Refused before, and nothing is different: only what others do is followed.
     if (this.refused?.write === this.signature()) return;
-    for (let tries = 0; tabs.waiting().length; tries++) {
+    writes: for (let tries = 0; tabs.waiting().length;) {
       if (tries >= WRITE_TRIES) throw new TabSyncError('changed');
-      const waiting = [...tabs.waiting()], changes = waiting.map(change => change.id);
-      const before = tabs.baseState(), after = tabs.fold(before, waiting);
+      const before = tabs.baseState(), changes: string[] = [];
+      let after = before;
+      for (const change of tabs.waiting()) {
+        const next = tabs.fold(after, [change]);
+        // The rest goes with the next write.
+        if (next.deleted.length - before.deleted.length > DELETIONS_PER_WRITE) {
+          if (changes.length) break;
+          // A single list refresh (or an older browser's saved batch) can itself
+          // be too large. Split it durably before sending any part of it.
+          tabs.compact(true);
+          if (tabs.waiting()[0]?.id === change.id) throw new TabSyncError('full');
+          continue writes;
+        }
+        after = next; changes.push(change.id);
+      }
       // Made elsewhere already, or undone since: nothing to send.
       if (after === before || (same(after.items, before.items) && same(after.own, before.own) && after.deleted.length === before.deleted.length)) { tabs.drop(changes); continue; }
       const write: SentWrite = { changes, body: writeBody(tabs, before, after) };
       tabs.setSent(write);
-      if (!(await this.send(write))) await this.read();
+      if (!(await this.send(write))) { tries++; await this.read(); }
     }
     this.refused = null;
   }

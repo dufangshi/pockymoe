@@ -13,7 +13,7 @@
 import { randomUuid } from './randomUuid';
 import { allTabs, isFolder, itemKey, OPEN_FILES_LIMIT, readBrowserTabs, FOLDER_KEY_PREFIX, type OpenFileTab, type OpenTab, type OpenTabItem } from './openTabs';
 import { threadHref } from './relayRoutes';
-import { applyIntent, cloudIntent, cloudItems, foldIntent, intentsBetween, isCloudKey, type CloudItem, type CloudState, type CloudTab, type TabIntent } from './tabIntents';
+import { applyIntent, cloudIntent, cloudItems, deletedSet, foldIntent, intentsBetween, isCloudKey, type CloudItem, type CloudState, type CloudTab, type TabIntent } from './tabIntents';
 
 export type TabSyncMode = 'shared' | 'independent';
 export interface CloudDocument { userId: string; revision: number; items: CloudItem[]; deleted: string[]; browsers: Record<string, CloudTab[]> }
@@ -36,6 +36,11 @@ const PREFIX = 'pockymoe.account-tabs.v1';
 const DELETED_KEPT = 3000;
 /** More waiting changes than this (a relay without tab sync, weeks offline) are kept as their sum. */
 const WAITING_LIMIT = 200;
+/** What the relay takes of deletions in one write (`MAX_DELETED` in `workbench_tabs.rs`). */
+export const DELETIONS_PER_WRITE = 1000;
+/** Conversations not in the strip whose open files are kept: an independent browser's while
+    it follows the account, and one read on after its tab was closed elsewhere. */
+const UNLISTED_FILES_LIMIT = 200;
 
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const strings = (value: unknown) => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
@@ -125,7 +130,9 @@ export class AccountTabs {
   private view: OpenTabItem[] = [];
   private viewText = '[]';
   private modeNow: TabSyncMode = 'shared';
-  private raw = '';
+  /** What is read from storage now; each part is only parsed again when it differs. */
+  private raw: { base?: string | null; layer?: string | null; mode?: string | null; changes?: string } = {};
+  private sentRead: { raw: string | null; write: SentWrite | null } = { raw: null, write: null };
   /** What storage did not take (full, or turned off): it holds for this visit. */
   private readonly unsaved = new Map<string, string | null>();
   private lastChangeAt = 0;
@@ -149,7 +156,11 @@ export class AccountTabs {
     try {
       if (value === null) localStorage.removeItem(this.prefix + name); else localStorage.setItem(this.prefix + name, value);
       this.unsaved.delete(name);
-    } catch { this.unsaved.set(name, value); }
+    } catch {
+      this.unsaved.set(name, value);
+      // Storage that never held it has nothing to take away.
+      if (value === null) try { if (localStorage.getItem(this.prefix + name) === null) this.unsaved.delete(name); } catch { this.unsaved.delete(name); }
+    }
   }
   private changeNames() {
     const names = new Set<string>();
@@ -168,17 +179,20 @@ export class AccountTabs {
     const names = this.changeNames();
     const entries = names.map(name => [name, this.get(name)] as const);
     const base = this.get('base'), layer = this.get('layer'), mode = this.get('mode');
-    const raw = JSON.stringify([base, layer, mode, entries]);
-    if (raw === this.raw) return;
-    this.raw = raw;
-    const saved = json(base);
-    const document = isObject(saved) ? readDocument(saved.document) : null;
-    this.base = document && document.userId === this.userId ? { document, applied: strings((saved as Record<string, unknown>).applied) } : null;
-    this.layer = readLayer(layer);
+    const changes = JSON.stringify(entries), raw = this.raw;
+    if (base === raw.base && layer === raw.layer && mode === raw.mode && changes === raw.changes) return;
+    this.raw = { base, layer, mode, changes };
+    if (base !== raw.base) {
+      const saved = json(base);
+      const document = isObject(saved) ? readDocument(saved.document) : null;
+      this.base = document && document.userId === this.userId ? { document, applied: strings((saved as Record<string, unknown>).applied) } : null;
+    }
+    if (layer !== raw.layer) this.layer = readLayer(layer);
     this.modeNow = mode === 'independent' ? 'independent' : 'shared';
+    const applied = new Set(this.base?.applied);
     this.changes = entries.flatMap(([name, value]) => {
       const change = json(value), id = name.slice('change:'.length);
-      if (!isObject(change) || !isObject(change.intent) || this.base?.applied.includes(id)) return [];
+      if (!isObject(change) || !isObject(change.intent) || applied.has(id)) return [];
       this.lastChangeAt = Math.max(this.lastChangeAt, parseInt(id, 36) || 0);
       return [{ id, own: change.own === true, intent: change.intent as unknown as TabIntent }];
     });
@@ -206,7 +220,7 @@ export class AccountTabs {
   known() { return this.base !== null; }
   browsers() { return this.base?.document.browsers ?? {}; }
   waiting(): readonly Waiting[] { return this.changes; }
-  isDeleted(key: string) { return this.state.deleted.includes(key); }
+  isDeleted(key: string) { return deletedSet(this.state.deleted).has(key); }
   filesOf(key: string): OpenFileTab[] { return this.layer.files[key] ?? []; }
   ownsStorageKey(key: string | null) { return key === null || key.startsWith(this.prefix); }
 
@@ -246,13 +260,21 @@ export class AccountTabs {
     }
     this.load();
   }
-  private saveLayer(layer: Layer) { this.set('layer', JSON.stringify(layer)); }
+  private saveLayer(layer: Layer) {
+    const listed = new Set([...layer.local.map(({ tab }) => tab.key), ...allTabs(this.state.items).map(tab => tab.key), ...(this.state.own ?? []).map(tab => tab.key)]);
+    const kept = Object.entries(layer.files).filter(([key]) => !this.isDeleted(key));
+    let over = kept.filter(([key]) => !listed.has(key)).length - UNLISTED_FILES_LIMIT;
+    // The ones used longest ago come first.
+    const text = JSON.stringify({ ...layer, files: Object.fromEntries(kept.filter(([key]) => listed.has(key) || over-- <= 0)) } satisfies Layer);
+    if (text !== this.get('layer')) this.set('layer', text);
+  }
   setFiles(key: string, update: (files: OpenFileTab[]) => OpenFileTab[]) {
     this.load();
     const before = this.filesOf(key), next = update(before);
     if (next === before) return;
     const files = { ...this.layer.files };
-    if (next.length) files[key] = next.slice(-OPEN_FILES_LIMIT); else delete files[key];
+    delete files[key];
+    if (next.length) files[key] = next.slice(-OPEN_FILES_LIMIT);
     this.saveLayer({ ...this.layer, files });
     this.load();
   }
@@ -274,13 +296,18 @@ export class AccountTabs {
 
   // The engine's side.
   sent(): SentWrite | null {
-    const value = json(this.get('sent'));
-    return isObject(value) && isObject(value.body) && typeof value.body.operationId === 'string' ? { changes: strings(value.changes), body: value.body as SentWrite['body'] } : null;
+    const raw = this.get('sent');
+    if (raw !== this.sentRead.raw) {
+      const value = json(raw);
+      this.sentRead = { raw, write: isObject(value) && isObject(value.body) && typeof value.body.operationId === 'string' ? { changes: strings(value.changes), body: value.body as SentWrite['body'] } : null };
+    }
+    return this.sentRead.write;
   }
   setSent(write: SentWrite | null) { this.set('sent', write && JSON.stringify(write)); }
-  /** When a window of this browser last read the account's tabs. */
-  checkedAt() { return Number(this.get('checked')) || 0; }
-  setChecked(at: number) { this.set('checked', String(at)); }
+  /** When a window of this browser last began to read the account's tabs; 0 when a clock set back makes that the future. */
+  checkedAt() { const at = Number(this.get('checked')) || 0; return at <= Date.now() ? at : 0; }
+  /** One window's read is every window's, unless storage had no room for what it read. */
+  setChecked(at: number) { if (!this.unsaved.has('base')) this.set('checked', String(at)); }
   drop(ids: readonly string[]) { for (const id of ids) this.set(`change:${id}`, null); this.load(); }
 
   /**
@@ -319,14 +346,24 @@ export class AccountTabs {
     const freed = document.items.filter((item): item is CloudTab => !isFolder(item) && filed.has(item.key) && open.has(item.key) && !own.has(item.key));
     if (freed.length) this.keep({ type: 'import', items: freed });
   }
-  /** Many waiting changes become their sum. Only between writes. */
-  compact() {
+  /**
+   * Many waiting changes become their sum. Those of a write whose answer never
+   * came stay as they are, for as long as it takes: the write names them.
+   */
+  compact(splitOversizedWrite = false) {
     this.load();
-    if (this.changes.length <= WAITING_LIMIT || this.sent()) return;
-    const changes = this.changes, intents = intentsBetween(this.baseState(), this.state);
-    const last = changes.at(-1)!;
+    if (!splitOversizedWrite && this.changes.length <= WAITING_LIMIT) return;
+    const sent = new Set(this.sent()?.changes), changes = this.changes.filter(change => !sent.has(change.id));
+    if (!changes.length || (!splitOversizedWrite && changes.length <= WAITING_LIMIT)) return;
+    const intents = intentsBetween(this.fold(this.baseState(), this.changes.filter(change => sent.has(change.id))), this.state);
+    const last = changes.at(-1)!, deleted = intents.flatMap(intent => intent.type === 'delete' ? intent.keys : []);
+    const sums: TabIntent[] = [{ type: 'batch', intents: intents.filter(intent => intent.type !== 'delete') }];
+    // Apart from the rest, each as much as one write may hold.
+    for (let at = 0; at < deleted.length; at += DELETIONS_PER_WRITE) sums.push({ type: 'delete', keys: deleted.slice(at, at + DELETIONS_PER_WRITE) });
     // Shared and own changes are both spelled out, so the sum is made the plain way; it sorts right after the last one.
-    this.set(`change:${last.id}~`, JSON.stringify({ own: false, intent: { type: 'batch', intents } satisfies TabIntent }));
+    const names = sums.map((intent, at) => { const name = `change:${last.id}~${at || ''}`; this.set(name, JSON.stringify({ own: false, intent })); return name; });
+    // No room for the sum: the changes themselves, which are saved, stay.
+    if (names.some(name => this.unsaved.has(name)) && changes.some(change => !this.unsaved.has(`change:${change.id}`))) { for (const name of names) this.set(name, null); this.load(); return; }
     this.drop(changes.map(change => change.id));
   }
 
@@ -363,10 +400,10 @@ export class AccountTabs {
     });
     const seen = [...items.flatMap(item => isFolder(item) ? [itemKey(item), ...item.tabs.map(tab => tab.key)] : [item.key]), ...allTabs(this.legacy()).map(tab => tab.key).filter(gone)];
     if (!seen.length) return 0;
+    this.change({ type: 'import', items: cloudItems(items) });
     const files = { ...this.layer.files };
     for (const tab of allTabs(items)) if (tab.files?.length && !files[tab.key]) files[tab.key] = tab.files;
     this.saveLayer({ ...this.layer, files });
-    this.change({ type: 'import', items: cloudItems(items) });
     this.set('legacy', JSON.stringify([...new Set([...taken, ...seen])]));
     this.load();
     this.tell();
