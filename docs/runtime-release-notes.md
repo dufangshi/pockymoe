@@ -1,22 +1,37 @@
-Organize open threads in folders, keep agent threads visible across workspaces and collect earlier delegate results.
+Sync tab folders, load devices and workspaces progressively, and reduce history and sync overhead
 
 **New**
 
-- **Tab folders.** Right-click a tab and choose **Add to folder** to keep open threads together, from any device. A folder takes one place in the tab strip with its name, count and status; click it to switch. The open thread's tab stands beside its folder while you read it. On a phone, folders are sections of **Open threads**. Ungrouping a folder closes nothing.
+- **Other agent threads.** Agent threads whose conversation is no longer on the device, and closed threads left on their own, are folded at the end of This workspace instead of being mixed in with its conversations. You can still open, rename or delete each one there, on a phone too.
+- Drag a thread tab over another tab or folder and pause until it highlights. Release to create a folder or join one. Drop near an edge to reorder tabs.
+- **Thread tab sync.** Browsers signed in to the same Relay account show the same thread tabs and folders. Changes made offline are merged when the browser reconnects. The Relay stores tab titles and folder names.
+- **Settings → Preferences → Thread tab sync** can keep one browser's tabs to itself. Folders stay shared, and its own tabs are backed up separately.
+- Tabs opened before this update move over when your account can reach them. Settings offers **Import** for the others, after checking with their devices.
+- After clearing browser data or changing devices, **Find another browser's tabs** adds the tabs that browser had backed up, without replacing any.
+- **Restore an earlier layout** brings back tabs and folders from the last 30 days. Permanently deleted threads do not come back.
 
 **Changed**
 
-- **Close other tabs** and **Close tabs to the right** leave tabs kept in folders alone; inside a folder they act on that folder's tabs.
+- Opening Pockymoe asks a device running 0.14.55 or later only about threads that wait for you or just ended, instead of about every open thread. Older devices are read as before.
+- The number beside This workspace counts conversations only.
+- After a reload, This workspace shows the last known list at once where the browser has one, and no longer waits for the thread's models and capabilities before it updates.
+- An open page that follows your account's thread tabs now asks the Relay only whether they changed, and downloads them only when they did. Several windows that wake at once share one read.
+- **Thread map.** Each device appears by name while loading. You can open threads on one device while others are still responding, see when a device is showing cached threads and retry a failed read.
+- Loading a workspace and checking a device's health now read the current turn status directly, so long thread histories have less impact on both.
 
 **Fixed**
 
-- Opening an agent thread, such as a closed one, could drop its conversation's agent count to 1 until you went back. The tab and the sidebar now keep the whole group, also for agents working in another workspace.
-- **Agent threads in a tab's list have their own menu.** Right-clicking a row in the list opened from a tab's agent count did nothing. It now opens that thread's menu, with the same actions as in the sidebar.
-- Batch creation receipts show each created thread's title. When several tasks on one delegate request completion notices, thread wait now keeps the earlier reports alongside the latest closing message.
-- Thread status distinguishes unread messages from mail waiting for acknowledgement. Reading a message clears its unread count.
-- Opening more than 40 threads no longer closes the oldest tab without a word, and two windows of one browser no longer overwrite each other's tabs.
-- Removing a workspace left agent threads working in other workspaces out of every thread list, though the CLI still found them. They are now kept as conversations of their own.
-- Removing a workspace now stops the agents running in it, and keeps their usage in the statistics.
-- A workspace now shows conversations with agents working there even when the parent works elsewhere. Deleting a parent keeps remaining delegates reachable from their workspaces.
+- A thread started while the page was still loading could be missing from the thread list for up to a minute, and answering one of two requests could hide the other.
+- This workspace showed "1" while its list was still loading. It now shows a loading ring, and a reason with Retry if the list cannot be read.
+- Opening a thread on another device or in another workspace could briefly list the previous workspace's threads under This workspace.
+- Thread menus keep their actions in place while session details and permissions load.
+- Draft pencils in tab folders match the size and color of those on tabs.
+- With many deleted threads or many changes waiting to be sent, opening, closing or moving a thread tab could freeze the page for a moment.
+- Tab changes made during a long time offline could pile up in the browser without end, and more than 1,000 deleted threads at once were never synced.
+- Tabs stopped following the account after the computer's clock was set back.
+- Tab changes waiting to be sent could be lost on a reload when the browser's storage was full.
+- Device cards now show a dash for an unknown thread or workspace count while the first list loads.
+- Large histories could delay new messages and thread lists while the Supervisor calculated activity and costs for the map.
+- Every finished turn rewrote a temporary copy of the whole turn history on the device's disk, tens of megabytes on a device with a long history, and briefly held up other threads while it did. It now reads only the turns that changed.
 
 Update a device from Settings → Check/Update.
