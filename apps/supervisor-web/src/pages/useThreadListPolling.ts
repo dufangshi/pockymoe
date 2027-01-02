@@ -59,6 +59,10 @@ export function useThreadListPolling(input: {
   includeAgentThreads?: boolean;
   /** A workspace share reads only its workspace's threads. */
   sharedWorkspaceId?: string | null;
+  /** The list asked for at this time arrived; false drops it for a newer one. */
+  onRead?: (asked: number) => boolean;
+  /** The list could not be read; the rows stay unless the caller changes them. */
+  onFail?: (error: unknown) => void;
 }) {
   const {
     enabled,
@@ -68,18 +72,23 @@ export function useThreadListPolling(input: {
     live = true,
     includeAgentThreads = false,
     sharedWorkspaceId = null,
+    onRead,
+    onFail,
   } = input;
 
   const load = useCallback(async () => {
+    const asked = Date.now();
     try {
       const nextThreads = sharedWorkspaceId
         ? await fetchWorkspaceThreads(sharedWorkspaceId, includeAgentThreads)
         : await fetchThreads(includeAgentThreads);
+      if (onRead?.(asked) === false) return;
       setThreads((current) => mergeThreadListSnapshot(current, nextThreads));
-    } catch {
+    } catch (error) {
+      onFail?.(error);
       // Keep the existing room list stable; the next refresh can recover.
     }
-  }, [setThreads, includeAgentThreads, sharedWorkspaceId]);
+  }, [setThreads, includeAgentThreads, sharedWorkspaceId, onRead, onFail]);
 
   const { request, markFresh } = useEventDrivenRefresh({
     enabled,

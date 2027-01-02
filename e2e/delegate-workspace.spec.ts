@@ -81,7 +81,9 @@ test('a workspace can find visiting agents and opening a closed one keeps the fu
   expect(surviving.parentThreadId ?? null).toBeNull();
   expect(surviving.rootThreadId ?? null).toBeNull();
   await page.goto(`/threads?workspaceId=${target}`);
-  await expect(group.locator(`a[href="/threads/${visitor.threadId}"]`)).toBeVisible();
+  const others = page.getByTestId('other-agent-threads');
+  await others.getByRole('button', { name: /Other agent threads/i }).click();
+  await expect(others.locator(`a[href="/threads/${visitor.threadId}"]`)).toBeVisible();
   expect((await request.delete(`${api}/workspaces/${target}`)).ok()).toBeTruthy();
   const remaining = await (await request.get(`${api}/threads?includeAgentThreads=true`)).json();
   expect(remaining.map((t: { id: string }) => t.id)).not.toContain(visitor.threadId);

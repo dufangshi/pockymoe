@@ -65,7 +65,12 @@ the reader scrolls to the bottom, clicks `"Latest"`, sends a prompt or follows a
 search deep link.
 
 The thread list is the single source for the page, its workspace tabs and the
-workbench navigation. In relay mode the navigation reuses it for the current
+workbench navigation. It starts alongside the open thread. The sidebar shows
+the most recent list while it refreshes and waits for a complete list before
+showing a new count. Neither model discovery nor a harness capability check
+holds up the list. The Supervisor looks up live turns and reconciles stale
+running rows in the same SQL statement. Health checks read just the IDs of
+running threads, respecting the same visibility rules. In relay mode the navigation reuses it for the current
 device, and re-reads other devices' lists every 30 s and on return to the tab.
 A device it cannot reach (offline, timing out, or refusing this browser) is
 skipped for 30 s, doubling to 10 min, and its threads show as unknown meanwhile.
@@ -135,6 +140,15 @@ reads:
 | Portal (devices, presence, shares) | Opening; return to the tab | 30 s while visible |
 | Each online owned device's workspaces and threads | Index events on a live socket, at most every 2 s; a socket that opens. A read replaces a row unless an event changed it after the read began; an event older than its row reads the list | 60 s |
 | Map activity, today's cost, metrics and Supervisor version | Opening the map; a turn ending | 60 s while the map shows |
+
+A device's rows show as soon as its list is read (`listedDeviceIds`). Thread
+summaries follow, six at a time, and the device then counts as read for native
+notifications (`syncedDeviceIds`). A device that says it runs 0.14.55 or later
+(one `/healthz` per connection) names pending requests in its list, so only
+threads whose request the index lacks, lost backends and recently ended turns
+without a turn id are read. An older device, or one that does not say, is asked
+about every open thread whose revision is new, and about its running threads
+again every minute, since its list cannot say what waits.
 
 In a browser the index keeps an event socket only for the devices the page shows:
 the one the address names, the devices of open tabs, a device's own Devices page,

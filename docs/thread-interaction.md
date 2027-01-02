@@ -1118,7 +1118,7 @@ right after it recent conversations elsewhere; each part scrolls on its own. The
 fixed footer keeps **Manage devices** (local mode: **All workspaces**) beside
 **Thread map** as the lists scroll. There is no Chat button
 in the drawer: Terminal and Files in the top bar toggle back to the conversation.
-The desktop sidebar lists the same way, with the thread map on its rail. **This workspace** lists a conversation wherever its root or any of its agent threads works. Expand the root to see all visible members, including closed ones. A thread working elsewhere shows its workspace label. The same conversation takes only one open tab across workspaces. A workspace share lists only the threads available to that reader. With no shortcuts, the Shortcuts section is one line with a star and "Starred threads appear here". Row menus are ⋯ everywhere. Shortcuts keep the account's own order:
+The desktop sidebar lists the same way, with the thread map on its rail. **This workspace** lists a conversation wherever its root or any of its agent threads works. Expand the root to see all visible members, including closed ones. During a refresh the last list stays visible when available. A spinner marks the count while the list loads. With no previous list, only the spinner appears. Once the device returns its list, **Other agent threads** groups [surviving threads](workspaces.md#closing-and-deleting-threads) separately. Expand it to see their names and open their transcripts. A running or waiting thread is indicated even when the group is folded. A thread working elsewhere shows its workspace label. The same conversation takes only one open tab across workspaces. A workspace share lists only the threads available to that reader. With no shortcuts, the Shortcuts section is one line with a star and "Starred threads appear here". Row menus are ⋯ everywhere. Shortcuts keep the account's own order:
 drag one with the mouse, long-press and drag on touch, or press Alt+↑/↓ on a
 focused shortcut. The order is saved with the account (relay
 `PUT /relay/account/workbench/shortcuts`, `favoriteOrder` in the workbench
@@ -1211,9 +1211,9 @@ nothing and do not show the setting.
 - **What is sent.** A tab's device and root thread, title, subtitle and agent,
   and each folder's name and order. The relay can read them
   ([metadata](account-key-trust.md#threat-model)). The current page, the split
-  view, addresses and open files stay in the browser.
+  view, addresses and open files stay in the browser. Open-file lists for threads no longer in the tab strip are kept for up to 200 threads.
 - **Changes made apart.** An offline browser keeps its changes and sends them
-  when it reconnects. Every write names the revision it was made from. When
+  when it reconnects. Once more than 200 changes accumulate, the browser combines those still waiting to be sent. A write still awaiting acknowledgment keeps its identity. Every write names the revision it was made from. When
   another browser wrote first, the relay refuses it with the latest tabs, and
   the browser makes its change again on those instead of replacing them.
 - **Closing is not deleting.** Closing a tab or ungrouping a folder leaves the
@@ -1321,11 +1321,11 @@ Esc or a press outside closes it, and an action closes it before opening its win
 ## Thread map
 
 The thread map shows every conversation on the account's devices at once: devices
-hold workspaces, and each workspace holds the conversations started in it, the same
-set its sidebar's **This workspace** lists. Every agent thread is folded into its
+hold workspaces, and each workspace holds the conversations started in it. A
+conversation that visits multiple workspaces still gets just one tile. Every agent thread is folded into its
 conversation's root thread, closed ones and ones working in another workspace
 included, and its time and tokens count on that conversation's tile. An agent
-thread whose conversation was deleted has no sidebar row and no tile. A thread's area grows with
+thread still linked to a missing root has no tile. Find it in **Other agent threads**. A thread's area grows with
 its turns (as 1 + √turns, so a long thread does not crowd out the rest). Its fill takes one of five light steps toward
 the accent by how long its turns ran in the last 24 hours (none, up to 10 minutes,
 an hour, three hours, more), light enough to read the title on; themes may set

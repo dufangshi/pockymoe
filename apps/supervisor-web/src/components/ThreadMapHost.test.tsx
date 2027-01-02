@@ -28,7 +28,7 @@ describe('mapDevice', () => {
         tokenUsage: { totalTokens: 200, inputTokens: 150, cachedInputTokens: 0, outputTokens: 50, reasoningOutputTokens: 10 },
         priceEstimate: { currency: 'USD', totalUsd: 0.5, inputUsd: 0.2, cachedInputUsd: 0, outputUsd: 0.3 }, pricePartial: true },
     ] });
-    // The orphan (its conversation was deleted) has no tile, as it has no sidebar row.
+    // The sidebar can list the orphan, but there is no root to put on the map.
     expect(device.workspaces.map(workspace => workspace.label)).toEqual(['app']);
     expect(device.href).toBe('/devices/laptop/workspaces');
     expect(device.workspaces[0]?.href).toBe('/devices/laptop/threads?workspaceId=w1');

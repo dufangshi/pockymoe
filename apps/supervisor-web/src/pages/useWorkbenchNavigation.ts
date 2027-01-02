@@ -11,6 +11,7 @@ import type { ThreadActionRequestDto, ThreadDetailDto, ThreadDto, ThreadPendingR
 import type {
   WorkbenchNotification,
   WorkbenchThread,
+  WorkbenchListStatus,
   WorkbenchFileTab,
   WorkbenchTabFolders,
 } from '@pockymoe/thread-ui';
@@ -22,6 +23,7 @@ import { isNewVisit, useWorkbenchTabs } from '../lib/tabSync';
 import { isOwnDevice, isThreadGone, noteOwnDevices } from '../lib/tabAccess';
 import { useMySandboxes } from '../lib/sandboxSetup';
 import { currentSessionActor } from '../lib/sessionActor';
+import { indexListedDevices, type DeviceThreadListState } from './useDeviceThreadList';
 import { useOpeningThread } from '../lib/openingThread';
 import { isTourDevice, tourStateKey } from '../lib/tourSandbox/tourDevice';
 import { displayThreadTitle, pendingRequestOf, tabAfterClosing, threadThemeAgentKey } from '@pockymoe/thread-ui';
@@ -177,6 +179,11 @@ export function useWorkbenchNavigation(
     enabled?: boolean;
     /** A workspace shell with no selected thread, including while it loads. */
     workspace?: WorkspaceDto | null;
+    /** That shell's workspace by id, known before its record. */
+    workspaceId?: string | null;
+    /** How far reading `threads` has come and whose device it is: the sidebar
+     *  says so, and only an owner's whole list tells which conversations are gone. */
+    threadList?: DeviceThreadListState & { access: 'owner' | 'shared' | 'pending'; retry: () => void };
   } = {},
 ) {
   const hostScope = useHostScope();
@@ -308,7 +315,9 @@ export function useWorkbenchNavigation(
   current.current = { detail, deviceId };
   const navigationContext = useRef({ detail, threads, deviceId });
   if (detail) navigationContext.current = { detail, threads, deviceId };
-  const tabContext = detail || options.workspace !== undefined ? { detail, threads, deviceId } : navigationContext.current;
+  // A caller that says how its list stands never shows the last thread's workspace under the new one.
+  const { threadList } = options;
+  const tabContext = detail || options.workspace !== undefined || threadList ? { detail, threads, deviceId } : navigationContext.current;
   const threadId = detail?.thread.id;
 
   useEffect(() => {
@@ -376,7 +385,7 @@ export function useWorkbenchNavigation(
           if (sharedDevice && threadsRef.current.length) deviceSnapshots.set(sharedDevice, threadsRef.current);
           const index = sharedIndex?.getSnapshot();
           const indexedDevices = new Set(index?.devices.map(device => device.id));
-          for (const id of index?.syncedDeviceIds ?? []) deviceSnapshots.set(id, index!.threads.filter(thread => thread.deviceId === id));
+          for (const id of indexListedDevices(index)) deviceSnapshots.set(id, index!.threads.filter(thread => thread.deviceId === id));
           const pendingDevices = [...new Set(next.threads.map(r => r.deviceId).filter((id): id is string => !!id && id !== sharedDevice && !indexedDevices.has(id) && reachable(unreachable, id)))];
           await Promise.all(Array.from({ length: Math.min(6, pendingDevices.length) }, async () => {
             while (alive && pendingDevices.length) {
@@ -715,10 +724,14 @@ export function useWorkbenchNavigation(
   // A conversation belongs in each workspace where one of its threads
   // works. Keep its visible family together, including closed delegates.
   // The open tab strip below is separate and still keyed by conversation.
+  const indexedDevice = Boolean(deviceId && sharedIndex?.getSnapshot().devices.some(device => device.id === deviceId));
   const open = tabContext.detail?.thread
     ?? (routeThreadId ? threads.find(thread => thread.id === routeThreadId) : undefined);
-  const workspaceId = open?.workspaceId ?? options.workspace?.id;
   const tabDevice = tabContext.deviceId ?? 'local';
+  const references = new Map(snapshot.threads.map(reference => [referenceKey(reference), reference]));
+  // Before the thread or its list arrives, a saved visit already names its workspace.
+  const workspaceId = open?.workspaceId ?? (routeThreadId && threadList ? references.get(`${tabDevice}:${routeThreadId}`)?.workspaceId : undefined)
+    ?? options.workspace?.id ?? options.workspaceId ?? undefined;
   // Each listed thread says where it works: a label from the visits saved on this
   // device, then from the device itself, then the open thread's own.
   const workspaceLabels = new Map<string, string>();
@@ -735,6 +748,20 @@ export function useWorkbenchNavigation(
   // Detail may arrive before an updated list, especially on a direct link.
   if (open) workspaceRoots.add(familyId(open));
   const tabListed = tabContext.threads.filter(thread => workspaceRoots.has(familyId(thread)));
+  // Agent threads left without their conversation (it is not on the device any
+  // more), and closed threads that stand alone since theirs went, are no
+  // conversations of this workspace: the sidebar lists them apart. Only the
+  // device's whole list, read by its owner, can tell; a thread's creator never does.
+  const ownList = Boolean(threadList?.whole && !hostScope && (threadList.access === 'owner' || indexedDevice));
+  const listedById = new Map(ownList ? tabContext.threads.map(thread => [thread.id, thread] as const) : []);
+  // While last visit's list stands in, the open thread may be newer than it.
+  const openIsNew = Boolean(open && threadList?.phase !== 'ready' && !deviceLists[tabDevice]?.some(thread => thread.id === open.id));
+  const isLeftover = (thread: ThreadDto) => {
+    if (!ownList || (openIsNew && thread.id === open!.id)) return false;
+    const rootId = thread.rootThreadId ?? thread.parentThreadId ?? thread.id;
+    const root = listedById.get(rootId);
+    return !root || (!root.parentThreadId && !!root.closedAt);
+  };
   const openParent = open?.parentThreadId ? tabContext.threads.find(thread => thread.id === open.parentThreadId) : undefined;
   const unlabelled = [...new Set([...tabListed, ...(openParent ? [openParent] : [])].map(thread => thread.workspaceId))]
     .filter(id => id && !workspaceLabels.has(id) && !(readLabels.device === tabDevice && readLabels.tried.includes(id)))
@@ -765,7 +792,7 @@ export function useWorkbenchNavigation(
       .sort((a, b) => rankOf(a) - rankOf(b) || (a.createdAt ?? '').localeCompare(b.createdAt ?? '') || a.id.localeCompare(b.id))
       .map(thread => {
         const key = `${tabContext.deviceId ?? 'local'}:${thread.id}`;
-        const reference = snapshot.threads.find(r => referenceKey(r) === key);
+        const reference = references.get(key);
         const renamed = localEdits.renamed[key];
         return {
           key, title: displayThreadTitle(renamed?.from === thread.title ? renamed.to : thread.title), subtitle: workspaceLabels.get(thread.workspaceId) ?? '',
@@ -777,8 +804,17 @@ export function useWorkbenchNavigation(
             : rowActivity(thread, undefined, firstSeenOf(key, thread))),
           closedAt: thread.closedAt ?? null,
           ...threadAgentField(thread),
+          ...(isLeftover(thread) ? { leftover: true } : {}),
         };
       });
+  const listPending = threadList && (threadList.phase === 'loading' || (threadList.access === 'pending' && !indexedDevice));
+  const listOffline = Boolean(deviceId && sharedIndex?.getSnapshot().devices.some(device => device.id === deviceId && !device.connected));
+  // No workspace to list (an unknown thread whose page says why): no section either.
+  const workspaceThreadsStatus: WorkbenchListStatus | undefined = !threadList || (!workspaceId && !listPending) ? undefined
+    : listPending ? { state: 'loading', known: threadList.known && threadList.phase === 'loading' }
+      : threadList.phase === 'failed' ? { state: 'failed', known: threadList.known, onRetry: threadList.retry,
+        message: listOffline ? translate('workbench.threadListOffline') : threadList.error instanceof Error && threadList.error.message ? threadList.error.message : translate('workbench.threadListUnreadable') }
+        : { state: 'ready', known: true };
   // Sidebar families are independent of the selected workspace. Current-device
   // list snapshots supply live updates; other devices use their scoped groups.
   const familyThreads = Object.entries(families).flatMap(([rootKey, family]) => {
@@ -788,7 +824,7 @@ export function useWorkbenchNavigation(
   familyThreads.push(...threads.map(thread => ({ deviceId: deviceId ?? 'local', thread })));
   const familyByKey = new Map(familyThreads.map(({ deviceId: familyDevice, thread }) => {
     const key = `${familyDevice}:${thread.id}`;
-    const reference = snapshot.threads.find(r => referenceKey(r) === key);
+    const reference = references.get(key);
     const activity = familyDevice === (deviceId ?? 'local') && thread.id === detail?.thread.id ? detailActivity(detail) : thread;
     // Its own workspace, also for an agent thread working away from its root.
     const rootReference = snapshot.threads.find(r => r.deviceId === familyDevice && r.threadId === (thread.rootThreadId ?? thread.id));
@@ -1017,6 +1053,7 @@ export function useWorkbenchNavigation(
     activeThreads,
     workspacePath: tabContext.detail?.workspace.absPath ?? '',
     workspaceThreads: withDraft(workspaceThreads),
+    ...(workspaceThreadsStatus ? { workspaceThreadsStatus } : {}),
     openTabs: withDraft(openTabThreads),
     onCloseTab: (key: string) => {
       if (key === currentRootKey) setClosing(key);

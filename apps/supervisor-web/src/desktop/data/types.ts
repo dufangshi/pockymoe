@@ -36,6 +36,9 @@ export interface DesktopIndex {
   pulseKeys: readonly string[];
   /** Session-only: cached data is not proof that this connection read a device. */
   syncedDeviceIds?: readonly string[];
+  /** Session-only: this connection has read the device's thread list. Its rows can be
+   * shown and counted; `syncedDeviceIds` follows once their summaries are read too. */
+  listedDeviceIds?: readonly string[];
   recentThreadKeys?: readonly string[];
 }
 export const entityKey = (deviceId: string, id: string) => `${deviceId}:${id}`;

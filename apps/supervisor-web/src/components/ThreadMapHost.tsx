@@ -46,7 +46,7 @@ const SETTLE_MS = 1200;
  * thread (no `rootThreadId`) with every agent thread of its lineage folded in,
  * closed ones and ones working in another workspace included; their time and
  * tokens count on the conversation's tile. An agent thread whose conversation is
- * no longer listed (it was deleted) has no tile, as it has no sidebar row.
+ * no longer listed has no tile. Its transcript remains in Other agent threads.
  * Without activity (an older Supervisor) turns, run time and the latest prompt
  * are unknown rather than zero.
  */
