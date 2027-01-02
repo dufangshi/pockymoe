@@ -69,10 +69,13 @@ export function DeviceCard({ device, metric, today, history, counts, cacheLabel,
   const update = canShowUpdateBadge && newerVersion(runningVersion, latestVersion) && (!batchProgress || batchProgress.phase === 'done');
   const updateBadge = update ? <button className="pd-update-badge" disabled={!device.connected} onClick={onUpdate} aria-label={t('desktopDevices.updateAvailable', { version: latestVersion })} title={t('desktopDevices.updateAvailable', { version: latestVersion })}>{runningVersion}<ArrowUpRight size={10} aria-hidden /></button> : null;
   const showBatchInline = Boolean(!bare && batchProgress);
-  // An offline device this browser never read has no counts to show: a 0 would
-  // claim it has no threads. Its marks say "unknown" and its figures a dash (§6).
-  const countsKnown = device.connected || Boolean(device.cachedAt);
-  const figure = (value: number) => countsKnown ? value : '—';
+  // A device this browser never read, offline or still answering, has no counts to
+  // show: a 0 would claim it has no threads. Its mark says "unknown" and its figures
+  // a dash (§6). Counts of an earlier visit stay while it is read again. The
+  // workspaces are a list of their own, which may come later than the threads.
+  const countsKnown = Boolean(device.cachedAt) || counts.threads > 0;
+  const workspacesKnown = Boolean(device.workspacesListed) || counts.workspaces > 0;
+  const figure = (value: number, known = countsKnown) => known ? value : '—';
   // Offline, the place of the latency says since when, in words (not only the hollow mark).
   const lastSeen = device.lastSeenAt && Number.isFinite(Date.parse(device.lastSeenAt)) ? device.lastSeenAt : null;
   return <article className={`pd-device-card ${device.connected ? '' : 'is-offline'} ${bare ? 'is-bare' : ''} ${showBatchInline ? 'has-batch-update' : ''}`} aria-label={device.name} {...(bare ? {} : menu.rowProps)}>
@@ -96,7 +99,7 @@ export function DeviceCard({ device, metric, today, history, counts, cacheLabel,
           read; nothing waiting for the reader shows nothing. */}
       <span><StatusMark status={!countsKnown ? 'unknown' : counts.running ? 'running' : 'idle'} label={!countsKnown ? undefined : counts.running ? t('desktopDevices.running') : t('desktopDevices.noneRunning')} />{t('desktopDevices.running')}<b>{figure(counts.running)}</b></span>
       {countsKnown && counts.attention ? <span><StatusMark status="waiting" label={t('desktopDevices.needsYou')} />{t('desktopDevices.needsYou')}<b>{counts.attention}</b></span> : null}
-      <span><Folder size={11} aria-hidden />{t('desktopDevices.workspaces', { count: counts.workspaces })}<b>{figure(counts.workspaces)}</b></span>
+      <span><Folder size={11} aria-hidden />{t('desktopDevices.workspaces', { count: counts.workspaces })}<b>{figure(counts.workspaces, workspacesKnown)}</b></span>
       <span><List size={11} aria-hidden />{t('desktopDevices.threads', { count: counts.threads })}<b>{figure(counts.threads)}</b></span>
     </div><div className="pd-monitor">{/* The overview's cards read slowly and only while in view; a device's own page reads at the usual cadence. */}{device.connected ? <DeviceMonitor key={device.id} deviceId={device.id} {...(bare ? {} : { idlePollMs: CARD_POLL_MS })} /> : null}</div></div>
     <div className="pd-card-bottom"><span className="pd-sparkline-range">{t('desktopDevices.sparkline14d')}</span><Sparkline days={history} color={deviceColor(device.id)} label={t('desktopDevices.deviceActivity14d', { device: device.name })} />{loading ? <span className={`pd-today ${skeleton ? 'pd-skeleton' : ''}`} aria-label={t('desktopDevices.loadingToday')} /> : <span className="pd-today">{rangeLabel ?? t('desktopDevices.today')}<b>{compact(today.totals.turns)}</b>{t('desktopDevices.turnUnit', { count: today.totals.turns })}</span>}{metric?.partial ? <button className="pd-icon-button pd-update-required" aria-label={t('desktopDevices.updateRequired')} title={t('desktopDevices.updateRequired')} disabled={!device.connected} onClick={onUpdate}><ArrowUpCircle size={13} aria-hidden /></button> : null}{cacheLabel || partial ? <Info label={cacheLabel || t('desktopDevices.partialRecent')} message={cacheLabel || t('desktopDevices.partialNote')} /> : null}</div>

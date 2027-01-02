@@ -242,7 +242,7 @@ export function calendarDays(range: StatsRange, timeZone: string, now = new Date
     return day.toISOString().slice(0, 10);
   });
 }
-export function deviceCounts(index: DesktopIndex, deviceId: string) {
+export function deviceCounts(index: Pick<DesktopIndex, 'threads' | 'workspaces' | 'listedDeviceIds' | 'syncedDeviceIds'>, deviceId: string) {
   const threads = index.threads.filter(t => t.deviceId === deviceId);
   const open = threads.filter(t => !t.closedAt);
   const conversation = (thread: typeof threads[number]) => thread.rootThreadId || thread.parentThreadId || thread.id;

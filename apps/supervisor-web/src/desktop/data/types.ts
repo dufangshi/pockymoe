@@ -1,6 +1,10 @@
 import type { DeviceMetricsDto, RelayOrgDeviceDto, RelayProjectDeviceDto, ThreadActionRequestDto, ThreadActivityResponseDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 export interface DesktopDevice {
-  id: string; name: string; connected: boolean; lastSeenAt: string | null; cachedAt?: string;
+  id: string; name: string; connected: boolean; lastSeenAt: string | null;
+  /** When its thread list was last read, here or on an earlier visit; absent when it never was. */
+  cachedAt?: string;
+  /** Its workspace list was read, which the threads do not wait for: none listed means none. */
+  workspacesListed?: boolean;
   unavailableSince?: string; activityStale?: boolean; missingFromPortal?: boolean;
   /** An org sandbox assigned to me: labelled "Sandbox · Acme" (docs/ui-principles.md §15). */
   sandbox?: { sandboxId: string; orgId: string; orgName: string } | null;
@@ -39,8 +43,22 @@ export interface DesktopIndex {
   /** Session-only: this connection has read the device's thread list. Its rows can be
    * shown and counted; `syncedDeviceIds` follows once their summaries are read too. */
   listedDeviceIds?: readonly string[];
+  /** Session-only: devices whose thread list is awaited again (a retry, a reconnect, a
+   * long pause) or could not be read. Their cached rows stay. */
+  listReads?: Readonly<Record<string, DeviceListRead>>;
   recentThreadKeys?: readonly string[];
 }
+export type DeviceListRead = { state: 'loading' } | { state: 'error'; error: string | null };
+/** Threads in a workspace without a known name wait this long for the workspace list; then they show without it. */
+const NAMES_WAIT_MS = 1_000;
+export async function waitForNames(read: Promise<unknown>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([read, new Promise<void>(resolve => { timer = setTimeout(resolve, NAMES_WAIT_MS); })]);
+  clearTimeout(timer);
+}
+/** What a failed read says to a person; null for a timeout, whose browser text says nothing. */
+export const readFailure = (error: unknown): string | null =>
+  ['AbortError', 'TimeoutError'].includes((error as { name?: string } | null)?.name ?? '') ? null : (error instanceof Error ? error.message : error ? String(error) : '') || null;
 export const entityKey = (deviceId: string, id: string) => `${deviceId}:${id}`;
 export const unread = (thread: DesktopThread) => Boolean(thread.lastTurnCompletedAt && thread.lastTurnCompletedAt > (thread.lastViewedAt ?? thread.firstIndexedCompletedAt ?? ''));
 export const running = (thread: DesktopThread) => thread.status === 'running';

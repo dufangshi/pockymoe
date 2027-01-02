@@ -276,3 +276,88 @@ describe('presence and live sockets', () => {
     store.stop();
   });
 });
+
+describe('each device list', () => {
+  const answers = (patch: (device: string, path: string) => Promise<unknown> | undefined, get: ReturnType<typeof setup>['get']) => {
+    const original = get.getMockImplementation()!;
+    get.mockImplementation(((device: string, path: string) => patch(device, path) ?? original(device, path)) as typeof original);
+  };
+  const reads = (store: DesktopIndexStore) => store.getSnapshot().listReads;
+
+  it('marks only the device that could not be read, and keeps its rows through a retry', async () => {
+    const { store, get } = setup(); await store.refresh();
+    let fail = true;
+    answers((device, path) => fail && device === 'a' && path.startsWith('api/threads?') ? Promise.reject(new Error('locked')) : undefined, get);
+    await store.refresh();
+    expect(reads(store)).toEqual({ a: { state: 'error', error: 'locked' } });
+    expect(store.getSnapshot().threads.map(row => row.key)).toEqual(['a:same', 'b:same']);
+    fail = false;
+    const retried = store.retryDevice('a');
+    expect(reads(store)).toEqual({ a: { state: 'loading' } });
+    await retried; await store.refreshDevice('a');
+    expect(reads(store)).toEqual({});
+    store.stop();
+  });
+  it('reads a retried online device without waiting for its presence check', async () => {
+    const { store, get, probe } = setup(); await store.refresh(); get.mockClear();
+    probe.mockImplementation(() => new Promise(() => {}));
+    void store.retryDevice('a');
+    expect(get.mock.calls.some(([device, path]) => device === 'a' && path.startsWith('api/threads?'))).toBe(true);
+    store.stop();
+  });
+  it('counts the rows of a device that came back as cached until its list is read', async () => {
+    const { store, get, online } = setup(); await store.refresh();
+    online.set('a', false); await store.refresh(); expect(reads(store)).toEqual({});
+    let answer = () => {};
+    answers((device, path) => device === 'a' && path.startsWith('api/threads?') ? new Promise(resolve => { answer = () => resolve([thread('same')]); }) : undefined, get);
+    online.set('a', true); const refreshed = store.refresh();
+    await vi.waitFor(() => expect(reads(store)).toEqual({ a: { state: 'loading' } }));
+    answer(); await refreshed;
+    expect(reads(store)).toEqual({}); store.stop();
+  });
+  it('clears a failed device list once the list is read, by a quiet refresh too', async () => {
+    const { store, portal } = setup(); portal.mockRejectedValueOnce(new Error('down'));
+    await store.refresh(false); expect(store.getSnapshot()).toMatchObject({ error: 'down', devices: [] });
+    await store.refresh(false); expect(store.getSnapshot()).toMatchObject({ error: null, refreshing: false }); store.stop();
+  });
+  it('lists threads before a slow workspace list: at once under known names, after a moment without', async () => {
+    vi.useFakeTimers();
+    const { store, get } = setup({ ids: ['a'] });
+    let name = () => {};
+    const row = { id: 'w', label: 'Project', createdAt: '', lastOpenedAt: null, isFavorite: false, hostId: 'h', absPath: '/project' };
+    let label = 'Project';
+    answers((_device, path) => path === 'api/workspaces' ? new Promise(resolve => { name = () => resolve([{ ...row, label }]); }) : undefined, get);
+    const first = store.refresh(); await vi.advanceTimersByTimeAsync(900);
+    expect(store.getSnapshot().listedDeviceIds).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(store.getSnapshot()).toMatchObject({ listedDeviceIds: ['a'], threads: [{ key: 'a:same' }], workspaces: [] });
+    expect(store.getSnapshot().devices[0]).not.toHaveProperty('workspacesListed');
+    name(); await vi.advanceTimersByTimeAsync(0); await first;
+    expect(store.getSnapshot().workspaces.map(workspace => workspace.label)).toEqual(['Project']);
+    expect(store.getSnapshot().devices[0]).toMatchObject({ workspacesListed: true });
+    const before = store.getSnapshot().devices[0]!.cachedAt; label = 'Renamed';
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = store.refreshDevice('a'); await vi.advanceTimersByTimeAsync(0);
+    expect(store.getSnapshot().devices[0]!.cachedAt).not.toBe(before);
+    expect(store.getSnapshot().workspaces.map(workspace => workspace.label)).toEqual(['Project']);
+    name(); await vi.advanceTimersByTimeAsync(0); await second;
+    expect(store.getSnapshot().workspaces.map(workspace => workspace.label)).toEqual(['Renamed']);
+    store.stop();
+  });
+  it('lists threads when the workspace list fails', async () => {
+    const { store, get } = setup({ ids: ['a'] });
+    answers((_device, path) => path === 'api/workspaces' ? Promise.reject(new Error('locked')) : undefined, get);
+    await store.refresh();
+    expect(store.getSnapshot()).toMatchObject({ listedDeviceIds: ['a'], listReads: {}, threads: [{ key: 'a:same' }] });
+    expect(store.getSnapshot().devices[0]).not.toHaveProperty('workspacesListed'); store.stop();
+  });
+  it('tells a device with no workspaces from one whose workspaces were not read, through later polls and failures', async () => {
+    const { store, get } = setup({ ids: ['a'] });
+    let fail = false;
+    answers((_device, path) => path === 'api/workspaces' ? fail ? Promise.reject(new Error('locked')) : Promise.resolve([]) : undefined, get);
+    await store.refresh();
+    expect(store.getSnapshot()).toMatchObject({ workspaces: [], devices: [{ workspacesListed: true }] });
+    fail = true; await store.refresh();
+    expect(store.getSnapshot()).toMatchObject({ workspaces: [], devices: [{ workspacesListed: true }] }); store.stop();
+  });
+});

@@ -141,6 +141,14 @@ reads:
 | Each online owned device's workspaces and threads | Index events on a live socket, at most every 2 s; a socket that opens. A read replaces a row unless an event changed it after the read began; an event older than its row reads the list | 60 s |
 | Map activity, today's cost, metrics and Supervisor version | Opening the map; a turn ending | 60 s while the map shows |
 
+The thread map displays the device list as soon as the portal answers. Cached
+rows, a pending list, a failed read and an offline device have separate states.
+Each device can be retried independently. Thread lists and workspace names are
+requested in parallel. Threads with unknown workspace names wait up to one
+second for labels. Cached names can be used immediately. Activity and cost
+can arrive later without delaying navigation. The standalone map refreshes
+every 30 seconds while visible.
+
 A device's rows show as soon as its list is read (`listedDeviceIds`). Thread
 summaries follow, six at a time, and the device then counts as read for native
 notifications (`syncedDeviceIds`). A device that says it runs 0.14.55 or later

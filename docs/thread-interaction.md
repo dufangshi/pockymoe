@@ -1368,19 +1368,26 @@ workspace's unselected page; modified clicks retain normal browser behavior.
 On touch two fingers
 pinching in go up a level, spreading them opens the block under them, and dragging
 the map down closes it. A block too small for what it holds folds up. Go to (the list icon) reaches every block of the current level,
-however small. Hovering or focusing a block shows its details. The map reads its
-devices again every 30 seconds while it is open. While nothing has answered it
-shows placeholder tiles and the thread count reads "—", not 0. A device's threads
-appear as soon as its thread list answers, sized alike, and take their 24-hour
-sizes and heat when the slower activity read arrives; first answers from several
-devices land together, like later ones.
+however small. Hovering or focusing a block shows its details. The map shows the name of each
+owned device as soon as the device list arrives. A slow device has its own
+loading area while others are already usable. If a previous read is available,
+the map labels its cached tiles until a new list arrives. A failed read offers
+Retry. While counts are unknown, the map shows a dash or the loading state.
+Threads appear when their list arrives and take their 24-hour sizes and heat
+when activity arrives. Workspace names can catch up separately.
 
 It opens from More on a phone, the workspace drawer, the rail on wider screens and
-the workspace list's header. In relay mode it reads each of the account's own
-online devices through the relay, using `relay/portal` connectivity. Offline
-devices and their cached threads are excluded; an online device that cannot be
-read offers Retry. In local mode it reads this Supervisor. Shared devices have
-no map; a host-scoped Supervisor shows only the threads that tunnel may open.
+the workspace list's header. In relay mode the map uses the account's device
+list and connectivity from `relay/portal`. Offline devices are listed separately.
+They contribute no tiles to the overview. Opening one shows its cached threads
+when available. A device with an empty list is marked empty. In local mode the
+map reads this Supervisor. Shared devices have no map. A host-scoped Supervisor
+shows only the threads that tunnel may open. See [refresh intervals](web-live-updates.md#device-presence-and-account-wide-reads).
+
+The Supervisor runs activity and HTTP cost summaries on its bounded history
+reader. This leaves the write connection and a reader for short summaries
+available during the history scan. For the last prompt it reads backwards
+from each thread's newest indexed turn and stops at the first prompt with text.
 
 Each Supervisor reports turns and run time at `GET /api/thread-activity?hours=24`
 (1–168, default 24; owner only):

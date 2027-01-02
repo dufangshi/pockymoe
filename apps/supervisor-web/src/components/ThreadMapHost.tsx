@@ -1,6 +1,8 @@
 import { DesktopStoreContext } from '../desktop/data/context';
 import { useHostSurface } from '../desktop/surface';
-import { useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { failed, readFailure, unread, waitForNames, type DesktopDevice, type DesktopIndex, type DesktopThread, type DesktopWorkspace } from '../desktop/data/types';
+import { mergeRows } from '../desktop/data/merge';
+import { useContext, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import type {
   RelayPortalSummaryDto,
@@ -21,8 +23,9 @@ import {
   type ThreadMapPrice,
   type ThreadMapThread,
 } from '@pockymoe/thread-ui';
-import { translate } from '@pockymoe/thread-ui/i18n';
+import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { relayModeActive, request } from '../lib/api';
+import { sessionRevision, subscribeSessionActor } from '../lib/sessionActor';
 import { relayDeviceIdFromPath, threadHref, threadIdFromPath, threadsHref, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, useOpeningThread } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
@@ -34,11 +37,18 @@ export const THREAD_MAP_HOURS = 24;
 /** While the map is open its devices are read again this often. */
 const REFRESH_MS = 30_000;
 const LOCAL = 'local';
-/**
- * How long the first answers wait for the rest. Each answer changes every block's
- * share of the map, so showing them one by one makes the whole map jump.
- */
-const SETTLE_MS = 1200;
+/** A device list that could not be read is read again this soon while nothing is on the map. */
+const LIST_RETRY_MS = 5_000;
+const READ_TIMEOUT_MS = 15_000;
+/** Answers this close together land in one layout; no device waits for a slower one. */
+const BATCH_MS = 50;
+/** Threads read longer ago than this show as cached until the device answers. */
+const FRESH_MS = 2 * REFRESH_MS;
+
+function push<T>(groups: Map<string, T[]>, key: string, row: T) {
+  const group = groups.get(key);
+  if (group) group.push(row); else groups.set(key, [row]);
+}
 
 /**
  * One device on the map: its workspaces and the conversations started in each,
@@ -61,7 +71,7 @@ export function mapDevice(
   const stats = new Map(activity?.threads.map(entry => [entry.threadId, entry]));
   const family = new Map<string, ThreadDto[]>();
   for (const thread of threads) {
-    if (thread.rootThreadId) family.set(thread.rootThreadId, [...(family.get(thread.rootThreadId) ?? []), thread]);
+    if (thread.rootThreadId) push(family, thread.rootThreadId, thread);
   }
   const TOKENS = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'] as const;
   const USD = ['totalUsd', 'inputUsd', 'cachedInputUsd', 'cacheWriteInputUsd', 'outputUsd'] as const;
@@ -108,7 +118,7 @@ export function mapDevice(
     const tile = entry(thread, [thread, ...children]);
     // Each agent thread on its own, for opening the root's tile up into them.
     if (children.length) tile.children = children.map(child => entry(child, [child]));
-    byWorkspace.set(thread.workspaceId, [...(byWorkspace.get(thread.workspaceId) ?? []), tile]);
+    push(byWorkspace, thread.workspaceId, tile);
   }
   const labels = new Map(workspaces.map(workspace => [workspace.id, workspace]));
   return {
@@ -126,128 +136,274 @@ export function mapDevice(
   };
 }
 
-/**
- * Reads one device's map. The thread list answers at once while activity can take
- * seconds, so `onThreads` gets a map sized alike first and the result has activity.
- */
-async function readDevice(deviceId: string | null, name: string, onThreads?: (device: ThreadMapDevice) => void): Promise<ThreadMapDevice> {
-  const base = deviceId ? `relay/devices/${encodeURIComponent(deviceId)}/` : '';
-  const read = <T,>(path: string) => request<T>(`${base}${path}`, { signal: AbortSignal.timeout(15_000), cache: 'no-store' });
-  try {
-    // Older Supervisors have no activity; the map then sizes threads alike.
-    const activityRead = read<ThreadActivityResponseDto>(`api/thread-activity?hours=${THREAD_MAP_HOURS}`).catch(() => null);
-    const [workspaces, threads] = await Promise.all([
-      read<WorkspaceDto[]>('api/workspaces'),
-      read<ThreadDto[]>('api/threads?includeAgentThreads=true'),
-    ]);
-    if (!Array.isArray(workspaces) || !Array.isArray(threads)) throw new Error('Invalid thread list');
-    onThreads?.(mapDevice(deviceId, name, workspaces, threads, null));
-    const activity = await activityRead;
-    return mapDevice(deviceId, name, workspaces, threads, activity && Array.isArray(activity.threads) ? activity : null);
-  } catch (error) {
-    return { id: deviceId ?? LOCAL, name, state: 'error', error: error instanceof Error ? error.message : String(error), workspaces: [] };
-  }
+export type ThreadMapListState = 'loading' | 'ready' | 'error';
+const NO_ROWS: readonly never[] = [];
+
+/** How the account index's device list itself stands: with a device to show, it is there. */
+export const indexListState = (index: DesktopIndex): ThreadMapListState =>
+  index.devices.length ? 'ready' : index.refreshing || !index.hydrated ? 'loading' : index.error ? 'error' : 'ready';
+
+/** `ready` once this connection has read the device's list; activity may still be out. */
+function indexDeviceState(index: DesktopIndex, device: DesktopDevice): ThreadMapDevice['state'] {
+  if (!device.connected) return 'offline';
+  const read = index.listReads?.[device.id];
+  if (read) return read.state;
+  return (index.listedDeviceIds ? index.listedDeviceIds.includes(device.id) : device.cachedAt) ? 'ready' : 'loading';
 }
 
-type DeviceEntry = { id: string | null; name: string; connected: boolean };
+/** The index's rows by device, grouped once per list. */
+export function rowsByDevice<T extends { deviceId: string }>(rows: readonly T[]): ReadonlyMap<string, readonly T[]> {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) push(groups, row.deviceId, row);
+  return groups;
+}
+const sameRows = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((row, index) => row === b[index]);
 
-/** The account's own devices (or this one, locally), read while the map is open. */
+/**
+ * Maps the account index to devices. The index keeps the identity of unchanged
+ * rows, so a device is mapped again only when one of its own rows changed, and an
+ * unchanged device (or list) is the same object as before. A device not read on
+ * this connection keeps its cached threads, with `cachedAt`; a ready one has none,
+ * so a refresh that changes nothing changes nothing here either.
+ * `marks` adds the index's unread dots and request summaries (the page map).
+ */
+export function createIndexMapper(marks = false) {
+  type Mapped = { workspaces: readonly DesktopWorkspace[]; threads: readonly DesktopThread[]; activity: ThreadActivityResponseDto | null; locale: string; content: ThreadMapDevice; device: ThreadMapDevice };
+  let known = new Map<string, Mapped>();
+  let last: { index: DesktopIndex; locale: string } | null = null;
+  let devices: ThreadMapDevice[] = [];
+  return (index: DesktopIndex, locale: string): ThreadMapDevice[] => {
+    const before = last;
+    last = { index, locale };
+    if (before?.locale === locale && (before.index === index || (['devices', 'workspaces', 'threads', 'activity', 'listedDeviceIds', 'listReads'] as const).every(field => before.index[field] === index[field]))) return devices;
+    const workspaces = rowsByDevice(index.workspaces), threads = rowsByDevice(index.threads);
+    const mapped = new Map<string, Mapped>();
+    const next = index.devices.map(device => {
+      const old = known.get(device.id);
+      const rows = { workspaces: workspaces.get(device.id) ?? NO_ROWS, threads: threads.get(device.id) ?? NO_ROWS, activity: index.activity[device.id] ?? null, locale };
+      const kept = old && old.locale === locale && old.activity === rows.activity && sameRows(old.workspaces, rows.workspaces) && sameRows(old.threads, rows.threads);
+      const content = kept ? old.content : mapDevice(device.id, device.name, rows.workspaces, rows.threads, rows.activity);
+      if (!kept && marks) markTiles(content, rows.threads);
+      const state = indexDeviceState(index, device), read = index.listReads?.[device.id];
+      const value: ThreadMapDevice = { ...content, name: device.name, state,
+        ...(state !== 'ready' && device.cachedAt ? { cachedAt: device.cachedAt } : {}), ...(state === 'error' && read?.state === 'error' ? { error: read.error } : {}) };
+      const same = kept && old.device.name === value.name && old.device.state === state && old.device.cachedAt === value.cachedAt && old.device.error === value.error;
+      mapped.set(device.id, { ...rows, content, device: same ? old.device : value });
+      return same ? old.device : value;
+    });
+    known = mapped;
+    return sameRows(devices, next) ? devices : (devices = next);
+  };
+}
+function markTiles(device: ThreadMapDevice, threads: readonly DesktopThread[]) {
+  const sources = new Map(threads.map(thread => [thread.key, thread]));
+  const mark = (tile: ThreadMapThread) => {
+    const source = sources.get(tile.key), request = source?.requests[0];
+    if (source) tile.unread = !failed(source) && source.status !== 'interrupted' && unread(source);
+    if (request) tile.needsInput = { kind: request.kind, summary: request.summary, requestId: request.id };
+    tile.children?.forEach(mark);
+  };
+  for (const workspace of device.workspaces) workspace.threads.forEach(mark);
+}
+
+type DeviceEntry = { id: string | null; name: string; connected: boolean; missing?: boolean };
+type MapList = { devices: ThreadMapDevice[]; listState: ThreadMapListState };
+
+/**
+ * Reads the account's own devices (or this one, locally) while the map is open, for
+ * a host without an account index. The devices show as soon as their list is there;
+ * then each fills in when it answers: its threads first, its activity after.
+ */
+class ThreadMapReader {
+  private state: MapList = { devices: [], listState: 'loading' };
+  private listeners = new Set<() => void>();
+  private entries: DeviceEntry[] = [];
+  /** When each device's threads were last read, and its last activity and workspaces, which a refresh shows until the new ones are there. */
+  private readAt = new Map<string, string>();
+  private activity = new Map<string, ThreadActivityResponseDto>();
+  private workspaces = new Map<string, readonly WorkspaceDto[]>();
+  private reads = new Map<string, AbortController>();
+  private answers = new Map<string, (known: ThreadMapDevice) => ThreadMapDevice>();
+  private batch: ReturnType<typeof setTimeout> | undefined;
+  private listRetry: ReturnType<typeof setTimeout> | undefined;
+  private listRead: AbortController | undefined;
+  private account = sessionRevision();
+  private open = false;
+  getSnapshot = () => this.state;
+  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
+  private publish(devices: readonly ThreadMapDevice[], listState = this.state.listState) {
+    const next = mergeRows(this.state.devices, devices, device => device.id) as ThreadMapDevice[];
+    if (next === this.state.devices && listState === this.state.listState) return;
+    this.state = { devices: next, listState };
+    this.listeners.forEach(listener => listener());
+  }
+  start = () => {
+    this.open = true;
+    const visible = () => { if (document.visibilityState === 'visible') this.refresh(); };
+    const timer = window.setInterval(visible, REFRESH_MS);
+    document.addEventListener('visibilitychange', visible);
+    const unsubscribe = subscribeSessionActor(() => { this.stopReads(); this.refresh(); });
+    this.refresh();
+    return () => {
+      this.open = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', visible);
+      unsubscribe();
+      this.stopReads();
+    };
+  };
+  private stopReads() {
+    this.listRead?.abort(); this.listRead = undefined;
+    for (const read of this.reads.values()) read.abort();
+    this.reads.clear(); this.answers.clear();
+    clearTimeout(this.batch); this.batch = undefined;
+    clearTimeout(this.listRetry);
+  }
+  /** What was on the map before: another account's devices go, old threads count as cached. */
+  private settleKnown() {
+    if (this.account !== sessionRevision()) {
+      this.account = sessionRevision();
+      this.entries = []; this.readAt.clear(); this.activity.clear(); this.workspaces.clear();
+      this.publish([], 'loading');
+    }
+    this.publish(this.state.devices.map(device => device.state === 'ready' && Date.now() - Date.parse(this.readAt.get(device.id) ?? '') > FRESH_MS ? this.cached(device, 'loading') : device));
+  }
+  private cached(device: ThreadMapDevice, state: 'loading' | 'error' | 'offline', error?: string | null): ThreadMapDevice {
+    const readAt = this.readAt.get(device.id), kept = { ...device };
+    delete kept.cachedAt; delete kept.error;
+    return { ...kept, state, ...(readAt ? { cachedAt: readAt } : {}), ...(state === 'error' ? { error: error ?? null } : {}) };
+  }
+  refresh = () => {
+    if (!this.open) return;
+    this.settleKnown();
+    // Known devices do not wait for the list to be read again.
+    const asked = new Set<string>();
+    const ask = () => { for (const entry of this.entries) if (entry.connected && !asked.has(entry.id ?? LOCAL)) { asked.add(entry.id ?? LOCAL); void this.read(entry); } };
+    ask();
+    if (!relayModeActive()) { this.list([{ id: null, name: translate('workbench.threadMapThisDevice'), connected: true }]); ask(); return; }
+    if (this.listRead) return;
+    clearTimeout(this.listRetry);
+    const { controller, done } = limited();
+    this.listRead = controller;
+    void request<RelayPortalSummaryDto>('relay/portal', { signal: controller.signal, cache: 'no-store' }).then(portal => {
+      if (this.listRead !== controller) return;
+      // The account's own devices only: a share or a project may reach just part of one.
+      this.list(portal.devices.filter(device => device.ownerUserId === portal.user.id).map(({ id, name, connected }) => ({ id, name, connected })));
+      ask();
+    }).catch(() => {
+      if (this.listRead !== controller || this.entries.length) return;
+      this.publish(this.state.devices, 'error');
+      this.listRetry = setTimeout(() => { if (document.visibilityState === 'visible') this.refresh(); }, LIST_RETRY_MS);
+    }).finally(() => { done(); if (this.listRead === controller) this.listRead = undefined; });
+  };
+  private list(listed: DeviceEntry[]) {
+    const ids = new Set(listed.map(entry => entry.id));
+    // One list may be read during a reconnect: a device it leaves out is offline until the next one confirms it.
+    const entries = [...listed, ...this.entries.filter(entry => !ids.has(entry.id) && !entry.missing).map(entry => ({ ...entry, connected: false, missing: true }))];
+    this.entries = entries;
+    const known = new Map(this.state.devices.map(device => [device.id, device]));
+    this.publish(entries.map(entry => {
+      const id = entry.id ?? LOCAL;
+      const device = { ...(known.get(id) ?? { id, state: 'loading' as const, href: appUrl(workspacesHref(entry.id)), workspaces: [] }), name: entry.name };
+      if (!entry.connected) { this.reads.get(id)?.abort(); this.reads.delete(id); this.answers.delete(id); return this.cached(device, 'offline'); }
+      return device.state === 'offline' ? this.cached(device, 'loading') : device;
+    }), 'ready');
+    const kept = new Set(entries.map(entry => entry.id ?? LOCAL));
+    for (const map of [this.readAt, this.activity, this.workspaces]) for (const id of map.keys()) if (!kept.has(id)) map.delete(id);
+  }
+  /** One device's threads, then its activity. A device still answering is not asked again. */
+  private async read(entry: DeviceEntry) {
+    const id = entry.id ?? LOCAL;
+    if (this.reads.has(id)) return;
+    const { controller, done } = limited();
+    this.reads.set(id, controller);
+    const active = () => this.reads.get(id) === controller;
+    const base = entry.id ? `relay/devices/${encodeURIComponent(entry.id)}/` : '';
+    const get = <T,>(path: string) => request<T>(`${base}${path}`, { signal: controller.signal, cache: 'no-store' });
+    let threads: ThreadDto[] | undefined;
+    const show = () => {
+      if (!threads || !active()) return;
+      const device = mapDevice(entry.id, entry.name, this.workspaces.get(id) ?? [], threads, this.activity.get(id) ?? null);
+      this.answer(id, known => ({ ...device, name: known.name }));
+    };
+    // Only the threads decide whether the device could be read. Names and activity are filled
+    // in when they come; without them, the map keeps the last ones. Older Supervisors have no
+    // activity; the map then sizes threads alike.
+    const names = get<WorkspaceDto[]>('api/workspaces').then(rows => { if (active() && Array.isArray(rows)) { this.workspaces.set(id, rows); show(); } }).catch(() => undefined);
+    const activity = get<ThreadActivityResponseDto>(`api/thread-activity?hours=${THREAD_MAP_HOURS}`)
+      .then(value => { if (active() && Array.isArray(value?.threads)) { this.activity.set(id, value); show(); } }).catch(() => undefined);
+    try {
+      const rows = await get<ThreadDto[]>('api/threads?includeAgentThreads=true');
+      if (!Array.isArray(rows)) throw new Error('Invalid thread list');
+      const named = new Set(this.workspaces.get(id)?.map(workspace => workspace.id));
+      if (rows.some(row => !named.has(row.workspaceId))) await waitForNames(names);
+      if (!active()) return;
+      this.readAt.set(id, new Date().toISOString());
+      threads = rows; show();
+      await Promise.all([names, activity]);
+    } catch (error) {
+      if (active()) this.answer(id, known => this.cached(known, 'error', readFailure(error)));
+    } finally {
+      done();
+      controller.abort();
+      if (active()) this.reads.delete(id);
+    }
+  }
+  private answer(id: string, update: (known: ThreadMapDevice) => ThreadMapDevice) {
+    this.answers.set(id, update);
+    this.batch ??= setTimeout(() => {
+      this.batch = undefined;
+      const answers = new Map(this.answers); this.answers.clear();
+      this.publish(this.state.devices.map(device => answers.get(device.id)?.(device) ?? device));
+    }, BATCH_MS);
+  }
+  retry = (id: string) => {
+    const entry = this.entries.find(item => (item.id ?? LOCAL) === id);
+    if (!entry || !this.open) return;
+    if (!entry.connected) { this.refresh(); return; }
+    this.answers.delete(id);
+    this.publish(this.state.devices.map(device => device.id === id ? this.cached(device, 'loading') : device));
+    void this.read(entry);
+  };
+  retryList = () => {
+    if (!this.entries.length) this.publish(this.state.devices, 'loading');
+    this.refresh();
+  };
+}
+/** A request's signal that gives up after the read limit. */
+function limited() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException('The read took too long.', 'TimeoutError')), READ_TIMEOUT_MS);
+  return { controller, done: () => clearTimeout(timer) };
+}
+
+const noSubscription = () => () => {};
+
+/** The map's devices: from the account index where the host keeps one, else read while the map is open. */
 export function useThreadMapDevices(open: boolean) {
   const sharedIndex = useContext(DesktopStoreContext);
-  const [devices, setDevices] = useState<ThreadMapDevice[]>([]);
+  const { locale } = useI18n();
+  const [reader] = useState(() => new ThreadMapReader());
+  const [mapIndex] = useState(() => createIndexMapper());
+  const shown = useRef<MapList>({ devices: [], listState: 'loading' });
+  // Closed, the map keeps what it last showed and follows nothing.
+  const indexed = () => {
+    if (!sharedIndex || !open) return shown.current;
+    const index = sharedIndex.getSnapshot(), devices = mapIndex(index, locale), listState = indexListState(index);
+    if (devices !== shown.current.devices || listState !== shown.current.listState) shown.current = { devices, listState };
+    return shown.current;
+  };
+  const fromIndex = useSyncExternalStore(sharedIndex && open ? sharedIndex.subscribe : noSubscription, indexed);
+  const fromReads = useSyncExternalStore(reader.subscribe, reader.getSnapshot);
   useEffect(() => {
-    if (!sharedIndex || !open) return;
+    if (!open) return;
+    if (!sharedIndex) return reader.start();
     sharedIndex.setMapVisible(true);
-    const sync = () => {
-      const index = sharedIndex.getSnapshot();
-      setDevices(index.devices.map(device => ({ ...mapDevice(device.id, device.name,
-        index.workspaces.filter(workspace => workspace.deviceId === device.id), index.threads.filter(thread => thread.deviceId === device.id), index.activity[device.id] ?? null),
-        state: device.connected ? device.cachedAt ? 'ready' : 'loading' : 'offline' })));
-    };
-    sync(); const unsubscribe = sharedIndex.subscribe(sync);
-    return () => { unsubscribe(); sharedIndex.setMapVisible(false); };
-  }, [sharedIndex, open]);
-  const entries = useRef<DeviceEntry[]>([]);
-  const generation = useRef(0);
-  const settle = useCallback((run: number, answers: readonly ThreadMapDevice[]) => {
-    if (run !== generation.current || !answers.length) return;
-    // A refresh that fails keeps what was already on the map.
-    setDevices(list => list.map(device => {
-      const next = answers.find(answer => answer.id === device.id);
-      return !next ? device : next.state === 'error' && device.state === 'ready' ? device : next;
-    }));
-  }, []);
-  const refresh = useCallback(async () => {
-    const run = ++generation.current;
-    let list: DeviceEntry[];
-    if (relayModeActive()) {
-      try {
-        const portal = await request<RelayPortalSummaryDto>('relay/portal', { signal: AbortSignal.timeout(15_000), cache: 'no-store' });
-        list = portal.devices.filter(device => device.connected).map(device => ({ id: device.id, name: device.name, connected: true }));
-      } catch {
-        list = entries.current;
-      }
-    } else {
-      list = [{ id: null, name: translate('workbench.threadMapThisDevice'), connected: true }];
-    }
-    if (run !== generation.current) return;
-    entries.current = list;
-    setDevices(previous => list.map(entry => {
-      const id = entry.id ?? LOCAL;
-      const known = previous.find(device => device.id === id);
-      return known && known.state !== 'offline' ? { ...known, name: entry.name } : { id, name: entry.name, state: 'loading', workspaces: [] };
-    }));
-    // Answers land together. One slow device must not hold back the rest for long, so after
-    // the wait they appear, and whatever is still out lands in the same way when it can.
-    const waiting: ThreadMapDevice[] = [];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const flush = () => { timer = undefined; settle(run, waiting.splice(0)); };
-    // Devices still loading show their threads before activity arrives; these
-    // early maps land together too, once all have answered or after the wait.
-    const connected = list.filter(entry => entry.connected);
-    const earlyWaiting: ThreadMapDevice[] = [];
-    let earlyCount = 0;
-    let earlyTimer: ReturnType<typeof setTimeout> | undefined;
-    const flushEarly = () => {
-      clearTimeout(earlyTimer); earlyTimer = undefined;
-      const answers = earlyWaiting.splice(0);
-      if (run !== generation.current || !answers.length) return;
-      setDevices(current => current.map(known => known.state === 'loading' ? answers.find(answer => answer.id === known.id) ?? known : known));
-    };
-    const early = (device: ThreadMapDevice) => {
-      earlyWaiting.push(device);
-      if (++earlyCount === connected.length) flushEarly();
-      else earlyTimer ??= setTimeout(flushEarly, SETTLE_MS);
-    };
-    await Promise.all(connected.map(async entry => {
-      waiting.push(await readDevice(entry.id, entry.name, early));
-      timer ??= setTimeout(flush, SETTLE_MS);
-    }));
-    clearTimeout(timer);
-    clearTimeout(earlyTimer);
-    earlyWaiting.length = 0;
-    flush();
-  }, [settle]);
-  const retry = useCallback((id: string) => {
-    if (sharedIndex) { void sharedIndex.probeDevice(id).then(online => { if (online) void sharedIndex.refreshDevice(id); }); return; }
-    const entry = entries.current.find(item => (item.id ?? LOCAL) === id);
-    if (!entry) return;
-    const run = generation.current;
-    setDevices(list => list.map(device => device.id === id ? { ...device, state: 'loading', error: null } : device));
-    void readDevice(entry.id, entry.name).then(next => settle(run, [next]));
-  }, [settle, sharedIndex]);
-  useEffect(() => {
-    if (!open || sharedIndex) return;
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh();
-    }, REFRESH_MS);
-    return () => {
-      window.clearInterval(timer);
-      generation.current++;
-    };
-  }, [open, refresh, sharedIndex]);
-  return { devices, retry };
+    return () => sharedIndex.setMapVisible(false);
+  }, [open, reader, sharedIndex]);
+  const retry = useCallback((id: string) => { if (sharedIndex) void sharedIndex.retryDevice(id); else reader.retry(id); }, [reader, sharedIndex]);
+  const retryList = useCallback(() => { if (sharedIndex) void sharedIndex.refresh(); else reader.retryList(); }, [reader, sharedIndex]);
+  return { ...(sharedIndex ? fromIndex : fromReads), retry, retryList };
 }
 
 function ThreadMapLayer({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
@@ -257,7 +413,7 @@ function ThreadMapLayer({ open, onOpenChange }: { open: boolean; onOpenChange: (
   const location = useLocation();
   const opening = useOpeningThread();
   const waitingForOpenRef = useRef<string | null>(null);
-  const { devices, retry } = useThreadMapDevices(open);
+  const { devices, listState, retry, retryList } = useThreadMapDevices(open);
   const threadId = threadIdFromPath(location.pathname);
   const currentKey = threadId ? `${relayDeviceIdFromPath(location.pathname) ?? LOCAL}:${threadId}` : undefined;
   useEffect(() => {
@@ -272,7 +428,7 @@ function ThreadMapLayer({ open, onOpenChange }: { open: boolean; onOpenChange: (
     <ThreadMapDialog hostSurface={surface === 'pending' ? 'browser' : surface} open={open} onOpenChange={onOpenChange} devices={devices} currentKey={currentKey}
       openingKey={opening?.key ?? null}
       hours={THREAD_MAP_HOURS} themeMode={shell?.themeMode} effectiveTheme={shell?.effectiveTheme}
-      onRetry={retry}
+      onRetry={retry} listState={listState} onRetryList={retryList}
       onNavigate={href => {
         waitingForOpenRef.current = null;
         onOpenChange(false);

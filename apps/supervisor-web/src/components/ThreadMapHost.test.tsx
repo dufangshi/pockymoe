@@ -4,7 +4,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import { relayModeActive, request } from '../lib/api';
-import { mapDevice, useThreadMapDevices } from './ThreadMapHost';
+import { createIndexMapper, indexListState, mapDevice, useThreadMapDevices } from './ThreadMapHost';
 
 vi.mock('../lib/api', () => ({ request: vi.fn(), relayModeActive: vi.fn(() => true) }));
 
@@ -96,20 +96,22 @@ describe('mapDevice', () => {
   });
 });
 
+/** What the relay lists: this account's devices, unless another owner is named. */
+const portal = (...devices: { id: string; name?: string; connected?: boolean; ownerUserId?: string }[]) => ({ user: { id: 'me' },
+  devices: devices.map(device => ({ ownerUserId: 'me', name: device.id, connected: true, ...device })) });
+const never = () => new Promise<never>(() => {});
+const states = (devices: { id: string; state: string }[]) => devices.map(device => [device.id, device.state]);
+
 describe('useThreadMapDevices', () => {
   beforeEach(() => {
     vi.mocked(request).mockReset();
     vi.mocked(relayModeActive).mockReturnValue(true);
   });
 
-  it('reads online devices once opened, omits offline ones and tolerates old Supervisors', async () => {
+  it('reads online devices once opened, keeps offline ones unread, leaves out those of other people and tolerates old Supervisors', async () => {
     vi.mocked(request).mockImplementation(async (path) => {
       const url = String(path);
-      if (url === 'relay/portal') return { devices: [
-        { id: 'laptop', name: 'Laptop', connected: true },
-        { id: 'old', name: 'Old', connected: true },
-        { id: 'server', name: 'Server', connected: false },
-      ] };
+      if (url === 'relay/portal') return portal({ id: 'laptop', name: 'Laptop' }, { id: 'old', name: 'Old' }, { id: 'server', name: 'Server', connected: false }, { id: 'theirs', ownerUserId: 'someone' });
       if (url.endsWith('/api/workspaces')) return workspaces;
       if (url.includes('/api/threads?')) return [thread(url.includes('/old/') ? 'b' : 'a')];
       if (url.includes('/old/')) throw new Error('404');
@@ -119,34 +121,28 @@ describe('useThreadMapDevices', () => {
     expect(request).not.toHaveBeenCalled();
     rerender({ open: true });
     await waitFor(() => expect(result.current.devices.filter(device => device.state === 'ready')).toHaveLength(2));
-    expect(result.current.devices.map(device => [device.id, device.state])).toEqual([['laptop', 'ready'], ['old', 'ready']]);
-    expect(result.current.devices[0]!.workspaces[0]!.threads[0]).toMatchObject({ turns: 5, activeMs: 1000 });
+    expect(result.current.devices.map(device => [device.id, device.state])).toEqual([['laptop', 'ready'], ['old', 'ready'], ['server', 'offline']]);
+    await waitFor(() => expect(result.current.devices[0]!.workspaces[0]!.threads[0]).toMatchObject({ turns: 5, activeMs: 1000 }));
     expect(result.current.devices[1]!.workspaces[0]!.threads[0]).toMatchObject({ turns: null, activeMs: null });
     expect(vi.mocked(request).mock.calls.map(([path]) => path)).toContain('relay/devices/laptop/api/thread-activity?hours=24');
-    expect(vi.mocked(request).mock.calls.some(([path]) => String(path).includes('/server/'))).toBe(false);
+    expect(vi.mocked(request).mock.calls.some(([path]) => String(path).includes('/server/') || String(path).includes('/theirs/'))).toBe(false);
   });
 
-  it('lands answers together, so the map does not rearrange once per device', async () => {
-    let finishSlow = () => {};
-    const slow = new Promise<void>(resolve => { finishSlow = resolve; });
+  it('lands devices that answer together in one change, so the map does not rearrange once per device', async () => {
     vi.mocked(request).mockImplementation(async (path) => {
       const url = String(path);
-      if (url === 'relay/portal') return { devices: ['a', 'b', 'c'].map(id => ({ id, name: id, connected: true })) };
-      if (url.includes('/c/')) await slow;
-      if (url.includes('thread-activity')) return { threads: [] };
-      return [];
+      if (url === 'relay/portal') return portal({ id: 'a' }, { id: 'b' }, { id: 'c' });
+      return url.includes('thread-activity') ? { threads: [] } : [];
     });
     const seen: string[] = [];
     const { result } = renderHook(() => { const value = useThreadMapDevices(true); seen.push(value.devices.map(device => device.state).join()); return value; });
-    await waitFor(() => expect(result.current.devices).toHaveLength(3));
-    finishSlow();
-    await waitFor(() => expect(result.current.devices.every(device => device.state === 'ready')).toBe(true));
+    await waitFor(() => expect(result.current.devices.map(device => device.state)).toEqual(['ready', 'ready', 'ready']));
     expect(new Set(seen.filter(Boolean))).toEqual(new Set(['loading,loading,loading', 'ready,ready,ready']));
   });
   it('draws the threads before a slow activity read answers', async () => {
     vi.mocked(request).mockImplementation(async (path) => {
       const url = String(path);
-      if (url === 'relay/portal') return { devices: [{ id: 'a', name: 'a', connected: true }] };
+      if (url === 'relay/portal') return portal({ id: 'a' });
       if (url.includes('thread-activity')) return new Promise(() => {});
       if (url.endsWith('/api/workspaces')) return workspaces;
       return [thread('a')];
@@ -155,26 +151,100 @@ describe('useThreadMapDevices', () => {
     await waitFor(() => expect(result.current.devices.map(device => device.state)).toEqual(['ready']));
     expect(result.current.devices[0]!.workspaces.flatMap(workspace => workspace.threads)).toHaveLength(1);
   });
-  it('shows what has answered when one device is slow', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      vi.mocked(request).mockImplementation(async (path) => {
-        const url = String(path);
-        if (url === 'relay/portal') return { devices: ['a', 'b'].map(id => ({ id, name: id, connected: true })) };
-        if (url.includes('/b/')) return new Promise(() => {});
-        if (url.includes('thread-activity')) return { threads: [] };
-        return [];
-      });
-      const { result } = renderHook(() => useThreadMapDevices(true));
-      await waitFor(() => expect(result.current.devices).toHaveLength(2));
-      await vi.advanceTimersByTimeAsync(1300);
-      await waitFor(() => expect(result.current.devices.map(device => device.state)).toEqual(['ready', 'loading']));
-    } finally { vi.useRealTimers(); }
+  it('shows a fast device at once beside the shell of a slow one', async () => {
+    vi.mocked(request).mockImplementation(async (path) => {
+      const url = String(path);
+      if (url === 'relay/portal') return portal({ id: 'a' }, { id: 'b', name: 'Slow' });
+      if (url.includes('/b/')) return never();
+      if (url.endsWith('/api/workspaces')) return workspaces;
+      return url.includes('thread-activity') ? { threads: [] } : [thread('a')];
+    });
+    const { result } = renderHook(() => useThreadMapDevices(true));
+    await waitFor(() => expect(states(result.current.devices)).toEqual([['a', 'ready'], ['b', 'loading']]), { timeout: 500 });
+    expect(result.current.devices[1]).toMatchObject({ name: 'Slow', href: '/devices/b/workspaces', workspaces: [] });
+    expect(result.current.listState).toBe('ready');
   });
-  it('removes a previously loaded device when the portal says it disconnected', async () => {
-    let connected = true;
+  it('shows threads without waiting long for the workspace list, and names them when it comes', async () => {
+    let name: (rows: WorkspaceDto[]) => void = () => {};
+    vi.mocked(request).mockImplementation(async (path) => {
+      const url = String(path);
+      if (url === 'relay/portal') return portal({ id: 'a' });
+      if (url.endsWith('/api/workspaces')) return new Promise(resolve => { name = resolve; });
+      return url.includes('thread-activity') ? { threads: [] } : [thread('one')];
+    });
+    const { result } = renderHook(() => useThreadMapDevices(true));
+    await waitFor(() => expect(result.current.devices[0]?.state).toBe('ready'), { timeout: 2_000 });
+    expect(result.current.devices[0]!.workspaces[0]).toMatchObject({ id: 'w1', label: 'w1' });
+    name(workspaces);
+    await waitFor(() => expect(result.current.devices[0]!.workspaces[0]).toMatchObject({ label: 'app', path: '/src/app' }));
+    expect(result.current.devices[0]!.workspaces[0]!.threads).toHaveLength(1);
+  });
+  it('shows the threads when the workspace list fails', async () => {
+    vi.mocked(request).mockImplementation(async (path) => {
+      const url = String(path);
+      if (url === 'relay/portal') return portal({ id: 'a' });
+      if (url.endsWith('/api/workspaces')) throw new Error('locked');
+      return url.includes('thread-activity') ? { threads: [] } : [thread('one')];
+    });
+    const { result } = renderHook(() => useThreadMapDevices(true));
+    await waitFor(() => expect(result.current.devices[0]).toMatchObject({ state: 'ready', workspaces: [{ id: 'w1' }] }));
+  });
+  it('says the device list failed, and reads it again on request', async () => {
+    let fail = true;
+    vi.mocked(request).mockImplementation(async (path) => {
+      if (path === 'relay/portal') { if (fail) throw new Error('down'); return portal({ id: 'a', connected: false }); }
+      return never();
+    });
+    const { result } = renderHook(() => useThreadMapDevices(true));
+    expect(result.current.listState).toBe('loading');
+    await waitFor(() => expect(result.current.listState).toBe('error'));
+    fail = false;
+    act(() => result.current.retryList());
+    expect(result.current.listState).toBe('loading');
+    await waitFor(() => expect(states(result.current.devices)).toEqual([['a', 'offline']]));
+    expect(result.current.listState).toBe('ready');
+  });
+  it('keeps the threads of a device that fails later, and shows them as loading while it is retried', async () => {
+    let mode: 'ok' | 'fail' | 'hang' = 'ok';
+    vi.mocked(request).mockImplementation(async (path) => {
+      const url = String(path);
+      if (url === 'relay/portal') return portal({ id: 'a' });
+      if (mode === 'fail') throw new Error('locked');
+      if (mode === 'hang') return never();
+      if (url.endsWith('/api/workspaces')) return workspaces;
+      return url.includes('thread-activity') ? { threads: [] } : [thread('one')];
+    });
+    const { result, rerender } = renderHook(({ open }) => useThreadMapDevices(open), { initialProps: { open: true } });
+    await waitFor(() => expect(result.current.devices[0]?.state).toBe('ready'));
+    expect(result.current.devices[0]).not.toHaveProperty('cachedAt');
+    const kept = result.current.devices[0]!.workspaces;
+    mode = 'fail'; rerender({ open: false }); rerender({ open: true });
+    await waitFor(() => expect(result.current.devices[0]).toMatchObject({ state: 'error', error: 'locked', cachedAt: expect.any(String) }));
+    expect(result.current.devices[0]!.workspaces).toEqual(kept);
+    mode = 'hang'; act(() => result.current.retry('a'));
+    expect(result.current.devices[0]).toMatchObject({ state: 'loading', cachedAt: expect.any(String) });
+    expect(result.current.devices[0]).not.toHaveProperty('error');
+    expect(result.current.devices[0]!.workspaces).toEqual(kept);
+  });
+  it('keeps every device object when a refresh changes nothing', async () => {
+    vi.mocked(request).mockImplementation(async (path) => {
+      const url = String(path);
+      if (url === 'relay/portal') return portal({ id: 'a' });
+      if (url.endsWith('/api/workspaces')) return workspaces.map(row => ({ ...row }));
+      return url.includes('thread-activity') ? { threads: [{ threadId: 'one', turns: 1, activeMs: 1 }] } : [thread('one')];
+    });
+    const { result, rerender } = renderHook(({ open }) => useThreadMapDevices(open), { initialProps: { open: true } });
+    await waitFor(() => expect(result.current.devices[0]?.workspaces[0]?.threads[0]?.turns).toBe(1));
+    const before = result.current.devices, reads = vi.mocked(request).mock.calls.length;
+    rerender({ open: false }); rerender({ open: true });
+    await waitFor(() => expect(vi.mocked(request).mock.calls.length).toBe(reads + 4));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+    expect(result.current.devices).toBe(before);
+  });
+  it('keeps a disconnected device with its cached threads, and drops one the account no longer lists on the second list', async () => {
+    let connected = true, listed = true;
     vi.mocked(request).mockImplementation(async path => {
-      if (path === 'relay/portal') return { devices: [{ id: 'laptop', name: 'Laptop', connected }] };
+      if (path === 'relay/portal') return listed ? portal({ id: 'laptop', name: 'Laptop', connected }) : portal();
       if (String(path).endsWith('/api/workspaces')) return workspaces;
       if (String(path).includes('/api/threads?')) return [thread('a')];
       return { since: '', hours: 24, threads: [] };
@@ -184,16 +254,21 @@ describe('useThreadMapDevices', () => {
     connected = false;
     rerender({ open: false });
     rerender({ open: true });
-    await waitFor(() => expect(result.current.devices).toEqual([]));
+    await waitFor(() => expect(result.current.devices[0]).toMatchObject({ state: 'offline', cachedAt: expect.any(String), workspaces: [{ id: 'w1' }] }));
+    listed = false;
     act(() => result.current.retry('laptop'));
-    expect(result.current.devices).toEqual([]);
+    await waitFor(() => expect(vi.mocked(request).mock.calls.filter(([path]) => path === 'relay/portal')).toHaveLength(3));
+    expect(states(result.current.devices)).toEqual([['laptop', 'offline']]);
+    await act(async () => { await Promise.resolve(); });
+    act(() => result.current.retryList());
+    await waitFor(() => expect(result.current.devices).toEqual([]));
   });
 
   it('marks a device it cannot read and retries it on request', async () => {
     let fail = true;
     vi.mocked(request).mockImplementation(async (path) => {
       const url = String(path);
-      if (url === 'relay/portal') return { devices: [{ id: 'laptop', name: 'Laptop', connected: true }] };
+      if (url === 'relay/portal') return portal({ id: 'laptop', name: 'Laptop' });
       if (fail) throw new Error('locked');
       if (url.endsWith('/api/workspaces')) return workspaces;
       if (url.includes('/api/threads?')) return [thread('a')];
@@ -229,18 +304,49 @@ it('maps the shell index without device polling and releases only its visibility
     workspaces: workspaces.map(workspace => ({ ...workspace, deviceId: 'owned' })),
     threads: [{ ...thread('indexed'), deviceId: 'owned' }], activity: {},
   } as unknown as DesktopIndex;
-  const visibility = vi.fn(), refreshDevice = vi.fn(), probeDevice = vi.fn(async () => true);
+  const visibility = vi.fn(), retryDevice = vi.fn(async () => undefined);
   const unsubscribe = vi.fn();
-  const store = { getSnapshot: () => index, subscribe: () => unsubscribe, setMapVisible: visibility, refreshDevice, probeDevice } as unknown as DesktopIndexStore;
+  const store = { getSnapshot: () => index, subscribe: () => unsubscribe, setMapVisible: visibility, retryDevice } as unknown as DesktopIndexStore;
   vi.mocked(request).mockClear();
   const { result, unmount } = renderHook(() => useThreadMapDevices(true), { wrapper: ({ children }) => <DesktopStoreContext.Provider value={store}>{children}</DesktopStoreContext.Provider> });
   await waitFor(() => expect(result.current.devices[0]?.workspaces[0]?.threads[0]?.key).toBe('owned:indexed'));
-  // Retry is an explicit visit: the device is checked for real, then read again.
   await act(async () => { result.current.retry('owned'); });
-  expect(probeDevice).toHaveBeenCalledWith('owned');
-  expect(refreshDevice).toHaveBeenCalledWith('owned');
+  expect(retryDevice).toHaveBeenCalledWith('owned');
   expect(request).not.toHaveBeenCalled();
   unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
   expect(visibility.mock.calls).toEqual([[true], [false]]);
+});
+
+describe('createIndexMapper', () => {
+  const rows = (deviceId: string, ...ids: string[]) => ids.map(id => ({ ...thread(id), key: `${deviceId}:${id}`, deviceId, requests: [], lastViewedAt: null }));
+  const index = (patch: object = {}) => ({ devices: ['a', 'b'].map(id => ({ id, name: id, connected: true, lastSeenAt: null, cachedAt: '2027-01-01T00:00:00Z' })),
+    workspaces: ['a', 'b'].map(deviceId => ({ ...workspaces[0], key: `${deviceId}:w1`, deviceId })), threads: [...rows('a', 'one'), ...rows('b', 'two')],
+    activity: {}, extras: {}, listedDeviceIds: ['a'], listReads: {}, hydrated: true, refreshing: false, error: null, ...patch }) as unknown as DesktopIndex;
+
+  it('tells a device read on this connection from cached, failed, retried and offline ones', () => {
+    const map = createIndexMapper(), first = index();
+    const [a, b] = map(first, 'en');
+    expect(a).toMatchObject({ state: 'ready' }); expect(a).not.toHaveProperty('cachedAt');
+    // Threads of an earlier visit stay on the map, marked as such.
+    expect(b).toMatchObject({ state: 'loading', cachedAt: '2027-01-01T00:00:00Z', workspaces: [{ id: 'w1' }] });
+    const failedRead = map({ ...first, listReads: { a: { state: 'error', error: 'locked' } } }, 'en');
+    expect(failedRead[0]).toMatchObject({ state: 'error', error: 'locked', cachedAt: '2027-01-01T00:00:00Z' });
+    expect(failedRead[0]!.workspaces).toBe(a!.workspaces);
+    expect(map({ ...first, listReads: { a: { state: 'loading' } } }, 'en')[0]).toMatchObject({ state: 'loading' });
+    expect(map({ ...first, devices: first.devices.map(device => ({ ...device, connected: false })) }, 'en').map(device => device.state)).toEqual(['offline', 'offline']);
+  });
+  it('maps only the device whose rows changed', () => {
+    const map = createIndexMapper(), first = index(), before = map(first, 'en');
+    expect(map({ ...first, refreshing: true, devices: first.devices.map(device => device.id === 'a' ? { ...device, cachedAt: '2027-01-02T00:00:00Z' } : device) }, 'en')).toBe(before);
+    const after = map({ ...first, threads: first.threads.map(row => row.deviceId === 'a' ? { ...row, title: 'renamed' } : row) }, 'en');
+    expect(after[0]!.workspaces[0]!.threads[0]!.title).toBe('renamed');
+    expect(after[1]).toBe(before[1]);
+  });
+  it('tells an index without devices yet from an empty or unreadable list', () => {
+    expect(indexListState(index({ devices: [], refreshing: true }))).toBe('loading');
+    expect(indexListState(index({ devices: [], error: 'down' }))).toBe('error');
+    expect(indexListState(index({ devices: [] }))).toBe('ready');
+    expect(indexListState(index({ error: 'down' }))).toBe('ready');
+  });
 });
