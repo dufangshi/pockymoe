@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 
 async function sample(page: Page, request: APIRequestContext, count: number) {
   const endpoint = `http://127.0.0.1:${process.env.E2E_API_PORT ?? '8787'}/api`;
@@ -19,7 +19,7 @@ async function sample(page: Page, request: APIRequestContext, count: number) {
     expect(response.ok()).toBeTruthy();
     const data = await response.json();
     const id = data.thread?.id ?? data.id;
-    tabs.push({ key: `local:${id}`, title, subtitle: 'Research', href: `/threads/${id}` });
+    tabs.push({ workspaceId, key: `local:${id}`, title, subtitle: 'Research', href: `/threads/${id}` });
   }
   await page.addInitScript(saved => {
     localStorage.setItem('pockymoe.onboarding.v1:' + JSON.stringify([location.origin, 'local:owner']),
@@ -104,4 +104,120 @@ test('organize and reopen conversations from tab folders', async ({ page, reques
   await action(page, /Ungroup folder/i).click();
   await expect(folder(page)).toHaveCount(0);
   for (const t of [first!, second!, third!]) await expect(tab(page, t.href)).toBeVisible();
+});
+
+test.describe('desktop tab actions', () => {
+  test.skip(({ isMobile }) => isMobile, 'Desktop pointer and tab strip');
+
+  test('a slow thread summary never changes the open menu layout', async ({ page, request }) => {
+    const [first] = await sample(page, request, 2);
+    const target = tab(page, first!.href);
+    await expect(target).toBeVisible();
+    const summary = (url: URL) => url.pathname === '/api' + first!.href && url.searchParams.get('view') === 'summary';
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(summary, async route => {
+      await gate;
+      await route.continue();
+    });
+    const popup = page.getByRole('menu', { name: /Field work/ });
+    try {
+      const started = page.waitForRequest(req => summary(new URL(req.url())), { timeout: 5000 });
+      await target.click({ button: 'right' });
+      await started;
+      await expect(popup).toBeVisible();
+      const rows = popup.getByRole('menuitem');
+      const positions = () => rows.evaluateAll(items => items.map(item => [item.textContent, item.getBoundingClientRect().top]));
+      const before = await positions();
+      const delivered = page.waitForResponse(response => summary(new URL(response.url())), { timeout: 5000 });
+      release();
+      await (await delivered).finished();
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      await expect(action(page, /Delete thread/i)).toBeEnabled();
+      await expect(action(page, /Copy Codex deeplink/i)).toBeEnabled();
+      await expect(action(page, /Rename thread/i)).toBeVisible();
+      expect(await positions()).toEqual(before);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: 'wait' });
+    }
+  });
+
+  async function point(item: Locator, fraction = 0.5) {
+    await expect(item).toBeInViewport();
+    const box = (await item.boundingBox())!;
+    return { x: box.x + box.width * fraction, y: box.y + box.height / 2 };
+  }
+
+  async function drag(page: Page, from: Locator, to: Locator, fraction = 0.5) {
+    const start = await point(from);
+    const end = await point(to, fraction);
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(end.x, end.y, { steps: 10 });
+  }
+
+  test('drop to create or join a folder and keep draft marks aligned', async ({ page, request }) => {
+    const [first, second, third] = await sample(page, request, 4);
+    const endpoint = `http://127.0.0.1:${process.env.E2E_API_PORT ?? '8787'}/api`;
+    const child = await request.post(endpoint + '/threads/start', {
+      data: { workspaceId: first!.workspaceId, parentThreadId: first!.key.slice(6), title: 'Child', provider: 'codex', model: 'default' },
+    });
+    expect(child.ok()).toBeTruthy();
+    const data = await child.json();
+    await page.evaluate(keys => sessionStorage.setItem('pockymoe.threadDrafts.v1',
+      JSON.stringify(Object.fromEntries(keys.map(key => [key, 'draft'])))), [first!.key, 'local:' + (data.thread?.id ?? data.id)]);
+    await page.reload();
+    const a = tab(page, first!.href);
+    const b = tab(page, second!.href);
+    const look = (element: Element) => {
+      const { width, height, color } = getComputedStyle(element);
+      return { width, height, color };
+    };
+    const ordinary = await a.locator('.matter-tab-draft').evaluate(look);
+    expect(ordinary).toMatchObject({ width: '12px', height: '12px' });
+    const create = async () => {
+      await drag(page, a, b);
+      await expect(page.locator('.matter-group-drop[data-kind="create"]')).toBeVisible();
+      await page.mouse.up();
+    };
+    await create();
+    await page.getByRole('dialog', { name: /New folder/i }).getByRole('textbox').press('Escape');
+    await expect(folder(page)).toHaveCount(0);
+    await expect(strip(page).locator('a.matter-group-tab').first()).toHaveAttribute('href', first!.href);
+    await create();
+    await nameFolder(page, 'Notes');
+    const count = folder(page).locator('.matter-tab-folder-count');
+    await expect(count).toHaveText('2');
+    await drag(page, tab(page, third!.href), folder(page));
+    await expect(page.locator('.matter-group-drop[data-kind="join"]')).toBeVisible();
+    await page.mouse.up();
+    await expect(count).toHaveText('3');
+    await page.reload();
+    await expect(count).toHaveText('3');
+    await folder(page).click();
+    await menu(page).locator('.matter-tab-folder-agents').click();
+    const marks = menu(page).locator('.matter-tab-draft');
+    await expect(marks).toHaveCount(2);
+    for (const mark of await marks.all()) expect(await mark.evaluate(look)).toEqual(ordinary);
+  });
+
+  test('edge drops reorder and leaving the strip for the chat still splits', async ({ page, request }) => {
+    const [first, second] = await sample(page, request, 3);
+    const a = tab(page, first!.href);
+    const b = tab(page, second!.href);
+    await drag(page, a, b, 0.96);
+    await page.mouse.up();
+    await expect(strip(page).locator('a.matter-group-tab').first()).toHaveAttribute('href', second!.href);
+    await drag(page, b, a);
+    await expect(page.locator('.matter-group-drop[data-kind="create"]')).toBeVisible();
+    const main = await point(page.locator('.matter-main').first(), 0.8);
+    await page.mouse.move(main.x, main.y, { steps: 8 });
+    await expect(page.locator('.matter-group-drop')).toHaveCount(0);
+    await expect(page.locator('.matter-split-drop-zone[data-side="right"][data-active]')).toBeVisible();
+    await page.mouse.up();
+    await expect(page.getByRole('button', { name: 'Close split', exact: true })).toBeVisible();
+    await expect(folder(page)).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: 'New folder' })).toHaveCount(0);
+  });
 });

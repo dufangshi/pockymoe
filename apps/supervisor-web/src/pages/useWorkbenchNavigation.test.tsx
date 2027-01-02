@@ -771,6 +771,10 @@ describe('open tabs of deleted threads', () => {
     expect(result.current.openTabs.map(entry => entry.key)).not.toContain('wsl:new6');
     act(() => folders().onDissolve('folder:f'));
     expect(result.current.openTabs.map(entry => entry.key)).toEqual(['wsl:a6', 'wsl:a6-agent', 'mac:b6', 'wsl:x6', 'wsl:y6']);
+    // One tab dropped onto another: both go into the new folder, in the other's place.
+    act(() => folders().onCreate('Pair', 'mac:b6', 'wsl:x6'));
+    expect(folders().list.find(folder => folder.name === 'Pair')!.tabs).toEqual(['mac:b6', 'wsl:x6']);
+    expect(folders().order).toEqual(['wsl:a6', ...['Pair', 'Other'].map(name => folders().list.find(folder => folder.name === name)!.key)]);
     unmount();
   });
 

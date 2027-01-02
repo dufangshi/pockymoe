@@ -4,6 +4,7 @@ import type { RelayPortalSummaryDto, RuntimeConfigDto, ThreadDetailDto } from '@
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { RecentThreadMenu } from './RecentThreadMenu';
 import { HostCapabilitiesProvider } from '../lib/hostCapabilities';
+import { getThreadCaches } from '../pages/threadCaches';
 import {
   createRelayGrant, createRelayShare, fetchRelayAccess, fetchRelayPortal, fetchRuntimeConfig,
   relayModeActive, request, revokeRelayShare, updateRelayShare,
@@ -27,6 +28,8 @@ const share = {
 const portal = (extra: Partial<RelayPortalSummaryDto> = {}) => ({ sharedByMe: [], grantsByMe: [], ...extra }) as unknown as RelayPortalSummaryDto;
 
 beforeEach(() => {
+  // What one test's menu learned about access is not known in the next.
+  getThreadCaches().recentRelayAccess.clear();
   setLocale('en', false);
   vi.mocked(fetchRuntimeConfig).mockResolvedValue({} as RuntimeConfigDto);
   vi.mocked(request).mockResolvedValue(detail);
@@ -46,8 +49,9 @@ function mount(thread = relayThread, scope = 'dev-1') {
 }
 async function openMenu(title = relayThread.title) {
   fireEvent.click(await screen.findByRole('button', { name: `Actions for ${title}` }));
-  // The owner's own items arrive with the thread's details.
-  await screen.findByRole('menuitem', { name: 'Rename thread' });
+  // The owner's own items are there from the start and work once the access is known.
+  await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Rename thread' })).toBeEnabled());
+  await waitFor(() => { const share = screen.queryByRole('menuitem', { name: 'Share thread' }); if (share) expect(share).toBeEnabled(); });
   return screen.getByRole('menu', { name: `Thread actions: ${title}` });
 }
 
@@ -66,8 +70,14 @@ it('leaves Share thread out when this account cannot share the thread', async ()
   vi.mocked(fetchRelayAccess).mockResolvedValue({ kind: 'shared', threadAccess: 'control', workspaceAccess: 'none' } as never);
   mount();
   fireEvent.click(await screen.findByRole('button', { name: 'Actions for Fix login' }));
-  await waitFor(() => expect(request).toHaveBeenCalled());
-  await screen.findByRole('menuitem', { name: 'Copy harness session ID' });
+  // Found out while the menu is open: the item keeps its place, unusable, with the reason.
+  await waitFor(() => expect(screen.getAllByRole('button', { name: 'Why it is unavailable' })).toHaveLength(3));
+  expect(screen.getByRole('menuitem', { name: 'Share thread' })).toBeDisabled();
+  cleanup();
+  // Known from then on: it is not offered at all.
+  mount();
+  fireEvent.click(await screen.findByRole('button', { name: 'Actions for Fix login' }));
+  expect(screen.getByRole('menuitem', { name: 'Open thread' })).toBeEnabled();
   expect(screen.queryByRole('menuitem', { name: 'Share thread' })).toBeNull();
   cleanup();
   // A direct Supervisor has no relay to share through.

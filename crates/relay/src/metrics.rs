@@ -861,6 +861,7 @@ pub(crate) fn security_days(conn: &Connection) -> i64 {
 pub(crate) fn prune(conn: &Connection) -> rusqlite::Result<()> {
     // Registration links that can no longer be used drop their stored token.
     crate::registration_link::wipe_stale(conn)?;
+    crate::workbench_tabs::prune(conn)?;
     let now = now_ms();
     let metrics_cutoff = now - metrics_days(conn) * DAY_MS;
     let security_cutoff = now - security_days(conn) * DAY_MS;

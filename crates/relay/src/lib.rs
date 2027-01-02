@@ -47,6 +47,7 @@ mod upstream_catalog;
 #[cfg(test)]
 mod web_origin_tests;
 mod workbench;
+mod workbench_tabs;
 use admin::*;
 use route_acl::*;
 use store::*;
@@ -270,6 +271,7 @@ pub async fn serve() -> Result<()> {
         .merge(notifications::routes())
         .merge(notification_scope::routes())
         .merge(workbench::routes())
+        .merge(workbench_tabs::routes())
         .merge(preferences::routes())
         .merge(model_pricing::routes())
         .merge(preview::routes())

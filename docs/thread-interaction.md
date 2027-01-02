@@ -1129,7 +1129,8 @@ last.
 On the desktop the tabs are the conversations the reader opened, like an
 editor's files: opening one adds its tab after the active one; ✕ (or a middle
 click) closes it, and closing the open one moves to its neighbour (or home when
-it was the last). They are kept in this browser (`pockymoe.open-tabs.v2`),
+it was the last). They are kept in this browser (`pockymoe.open-tabs.v2`) and, when
+signed in to a relay, [in the account](#tab-sync),
 however many there are, and can be dragged into another order. Every window of
 the browser shows the same tabs: a change is made to what the windows last
 saved, and a change that a save in the same instant overwrote is made again
@@ -1181,8 +1182,14 @@ stand beside the folder while it is open and go back when another opens.
 A tab's menu has **Add to folder** (the folders, and **New folder**), for a
 conversation in one **Move to another folder** and **Remove from folder**.
 Ungrouping closes and deletes nothing, and a folder whose last tab was closed
-stays. Folders are one level deep and are dragged like tabs; a tab is filed from
-its menu, not by dragging. A conversation is filed by its device and root
+stays. Folders are one level deep. Drag a thread tab to the middle of another
+tab and pause until the grouping cue appears. Release to name a folder for
+both conversations. Cancel the name dialog to keep the original tabs. Drop
+on a folder the same way to add the conversation to it. Quick drops and drops
+at the edges reorder tabs. Moving into the chat area switches to split view
+targets. Press Esc before releasing to cancel the drag.
+
+A conversation is filed by its device and root
 thread, so a new title or agent thread does not move it. One opened from a
 conversation in a folder gets its tab beside the folder. **Close other tabs** and
 **Close tabs to the right** act on the tabs kept together (one folder's, or those
@@ -1191,6 +1198,65 @@ in none), and closing the open conversation moves to its neighbour there first.
 On a phone the folders are sections of **Open threads** in the thread sheet, the
 open conversation's unfolded; each section's ⋯ renames or ungroups it, and a
 row's ⋯ files its conversation.
+
+#### Tab sync
+
+Signed in to a relay, every browser of the account shows the same tabs and
+folders. **Settings → Preferences → Thread tab sync** switches one browser to
+**This browser only**: its folders stay shared, and its tabs outside folders
+become its own, backed up to the account separately. The choice belongs to that
+browser. Local mode, the tour's sample device and a host's embedded UI upload
+nothing and do not show the setting.
+
+- **What is sent.** A tab's device and root thread, title, subtitle and agent,
+  and each folder's name and order. The relay can read them
+  ([metadata](account-key-trust.md#threat-model)). The current page, the split
+  view, addresses and open files stay in the browser.
+- **Changes made apart.** An offline browser keeps its changes and sends them
+  when it reconnects. Every write names the revision it was made from. When
+  another browser wrote first, the relay refuses it with the latest tabs, and
+  the browser makes its change again on those instead of replacing them.
+- **Closing is not deleting.** Closing a tab or ungrouping a folder leaves the
+  threads alone. Only a deletion confirmed by the device is recorded as
+  permanent. From then on the relay drops that thread from every write, so an
+  offline browser or a restored layout cannot bring its tab back. An offline
+  device, a refusal or a timeout is never taken for a deletion.
+- **Tabs from before sync.** The browser's earlier lists name no account, so only
+  tabs the signed-in account is known to reach are taken over by themselves: on
+  its own devices, or in its recent threads or a device's thread list. The
+  setting counts the others under **Earlier tabs in this browser**. **Import**
+  asks each tab's device: readable threads are added, deleted ones dropped, and
+  those offline or refused stay in this browser, not uploaded. The earlier lists
+  themselves are never changed.
+- **Back from this browser only.** The browser shows the shared tabs again
+  without merging its own into them. Its backup stays in the account and returns
+  when the browser switches again.
+- **Another browser's tabs.** Clearing a browser's data, or moving to another
+  device, loses the ID its backup is kept under. In **This browser only**,
+  **Find another browser's tabs** lists the other backups by a few titles and a
+  count. After a confirmation it adds the tabs this browser does not have. It
+  replaces nothing, leaves the backup as it is, brings no open files, and skips
+  threads that are deleted, already in a folder or not accessible to the account.
+- **Limits.** 1,000 tabs in the shared strip or in one browser's own list, 200
+  folders, 20 browsers with their own tabs (the one unchanged for longest gives
+  way; its tabs remain in the earlier layouts) and 512 KiB for all of it. A
+  change beyond the size or counts is refused whole: what was saved stays, the
+  browser keeps the change, and the setting says that sync is paused until some
+  tabs are closed.
+- **Earlier layouts.** **Restore an earlier layout** in the same setting lists
+  the layouts in use during the last 30 days, and asks before restoring one. The
+  newest 20 are all kept, older ones one per hour for two days and then one per
+  day, within 4 MiB. Restoring is a change like any other, so the layout it
+  replaces stays in the list. It is available once this browser is synced, and
+  is refused when the tabs change meanwhile. A browser with its own tabs restores
+  the shared folders and its own tabs, not the shared tabs or other browsers'.
+  A folder missing from the layout is ungrouped, and its threads stay open.
+  Thread contents are not touched.
+
+A relay without this feature leaves the tabs in the browser, and the setting
+says so. Code: `apps/supervisor-web/src/lib/tabSync.ts`,
+`apps/supervisor-web/src/components/TabSyncSettings.tsx`,
+`crates/relay/src/workbench_tabs.rs`.
 
 This workspace's conversations keep an order of their own, the same in the
 sidebar's **This workspace**, the phone's tab bar and its thread sheet: a mouse drags
