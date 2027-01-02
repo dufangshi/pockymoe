@@ -1563,7 +1563,7 @@ impl Supervisor {
     /// it) and the latest prompt for every thread with turns. A turn without a
     /// completion time counts up to `now` only while it is in progress and its
     /// thread runs, so a turn left open by a crash or an import adds nothing.
-    pub fn thread_activity(
+    pub async fn thread_activity(
         &self,
         since: &str,
         now: &str,
@@ -1596,9 +1596,11 @@ impl Supervisor {
             usage_sum: crate::usage_accounting::UsageSum,
             by_origin: BTreeMap<String, u64>,
         }
-        // Read before the database lock: custom rates live in the database too.
+        // Keep the expensive history scan off the HTTP worker and the writer.
+        // The full reader is bounded and leaves a reader free for short summaries.
         let catalog = self.model_pricing();
-        self.db.with(|conn| {
+        let (since, now) = (since.to_owned(), now.to_owned());
+        self.db.read_snapshot(HistoryRead::Full, move |conn| {
             // Turn bounds in milliseconds after `since`; an unknown bound is NULL.
             let mut stmt = conn.prepare(
                 "SELECT tt.thread_id,
@@ -1691,17 +1693,24 @@ impl Supervisor {
                     at = next.max(at + 1.0);
                 }
             }
-            let mut prompts = conn.prepare(
-                "SELECT thread_id, display_prompt FROM (
-                   SELECT thread_id, display_prompt,
-                          ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC) AS latest
-                   FROM thread_turns
-                   WHERE display_prompt IS NOT NULL AND TRIM(display_prompt) != '')
-                 WHERE latest = 1",
+            // Seek from each thread's newest ordinal. A window over display_prompt
+            // would sort and copy the entire prompt history for a 240-character preview.
+            let mut prompts = conn.prepare_cached(
+                "SELECT display_prompt FROM thread_turns
+                 WHERE thread_id=?1 AND display_prompt IS NOT NULL AND TRIM(display_prompt) != ''
+                 ORDER BY ordinal DESC, rowid DESC LIMIT 1",
             )?;
-            let mut latest: std::collections::HashMap<String, String> = prompts
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+            for sum in &mut sums {
+                sum.entry.last_prompt = prompts.query_row([&sum.entry.thread_id], |row| {
+                    let text = row.get_ref(0)?.as_str().map_err(|err| rusqlite::Error::FromSqlConversionFailure(
+                        0, rusqlite::types::Type::Text, Box::new(err)
+                    ))?;
+                    Ok(text.split_whitespace().enumerate()
+                        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
+                        .take(240)
+                        .collect())
+                }).optional()?;
+            }
             Ok(sums
                 .into_iter()
                 .map(|sum| {
@@ -1733,19 +1742,10 @@ impl Supervisor {
                         );
                         entry.price_estimate = Some(Value::Object(price));
                     }
-                    entry.last_prompt = latest.remove(&entry.thread_id).map(|prompt| {
-                        prompt
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(240)
-                            .collect()
-                    });
                     entry
                 })
                 .collect())
-        })
+        }).await
     }
 
     /// `include_agent_threads` false returns only lineage roots - the threads a person

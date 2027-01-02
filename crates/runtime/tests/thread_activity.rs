@@ -188,7 +188,7 @@ async fn counts_turns_and_running_time_inside_the_window() {
     usage(&s, "b1", "gpt-6.1-sol", 100_000, 10_000);
     usage(&s, "b3", "gpt-6.1-sol", 50_000, 5_000);
     usage(&s, "c1", "no-such-model", 1_000, 100);
-    let mut activity = s.thread_activity(since, now, 24).unwrap();
+    let mut activity = s.thread_activity(since, now, 24).await.unwrap();
     activity.sort_by_key(|a| if a.thread_id == busy.id { 0 } else { 1 });
     let busy_usage = activity[0].token_usage.take().unwrap();
     assert_eq!(busy_usage["inputTokens"], 150_000);
@@ -273,8 +273,59 @@ async fn accounting_recovering_turns_do_not_invent_elapsed_execution_time() {
     set_status(&s, &t.id, "recovering");
     let activity = s
         .thread_activity("2030-01-01T00:00:00Z", "2030-01-02T00:00:00Z", 24)
+        .await
         .unwrap();
     assert_eq!(activity[0].turns, 1);
     assert_eq!(activity[0].total_ms, 0);
     assert_eq!(activity[0].active_ms, 0);
+}
+
+#[tokio::test]
+async fn map_reads_use_snapshots_and_keep_latest_prompt_bounded() {
+    let (_dir, s) = setup();
+    let thread = spawn(&s, &workspace(&s), None).await;
+    turn(
+        &s,
+        &thread.id,
+        "initial",
+        "completed",
+        Some("2030-01-01T00:00:00Z"),
+        Some("2030-01-01T00:00:05Z"),
+    );
+    turn(
+        &s,
+        &thread.id,
+        "recent",
+        "completed",
+        Some("2030-01-01T01:00:00Z"),
+        Some("2030-01-01T01:00:04Z"),
+    );
+    prompt(&s, "initial", 1, "earlier");
+    prompt(
+        &s,
+        "recent",
+        2,
+        &format!("  Hello   世界\n{}", "测".repeat(50_000)),
+    );
+    let before = s.db.access_metrics()["readers"]["calls"].as_u64().unwrap();
+    let activity = s
+        .thread_activity("2030-01-01T00:00:00Z", "2030-01-02T00:00:00Z", 24)
+        .await
+        .unwrap();
+    assert_eq!(
+        activity[0].last_prompt.as_deref(),
+        Some(format!("Hello 世界 {}", "测".repeat(231)).as_str())
+    );
+    let snapshot = s
+        .stats_summary_snapshot("all", "UTC", "all", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot["totals"],
+        s.stats_summary("all", "UTC").unwrap()["totals"]
+    );
+    assert_eq!(
+        s.db.access_metrics()["readers"]["calls"].as_u64().unwrap(),
+        before + 2
+    );
 }

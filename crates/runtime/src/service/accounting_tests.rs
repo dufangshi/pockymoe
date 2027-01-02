@@ -133,6 +133,7 @@ async fn accounting_import_keeps_completion_and_unknown_origin_and_forks_are_con
     assert_eq!(s.load_turns_meta(&fork.id).unwrap().len(), 1);
     let activity = s
         .thread_activity("2025-12-31T00:00:00Z", "2026-01-02T00:00:00Z", 48)
+        .await
         .unwrap();
     assert_eq!(activity.iter().map(|t| t.turns).sum::<u32>(), 1);
     assert_eq!(activity[0].total_ms, 2000);

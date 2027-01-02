@@ -1255,19 +1255,49 @@ impl Supervisor {
         start: Option<&str>,
         end: Option<&str>,
     ) -> Result<Value> {
+        self.db
+            .with(self.stats_query(range, tz, origin, start, end)?)
+    }
+
+    /// The map requests today's cost after activity. Queue both large reads on
+    /// the same snapshot reader so streaming writes and short reads can proceed.
+    pub async fn stats_summary_snapshot(
+        &self,
+        range: &str,
+        tz: &str,
+        origin: &str,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Result<Value> {
+        let query = self.stats_query(range, tz, origin, start, end)?;
+        self.db
+            .read_snapshot(crate::db::HistoryRead::Full, query)
+            .await
+    }
+
+    fn stats_query(
+        &self,
+        range: &str,
+        tz: &str,
+        origin: &str,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Result<impl FnOnce(&Connection) -> Result<Value> + Send + 'static> {
         validate_query_bounds(range, tz, start, end)?;
         validate_origin(origin)?;
         let now = Utc::now();
         let catalog = self.model_pricing();
         let catalog_state = self.relay_pricing_catalog_state(now);
-        self.db.with(|c| {
+        let (range, tz, origin) = (range.to_owned(), tz.to_owned(), origin.to_owned());
+        let (start, end) = (start.map(str::to_owned), end.map(str::to_owned));
+        Ok(move |c: &Connection| {
             summarize_origin_bounds_with_catalog_state(
                 c,
-                range,
-                tz,
-                origin,
-                start,
-                end,
+                &range,
+                &tz,
+                &origin,
+                start.as_deref(),
+                end.as_deref(),
                 now,
                 &catalog,
                 &catalog_state,
